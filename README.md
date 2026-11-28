@@ -164,7 +164,7 @@ The HTTP API has no authentication, so keep it on `127.0.0.1` or behind a proxy.
 | VOD | Single-file VOD with per-piece verification and byte-range seeking. |
 | Peer participation | Uploads and accepts inbound peers by default, like the official engine. Download-only mode is one setting away. |
 | Broadcasting | Publish your own signed swarm from HTTP, RTMP or an HTTP pull source, or from encrypted SRT in builds that include it. |
-| Timeshift and HLS origins | Per-viewer rewind of live HLS, and a guarded relay for descriptors that point at HLS servers. Available from v1.0.0 ([details](https://github.com/outpace-stream/outpace-engine/wiki/Releases-and-Versions#v100-highlights)). |
+| Timeshift and HLS origins | Per-viewer rewind of live HLS, and a guarded relay for descriptors that point at HLS servers. Available from v1.0.0 ([details](https://github.com/outpace-stream/outpace-engine/wiki/Releases-and-Versions#v100-first-stable-release)). |
 
 ## Documentation
 
