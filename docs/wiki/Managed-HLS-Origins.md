@@ -11,10 +11,11 @@ Native MPEG-TS-to-HLS packaging is also a separate supported feature; see
 
 ## Default: direct handoff
 
-With `OUTPACE_MANAGED_HLS` unset or `0`, every playback route answers **`302`** with the
-origin's URL (and `Cache-Control: no-store`). The player then talks to the origin directly. This
-applies to `/streams/...`, `/ace/getstream`, `/ace/manifest.m3u8` and a compat lease's
-`playback_url`.
+When a content ID resolves to an HLS origin and `OUTPACE_MANAGED_HLS` is unset or `0`,
+direct playback answers **`302`** with the origin's URL and `Cache-Control: no-store`. The
+player then talks to the origin directly. This applies to `/streams/...`, `/ace/getstream`,
+`/ace/manifest.m3u8` and an existing compat lease's `playback_url`. Infohash and magnet playback
+require a verified swarm descriptor, so HLS-origin entries need a content ID.
 
 - Outpace makes **no** request to the origin.
 - Compat `format=json` returns `playback_url` (the origin URL), `is_direct: true` and

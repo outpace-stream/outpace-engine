@@ -98,8 +98,8 @@ container, make the API reachable from them, and protect it. Step-by-step guides
 ## Does Outpace work with Kodi?
 
 Yes, with Kodi's PVR IPTV Simple Client and an M3U playlist of native URLs, or by opening a URL
-directly. The Horus add-on works only for a stream that is already running in Outpace; a cold
-start times out. See [Kodi](Kodi).
+directly. In Outpace 1.4.0, the first status poll from Horus starts the requested stream.
+See [Kodi](Kodi#horus) for setup and how Horus reports a failed start.
 
 ## My app was built for the AceStream engine. Will it work?
 
