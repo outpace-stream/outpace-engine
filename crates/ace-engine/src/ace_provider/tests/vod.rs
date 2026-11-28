@@ -94,6 +94,18 @@ async fn spawn_counting_vod_seeder(
     info: VodInfo,
     served: Arc<AtomicU64>,
 ) -> SocketAddrV4 {
+    spawn_recording_vod_seeder(content, info, served, Default::default(), None).await
+}
+
+// The counting seeder that also records every requested piece index (one entry per block
+// request) and can corrupt one piece's first block on every serve.
+async fn spawn_recording_vod_seeder(
+    content: Vec<u8>,
+    info: VodInfo,
+    served: Arc<AtomicU64>,
+    requested: Arc<std::sync::Mutex<Vec<u32>>>,
+    tamper_piece: Option<u32>,
+) -> SocketAddrV4 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -110,6 +122,7 @@ async fn spawn_counting_vod_seeder(
             let content = content.clone();
             let info = info.clone();
             let served = served.clone();
+            let requested = requested.clone();
             tokio::spawn(async move {
                 let mut hs = [0u8; ace_wire::handshake::HANDSHAKE_LEN];
                 if sock.read_exact(&mut hs).await.is_err() {
@@ -143,7 +156,11 @@ async fn spawn_counting_vod_seeder(
                                     let start =
                                         (index as u64 * info.piece_length + begin as u64) as usize;
                                     let end = start + length as usize;
-                                    let block = content[start..end].to_vec();
+                                    let mut block = content[start..end].to_vec();
+                                    if tamper_piece == Some(index) && begin == 0 {
+                                        block[0] ^= 0xff;
+                                    }
+                                    requested.lock().unwrap().push(index);
                                     served.fetch_add(block.len() as u64, Ordering::SeqCst);
                                     let piece = PeerMessage::Piece {
                                         index,
@@ -889,5 +906,170 @@ async fn vod_native_serving_measurement() {
         mib / cold_secs,
         mib / warm[1],
         mib / segments[1]
+    );
+}
+
+/// Synthetic multi-file layout over 32 KiB pieces (16 KiB chunks), 7 pieces in all:
+/// 0: [0, 40000) ends mid piece 1; 1: padding [40000, 41000); 2: zero-length at 41000;
+/// 3: [41000, 141000) spans pieces 1..=4; 4: [141000, 201000) spans pieces 4..=6.
+fn multi_file_vod() -> (Vec<u8>, VodInfo) {
+    use ace_swarm::types::VodFile;
+    let (content, mut info) = make_vod_content(32 * 1024, 16 * 1024, 201_000);
+    let file = |offset, length, padding| VodFile {
+        offset,
+        length,
+        padding,
+    };
+    info.files = Some(Arc::from([
+        file(0, 40_000, false),
+        file(40_000, 1_000, true),
+        file(41_000, 0, false),
+        file(41_000, 100_000, false),
+        file(141_000, 60_000, false),
+    ]));
+    (content, info)
+}
+
+/// A real VOD handle behind the manager's admission wrapper, as `Manager::resolve_vod` returns
+/// it, so selection exercises the trait forwarding production uses.
+fn admitted(vod: AceVodContent) -> Arc<dyn VodContent> {
+    let admission = crate::admission::Admission::new(0);
+    Arc::new(crate::admission::Content(Arc::new(
+        crate::admission::ContentOwner {
+            inner: Box::new(vod),
+            _reservation: admission.reserve().unwrap(),
+        },
+    )))
+}
+
+fn multi_file_handle(info: VodInfo, addr: SocketAddrV4) -> AceVodContent {
+    let registry = SeedRegistry::new();
+    let store = registry.lease_store(info.infohash, || {
+        PieceStore::new(info.piece_length, info.chunk_length, 1024 * 1024)
+    });
+    AceVodContent {
+        peer_policy: Default::default(),
+        info,
+        bootstrap_peers: vec![addr],
+        announce_peer_port: tokio::sync::watch::channel(None).1,
+        store,
+        peers: Arc::new(tokio::sync::Mutex::new(None)),
+        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        no_space: Default::default(),
+        file_preflight: None,
+    }
+}
+
+fn distinct(requested: &std::sync::Mutex<Vec<u32>>) -> Vec<u32> {
+    let mut pieces = requested.lock().unwrap().clone();
+    pieces.sort_unstable();
+    pieces.dedup();
+    pieces
+}
+
+#[tokio::test]
+async fn selected_file_emits_only_its_bytes_from_only_its_covering_pieces() {
+    let (content, info) = multi_file_vod();
+    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let addr = spawn_recording_vod_seeder(
+        content.clone(),
+        info.clone(),
+        Default::default(),
+        requested.clone(),
+        None,
+    )
+    .await;
+    let torrent = admitted(multi_file_handle(info, addr));
+    assert_eq!(torrent.files().map(<[_]>::len), Some(5));
+
+    // A mid-piece start and a mid-piece end inside file 3: only covering pieces 1..=2.
+    let file = crate::vod_select::select(torrent.clone(), Some(3))
+        .await
+        .unwrap();
+    assert_eq!(file.content_length(), 100_000);
+    let middle = read_all(file.open_range(10, 25_000).await.unwrap()).await;
+    assert_eq!(middle, content[41_010..=66_000]);
+    assert_eq!(distinct(&requested), [1, 2]);
+
+    // The whole file: verified covering pieces 1..=4, sliced to exactly its 100000 bytes.
+    let whole = read_all(file.open_range(0, 99_999).await.unwrap()).await;
+    assert_eq!(whole, content[41_000..141_000]);
+    assert_eq!(distinct(&requested), [1, 2, 3, 4]);
+
+    // The aggregate is never a selectable file, and padding or a missing selector is refused.
+    for (index, expected) in [
+        (None, crate::vod_select::FileSelectionError::Required),
+        (Some(1), crate::vod_select::FileSelectionError::Padding),
+        (Some(5), crate::vod_select::FileSelectionError::OutOfRange),
+    ] {
+        assert!(matches!(
+            crate::vod_select::select(torrent.clone(), index).await,
+            Err(crate::vod_select::SelectError::Selection(error)) if error == expected
+        ));
+    }
+    let empty = crate::vod_select::select(torrent, Some(2)).await.unwrap();
+    assert_eq!(empty.content_length(), 0);
+}
+
+#[tokio::test]
+async fn boundary_piece_downloaded_for_one_file_is_reused_by_the_next() {
+    let (content, info) = multi_file_vod();
+    let chunks_per_piece = info.chunks_per_piece() as usize;
+    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let addr = spawn_recording_vod_seeder(
+        content.clone(),
+        info.clone(),
+        Default::default(),
+        requested.clone(),
+        None,
+    )
+    .await;
+    let torrent = admitted(multi_file_handle(info, addr));
+    let third = crate::vod_select::select(torrent.clone(), Some(3))
+        .await
+        .unwrap();
+    let fourth = crate::vod_select::select(torrent, Some(4)).await.unwrap();
+
+    // File 3 ends inside piece 4, where file 4 begins. Reading file 3 to its end and then file
+    // 4 from its first byte must download piece 4 once, from the shared torrent store.
+    let tail = read_all(third.open_range(99_000, 99_999).await.unwrap()).await;
+    assert_eq!(tail, content[140_000..141_000]);
+    let head = read_all(fourth.open_range(0, 59_999).await.unwrap()).await;
+    assert_eq!(head, content[141_000..201_000]);
+    let requests = requested.lock().unwrap().clone();
+    assert_eq!(
+        requests.iter().filter(|piece| **piece == 4).count(),
+        chunks_per_piece,
+        "the shared boundary piece is fetched once"
+    );
+    assert_eq!(distinct(&requested), [4, 5, 6]);
+}
+
+#[tokio::test]
+async fn selected_file_never_emits_bytes_from_an_unverified_covering_piece() {
+    // Piece 1 holds the end of file 0, the padding and the start of file 3. Corrupt it on
+    // every serve: neither neighbouring file may emit a byte of it.
+    let (content, info) = multi_file_vod();
+    let addr = spawn_recording_vod_seeder(
+        content.clone(),
+        info.clone(),
+        Default::default(),
+        Default::default(),
+        Some(1),
+    )
+    .await;
+    let torrent = admitted(multi_file_handle(info, addr));
+    let third = crate::vod_select::select(torrent.clone(), Some(3))
+        .await
+        .unwrap();
+    let got = read_all(third.open_range(0, 99_999).await.unwrap()).await;
+    assert!(got.is_empty(), "the first covering piece never verified");
+
+    let first = crate::vod_select::select(torrent, Some(0)).await.unwrap();
+    let got = read_all(first.open_range(0, 39_999).await.unwrap()).await;
+    assert_eq!(
+        got,
+        content[..32_768],
+        "only the verified piece 0 is emitted"
     );
 }
