@@ -275,14 +275,13 @@ async fn generated_srt_reaches_signed_peer_http_body_and_decoded_video_audio() {
             origin_hls: None,
             broadcasts: Some(state.clone()),
         });
-        let descriptor_response = origin
+        let Ok(descriptor_response) = origin
             .oneshot(
                 Request::get("/broadcast/synthetic-srt")
                     .body(Body::empty())
                     .unwrap(),
             )
-            .await
-            .map_err(|e| e.to_string())?;
+            .await;
         if descriptor_response.status() != axum::http::StatusCode::OK {
             return Err("descriptor HTTP status".into());
         }
@@ -320,14 +319,13 @@ async fn generated_srt_reaches_signed_peer_http_body_and_decoded_video_audio() {
             origin_hls: None,
             broadcasts: None,
         });
-        let response = app
+        let Ok(response) = app
             .oneshot(
                 Request::get("/streams/ace/local:srt-fixture.ts")
                     .body(Body::empty())
                     .unwrap(),
             )
-            .await
-            .map_err(|e| e.to_string())?;
+            .await;
         if response.status() != axum::http::StatusCode::OK {
             return Err(format!("HTTP status {}", response.status()));
         }
