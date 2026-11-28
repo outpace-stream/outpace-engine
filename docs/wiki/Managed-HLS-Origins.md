@@ -14,8 +14,13 @@ Native MPEG-TS-to-HLS packaging is also a separate supported feature; see
 When a content ID resolves to an HLS origin and `OUTPACE_MANAGED_HLS` is unset or `0`,
 direct playback answers **`302`** with the origin's URL and `Cache-Control: no-store`. The
 player then talks to the origin directly. This applies to `/streams/...`, `/ace/getstream`,
-`/ace/manifest.m3u8` and an existing compat lease's `playback_url`. Infohash and magnet playback
-require a verified swarm descriptor, so HLS-origin entries need a content ID.
+`/ace/manifest.m3u8` and an existing compat lease's `playback_url`.
+
+Which selector you use matters. Infohash and magnet playback require a verified swarm
+descriptor, so an HLS-origin entry in the AceStream catalog plays only through its content ID
+([#569](https://github.com/outpace-stream/outpace-engine/issues/569)). This limit is about
+catalog entries: outside private peer mode, a compat `url=` selector that points directly at a
+transport descriptor for an HLS origin can still be handed off the same way as a content ID.
 
 - Outpace makes **no** request to the origin.
 - Compat `format=json` returns `playback_url` (the origin URL), `is_direct: true` and

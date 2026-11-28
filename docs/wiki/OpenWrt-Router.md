@@ -32,7 +32,7 @@ and the engine stays down until you run `/etc/init.d/outpace restart`. The steps
 cd /tmp
 wget -O outpace-src.tar.gz https://github.com/outpace-stream/outpace-engine/archive/refs/heads/main.tar.gz
 tar -xzf outpace-src.tar.gz
-sh outpace-engine-main/packaging/openwrt/install.sh 1.2.1
+sh outpace-engine-main/packaging/openwrt/install.sh 1.4.0
 ```
 
 The installer reads the architecture from `/etc/openwrt_release` (`aarch64_cortex-a53` on the
@@ -106,7 +106,7 @@ http://192.168.1.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567
 
 Replace the placeholder with a real content id. Add `.m3u8` to the URL for players that
 prefer HLS. Televisions with a DLNA renderer can also receive the stream with [Casting](Casting).
-Players that only speak the AceStream API work too, with `OUTPACE_ACE_COMPAT=1` in the daemon environment for v1.2.1. Restart Outpace after setting it. See
+Players that only speak the AceStream API work too; that API is on by default. See
 [Playing Streams](Playing-Streams#acestream-compatible-api).
 
 ## Notes

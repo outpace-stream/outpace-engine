@@ -123,7 +123,7 @@ Things to know:
 ## SRT ingest
 
 > **Only in special builds.** SRT isn't in any
-> release binary or published image. Build from a release tag such as `v1.2.1`,
+> release binary or published image. Build from a release tag such as `v1.4.0`,
 > on native Linux with `--features srt` and libsrt 1.5.7 or newer; see [Installation](Installation#building-with-srt-ingest).
 
 SRT gives you an **encrypted** input over UDP, useful for publishing from a remote encoder.
@@ -209,8 +209,8 @@ By default a broadcast's `acestream://` link is the hash of its own descriptor. 
 clients can't resolve it, because they look content ids up in the AceStream catalog and the
 broadcast isn't there.
 
-Set `OUTPACE_BROADCAST_CATALOG_REGISTER=1` to register each broadcast the way the original
-engine does when you ask it for a content id:
+From v1.3.0, set `OUTPACE_BROADCAST_CATALOG_REGISTER=1` to register each broadcast the way the
+original engine does when you ask it for a content id:
 
 ```bash
 OUTPACE_BROADCAST_CATALOG_REGISTER=1 outpace broadcast my-channel

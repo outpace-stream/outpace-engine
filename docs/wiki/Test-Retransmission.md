@@ -119,6 +119,9 @@ see [NAT and Port Mapping](NAT-and-Port-Mapping).
 
 ## 5. Register with the AceStream catalog
 
+The report records v1.2.1 for the broadcaster and leaves the registration build unspecified.
+The registration steps below use the released feature, available from v1.3.0.
+
 The `acestream://` link that `outpace broadcast` prints is the hash of its descriptor. Stock
 AceStream clients can't resolve it, because they look ids up in the AceStream catalog. To get
 a link that plays anywhere, register the broadcast as the original engine does. Add this to
@@ -170,8 +173,8 @@ Live, the container runs at about 7% of a core for bouncecast and 10% for ffmpeg
 ## What didn't work at first
 
 - **A link only Outpace could play.** The printed link worked only for Outpace daemons that
-  set `OUTPACE_BEP9_CONTENT_ID_FALLBACK=1`. Catalog registration (step 5) fixed it for every
-  client.
+  set `OUTPACE_BEP9_CONTENT_ID_FALLBACK=1`. Catalog playback worked after registration in the
+  report. To register using a released build, follow step 5.
 - **Playing your own broadcast on the same daemon.** The engine dials its own peer port and
   the handshake times out. Test from a second daemon or another machine.
 - **No automatic port mapping.** UPnP and NAT-PMP went unanswered, hence the manual forward.

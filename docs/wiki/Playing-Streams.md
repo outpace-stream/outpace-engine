@@ -127,7 +127,7 @@ URL as a health check**, because that starts or keeps alive a real stream.
 
 ### Who is watching
 
-`GET /streams` and each stream's `/status` list the devices watching it in `client_list`,
+From v1.4.0, `GET /streams` and each stream's `/status` list the devices watching it in `client_list`,
 next to the `clients` count:
 
 ```json
@@ -285,8 +285,8 @@ Selectors are tried in this order: `content_id`, `infohash`, `id` (an alias for 
 
 ### Audio language
 
-Both routes accept `preferred_audio_language=<code>`, a three-letter ISO 639-2 code such as
-`rus` (case-insensitive). An invalid value is ignored.
+From v1.4.0, both routes accept `preferred_audio_language=<code>`, a three-letter ISO 639-2 code
+such as `rus` (case-insensitive). An invalid value is ignored.
 
 - **MPEG-TS** (`getstream`, including the `playback_url` of a `format=json` session) still sends
   every audio track. Outpace moves the matching track to the front of the stream's track list
