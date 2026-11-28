@@ -119,6 +119,8 @@ see [NAT and Port Mapping](NAT-and-Port-Mapping).
 
 ## 5. Register with the AceStream catalog
 
+This step requires Outpace v1.3.0 or later.
+
 The `acestream://` link that `outpace broadcast` prints is the hash of its descriptor. Stock
 AceStream clients can't resolve it, because they look ids up in the AceStream catalog. To get
 a link that plays anywhere, register the broadcast as the original engine does. Add this to
