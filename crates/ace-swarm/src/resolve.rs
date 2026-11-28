@@ -12,7 +12,7 @@
 use crate::http_fetch::{self, FetchError, FetchLimits, FetchPolicy, FetchUrl, GuardedBody};
 #[cfg(test)]
 use crate::http_fetch::{is_private_or_loopback, is_safe_ip};
-use crate::types::{StreamInfo, StreamMetadata, VodInfo};
+use crate::types::{StreamInfo, StreamMetadata, VodFile, VodInfo};
 use ace_peer::session::PeerSession;
 use ace_wire::extended::{ExtendedHandshake, OutgoingExtendedHandshake};
 use ace_wire::handshake::random_peer_id;
@@ -230,7 +230,7 @@ pub fn stream_info_from_transport(bytes: &[u8]) -> Result<StreamInfo, ResolveErr
     if !ace_wire::infohash::is_transport_file(bytes) {
         // Inspect supported VOD formats even at a live entry point: a protection refusal
         // must not be obscured as a format failure and retried without metadata.
-        let info = vod_info_from_transport(bytes)?;
+        let info = single_file_vod_info(bytes)?;
         info.ensure_playable()?;
         return Err(ResolveError::Transport("not a live transport"));
     }
@@ -290,9 +290,10 @@ pub fn stream_info_from_transport(bytes: &[u8]) -> Result<StreamInfo, ResolveErr
 /// encoded `info` bytes for identity and standard BitTorrent peer handshakes. Legacy wrapped
 /// descriptors retain AceStream peer handshakes and their existing identity formula.
 ///
-/// Errors if the descriptor is live (no `pieces`), advertises a multi-file layout (`files`
-/// present — intentionally unsupported), fails geometry validation, or lacks a single-file
-/// `length`.
+/// Metainfo may carry a multi-file `info.files` table: the result then keeps torrent-wide
+/// geometry plus [`VodInfo::files`], and callers must select one file before serving bytes.
+/// Errors if the descriptor is live (no `pieces`), is a legacy wrapped descriptor with a root
+/// `files` key (unsupported), fails geometry validation, or lacks a single-file `length`.
 pub fn vod_info_from_transport(bytes: &[u8]) -> Result<VodInfo, ResolveError> {
     if !ace_wire::infohash::is_transport_file(bytes) {
         let metainfo = if ace_wire::disk_envelope::is_disk_envelope(bytes) {
@@ -318,6 +319,16 @@ pub fn vod_info_from_transport(bytes: &[u8]) -> Result<VodInfo, ResolveError> {
             trackers: metainfo.trackers,
             piece_hashes: metainfo.piece_hashes,
             total_length: metainfo.total_length,
+            files: metainfo.files.map(|files| {
+                files
+                    .iter()
+                    .map(|file| VodFile {
+                        offset: file.offset,
+                        length: file.length,
+                        padding: file.padding,
+                    })
+                    .collect()
+            }),
         });
     }
     let d = decode_transport(bytes).map_err(protection_wire_error)?;
@@ -347,7 +358,19 @@ pub fn vod_info_from_transport(bytes: &[u8]) -> Result<VodInfo, ResolveError> {
         trackers: d.trackers,
         piece_hashes: d.pieces,
         total_length,
+        files: None,
     })
+}
+
+/// [`vod_info_from_transport`] restricted to single-file content, for callers that report a
+/// whole-content size or classification. A multi-file table keeps the error these callers
+/// returned before multi-file decoding existed, so no aggregate size ever leaks out.
+pub fn single_file_vod_info(bytes: &[u8]) -> Result<VodInfo, ResolveError> {
+    let info = vod_info_from_transport(bytes)?;
+    if info.files.is_some() {
+        return Err(ResolveError::Transport("invalid single-file metainfo"));
+    }
+    Ok(info)
 }
 
 /// Require an ordinary, absolute HTTP(S) URL without ambiguous whitespace or userinfo.
@@ -409,7 +432,7 @@ pub fn inspect_descriptor(bytes: &[u8]) -> Result<DescriptorInspection, ResolveE
             });
         }
     }
-    let info = vod_info_from_transport(bytes)?;
+    let info = single_file_vod_info(bytes)?;
     Ok(DescriptorInspection {
         infohash: info.infohash,
         is_live: false,
@@ -1500,6 +1523,95 @@ mod tests {
         assert!(matches!(
             vod_info_from_transport(&tf),
             Err(ResolveError::Transport(_))
+        ));
+    }
+
+    fn multi_file_metainfo() -> Vec<u8> {
+        use ace_wire::bencode::Bencode;
+        use std::collections::BTreeMap;
+        let file = |length: i64, name: &[u8], attr: Option<&[u8]>| {
+            let mut entry = BTreeMap::from([
+                (b"length".to_vec(), Bencode::Int(length)),
+                (
+                    b"path".to_vec(),
+                    Bencode::List(vec![Bencode::Bytes(name.to_vec())]),
+                ),
+            ]);
+            if let Some(attr) = attr {
+                entry.insert(b"attr".to_vec(), Bencode::Bytes(attr.to_vec()));
+            }
+            Bencode::Dict(entry)
+        };
+        let info = Bencode::Dict(BTreeMap::from([
+            (
+                b"files".to_vec(),
+                Bencode::List(vec![
+                    file(100, b"a", None),
+                    file(16_284, b"pad", Some(b"p")),
+                    file(16_385, b"b", None),
+                ]),
+            ),
+            (b"name".to_vec(), Bencode::Bytes(b"synthetic".to_vec())),
+            (b"piece length".to_vec(), Bencode::Int(16_384)),
+            (b"pieces".to_vec(), Bencode::Bytes(vec![0x11; 60])),
+        ]));
+        Bencode::Dict(BTreeMap::from([(b"info".to_vec(), info)])).encode()
+    }
+
+    #[test]
+    fn multi_file_metainfo_keeps_torrent_geometry_and_a_shared_file_table() {
+        let bytes = multi_file_metainfo();
+        let info = vod_info_from_transport(&bytes).unwrap();
+        assert_eq!(info.total_length, 32_769);
+        assert_eq!(info.piece_count(), 3);
+        assert_eq!(
+            info.peer_protocol,
+            ace_wire::handshake::HandshakeProtocol::BitTorrent
+        );
+        let files = info.files.clone().unwrap();
+        assert_eq!(
+            files.as_ref(),
+            [
+                VodFile {
+                    offset: 0,
+                    length: 100,
+                    padding: false
+                },
+                VodFile {
+                    offset: 100,
+                    length: 16_284,
+                    padding: true
+                },
+                VodFile {
+                    offset: 16_384,
+                    length: 16_385,
+                    padding: false
+                },
+            ]
+        );
+        let clone = info.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &files,
+            clone.files.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn whole_content_callers_keep_rejecting_multi_file_metainfo() {
+        // Inspection (get_media_files, analyze_content) and live entry points must never
+        // report the torrent-wide aggregate as one file's size.
+        let bytes = multi_file_metainfo();
+        assert!(matches!(
+            inspect_descriptor(&bytes),
+            Err(ResolveError::Transport("invalid single-file metainfo"))
+        ));
+        assert!(matches!(
+            single_file_vod_info(&bytes),
+            Err(ResolveError::Transport("invalid single-file metainfo"))
+        ));
+        assert!(matches!(
+            stream_info_from_transport(&bytes),
+            Err(ResolveError::Transport("invalid single-file metainfo"))
         ));
     }
 

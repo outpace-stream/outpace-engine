@@ -82,6 +82,7 @@ fn make_vod_content(piece_length: u64, chunk_length: u64, total_len: u64) -> (Ve
         trackers: vec![],
         piece_hashes,
         total_length: total_len,
+        files: None,
     };
     (content, info)
 }
