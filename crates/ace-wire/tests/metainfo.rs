@@ -448,3 +448,36 @@ fn disk_envelope_decodes_the_same_multi_file_table() {
     );
     assert_eq!(bare.files.unwrap()[2].offset, 16_384);
 }
+
+#[test]
+fn multi_file_vector_keeps_raw_order_padding_and_original_identity() {
+    const MULTI: &[u8] =
+        include_bytes!("../../../tests/vectors/metainfo/multi-file-padded.torrent");
+    let got = decode_metainfo(MULTI).unwrap();
+    let marker = b"4:info";
+    let start = MULTI
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .unwrap()
+        + marker.len();
+    let expected: [u8; 20] = Sha1::digest(&MULTI[start..MULTI.len() - 1]).into();
+    assert_eq!(got.infohash, expected);
+    assert_eq!(got.total_length, 36_387);
+    assert_eq!(got.piece_hashes, vec![[0xA5; 20], [0x5A; 20], [0x3C; 20]]);
+    assert_eq!(got.trackers, vec!["https://tracker.invalid/announce"]);
+    let files = got.files.unwrap();
+    let layout: Vec<_> = files
+        .iter()
+        .map(|f| (f.offset, f.length, f.padding, f.path.len()))
+        .collect();
+    assert_eq!(
+        layout,
+        vec![
+            (0, 16_000, false, 1),
+            (16_000, 384, true, 2),
+            (16_384, 3, false, 2),
+            (16_387, 0, false, 1),
+            (16_387, 20_000, false, 1),
+        ]
+    );
+}
