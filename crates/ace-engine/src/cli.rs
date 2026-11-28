@@ -350,6 +350,7 @@ async fn run_play(args: PlayArgs) -> Result<(), Box<dyn std::error::Error>> {
     crate::private_network::validate_private_config(&config, &peers)?;
     crate::outbound_proxy::validate_proxy_config(&config)?;
     ace_swarm::proxy::install(&config.proxy);
+    ace_swarm::catalog_hosts::install(&config.catalog_hosts);
     let local_descriptors = config.private_descriptors.load()?;
 
     let identity = std::sync::Arc::new(crate::config::load_or_create_identity(&config.data_dir)?);

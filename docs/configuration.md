@@ -23,6 +23,14 @@ Other environment variables parsed by the daemon include:
   resolution after catalog failure, default off. Set to `1` on the receiving daemon or
   standalone `play` process for Outpace broadcast Ace links from another daemon. Applies to
   live and VOD; peer results do not populate the catalog-provenance infohash index.
+- `OUTPACE_CATALOG_HOSTS` - ordered, comma-separated `host[:port]` catalog endpoints for
+  content-id and infohash catalog lookups (DNS name, IPv4, or IPv6; bracket IPv6 to give a
+  port; default port `8081`; at most 8). Unset keeps the four built-in hosts in their order.
+  Entries are trimmed; an empty or malformed list, an empty entry or a bad port fails startup
+  without echoing the value. Lookups keep the 4-second per-host and 16-second overall limits,
+  signing and reply validation, and proxy-side name resolution. Read by the daemon and
+  standalone `play`; private mode never contacts the catalog. Search and broadcast catalog
+  registration ignore it.
 - `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` - how many live content ids keep their last good
   catalog descriptor under `<OUTPACE_DATA_DIR>/descriptors`, default `64`, `0` disables, at
   most `512`. A saved descriptor is used only when the catalog is unreachable or every host

@@ -326,6 +326,7 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
         config.enable_cast = v;
     }
     config.proxy = crate::outbound_proxy::settings_from_env()?;
+    config.catalog_hosts = catalog_hosts_from_env(std::env::var("OUTPACE_CATALOG_HOSTS"))?;
     crate::outbound_proxy::normalize_proxy_env(
         &mut config,
         bool_from_env("OUTPACE_ENABLE_INBOUND")?,
@@ -366,6 +367,20 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     validate_cache_budget(&config)?;
     config.support_sources.validate(&config)?;
     Ok(config)
+}
+
+/// `OUTPACE_CATALOG_HOSTS`: unset keeps the built-in hosts. Diagnostics never echo the value.
+fn catalog_hosts_from_env(
+    raw: Result<String, std::env::VarError>,
+) -> Result<ace_swarm::catalog_hosts::CatalogHosts, Box<dyn std::error::Error>> {
+    match raw {
+        Ok(raw) => ace_swarm::catalog_hosts::CatalogHosts::parse(&raw)
+            .map_err(|error| format!("OUTPACE_CATALOG_HOSTS {error}").into()),
+        Err(std::env::VarError::NotPresent) => Ok(Default::default()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("OUTPACE_CATALOG_HOSTS must be valid UTF-8".into())
+        }
+    }
 }
 
 fn optional_private_env(name: &'static str) -> Result<Option<String>, Box<dyn std::error::Error>> {
@@ -832,6 +847,7 @@ pub async fn build_runtime(
     crate::engine_identity::apply(&config)?;
     // Before any provider, listener or announcer opens a socket.
     ace_swarm::proxy::install(&config.proxy);
+    ace_swarm::catalog_hosts::install(&config.catalog_hosts);
 
     // Fail fast on a misconfigured disk cache, and start from a clean slate: wipe the cache root
     // so per-infohash dirs orphaned by a hard crash (no `Drop` ran) don't survive a restart. The
@@ -1990,6 +2006,52 @@ mod tests {
             std::env::set_var(name, invalid);
             assert!(config_from_env().unwrap_err().to_string().contains(name));
         }
+    }
+
+    #[test]
+    fn catalog_hosts_env_defaults_to_built_ins_and_rejects_malformed_lists() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let name = "OUTPACE_CATALOG_HOSTS";
+        let _restore = EnvRestore::clear(&[name, "OUTPACE_PRIVATE_PEERS"]);
+        assert!(config_from_env().unwrap().catalog_hosts.is_built_in());
+        std::env::set_var(
+            name,
+            " catalog.example.net:80, 192.0.2.10 ,[2001:db8::10]:8082",
+        );
+        let shown: Vec<_> = config_from_env()
+            .unwrap()
+            .catalog_hosts
+            .endpoints()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "catalog.example.net:80",
+                "192.0.2.10:8081",
+                "[2001:db8::10]:8082"
+            ]
+        );
+        for invalid in ["", "192.0.2.10,", "192.0.2.10:0", "bad_host.example"] {
+            std::env::set_var(name, invalid);
+            let error = config_from_env().unwrap_err().to_string();
+            assert!(error.starts_with(name), "{error}");
+            assert!(!error.contains("bad_host"), "{error}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::env::set_var(name, std::ffi::OsStr::from_bytes(b"192.0.2.10\xff"));
+            let error = config_from_env().unwrap_err().to_string();
+            assert_eq!(error, "OUTPACE_CATALOG_HOSTS must be valid UTF-8");
+        }
+        // Private mode never contacts the catalog; a valid list is not a conflict there.
+        std::env::set_var(name, "192.0.2.10");
+        std::env::set_var("OUTPACE_PRIVATE_PEERS", "127.0.0.1:8621");
+        let config = config_from_env().unwrap();
+        assert!(config.peer_policy.is_private());
+        assert!(!config.catalog_hosts.is_built_in());
     }
 
     #[test]

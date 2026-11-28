@@ -23,7 +23,8 @@ reads.
 - **Units** are in the setting name: `_MS` is milliseconds, `_SECS`/`_SECONDS` is seconds and
   `_BYTES` is bytes. Byte values are plain integers: write `134217728`, not `128MiB`.
 - **Addresses** are numeric socket addresses: `127.0.0.1:6878`, `0.0.0.0:8621`,
-  `[::1]:6878`. Hostnames aren't accepted. The one exception is the host in `OUTPACE_PROXY`.
+  `[::1]:6878`. Hostnames aren't accepted. The exceptions are the host in `OUTPACE_PROXY` and
+  the entries in `OUTPACE_CATALOG_HOSTS`.
 
 ### Exposed defaults
 
@@ -245,6 +246,7 @@ See [Private Peer Mode](Private-Peer-Mode).
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
 | `OUTPACE_ACE_PEERS` | unset | comma-separated `IPv4:port` | all | Extra bootstrap peers tried on every live stream. In public mode malformed entries are skipped silently; in private mode they must be in the allowlist. |
+| `OUTPACE_CATALOG_HOSTS` | the built-in hosts | comma-separated `host[:port]`, at most 8 entries | edge | Catalog endpoints tried in order for content-id lookups. See [Catalog hosts](#catalog-hosts). |
 | `OUTPACE_BEP9_CONTENT_ID_FALLBACK` | `false` | boolean | all | If the catalog can't resolve a content id, ask peers for its metadata. Needed to play an Outpace broadcast's `acestream://` link from a **different** daemon. |
 | `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` | `64` | integer `0`–`512`, `0` = off | 1.4.0 | How many content ids keep their last good catalog descriptor, so they still play while the catalog is unreachable. See [Last-known-good descriptors](#last-known-good-descriptors). |
 | `OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT` | off | exact `1` | all | Allow transport-file URLs on private, loopback or CGNAT hosts. Link-local, multicast and documentation ranges stay blocked. For self-hosted LAN swarms. |
@@ -285,6 +287,39 @@ catalog isn't.
 
 The log shows `[resolve] catalog unreachable; using the last-known-good descriptor stored
 <N>m ago` each time a saved descriptor is used.
+
+### Catalog hosts
+
+Content ids are resolved through the signed AceStream catalog. Unset, Outpace tries four
+built-in catalog hosts in a fixed order. If your network can't reach them, set
+`OUTPACE_CATALOG_HOSTS` (edge) to your own list, tried in the order given:
+
+```dotenv
+OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
+```
+
+- Each entry is a DNS name, an IPv4 address or an IPv6 address, with an optional port. The
+  port defaults to `8081`, the built-in hosts' port. An IPv6 address takes a port only inside
+  brackets: `2001:db8::10` uses `8081`, `[2001:db8::10]:8082` uses `8082`.
+- Spaces around entries are ignored. An empty value, an empty entry, a malformed name or
+  address, a port outside `1` to `65535`, or more than 8 entries fails startup. The error
+  names the entry number and the rule it broke, not the value.
+- The list replaces the built-in hosts rather than adding to them.
+- Every endpoint must serve the AceStream catalog protocol. Requests are signed and replies
+  are checked exactly as for the built-in hosts, including that the descriptor matches the
+  requested infohash.
+- A lookup moves to the next host when one is unreachable, times out or gives a reply that
+  can't be used. Each host gets at most 4 seconds and the whole lookup at most 16 seconds,
+  as with the built-in list, so later hosts in a long list may be skipped. The
+  `[catalog] lookup failed on every host:` log line names each host's cause and how many were
+  skipped.
+- Names are resolved by the system resolver, or by the proxy while
+  [`OUTPACE_PROXY`](#outbound-proxy) is in use.
+- The daemon and `outpace play` both read it, and the startup log shows
+  `[catalog] using configured catalog hosts:` with the list. Private peer mode never contacts
+  the catalog, so the setting has no effect there.
+- Stream search and broadcast catalog registration use other services and ignore it.
+- [Last-known-good descriptors](#last-known-good-descriptors) work the same with either list.
 
 ## Limits and admission
 
