@@ -116,6 +116,12 @@ impl VodContent for MemVod {
             len,
         }))
     }
+    fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+        None
+    }
+    async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+        Ok(())
+    }
 }
 #[async_trait]
 impl StreamProvider for MemVodProvider {
@@ -343,6 +349,12 @@ impl VodContent for NoSpaceVod {
         Err(ProviderError::NoSpace(
             "not enough free disk space: the disk filled during the download".into(),
         ))
+    }
+    fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+        None
+    }
+    async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+        Ok(())
     }
 }
 #[async_trait]

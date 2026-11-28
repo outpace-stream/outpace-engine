@@ -199,6 +199,7 @@ async fn open_range_downloads_each_covering_piece_at_most_once() {
         peers: Arc::new(tokio::sync::Mutex::new(None)),
         range_lock: Arc::new(tokio::sync::Mutex::new(())),
         no_space: Default::default(),
+        file_preflight: None,
     };
 
     let first = read_all(vod.open_range(0, 3).await.unwrap()).await;
@@ -236,6 +237,7 @@ async fn open_range_reuses_cached_pieces_larger_than_one_request() {
         peers: Arc::new(tokio::sync::Mutex::new(None)),
         range_lock: Arc::new(tokio::sync::Mutex::new(())),
         no_space: Default::default(),
+        file_preflight: None,
     };
 
     // Two reads inside piece 0, the second one in its second chunk.
@@ -288,6 +290,7 @@ async fn open_range_spanning_a_new_piece_downloads_only_the_missing_suffix() {
         peers: Arc::new(tokio::sync::Mutex::new(None)),
         range_lock: Arc::new(tokio::sync::Mutex::new(())),
         no_space: Default::default(),
+        file_preflight: None,
     };
 
     let _ = read_all(vod.open_range(0, 15).await.unwrap()).await; // piece 0
@@ -313,6 +316,7 @@ async fn downloaded_vod_piece_is_served_to_an_inbound_bittorrent_peer() {
         peers: Arc::new(tokio::sync::Mutex::new(None)),
         range_lock: Arc::new(tokio::sync::Mutex::new(())),
         no_space: Default::default(),
+        file_preflight: None,
     };
     assert_eq!(
         read_all(vod.open_range(0, 15).await.unwrap()).await,
@@ -379,6 +383,7 @@ async fn cancelled_range_finishes_background_transaction_before_overlap_download
         peers: Arc::new(tokio::sync::Mutex::new(None)),
         range_lock: range_lock.clone(),
         no_space: Default::default(),
+        file_preflight: None,
     };
 
     let cancelled = vod.open_range(0, 15).await.unwrap();
@@ -557,6 +562,7 @@ async fn cancelling_multi_peer_range_is_followed_by_correct_overlapping_range() 
         peers: Arc::new(tokio::sync::Mutex::new(None)),
         range_lock: range_lock.clone(),
         no_space: Default::default(),
+        file_preflight: None,
     });
 
     let cancelled = vod.open_range(0, 31).await.unwrap();
@@ -641,6 +647,7 @@ async fn out_of_order_and_corrupt_upstream_never_reseed_unverified_bytes() {
         peers: Arc::new(tokio::sync::Mutex::new(None)),
         range_lock: Arc::new(tokio::sync::Mutex::new(())),
         no_space: Default::default(),
+        file_preflight: None,
     };
 
     let source = vod.open_range(0, 31).await.unwrap();
@@ -795,6 +802,7 @@ async fn full_disk_mid_download_ends_the_range_with_no_space() {
         peers: Arc::new(tokio::sync::Mutex::new(None)),
         range_lock: Arc::new(tokio::sync::Mutex::new(())),
         no_space: Default::default(),
+        file_preflight: None,
     };
 
     let partial = read_all(vod.open_range(0, 31).await.unwrap()).await;
@@ -842,6 +850,7 @@ async fn vod_native_serving_measurement() {
         peers: Arc::new(tokio::sync::Mutex::new(None)),
         range_lock: Arc::new(tokio::sync::Mutex::new(())),
         no_space: Default::default(),
+        file_preflight: None,
     };
     let mib = TOTAL as f64 / (1024.0 * 1024.0);
     let started = std::time::Instant::now();

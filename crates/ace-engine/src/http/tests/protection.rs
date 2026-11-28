@@ -144,6 +144,12 @@ impl VodContent for WarmVod {
     ) -> Result<Box<dyn crate::provider::VodByteSource>, ProviderError> {
         panic!("admission must not read ranges")
     }
+    fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+        None
+    }
+    async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+        Ok(())
+    }
 }
 #[async_trait]
 impl StreamProvider for WarmProvider {
