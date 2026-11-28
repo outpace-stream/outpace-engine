@@ -2366,17 +2366,14 @@ fn resolve_executable_with(
         let Ok(metadata) = path.metadata() else {
             return false;
         };
-        if !metadata.is_file() {
-            return false;
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o111 != 0
+            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
         }
         #[cfg(not(unix))]
         {
-            true
+            metadata.is_file()
         }
     }
     let bare = path.components().count() == 1 && !path.is_absolute();
@@ -2843,17 +2840,22 @@ mod task4_preflight_tests {
 mod executable_resolution_tests {
     use super::*;
 
+    // Parallel tests can read the same clock value, so the sequence number is
+    // what keeps directories apart within a process. `create_dir` fails on an
+    // existing directory instead of silently sharing it.
     fn temp_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let unique = format!(
-            "outpace-executable-resolution-{}-{}",
+            "outpace-executable-resolution-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let path = std::env::temp_dir().join(unique);
-        std::fs::create_dir_all(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
         path
     }
 
