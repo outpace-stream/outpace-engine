@@ -199,6 +199,10 @@ fully cached needs nothing. It must fit with a margin to spare: the larger of
 `OUTPACE_VOD_DISK_RESERVE_BYTES` and 5% of the bytes needed. Otherwise the start is refused with
 `507` and the `no_space` code ([error codes](Playing-Streams#native-error-responses)).
 
+For one file of a multi-file torrent ([Multi-file VOD](Playing-Streams#multi-file-vod)), the
+check uses the pieces covering that file, minus those already cached, and runs the first time
+each file is selected instead of once for the whole torrent.
+
 The check is one filesystem query per VOD start. It uses `statvfs` on Linux, Android, macOS
 and the BSDs, and `GetDiskFreeSpaceExW` on Windows. Where free space can't be read, the start
 is allowed. The memory cache and live streams skip it. If the disk fills during a download

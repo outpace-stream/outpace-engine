@@ -150,9 +150,10 @@ with a transport-URL id. URL fetches keep the existing SSRF guard and size cap. 
 responses still pass authentication before decoding; a caller-supplied metainfo file
 does not acquire catalog provenance or enter the live infohash index.
 
-The supported `info` dictionary contains positive `length` and `piece length` integers
-and a nonempty binary `pieces` string of concatenated 20-byte SHA-1 digests. `files` is
-rejected regardless of its value: only single-file VOD is supported. Piece length must
+The supported single-file `info` dictionary contains positive `length` and `piece length`
+integers and a nonempty binary `pieces` string of concatenated 20-byte SHA-1 digests. A
+multi-file `info` replaces `length` with `files` (see the next section); one carrying both,
+or neither, is rejected. Piece length must
 be a multiple of the existing 16 KiB request block size and at most 8 MiB. Digest count
 must equal `ceil(length / piece length)`; the final piece may be short. Length is bounded
 by the signed 64-bit bencode integer range and, together with the digest list and piece
@@ -183,7 +184,7 @@ zero IV. Total input is capped at 1 MiB before decryption allocation; the suffix
 must contain at least one complete 16-byte block. Every PKCS#7 padding byte is
 validated, with padding lengths limited to 1 through 16. The unchanged unpadded
 bytes pass directly to the strict metainfo decoder above, preserving its limits,
-single-file policy, original-info identity, and standard BitTorrent handshakes.
+single-file and multi-file rules, original-info identity, and standard BitTorrent handshakes.
 Only one envelope layer is accepted. A recognized marker makes any framing,
 padding, or metainfo error terminal; alternate markers, nesting, and prefix
 scanning are unsupported. Live decoding does not accept this envelope. CBC is
@@ -215,7 +216,40 @@ processes, listeners, containers, and networks was verified.
 
 These results establish single-file schema, download, and byte-range interoperability
 with the original engine. Public swarm discovery was not exercised; no public-catalog
-or multi-file ground-truth claim is made. Multi-file VOD remains unsupported.
+or multi-file ground-truth claim is made.
+
+## Multi-file VOD metainfo (#79, native selection stage)
+
+Outpace decodes a multi-file `info.files` list from bare exported metainfo and from the
+original disk envelope, through the same strict parser. This follows the ordinary
+BitTorrent v1 layout; no original-engine multi-file capture has been reconciled with it,
+so the schema, the file numbering and the playback behavior below are tested only against
+synthetic descriptors.
+
+- `files` is a nonempty list of at most 8,192 dictionaries, in raw order. Each has an
+  integer `length` of zero or more and a `path` list of 1 to 64 components.
+- Path components are display-only: strict UTF-8, 1 to 255 bytes, no `/`, `\`, NUL or
+  other control characters, and never `.` or `..`. They never name anything on disk and
+  are not logged or exposed by the native API.
+- An optional BEP 47 `attr` byte string marks a padding entry when it contains `p`.
+  Padding lengths stay in the byte span.
+- Each file's offset is the checked running sum of the lengths before it. The torrent-wide
+  length is the sum of every entry, padding included; it must be positive, and the digest
+  count must equal `ceil(total / piece length)`.
+- Identity is still SHA1 of the original `info` byte span.
+
+The legacy wrapped-descriptor root `files` key stays rejected. Inspection
+(`get_media_files`, `analyze_content`) and live entry points keep refusing multi-file
+metainfo, so no torrent-wide aggregate is reported as a file size.
+
+The native VOD routes and `outpace play --vod` take an explicit zero-based raw `info.files`
+index (`?index=N`, or the `index` URI option). A multi-file torrent without one, a padding
+entry, or an index past the end gets a typed refusal; a single-file VOD accepts no index or
+`index=0`. One resolved torrent handle serves every file: one admission, one range lock and
+one torrent-sized piece store. Selecting a file adds its offset once per opened range; whole
+covering pieces are SHA-1 verified before the file's bytes are sliced out of them, and only
+those bytes are emitted. With the disk cache, the free-space preflight counts the selected
+file's covering pieces minus those already held, once per file.
 
 ## Implementation note
 `ace-wire` can: (1) compute the official descriptor-derived swarm infohash and the
