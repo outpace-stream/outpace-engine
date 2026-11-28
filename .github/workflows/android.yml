@@ -13,12 +13,21 @@ on:
       - rust-toolchain.toml
       - tools/ci/smoke_daemon.sh
   workflow_dispatch:
+    inputs:
+      release_source:
+        description: Full commit of the release candidate this branch must match
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 env:
+  BIN_NAME: outpace
   CARGO_TERM_COLOR: always
+  # Validation-only branch (test/android-dist-1.4.0): never merge this workflow change.
+  RELEASE_SOURCE: ${{ inputs.release_source }}
+  VERSION: 1.4.0
 
 jobs:
   android:
@@ -53,12 +62,27 @@ jobs:
         with:
           target: ${{ env.TARGET }}
 
-      # Deliberately --release, like the other PR-time platform checks: the published archives
-      # use the dist profile (release.yml), whose fat LTO and single codegen unit would
-      # multiply build time for a compile-and-smoke check. dist only adds LTO, codegen-units
-      # and strip on top of release, so this still builds and runs the same code.
+      - name: Confirm release source and metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          echo "HEAD: $(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git fetch --depth=1 origin "$RELEASE_SOURCE"
+          changed="$(git diff --name-only "$RELEASE_SOURCE" HEAD)"
+          echo "files differing from ${RELEASE_SOURCE}: ${changed}"
+          test "$changed" = ".github/workflows/android.yml"
+          cargo_version="$(cargo metadata --format-version 1 --no-deps \
+            | jq -r '.packages[] | select(.name == "ace-engine") | .version')"
+          echo "cargo metadata version: ${cargo_version}"
+          test "$cargo_version" = "$VERSION"
+          test -f "docs/releases/${VERSION}.md"
+          rustc -vV
+
+      # The next three steps are release.yml's best-effort-android steps, verbatim.
       - name: Build release binary
-        run: cargo build --locked --release -p ace-engine --bin outpace --target "$TARGET"
+        run: cargo build --locked --profile dist -p ace-engine --bin "$BIN_NAME" --target "$TARGET"
 
       - name: Start emulated daemon and check health
         shell: bash
@@ -67,4 +91,92 @@ jobs:
           runner_var="CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$TARGET")_RUNNER"
           export SMOKE_RUNNER="${!runner_var:-}"
           echo "runner: ${SMOKE_RUNNER:-native}"
-          sh tools/ci/smoke_daemon.sh "target/$TARGET/release/outpace"
+          sh tools/ci/smoke_daemon.sh "target/$TARGET/dist/$BIN_NAME"
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="${BIN_NAME}-${VERSION}-${TARGET}"
+          mkdir -p "dist/${name}"
+          cp "target/${TARGET}/dist/${BIN_NAME}" LICENSE README.md "dist/${name}/"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
+
+      - name: Upload packaged binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: validation-android-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Verify checksum and layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="${BIN_NAME}-${VERSION}-${TARGET}"
+          cat "dist/${name}.tar.gz.sha256"
+          grep -Eq "^[0-9a-f]{64}  ${name}\.tar\.gz$" "dist/${name}.tar.gz.sha256"
+          (cd dist && sha256sum --check --strict "${name}.tar.gz.sha256")
+          tar -tvzf "dist/${name}.tar.gz"
+          diff <(tar -tzf "dist/${name}.tar.gz" | LC_ALL=C sort) \
+            <(printf '%s\n' "${name}/" "${name}/LICENSE" "${name}/README.md" "${name}/${BIN_NAME}")
+          mkdir "$RUNNER_TEMP/extracted"
+          tar -xzf "dist/${name}.tar.gz" -C "$RUNNER_TEMP/extracted"
+          root="$RUNNER_TEMP/extracted/${name}"
+          test -x "$root/$BIN_NAME"
+          cmp "$root/$BIN_NAME" "target/${TARGET}/dist/${BIN_NAME}"
+          cmp "$root/LICENSE" LICENSE
+          cmp "$root/README.md" README.md
+          stat -c '%n %a %s' "$root"/*
+          sha256sum "$root/$BIN_NAME"
+          echo "EXTRACTED=$root/$BIN_NAME" >> "$GITHUB_ENV"
+
+      - name: Verify Android ABI and interpreter
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            aarch64-linux-android) class=ELF64 machine=AArch64 interp=/system/bin/linker64 ;;
+            armv7-linux-androideabi) class=ELF32 machine=ARM interp=/system/bin/linker ;;
+            x86_64-linux-android) class=ELF64 machine='Advanced Micro Devices X86-64' interp=/system/bin/linker64 ;;
+          esac
+          file "$EXTRACTED"
+          readelf -hW "$EXTRACTED" | tee header.txt
+          readelf -lW "$EXTRACTED" | tee segments.txt
+          readelf -dW "$EXTRACTED" | tee dynamic.txt
+          readelf -nW "$EXTRACTED" | tee notes.txt
+          grep -Eq "Class: +${class}$" header.txt
+          grep -Eq "Machine: +${machine}$" header.txt
+          grep -Eq "Type: +DYN " header.txt
+          grep -Fq "[Requesting program interpreter: ${interp}]" segments.txt
+          grep -q 'Android' notes.txt
+          needed="$(sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' dynamic.txt | LC_ALL=C sort)"
+          echo "needed:"; echo "$needed"
+          if grep -Evx 'lib(c|dl|m|log)\.so' <<<"$needed"; then
+            echo "::error::non-Android-system library needed"; exit 1
+          fi
+          if [[ "$TARGET" == armv7* ]]; then
+            readelf -AW "$EXTRACTED" | tee attributes.txt
+            grep -q 'Tag_CPU_arch: v7' attributes.txt
+            grep -q 'Version5 EABI' header.txt
+          fi
+          if readelf -SW "$EXTRACTED" | grep -Eq ' \.(symtab|debug_info) '; then
+            echo "::error::binary is not stripped"; exit 1
+          fi
+
+      - name: Run extracted binary and check health
+        shell: bash
+        run: |
+          set -euo pipefail
+          runner_var="CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$TARGET")_RUNNER"
+          export SMOKE_RUNNER="${!runner_var:-}"
+          echo "runner: ${SMOKE_RUNNER:-native}"
+          # shellcheck disable=SC2086
+          reported="$($SMOKE_RUNNER "$EXTRACTED" --version)"
+          echo "reported: ${reported}"
+          grep -Eq "(^| )v?${VERSION//./\\.}( |$)" <<<"$reported"
+          sh tools/ci/smoke_daemon.sh "$EXTRACTED" 16890
