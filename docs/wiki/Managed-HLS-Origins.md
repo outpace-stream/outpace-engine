@@ -21,6 +21,8 @@ descriptor, so an HLS-origin entry in the AceStream catalog plays only through i
 ([#569](https://github.com/outpace-stream/outpace-engine/issues/569)). This limit is about
 catalog entries: outside private peer mode, a compat `url=` selector that points directly at a
 transport descriptor for an HLS origin can still be handed off the same way as a content ID.
+A catalog entry whose "origin" is the broadcaster's own local engine is not handed off at all;
+see [Local engine aliases](#local-engine-aliases).
 
 - Outpace makes **no** request to the origin.
 - Compat `format=json` returns `playback_url` (the origin URL), `is_direct: true` and
@@ -32,6 +34,44 @@ This is the safe default. Its drawbacks:
 - the player sees the origin URL, including any signature in it;
 - the player needs direct internet access to the origin;
 - there is no timeshift.
+
+## Local engine aliases
+
+Some catalog entries name the broadcaster's own local engine instead of a public origin, for
+example `http://127.0.0.1:6878/ace/manifest.m3u8?infohash=<swarm>`. No player can use that
+URL. When a content ID's catalog entry names one, Outpace reads the swarm or content ID out of
+the URL and plays that instead, as if you had asked for it, with the usual verification. This
+happens with and without `OUTPACE_MANAGED_HLS`.
+
+- Outpace makes **no** request to the alias URL, and never hands it to the player.
+- The URL must be `http://` to a literal loopback address written in its canonical form
+  (`127.0.0.1` to `127.255.255.255`, or `[::1]`), with an optional port, no user name and no
+  `#` fragment. The path must be exactly `/ace/manifest.m3u8` or `/ace/getstream`.
+- The query must hold exactly one selector, `infohash=`, `id=` or `content_id=`, whose value is
+  40 hexadecimal characters. Any other parameter, a repeated parameter, two selectors, or a
+  malformed value refuses the entry.
+- An `infohash=` target plays only when the catalog confirms a descriptor for that exact
+  infohash, as for any [infohash](Playing-Streams#what-you-can-play). An `id=` or
+  `content_id=` target is resolved as a content ID; if its own entry is an ordinary HLS origin,
+  that origin is handed off or relayed as described on this page.
+- Only one hop is followed. A target that is itself a local engine alias, or that names the
+  requested content ID again, is refused.
+- The stream keeps the content ID you asked for: `/streams` status, compat leases and stop
+  requests use it, as for any other content ID.
+- A refused alias fails the start, and the error names no URL or identifier. Native routes
+  answer `422` (`unresolvable`); compat starts return their usual in-band error (`200` with
+  `response: null`). A loopback `/ace/` URL that doesn't follow these rules is refused, never
+  handed off.
+
+Only catalog content IDs are treated this way. Infohash and magnet selectors, compat `url=`
+descriptors and [private peer mode](Private-Peer-Mode), which does not use the catalog, are
+unchanged, and any other HLS origin URL is still handed off as before.
+
+An alias costs extra catalog lookups, because Outpace doesn't cache an HLS-origin answer. A
+native start looks up the entry and then its target. A compat start looks the entry up when it
+answers and again when playback opens, so a cold compat start makes three lookups instead of
+one. The verified target is remembered, so later starts skip its lookup, but every start
+still looks the entry up.
 
 ## Managed relay
 

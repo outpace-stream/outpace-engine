@@ -1764,3 +1764,273 @@ async fn search_selection_plays_verified_synthetic_media_with_explicit_infohash(
     assert_valid_fixture_ts(&media);
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 }
+
+/// A catalog whose entry for [`SYNTHETIC_CID`] names a stock engine on loopback (#569).
+fn local_engine_alias_catalog(manifest_url: String, polls: Arc<AtomicUsize>) -> CatalogFetch {
+    Arc::new(move |cid: String| {
+        assert_eq!(cid, SYNTHETIC_CID, "only the requested entry is looked up");
+        polls.fetch_add(1, Ordering::SeqCst);
+        let manifest_url = manifest_url.clone();
+        Box::pin(async move {
+            Err::<StreamInfo, _>(ResolveError::HlsOrigin(Box::new(
+                ace_swarm::resolve::HlsOrigin {
+                    manifest_url,
+                    metadata: Default::default(),
+                },
+            )))
+        })
+    })
+}
+
+/// An infohash catalog that knows only `info`, bound to its own infohash.
+fn bound_infohash_catalog(info: StreamInfo, polls: Arc<AtomicUsize>) -> CatalogFetch {
+    Arc::new(move |infohash: String| {
+        assert_eq!(infohash, ace_swarm::resolve::infohash_hex(&info.infohash));
+        polls.fetch_add(1, Ordering::SeqCst);
+        let info = info.clone();
+        Box::pin(async move { Ok::<StreamInfo, ResolveError>(info) })
+    })
+}
+
+fn infohash_alias(info: &StreamInfo) -> String {
+    format!(
+        "http://127.0.0.1:6878/ace/manifest.m3u8?infohash={}",
+        ace_swarm::resolve::infohash_hex(&info.infohash)
+    )
+}
+
+struct AliasFixture {
+    app: axum::Router,
+    manager: Arc<StreamManager>,
+    sessions: Arc<AceSessionStore>,
+    info: StreamInfo,
+    accepted: Arc<AtomicUsize>,
+    server: tokio::task::JoinHandle<()>,
+    cid_polls: Arc<AtomicUsize>,
+    infohash_polls: Arc<AtomicUsize>,
+    cid_fetch: CatalogFetch,
+    infohash_fetch: CatalogFetch,
+}
+
+/// One signed synthetic swarm behind a loopback media peer, reached only through an alias.
+async fn alias_fixture() -> AliasFixture {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+        unreachable!("loopback listener must be IPv4");
+    };
+    let (transport, auth) = synthetic_transport_with_auth(524_288);
+    let info = stream_info_from_transport(&transport).unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let server = tokio::spawn(serve_media_peer(
+        listener,
+        super::FIXTURE.to_vec(),
+        auth,
+        accepted.clone(),
+    ));
+    let cid_polls = Arc::new(AtomicUsize::new(0));
+    let infohash_polls = Arc::new(AtomicUsize::new(0));
+    let cid_fetch = local_engine_alias_catalog(infohash_alias(&info), cid_polls.clone());
+    let infohash_fetch = bound_infohash_catalog(info.clone(), infohash_polls.clone());
+    // Sessions open on manager workers, outside the request's task-local catalog scope.
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0)
+        .with_test_catalogs(cid_fetch.clone(), infohash_fetch.clone())
+        .with_bootstrap_peers(vec![addr])
+        .with_live_recovery(LiveRecoveryConfig {
+            max_active_upstreams: 1,
+            max_parallel_connect: 1,
+            ..LiveRecoveryConfig::default()
+        })
+        .with_startup_buffer(StartupBufferConfig {
+            target_ms: 0,
+            ..StartupBufferConfig::default()
+        });
+    let state = ace_state(provider, true);
+    let manager = state.manager.clone();
+    let sessions = state.ace_sessions.clone();
+    AliasFixture {
+        app: router(state),
+        manager,
+        sessions,
+        cid_fetch,
+        infohash_fetch,
+        info,
+        accepted,
+        server,
+        cid_polls,
+        infohash_polls,
+    }
+}
+
+fn assert_ts_media(media: &[u8]) {
+    assert!(media.len() >= 188);
+    assert!(media
+        .as_chunks::<188>()
+        .0
+        .iter()
+        .all(|packet| packet[0] == 0x47));
+}
+
+#[tokio::test]
+async fn local_engine_alias_json_lease_plays_the_bound_swarm_under_the_cid_key() {
+    let fixture = alias_fixture().await;
+    let infohash = ace_swarm::resolve::infohash_hex(&fixture.info.infohash);
+    let (app, cid_fetch, infohash_fetch) = (
+        fixture.app.clone(),
+        fixture.cid_fetch.clone(),
+        fixture.infohash_fetch.clone(),
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async move {
+        let (status, json) = crate::ace_provider::with_infohash_catalog_fetch_for_test(
+            infohash_fetch.clone(),
+            json_request(
+                app.clone(),
+                cid_fetch.clone(),
+                format!("/ace/getstream?format=json&content_id={SYNTHETIC_CID}"),
+            ),
+        )
+        .await?;
+        let path = returned_playback_path(&json)?;
+        let media = Box::pin(crate::ace_provider::with_infohash_catalog_fetch_for_test(
+            infohash_fetch,
+            direct_media_request(app, cid_fetch, path),
+        ))
+        .await?;
+        Ok::<_, String>((status, json, media))
+    })
+    .await;
+    fixture.server.abort();
+    let (status, json, media) = outcome
+        .expect("alias JSON lease exceeded its 5-second watchdog")
+        .expect("alias JSON lease failed");
+    assert_eq!(status, StatusCode::OK);
+    assert_ts_media(&media);
+    let text = json.to_string();
+    assert!(!text.contains("127.0.0.1:6878"), "{text}");
+    let response = &json["response"];
+    assert!(response.get("transport").is_none(), "{json}");
+    let token = response["playback_session_id"].as_str().unwrap();
+    assert_eq!(response["infohash"], infohash);
+    assert_eq!(
+        response["playback_url"],
+        format!("http://localhost:6900/ace/r/{infohash}/{token}")
+    );
+    assert_eq!(
+        fixture.sessions.validate_token(token),
+        Some((infohash, format!("cid:{SYNTHETIC_CID}"))),
+        "the lease keeps the requested cid session key"
+    );
+    assert!(fixture
+        .manager
+        .get("ace", &format!("cid:{SYNTHETIC_CID}"))
+        .await
+        .is_some());
+    // The JSON start and the lease open each look the entry up; the target only once.
+    assert_eq!(fixture.cid_polls.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.infohash_polls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn local_engine_alias_plays_on_direct_compat_and_native_routes() {
+    for (path, cid_lookups) in [
+        (format!("/ace/getstream?content_id={SYNTHETIC_CID}"), 2),
+        (format!("/streams/ace/{SYNTHETIC_CID}"), 1),
+    ] {
+        let fixture = alias_fixture().await;
+        let (app, cid_fetch, infohash_fetch) = (
+            fixture.app.clone(),
+            fixture.cid_fetch.clone(),
+            fixture.infohash_fetch.clone(),
+        );
+        let request_path = path.clone();
+        let media = tokio::time::timeout(
+            Duration::from_secs(5),
+            Box::pin(crate::ace_provider::with_infohash_catalog_fetch_for_test(
+                infohash_fetch,
+                direct_media_request(app, cid_fetch, request_path),
+            )),
+        )
+        .await;
+        fixture.server.abort();
+        let media = media
+            .unwrap_or_else(|_| panic!("{path}: alias start exceeded its watchdog"))
+            .unwrap_or_else(|error| panic!("{path}: {error}"));
+        assert_ts_media(&media);
+        assert!(
+            fixture
+                .manager
+                .get("ace", &format!("cid:{SYNTHETIC_CID}"))
+                .await
+                .is_some(),
+            "{path}: the session stays keyed by the requested cid"
+        );
+        assert_eq!(
+            fixture.cid_polls.load(Ordering::SeqCst),
+            cid_lookups,
+            "{path}"
+        );
+        assert_eq!(fixture.infohash_polls.load(Ordering::SeqCst), 1, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn refused_local_engine_alias_names_nothing_and_starts_nothing() {
+    let target = ace_swarm::resolve::infohash_hex(&[0x11; 20]);
+    let refused = format!("http://127.0.0.1:6878/ace/getstream?id={target}&pid=1");
+    for path in [
+        format!("/ace/getstream?content_id={SYNTHETIC_CID}"),
+        format!("/ace/getstream?format=json&content_id={SYNTHETIC_CID}"),
+        format!("/ace/manifest.m3u8?format=json&content_id={SYNTHETIC_CID}"),
+        format!("/streams/ace/{SYNTHETIC_CID}"),
+    ] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let no_target: CatalogFetch =
+            Arc::new(|_| panic!("a refused alias must not look its target up"));
+        let provider = AceProvider::new(Arc::new(Identity::generate()), 0).with_test_catalogs(
+            local_engine_alias_catalog(refused.clone(), polls.clone()),
+            no_target.clone(),
+        );
+        let state = ace_state(provider, true);
+        let manager = state.manager.clone();
+        let request = Request::get(&path)
+            .header(header::HOST, "localhost:6900")
+            .body(Body::empty())
+            .unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::ace_provider::with_infohash_catalog_fetch_for_test(
+                no_target,
+                crate::ace_provider::with_catalog_fetch_for_test(
+                    local_engine_alias_catalog(refused.clone(), polls.clone()),
+                    router(state).oneshot(request),
+                ),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{path}: exceeded its watchdog"))
+        .unwrap();
+        let status = response.status();
+        assert_ne!(status, StatusCode::FOUND, "{path}: never handed off");
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("local engine alias"), "{path}: {text}");
+        assert!(!text.contains("127.0.0.1"), "{path}: {text}");
+        assert!(!text.contains(&target), "{path}: {text}");
+        if path.starts_with("/streams/") {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["error"]["code"], "unresolvable", "{path}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{path}: in-band compat error");
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(json["response"].is_null(), "{path}: {json}");
+        }
+        assert_eq!(polls.load(Ordering::SeqCst), 1, "{path}");
+        assert!(manager
+            .get("ace", &format!("cid:{SYNTHETIC_CID}"))
+            .await
+            .is_none());
+    }
+}

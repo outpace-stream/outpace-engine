@@ -17,6 +17,7 @@ mod content_id_policy_tests;
 pub(crate) mod descriptor_fallback;
 #[cfg(test)]
 mod discovery_tests;
+mod engine_alias;
 #[cfg(test)]
 mod private_policy_tests;
 use announce::announce_seeder_periodically;
@@ -90,6 +91,7 @@ pub(crate) type CatalogFetch = Arc<
 #[cfg(test)]
 tokio::task_local! {
     static CATALOG_FETCH: CatalogFetch;
+    static INFOHASH_CATALOG_FETCH: CatalogFetch;
 }
 
 /// Fetch the authenticated live catalog descriptor. Tests can scope a task-local scripted
@@ -108,6 +110,27 @@ where
     F: Future,
 {
     CATALOG_FETCH.scope(fetch, future).await
+}
+
+/// Look a bare infohash up in the authenticated catalog; the result is bound to it. Tests can
+/// scope a scripted response; production always forwards to the signed catalog resolver.
+pub(crate) async fn catalog_infohash_info(infohash: &str) -> Result<StreamInfo, ResolveError> {
+    #[cfg(test)]
+    if let Ok(fetch) = INFOHASH_CATALOG_FETCH.try_with(Arc::clone) {
+        return fetch(infohash.to_owned()).await;
+    }
+    resolve_infohash_via_catalog(infohash).await
+}
+
+#[cfg(test)]
+pub(crate) async fn with_infohash_catalog_fetch_for_test<F>(
+    fetch: CatalogFetch,
+    future: F,
+) -> F::Output
+where
+    F: Future,
+{
+    INFOHASH_CATALOG_FETCH.scope(fetch, future).await
 }
 
 /// Preserve provenance until the caller chooses whether catalog aliases are appropriate.
@@ -295,6 +318,10 @@ pub struct AceProvider {
     /// harvesting is inert (never wired). Shared with the inbound listener and the daemon's
     /// periodic reachability status logger.
     reachability: Option<Arc<ReachabilityMonitor>>,
+    /// Scripted content-id and infohash catalogs for opens that run on manager workers,
+    /// outside a test's task-local scope.
+    #[cfg(test)]
+    test_catalogs: Option<(CatalogFetch, CatalogFetch)>,
 }
 
 impl AceProvider {
@@ -329,7 +356,43 @@ impl AceProvider {
             warm_peers: WarmPeerCache::memory(),
             descriptor_fallback: DescriptorFallback::default(),
             reachability: None,
+            #[cfg(test)]
+            test_catalogs: None,
         }
+    }
+
+    /// Answer every live open's catalog lookups from scripted fixtures (see `test_catalogs`).
+    #[cfg(test)]
+    pub(crate) fn with_test_catalogs(
+        mut self,
+        content_ids: CatalogFetch,
+        infohashes: CatalogFetch,
+    ) -> Self {
+        self.test_catalogs = Some((content_ids, infohashes));
+        self
+    }
+
+    /// Live resolution for an open: exactly [`Self::resolve_live_info_classified`].
+    #[cfg(not(test))]
+    fn resolve_for_open<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> impl std::future::Future<Output = Result<StreamInfo, ProviderStartFailure>> + Send + 'a
+    {
+        self.resolve_live_info_classified(id)
+    }
+
+    /// Tests may scope scripted catalogs around an open's live resolution.
+    #[cfg(test)]
+    async fn resolve_for_open(&self, id: &str) -> Result<StreamInfo, ProviderStartFailure> {
+        let Some((content_ids, infohashes)) = self.test_catalogs.clone() else {
+            return Box::pin(self.resolve_live_info_classified(id)).await;
+        };
+        Box::pin(CATALOG_FETCH.scope(
+            content_ids,
+            INFOHASH_CATALOG_FETCH.scope(infohashes, self.resolve_live_info_classified(id)),
+        ))
+        .await
     }
 
     /// Install already validated operator metadata; requests cannot modify this snapshot.
@@ -698,7 +761,7 @@ impl StreamProvider for AceProvider {
         // descriptor fails closed here, before any discovery (#164).
         let opening = Instant::now();
         crate::alog!("[ace] discovery stage=open-request");
-        let info = self.resolve_live_info_classified(id).await?;
+        let info = self.resolve_for_open(id).await?;
         info.ensure_playable().map_err(ProviderStartFailure::from)?;
         crate::alog!(
             "[ace] discovery stage=resolved resolve_ms={}",
