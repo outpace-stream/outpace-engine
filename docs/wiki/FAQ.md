@@ -61,7 +61,7 @@ can also control an Outpace engine running elsewhere on your network. For a tele
 
 ```bash
 docker run -d --name outpace -p 127.0.0.1:6878:6878 -p 8621:8621/tcp \
-  -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.2.1
+  -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.4.0
 ```
 
 The image is multi-arch (amd64, arm64, arm/v7). For a production setup with Docker Compose, a
@@ -98,7 +98,7 @@ container, make the API reachable from them, and protect it. Step-by-step guides
 ## Does Outpace work with Kodi?
 
 Yes, with Kodi's PVR IPTV Simple Client and an M3U playlist of native URLs, or by opening a URL
-directly. In Outpace 1.4.0, the first status poll from Horus starts the requested stream.
+directly. From Outpace 1.4.0, the first status poll from Horus starts the requested stream.
 See [Kodi](Kodi#horus) for setup and how Horus reports a failed start.
 
 ## My app was built for the AceStream engine. Will it work?

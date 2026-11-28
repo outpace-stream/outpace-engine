@@ -51,7 +51,7 @@ The `.deb` package installs the binary, an unprivileged `outpace` user and the s
 an ARM64 board:
 
 ```sh
-version=1.2.1
+version=1.4.0
 curl -LO "https://github.com/outpace-stream/outpace-engine/releases/download/v${version}/outpace_${version}_arm64.deb"
 sudo apt install "./outpace_${version}_arm64.deb"
 outpace --version
@@ -112,7 +112,7 @@ http://192.168.1.2:6878/streams/ace/0123456789abcdef0123456789abcdef01234567
 
 Replace the placeholder with a real content id. The
 [Android app](Android-App) can use this board as its remote engine, and players that only speak
-the AceStream API work too, with `OUTPACE_ACE_COMPAT=1` in the daemon environment for v1.2.1. Restart Outpace after setting it. See
+the AceStream API work too; that API is on by default. See
 [Playing Streams](Playing-Streams#acestream-compatible-api).
 
 ## Notes

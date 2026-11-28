@@ -88,7 +88,7 @@ New here? Start with the [FAQ](FAQ) or [Getting Started](Getting-Started).
 
 ## Release availability
 
-The latest release is **v1.2.1**. Outpace 1.0.0 was the first stable release, and everything
+The latest release is **v1.4.0**. Outpace 1.0.0 was the first stable release, and everything
 in this wiki applies to 1.0.0 and later unless a page names a newer version. The earlier 0.x
 tags were development builds and aren't supported. Optional SRT ingest still requires a feature
 build. The [Configuration](Configuration) reference records which settings need a newer

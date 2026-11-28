@@ -178,8 +178,8 @@ reverse proxy on the same host name, but not under a sub-path.
 
 ### Choosing an audio language
 
-Add `preferred_audio_language=<code>` to `/ace/manifest.m3u8`, with a three-letter ISO 639-2 code
-such as `rus`:
+From v1.4.0, add `preferred_audio_language=<code>` to `/ace/manifest.m3u8`, with a three-letter
+ISO 639-2 code such as `rus`:
 
 ```text
 http://127.0.0.1:6878/ace/manifest.m3u8?id=0123456789abcdef0123456789abcdef01234567&preferred_audio_language=rus

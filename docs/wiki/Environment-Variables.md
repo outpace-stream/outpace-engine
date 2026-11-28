@@ -6,10 +6,10 @@ change it. See [Command Line](Command-Line) for commands and flags.
 
 Restart the daemon after any change. Booleans accept exactly `1`, `true`, `0` or `false`.
 Variables marked "exact `1`" turn on only for the string `1`. **Avail.** says where a variable
-is available: **all** means every release (v1.0.0 and later); **1.1.0** means v1.1.0 and
-later (also in `edge` and builds from `main`); **1.2.0** means v1.2.0 and later (also in `edge`
-and builds from `main`); **edge** means current `main` and the `edge` image, not yet in a
-numbered release; **srt build** requires the optional `srt` feature.
+is available: **all** means every release (v1.0.0 and later); **1.1.0**, **1.2.0**, **1.3.0** and
+**1.4.0** mean that release and later (also in `edge` and builds from `main`); **edge** means
+current `main` and the `edge` image, not yet in a numbered release;
+**srt build** requires the optional `srt` feature.
 See [Releases and Versions](Releases-and-Versions) for publication status.
 
 | Variable | Default | Avail. | Purpose |
@@ -30,12 +30,12 @@ See [Releases and Versions](Releases-and-Versions) for publication status.
 | [`OUTPACE_BEP9_CONTENT_ID_FALLBACK`](Configuration#discovery-trackers-and-resolution) | `false` | all | Resolve content ids from peer metadata when the catalog fails. |
 | [`OUTPACE_BIND`](Configuration#network-and-listeners) | `127.0.0.1:6878` | all | HTTP API address. The container sets `0.0.0.0:6878`. [Casting](Casting) needs a LAN address. Anyone who can reach it sees viewers' IP addresses in `/streams`. |
 | [`OUTPACE_BROADCAST_OPTIONS`](Configuration#broadcasting-and-ingest) | `{}` | all | Per-broadcast metadata profiles (JSON). |
-| [`OUTPACE_BROADCAST_CATALOG_REGISTER`](Configuration#broadcasting-and-ingest) | `false` | edge | Register public broadcasts with the AceStream catalog. |
+| [`OUTPACE_BROADCAST_CATALOG_REGISTER`](Configuration#broadcasting-and-ingest) | `false` | 1.3.0 | Register public broadcasts with the AceStream catalog. |
 | [`OUTPACE_BROADCAST_SOURCES`](Configuration#broadcasting-and-ingest) | `{}` | all | HTTP(S) MPEG-TS pull sources started at boot (JSON). Treat as a secret. |
 | [`OUTPACE_CACHE_DIR`](Configuration#storage-and-cache) | `<data dir>/cache` | all | Disk-cache root. Wiped at startup. |
 | [`OUTPACE_CACHE_TYPE`](Configuration#storage-and-cache) | `memory` | all | Where seeding pieces are kept: `memory` or `disk`. |
 | [`OUTPACE_DATA_DIR`](Configuration#storage-and-cache) | platform data dir + `outpace` | all | Identity and broadcast state. The container uses `/var/lib/outpace`. |
-| [`OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES`](Configuration#last-known-good-descriptors) | `64` | edge | Content ids whose last catalog descriptor is kept to play while the catalog is unreachable. `0` turns it off. |
+| [`OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES`](Configuration#last-known-good-descriptors) | `64` | 1.4.0 | Content ids whose last catalog descriptor is kept to play while the catalog is unreachable. `0` turns it off. |
 | [`OUTPACE_ENABLE_CAST`](Configuration#casting) | `false` | 1.2.0 | Add the `/cast/*` routes for DLNA/UPnP renderers. Needs a LAN `OUTPACE_BIND`. |
 | [`OUTPACE_ENABLE_INBOUND`](Configuration#seeding-and-inbound-peers) | `true` | all | Accept inbound peers and announce to trackers and the DHT. |
 | [`OUTPACE_ENABLE_PORT_MAPPING`](Configuration#nat-and-port-mapping) | `false` | all | Ask the router to open the peer port with UPnP or NAT-PMP. |
