@@ -816,3 +816,68 @@ async fn full_disk_mid_download_ends_the_range_with_no_space() {
     drop(registry);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Bounded synthetic VOD serving benchmark (release mode): cold whole-file download from a
+/// local seeder, then warm whole-file and 1 MiB segment reads served from the piece cache.
+///   cargo test --release --locked -p ace-engine vod_native_serving_measurement -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn vod_native_serving_measurement() {
+    const CHUNK: u64 = 16 * 1024;
+    const PIECE: u64 = 32 * CHUNK;
+    const TOTAL: u64 = 64 * 1024 * 1024;
+    const SEGMENT: u64 = 1024 * 1024;
+    let (content, info) = make_vod_content(PIECE, CHUNK, TOTAL);
+    let served = Arc::new(AtomicU64::new(0));
+    let addr = spawn_counting_vod_seeder(content.clone(), info.clone(), served.clone()).await;
+    let registry = SeedRegistry::new();
+    let store = registry.lease_store(info.infohash, || PieceStore::new(PIECE, CHUNK, 2 * TOTAL));
+    let vod = AceVodContent {
+        peer_policy: Default::default(),
+        info,
+        bootstrap_peers: vec![addr],
+        announce_peer_port: tokio::sync::watch::channel(None).1,
+        store,
+        peers: Arc::new(tokio::sync::Mutex::new(None)),
+        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        no_space: Default::default(),
+    };
+    let mib = TOTAL as f64 / (1024.0 * 1024.0);
+    let started = std::time::Instant::now();
+    let cold = read_all(vod.open_range(0, TOTAL - 1).await.unwrap()).await;
+    let cold_secs = started.elapsed().as_secs_f64();
+    assert_eq!(cold.len() as u64, TOTAL);
+    assert!(cold == content);
+    let mut warm = Vec::new();
+    let mut segments = Vec::new();
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        let bytes = read_all(vod.open_range(0, TOTAL - 1).await.unwrap()).await;
+        warm.push(started.elapsed().as_secs_f64());
+        assert_eq!(bytes.len() as u64, TOTAL);
+        let started = std::time::Instant::now();
+        let mut total = 0u64;
+        for start in (0..TOTAL).step_by(SEGMENT as usize) {
+            let end = (start + SEGMENT).min(TOTAL) - 1;
+            total += read_all(vod.open_range(start, end).await.unwrap())
+                .await
+                .len() as u64;
+        }
+        segments.push(started.elapsed().as_secs_f64());
+        assert_eq!(total, TOTAL);
+    }
+    warm.sort_by(f64::total_cmp);
+    segments.sort_by(f64::total_cmp);
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        TOTAL,
+        "warm reads never re-download"
+    );
+    println!(
+        "vod_native_serving_measurement: cold {:.1} MiB/s, warm whole-file median {:.1} MiB/s, \
+         warm 1 MiB segments median {:.1} MiB/s",
+        mib / cold_secs,
+        mib / warm[1],
+        mib / segments[1]
+    );
+}
