@@ -23,6 +23,7 @@ pub const MAX_DISCOVERY_PEERS: usize = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiscoveryOptions {
     pub peer_target: usize,
+    /// Time allowed for the DHT half of an incremental run. Zero skips the DHT entirely.
     pub dht_budget: Duration,
 }
 
@@ -395,6 +396,9 @@ async fn dht_source(
     options: DiscoveryOptions,
     source_tx: tokio::sync::mpsc::Sender<SocketAddrV4>,
 ) {
+    if options.dht_budget.is_zero() {
+        return;
+    }
     dht_get_peers_incremental(
         &infohash,
         options.dht_budget,

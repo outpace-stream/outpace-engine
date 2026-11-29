@@ -837,7 +837,8 @@ async fn production_metadata_discovery_never_announces_the_inbound_port() {
     let run = tokio::spawn(discovery(
         DiscoveryOptions {
             peer_target: 1,
-            dht_budget: Duration::from_millis(1),
+            // Zero skips the DHT: this offline test must not reach public bootstrap nodes.
+            dht_budget: Duration::ZERO,
         },
         sender,
     ));
