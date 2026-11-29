@@ -88,6 +88,7 @@ async fn bogus_have(peer_count: u16, honest_max: u64, claim: u32) -> Outcome {
         output_reservation: None,
         activation: None,
         reciprocal: Default::default(),
+        refresh: Default::default(),
         publication: None,
         gossip: None,
         closed_peer_events: BTreeMap::new(),

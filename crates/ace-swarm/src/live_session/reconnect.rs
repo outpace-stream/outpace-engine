@@ -206,6 +206,27 @@ impl SessionCandidates {
         }
     }
 
+    /// Keep a reachable peer out of selection until `until` without counting a failure:
+    /// its window was behind the live edge (#601), which says nothing about the link.
+    pub(super) fn cool_down(&mut self, addr: SocketAddrV4, until: Instant) {
+        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+            c.retry_after(c.retry_at.max(until));
+        }
+    }
+
+    /// Whether some candidate outside `active` and `pending` may be dialled now, so a
+    /// freed slot has somewhere to go.
+    pub(super) fn has_untried(
+        &self,
+        now: Instant,
+        active: &HashSet<SocketAddrV4>,
+        pending: &HashSet<SocketAddrV4>,
+    ) -> bool {
+        self.entries
+            .iter()
+            .any(|c| c.retry_at <= now && !active.contains(&c.addr) && !pending.contains(&c.addr))
+    }
+
     pub(super) fn failed(&mut self, addr: SocketAddrV4, now: Instant) {
         if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
             c.failures = c.failures.saturating_add(1);

@@ -17,6 +17,9 @@ mod output_bench;
 mod output_schedules;
 mod publication;
 mod reciprocal;
+mod refresh;
+#[cfg(test)]
+mod refresh_tests;
 use publication::PublicationOperation;
 
 type OutputReservation = std::pin::Pin<
@@ -56,6 +59,8 @@ pub(super) struct PoolActor<'a> {
     pub(super) output_reservation: Option<OutputReservation>,
     pub(super) activation: Option<activation::Activation>,
     pub(super) reciprocal: reciprocal::Reciprocal,
+    /// Lagging-upstream replacement state (#601).
+    pub(super) refresh: refresh::UpstreamRefresh,
     pub(super) publication: Option<PublicationOperation>,
     pub(super) closed_peer_events: BTreeMap<u64, (SocketAddrV4, usize)>,
     pub(super) observed_retry: Instant,
@@ -242,6 +247,9 @@ impl PoolActor<'_> {
                     lost: self.loss_count,
                 };
             }
+            // Replace a lagging upstream before this turn reschedules, so its released
+            // requests go straight to the peers that stay (#601).
+            self.replace_lagging_upstream(now);
             // Self-heal a single stuck piece well before the whole-pool stale timeout: re-request
             // pieces outstanding past the request timeout (to a faster peer where possible) and
             // skip a piece evicted from every upstream window.
@@ -267,7 +275,7 @@ impl PoolActor<'_> {
             self.peer_count
                 .store(self.peers.len() as u32, Ordering::Relaxed);
             if let Some(registration) = &self.inbound.registration {
-                registration.publish(self.continuity.resume_floor(), self.inbound_room());
+                registration.publish(self.admission_floor(), self.inbound_room());
             }
 
             // Wake at least every configured request-check interval for credit
@@ -392,6 +400,85 @@ impl PoolActor<'_> {
             && self.activation.is_none()
             && self.adopted_inbound().is_none()
             && self.peers.len() < self.live_recovery.max_active_upstreams
+    }
+
+    /// The cursor and corroborated head refill holds a candidate to while the slot a
+    /// lagging-upstream replacement freed is reserved for a fresh peer (#601). `None`
+    /// admits any peer that can resume.
+    fn freshness_gate(&self) -> Option<refresh::Freshness> {
+        (self.refresh.holding()
+            && self.continuity.emitted > 0
+            && self.continuity.startup_deadline.is_none()
+            && self.refresh.gate_applies(
+                Instant::now(),
+                self.peers.len(),
+                self.live_recovery.max_active_upstreams,
+            ))
+        .then(|| refresh::Freshness::of(self.continuity))
+    }
+
+    /// The lowest window end refill admits now: the resume floor, raised by the freshness
+    /// gate when it applies. Published for inbound adoption, so the listener only offers
+    /// peers the pool would take.
+    fn admission_floor(&self) -> u64 {
+        let floor = self.continuity.resume_floor();
+        self.freshness_gate()
+            .map_or(floor, |freshness| floor.max(freshness.admission_floor()))
+    }
+
+    /// Replace at most one lagging upstream of a full pool (#601). The freed slot goes
+    /// through the usual refill, whose freshness gate holds out for a fresher peer.
+    fn replace_lagging_upstream(&mut self, now: Instant) {
+        self.refresh.expire(now);
+        let max = self.live_recovery.max_active_upstreams;
+        if max < 2
+            || self.peers.len() < max
+            || self.continuity.emitted == 0
+            || self.continuity.startup_deadline.is_some()
+            || self.activation.is_some()
+            || !self
+                .refresh
+                .due(now, self.live_recovery.request_check_interval())
+        {
+            return;
+        }
+        let freshness = refresh::Freshness::of(self.continuity);
+        let views: Vec<refresh::UpstreamView> = self
+            .peers
+            .iter()
+            .map(|(&id, peer)| refresh::UpstreamView {
+                id,
+                min_piece: peer.min_piece,
+                max_piece: peer.max_piece,
+                in_flight: self.continuity.active_peers.in_flight_count(id),
+            })
+            .collect();
+        let Some(victim) = self.refresh.lagging_victim(now, freshness, &views) else {
+            return;
+        };
+        let active = self.peers.values().map(|peer| peer.addr).collect();
+        if !self
+            .candidates
+            .has_untried(now, &active, &self.learned_pending)
+        {
+            return;
+        }
+        let max_piece = self.peers.get(&victim).map_or(0, |peer| peer.max_piece);
+        let Some(addr) = drop_peer_runtime(victim, &mut self.peers, self.continuity) else {
+            return;
+        };
+        self.refresh.record_eviction(now);
+        self.candidates
+            .cool_down(addr, now + refresh::LAGGING_PEER_COOLDOWN);
+        crate::alog!(
+            "[ace] {}: lagging upstream window max={max_piece} (next needed {}, corroborated head {}); replacing it",
+            self.seed.peer_policy.log_endpoint(addr),
+            freshness.next_needed,
+            freshness.head
+        );
+        self.peer_count
+            .store(self.peers.len() as u32, Ordering::Relaxed);
+        self.maybe_refill(false);
     }
 
     /// Start the cooldown of an adopted inbound peer the pool dropped (stale, lost or
@@ -609,6 +696,29 @@ impl PoolActor<'_> {
             ));
             return WakeOutcome::Continue;
         }
+        if let Some(freshness) = self.freshness_gate() {
+            let floor = freshness.admission_floor();
+            if (upstream.window.max_piece.max(0) as u64) < floor {
+                // It could serve the cursor, but the slot a lagging upstream left is
+                // held for a fresher peer rather than one this far behind (#601).
+                crate::alog!(
+                    "[ace] {}: background refill window max={} behind freshness floor {} (next needed {}, corroborated head {}); dropping",
+                    self.seed.peer_policy.log_endpoint(upstream.addr),
+                    upstream.window.max_piece,
+                    floor,
+                    freshness.next_needed,
+                    freshness.head
+                );
+                if inbound.is_none() {
+                    self.candidates.explored(upstream.addr);
+                    self.candidates.cool_down(
+                        upstream.addr,
+                        Instant::now() + refresh::LAGGING_PEER_COOLDOWN,
+                    );
+                }
+                return decline(inbound, upstream);
+            }
+        }
         let active = self.peers.values().map(|peer| peer.addr).collect();
         if self
             .candidates
@@ -806,7 +916,13 @@ impl PoolActor<'_> {
                     self.inbound.adopted = Some((peer_id, addr));
                     self.inbound.last_addr = Some(addr);
                 }
+                let now = Instant::now();
+                let fresh =
+                    runtime.max_piece >= refresh::Freshness::of(self.continuity).admission_floor();
                 self.peers.insert(peer_id, runtime);
+                let peers = &self.peers;
+                self.refresh
+                    .note_admitted(peer_id, now, fresh, |id| peers.contains_key(&id));
                 self.peer_count
                     .store(self.peers.len() as u32, Ordering::Relaxed);
                 let newly_lost =

@@ -405,6 +405,7 @@ pub(super) async fn follow_peer_pool_with_discovery(
         output_reservation: None,
         activation: None,
         reciprocal: Default::default(),
+        refresh: Default::default(),
         publication: None,
         gossip: None,
         closed_peer_events,
