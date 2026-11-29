@@ -32,11 +32,17 @@ struct Candidate {
     /// Set for a peer that served bytes failing source verification; no later
     /// retry bookkeeping may make it eligible before this.
     rejected_until: Option<Instant>,
+    /// Set by [`SessionCandidates::cool_down`] (#601): a window behind the live edge.
+    /// Like a rejection, later retry bookkeeping (a productive-output reset, say) cannot
+    /// make the peer eligible before it; only [`SessionCandidates::release_cool_down`]
+    /// lifts it.
+    held_until: Option<Instant>,
 }
 
 impl Candidate {
     fn retry_after(&mut self, at: Instant) {
-        self.retry_at = self.rejected_until.map_or(at, |until| at.max(until));
+        let at = self.rejected_until.map_or(at, |until| at.max(until));
+        self.retry_at = self.held_until.map_or(at, |until| at.max(until));
     }
 }
 
@@ -113,6 +119,7 @@ impl SessionCandidates {
             explorations: 0,
             retry_at: rejected_until.unwrap_or(now),
             rejected_until,
+            held_until: None,
         });
     }
 
@@ -210,7 +217,8 @@ impl SessionCandidates {
     /// its window was behind the live edge (#601), which says nothing about the link.
     pub(super) fn cool_down(&mut self, addr: SocketAddrV4, until: Instant) {
         if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
-            c.retry_after(c.retry_at.max(until));
+            c.held_until = Some(c.held_until.map_or(until, |old| old.max(until)));
+            c.retry_after(c.retry_at);
         }
     }
 
@@ -218,6 +226,7 @@ impl SessionCandidates {
     /// cooldown still holds.
     pub(super) fn release_cool_down(&mut self, addr: SocketAddrV4, now: Instant) {
         if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+            c.held_until = None;
             if c.retry_at > now {
                 c.retry_after(now);
             }
@@ -364,6 +373,27 @@ mod tests {
         assert!(!candidates.has_untried(now, &active, &none));
         candidates.release_cool_down(other, now);
         assert!(candidates.has_untried(now, &active, &none));
+    }
+
+    #[test]
+    fn productive_output_does_not_lift_a_lagging_cooldown() {
+        // Media credited to an evicted lagging peer can still reach the consumer after
+        // the eviction; that reset must not make it dialable before its cooldown ends.
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(addr(2), CandidateKind::Pex);
+        let until = Instant::now() + Duration::from_secs(30);
+        candidates.cool_down(addr(2), until);
+        candidates.productive(addr(2));
+        let (_, retry_at) = candidates.failure_snapshot(addr(2)).unwrap();
+        assert!(retry_at >= until);
+        candidates.failed(addr(2), Instant::now());
+        let (_, retry_at) = candidates.failure_snapshot(addr(2)).unwrap();
+        assert!(retry_at >= until);
+        // Released, ordinary bookkeeping applies again.
+        candidates.release_cool_down(addr(2), Instant::now());
+        candidates.productive(addr(2));
+        let (_, retry_at) = candidates.failure_snapshot(addr(2)).unwrap();
+        assert!(retry_at < until);
     }
 
     #[test]
