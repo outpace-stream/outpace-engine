@@ -132,6 +132,10 @@ and off, nothing changes.
   the three starting segments. When all three fail, for example an origin that serves the
   playlist but refuses every segment with `403`, the answer is `502` with
   [`X-Outpace-Upstream-Status`](#x-outpace-upstream-status) set to the last segment's status.
+- **Start budget.** Everything before the answer, the playlists and every starting-segment
+  attempt together, has **30 seconds** in total. An origin that accepts connections but never
+  answers gets `504` with `headers_timeout` after 30 seconds, not 30 seconds per attempt,
+  whether a playlist or a segment never answers.
 - **Compat `format=json`** returns a local `playback_url`, `/ace/hlsts/<token>`, with a
   `stat_url` (`/ace/hlsts/<token>/stat`) and a `command_url` (`/ace/hlsts/<token>/cmd`) in the
   usual compat envelope. Stat reports `status: "dl"` and the bytes delivered so far, and keeps
@@ -179,8 +183,9 @@ How the body is made:
 Every request follows the [security posture](#security-posture) below, including redirects
 (at most three, each re-checked). A segment response may be up to 32 MiB.
 
-Origin requests send `User-Agent: outpace/<version>`, or a browser-like Chrome User-Agent
-when [engine camouflage](Engine-Camouflage) is on. The managed relay sends no User-Agent.
+Origin requests, from the managed relay and from HLS-as-TS, send Outpace's shared
+User-Agent: `outpace/<version>`, or the engine's User-Agent when
+[engine camouflage](Engine-Camouflage#user-agent) is on.
 
 | Limit | Value |
 | --- | --- |

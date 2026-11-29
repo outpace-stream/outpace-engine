@@ -25,6 +25,9 @@ OUTPACE_ENABLE_CAST=1 OUTPACE_BIND=0.0.0.0:6878 outpace serve
 With a wildcard bind, Outpace gives each renderer the local address the operating system
 would use to reach it. Discovery and renderer addresses are IPv4 only.
 
+Discovery and control requests send `User-Agent: outpace/<version> UPnP/1.1 DLNADOC/1.50`, or
+the [camouflage](Engine-Camouflage#user-agent) User-Agent with the same UPnP tokens.
+
 **Docker:** SSDP discovery uses multicast, which doesn't cross Docker's default bridge
 network, and on a bridge network the engine would hand the TV the container's internal
 address. Run the container with `--network host` (Linux) and set `OUTPACE_ENABLE_CAST=1`
