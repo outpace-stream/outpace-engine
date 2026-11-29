@@ -988,9 +988,10 @@ fn trusted_head_needs_corroboration_and_forgets_departed_votes() {
     let step = policy.max_piece_advance;
     let (mut c, _) = Continuity::fresh(&info(), 0, 100, PREFETCH_PIECES, policy);
     c.emitted = 1;
-    let addr: SocketAddrV4 = "1.2.3.4:8621".parse().unwrap();
-    c.register_active_peer(1, addr, win(0, 100));
-    c.register_active_peer(2, addr, win(0, 100));
+    // One host per peer: connections sharing a host share a vote (#598).
+    let addr = |host: u8| SocketAddrV4::new([10, 0, 0, host].into(), 8621);
+    c.register_active_peer(1, addr(1), win(0, 100));
+    c.register_active_peer(2, addr(2), win(0, 100));
     c.update_peer_window(2, 0, 1_000_000);
     c.refresh_trusted_head();
     assert_eq!(c.head, 100, "a lone outlier does not move the trusted head");
@@ -1018,7 +1019,7 @@ fn trusted_head_needs_corroboration_and_forgets_departed_votes() {
 
     // A sole honest survivor is followed exactly as its pieces arrive, never stalls.
     c.active_peers.remove(2);
-    c.register_active_peer(3, addr, win(0, (100 + step) as i64));
+    c.register_active_peer(3, addr(3), win(0, (100 + step) as i64));
     for edge in 101 + step..110 + step {
         c.complete_scheduled(edge - 1);
         c.update_peer_window(3, 0, edge);
@@ -1027,7 +1028,7 @@ fn trusted_head_needs_corroboration_and_forgets_departed_votes() {
     }
 
     // The head never moves backward, even when the remaining votes are lower.
-    c.register_active_peer(4, addr, win(0, 50));
+    c.register_active_peer(4, addr(4), win(0, 50));
     c.refresh_trusted_head();
     assert_eq!(c.head, 109 + step);
 }
@@ -1080,9 +1081,9 @@ fn an_admitted_peer_claim_widens_requests_but_not_the_trusted_head() {
         LiveRecoveryConfig::default(),
     );
     c.emitted = 1;
-    let addr: SocketAddrV4 = "1.2.3.4:8621".parse().unwrap();
-    c.register_active_peer(1, addr, win(0, 100));
-    c.register_active_peer(2, addr, win(0, 200));
+    let addr = |host: u8| SocketAddrV4::new([10, 0, 0, host].into(), 8621);
+    c.register_active_peer(1, addr(1), win(0, 100));
+    c.register_active_peer(2, addr(2), win(0, 200));
     c.refresh_trusted_head();
     assert_eq!(c.head, 100);
     assert_eq!(c.request_head(), 200);

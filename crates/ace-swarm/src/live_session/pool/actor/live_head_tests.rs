@@ -1,12 +1,12 @@
 //! Issue #560: one peer's live-head claim must not move playback by itself.
 use super::*;
 
-fn runtime(id: u16, max_piece: u64) -> (PeerRuntime, mpsc::Receiver<PeerCommand>) {
+fn runtime(host: u32, id: u16, max_piece: u64) -> (PeerRuntime, mpsc::Receiver<PeerCommand>) {
     let (commands, rx) = mpsc::channel(64);
     let worker = tokio::spawn(std::future::pending::<()>());
     (
         PeerRuntime {
-            addr: SocketAddrV4::new([127, 0, 0, 1].into(), id),
+            addr: SocketAddrV4::new(std::net::Ipv4Addr::from(0x0a00_0000 | host), id),
             min_piece: 0,
             max_piece,
             unchoked_peer: false,
@@ -30,6 +30,14 @@ struct Outcome {
 /// Every peer is honest at `honest_max` except the last one, which then claims `claim`
 /// in a single HAVE. Returns where playback and the honest peer's requests end up.
 async fn bogus_have(peer_count: u16, honest_max: u64, claim: u32) -> Outcome {
+    let hosts: Vec<u32> = (1..=u32::from(peer_count)).collect();
+    bogus_haves(&hosts, 1, honest_max, claim).await
+}
+
+/// One peer per entry of `hosts` (the host each connects from), all honest at
+/// `honest_max`; the last `liars` then each claim `claim` in a HAVE.
+async fn bogus_haves(hosts: &[u32], liars: usize, honest_max: u64, claim: u32) -> Outcome {
+    let peer_count = hosts.len() as u16;
     let info = StreamInfo {
         protection: None,
         infohash: [0; 20],
@@ -75,15 +83,16 @@ async fn bogus_have(peer_count: u16, honest_max: u64, claim: u32) -> Outcome {
     };
     let mut peers = BTreeMap::new();
     let mut receivers = BTreeMap::new();
-    for id in 1..=peer_count {
-        let (peer, commands) = runtime(id, honest_max);
+    for (id, &host) in (1..=peer_count).zip(hosts) {
+        let (peer, commands) = runtime(host, id, honest_max);
         continuity.register_active_peer(id as u64, peer.addr, window);
         continuity.set_peer_unchoked(id as u64, true);
         peers.insert(id as u64, peer);
         receivers.insert(id as u64, commands);
     }
-    let liar = peer_count as u64;
-    let liar_addr = peers[&liar].addr;
+    let liars: Vec<(u64, SocketAddrV4)> = (peer_count as usize - liars + 1..=peer_count as usize)
+        .map(|id| (id as u64, peers[&(id as u64)].addr))
+        .collect();
     let mut actor = PoolActor {
         output_reservation: None,
         activation: None,
@@ -122,9 +131,11 @@ async fn bogus_have(peer_count: u16, honest_max: u64, claim: u32) -> Outcome {
         continuity: &mut continuity,
     };
 
-    actor
-        .on_message(liar, liar_addr, PeerMessage::Have(claim))
-        .await;
+    for (liar, liar_addr) in liars {
+        actor
+            .on_message(liar, liar_addr, PeerMessage::Have(claim))
+            .await;
+    }
 
     let mut honest_requests = Vec::new();
     while let Ok(command) = receivers.get_mut(&1).unwrap().try_recv() {
@@ -182,4 +193,22 @@ async fn a_lone_peer_advancing_normally_is_trusted_in_full() {
     let outcome = bogus_have(1, 100, 101).await;
     assert_eq!(outcome.trusted_head, 101);
     assert_eq!(outcome.cursor, 97);
+}
+
+/// #598: two connections to one host (a second port learned through peer exchange, or
+/// two outbound candidates on one host) are one vote, so they cannot corroborate each
+/// other's far claim and skip playback past the honest host.
+#[tokio::test]
+async fn two_connections_from_one_host_cannot_corroborate_a_far_head() {
+    let outcome = bogus_haves(&[1, 2, 2], 2, 100, 1_000_000).await;
+    assert_eq!(outcome.trusted_head, 100);
+    assert_eq!(
+        outcome.cursor, 96,
+        "one host's two sockets must not skip playback past the honest host"
+    );
+    assert!(outcome.honest_window_resumes);
+
+    // Two distinct hosts agreeing is corroboration, as before.
+    let outcome = bogus_haves(&[1, 2, 3], 2, 100, 101).await;
+    assert_eq!(outcome.trusted_head, 101);
 }
