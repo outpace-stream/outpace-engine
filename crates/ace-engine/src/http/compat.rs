@@ -638,8 +638,8 @@ pub(super) async fn ace_playback(
     }
 }
 
-/// Whether the client asked for a JSON error body (`Accept: application/json`). Media clients
-/// send `*/*` or nothing and keep the plain-text bodies.
+/// Whether the client asked for a JSON error body (`Accept: application/json` with a non-zero
+/// quality). Media clients send `*/*` or nothing and keep the plain-text bodies.
 fn accepts_json(headers: &HeaderMap) -> bool {
     headers
         .get_all(header::ACCEPT)
@@ -647,10 +647,17 @@ fn accepts_json(headers: &HeaderMap) -> bool {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .any(|media| {
-            media
-                .split(';')
+            let mut parts = media.split(';');
+            let is_json = parts
                 .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+            is_json
+                && !parts.any(|param| {
+                    let mut kv = param.splitn(2, '=');
+                    let key = kv.next().unwrap_or("").trim();
+                    let value = kv.next().unwrap_or("").trim();
+                    key.eq_ignore_ascii_case("q") && value.parse::<f32>().is_ok_and(|q| q <= 0.0)
+                })
         })
 }
 

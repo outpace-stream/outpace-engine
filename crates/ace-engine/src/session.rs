@@ -89,7 +89,8 @@ const OUTPUT_STAMP_EVERY: u32 = 256;
 /// "no output yet" in a single atomic. A `u64` of milliseconds never wraps in practice.
 ///
 /// Linux and Android read `CLOCK_MONOTONIC_COARSE` (one tick resolution, a few ms, which is
-/// ample for a seconds-scale stall threshold) because the pump reads it per waited chunk;
+/// ample for a seconds-scale stall threshold) because the pump reads it each time its source
+/// waits;
 /// other platforms, and kernels without the coarse clock, use [`std::time::Instant`].
 #[derive(Clone, Copy)]
 struct OutputClock {
@@ -248,21 +249,22 @@ impl StreamSession {
             use futures::FutureExt;
             let pull_result = std::panic::AssertUnwindSafe(async {
                 // Chunks published since `last_output` was last stamped. The clock is read for
-                // the first chunk, for each chunk the source had to wait for (so a stall is
-                // measured from the last real output), every `OUTPUT_STAMP_EVERY` chunks of a
-                // burst the source returns without waiting, and at EOF.
+                // the first chunk, when the source first has to wait after publishing (so a
+                // stall or EOF is measured from the last real output), and every
+                // `OUTPUT_STAMP_EVERY` chunks of a burst the source returns without waiting.
                 let mut unstamped: u32 = 0;
                 let stamp = |unstamped: &mut u32| {
                     pump_last_output.store(output_clock.now(), Ordering::Release);
                     *unstamped = 0;
                 };
                 loop {
-                    let mut waited = false;
                     let chunk = {
                         let mut next = source.next();
                         let next = std::future::poll_fn(|cx| {
                             let poll = std::future::Future::poll(next.as_mut(), cx);
-                            waited |= poll.is_pending();
+                            if poll.is_pending() && unstamped != 0 {
+                                stamp(&mut unstamped);
+                            }
                             poll
                         });
                         tokio::select! {
@@ -295,15 +297,11 @@ impl StreamSession {
                     };
                     let _ = pump_tx.send(event);
                     unstamped += 1;
-                    if waited
-                        || unstamped >= OUTPUT_STAMP_EVERY
+                    if unstamped >= OUTPUT_STAMP_EVERY
                         || pump_last_output.load(Ordering::Relaxed) == 0
                     {
                         stamp(&mut unstamped);
                     }
-                }
-                if unstamped != 0 {
-                    stamp(&mut unstamped);
                 }
             })
             .catch_unwind()
@@ -466,6 +464,61 @@ mod tests {
     use crate::testprovider::TestProvider;
     use ace_swarm::types::StreamMetadata;
 
+    #[tokio::test]
+    async fn output_idle_counts_from_the_last_chunk_not_from_eof() {
+        struct OneThenEnd {
+            sent: bool,
+            end: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait::async_trait]
+        impl TsSource for OneThenEnd {
+            async fn next(&mut self) -> Option<Bytes> {
+                if !self.sent {
+                    self.sent = true;
+                    return Some(Bytes::from_static(&[0x47; 188]));
+                }
+                self.end.notified().await;
+                None
+            }
+            fn stats(&self) -> SourceStats {
+                SourceStats::default()
+            }
+        }
+        let end = Arc::new(tokio::sync::Notify::new());
+        let session = StreamSession::start(
+            Box::new(OneThenEnd {
+                sent: false,
+                end: end.clone(),
+            }),
+            16,
+        );
+        assert_eq!(session.output_idle(), None);
+        let mut rx = session.raw_receiver();
+        assert!(rx.recv().await.is_ok());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !session.output_started() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        end.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !session.source_ended() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let idle = session.output_idle().unwrap();
+        assert!(
+            idle >= std::time::Duration::from_millis(250),
+            "EOF must not count as output: {idle:?}"
+        );
+        assert!(session.stop().await);
+    }
+
     /// Bounded synthetic benchmark of the session pump: one source, one draining subscriber.
     /// `burst` sources return every chunk immediately; `channel` sources are fed by a producer
     /// task over a bounded channel, as the live swarm source is.
@@ -478,10 +531,15 @@ mod tests {
             left: u64,
             chunk: Bytes,
             feed: Option<tokio::sync::mpsc::Receiver<Bytes>>,
+            /// Holds the first chunk until the measuring subscriber exists.
+            gate: Option<tokio::sync::oneshot::Receiver<()>>,
         }
         #[async_trait::async_trait]
         impl TsSource for Counted {
             async fn next(&mut self) -> Option<Bytes> {
+                if let Some(gate) = self.gate.take() {
+                    let _ = gate.await;
+                }
                 if let Some(feed) = &mut self.feed {
                     return feed.recv().await;
                 }
@@ -499,6 +557,7 @@ mod tests {
             let mut best = std::time::Duration::MAX;
             for _ in 0..5 {
                 let chunk = Bytes::from(vec![0x47u8; 188 * 7]);
+                let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
                 let feed = (mode == "channel").then(|| {
                     let (tx, rx) = tokio::sync::mpsc::channel(64);
                     let chunk = chunk.clone();
@@ -515,10 +574,12 @@ mod tests {
                     left: CHUNKS,
                     chunk,
                     feed,
+                    gate: Some(gate_rx),
                 };
-                let started = std::time::Instant::now();
                 let session = StreamSession::start(Box::new(source), 4096);
                 let mut sub = session.subscribe();
+                let started = std::time::Instant::now();
+                let _ = gate_tx.send(());
                 let mut received = 0u64;
                 loop {
                     match sub.rx.recv().await {

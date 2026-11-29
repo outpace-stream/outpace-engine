@@ -1541,9 +1541,17 @@ impl StreamManager {
             }
             let variants = self.hls_variants.take_stream(&key);
             drop(self.retire_hls_variants(variants.into_iter().map(|e| (key.clone(), e))));
-            let session = self.sessions.lock().await.remove(&key);
+            let session = {
+                // Record the end while the map lock is held, as every retirement path does:
+                // a status read that misses the session then always finds its end record.
+                let mut sessions = self.sessions.lock().await;
+                let session = sessions.remove(&key);
+                if let Some(session) = &session {
+                    self.record_session_end(&key, session, EndReason::Stopped);
+                }
+                session
+            };
             if let Some(session) = &session {
-                self.record_session_end(&key, session, EndReason::Stopped);
                 self.record_stop(&key, session.completion_receiver());
                 session.cancel();
             }

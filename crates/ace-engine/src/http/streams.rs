@@ -128,7 +128,9 @@ pub(super) async fn stream_status(
             }))
             .into_response()
         }
-        None => match attempt {
+        // Retirement records a session's end under the map lock, so a missed session whose
+        // record was not there before the lookup has one now.
+        None => match attempt.or_else(|| s.manager.start_status(&network, &id)) {
             Some(attempt) => Json(json!({
                 "network": network,
                 "id": native_public_stream_id(&network, &id),

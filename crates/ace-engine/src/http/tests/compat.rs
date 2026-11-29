@@ -758,6 +758,26 @@ async fn ace_playback_start_failures_are_distinct_from_unregistered_network() {
         assert!(!message.contains("diagnostic"), "{key}: {message}");
         assert!(!message.contains("peers (no"), "{key}: {message}");
     }
+
+    // A zero quality excludes JSON: the plain-text body is kept.
+    let token = sessions.mint(
+        "0123456789abcdef0123456789abcdef01234567".into(),
+        "no-peers".into(),
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/ace/r/0123456789abcdef0123456789abcdef01234567/{token}"
+            ))
+            .header(header::ACCEPT, "text/plain, application/json; Q=0.0")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response_text(response).await, "stream start failed");
 }
 
 #[tokio::test]
