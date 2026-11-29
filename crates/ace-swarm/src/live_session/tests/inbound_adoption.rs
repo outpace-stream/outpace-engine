@@ -348,3 +348,95 @@ async fn an_adopted_inbound_peer_gets_live_haves_and_the_reciprocal_unchoke() {
     h.pool.abort();
     h.listener.abort();
 }
+
+/// One measured dial for `inbound_adoption_measurement`: handshake and extended handshake at
+/// `max_piece`, wait for the first extended handshake back, then close our write half and
+/// drain until the listener closes, so its admission permit is free for the next dial.
+async fn timed_dial(listen: std::net::SocketAddr, max_piece: i64) -> i64 {
+    let mut stream = TcpStream::connect(listen).await.unwrap();
+    let distance = {
+        let mut peer = PeerSession::new(&mut stream).with_timeout(Duration::from_secs(3));
+        peer.perform_handshake(info().infohash, *b"R30------inboundpeer")
+            .await
+            .unwrap();
+        peer.send_extended_handshake(&OutgoingExtendedHandshake {
+            ace_metadata_version: 1,
+            ut_metadata_id: 2,
+            mi: Some(win(0, max_piece)),
+            node: NodeFields::default(),
+            peer_ip: None,
+            metadata_size: None,
+        })
+        .await
+        .unwrap();
+        loop {
+            if let PeerMessage::Extended { ext_id: 0, payload } = peer.read_message().await.unwrap()
+            {
+                let eh = ExtendedHandshake::parse(&payload).unwrap();
+                break eh
+                    .raw
+                    .get(b"mi")
+                    .unwrap()
+                    .get(b"distance_from_source")
+                    .unwrap()
+                    .as_int()
+                    .unwrap();
+            }
+        }
+    };
+    tokio::io::AsyncWriteExt::shutdown(&mut stream)
+        .await
+        .unwrap();
+    let mut rest = Vec::new();
+    let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut rest).await;
+    distance
+}
+
+/// Bounded synthetic benchmark of the adoption-on listener paths (#589), against a running
+/// pool that has room: a peer below the pool's floor (1 s-bounded peek, window parse, floor
+/// decline, then the seeder), the same peer while its address cools down (no peek), and one
+/// adoption per fresh pool (peek, offer, claim, until the pool's handshake arrives). Run with
+/// `cargo test --release -p ace-swarm inbound_adoption_measurement -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "bounded synthetic inbound adoption benchmark; run explicitly in release mode"]
+async fn inbound_adoption_measurement() {
+    const DIALS: u32 = 500;
+    let h = start().await;
+    for case in ["below_floor", "cooling"] {
+        if case == "cooling" {
+            h.registry
+                .inbound_ports()
+                .cool_down(std::net::Ipv4Addr::LOCALHOST, Instant::now());
+        }
+        for trial in 0..=3 {
+            let begin = Instant::now();
+            for _ in 0..DIALS {
+                assert_eq!(timed_dial(h.listen, 3).await, -1, "served by the seeder");
+            }
+            let seconds = begin.elapsed().as_secs_f64();
+            assert!(h.registry.inbound_ports().has_room(&info().infohash));
+            if trial != 0 {
+                println!(
+                    "{{\"case\":\"{case}\",\"trial\":{trial},\"dials\":{DIALS},\"us_per_dial\":{:.3}}}",
+                    seconds * 1e6 / f64::from(DIALS)
+                );
+            }
+        }
+    }
+    h.pool.abort();
+    h.listener.abort();
+    for trial in 0..=10 {
+        let h = start().await;
+        let begin = Instant::now();
+        assert_eq!(timed_dial(h.listen, 9).await, 1, "the pool's handshake");
+        let seconds = begin.elapsed().as_secs_f64();
+        if trial != 0 {
+            println!(
+                "{{\"case\":\"adopted\",\"trial\":{trial},\"dials\":1,\"us_per_dial\":{:.3}}}",
+                seconds * 1e6
+            );
+        }
+        h.pool.abort();
+        h.listener.abort();
+    }
+}
