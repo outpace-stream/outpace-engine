@@ -76,6 +76,10 @@ pub struct PeerSession<S> {
     /// Ceiling applied to each individual I/O await (handshake, send, read).
     timeout: Duration,
     protocol: HandshakeProtocol,
+    /// Set when an inbound peer id did not arrive within the handshake grace windows:
+    /// official engines can still send it late, ahead of their first frame. Cleared by
+    /// the first [`Self::read_message`] that skips it or sees a frame instead.
+    late_peer_id_possible: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
@@ -87,6 +91,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
             receive_peak_capacity: 32 * 1024,
             timeout: DEFAULT_PEER_TIMEOUT,
             protocol: HandshakeProtocol::default(),
+            late_peer_id_possible: false,
         }
     }
 
@@ -265,7 +270,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
             .await
         {
             Ok(r) => r?,
-            Err(_) => return Ok(None),
+            Err(_) => {
+                self.late_peer_id_possible = true;
+                return Ok(None);
+            }
         };
         if n == 0 {
             return Ok(None);
@@ -416,19 +424,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
         let mut frames = 0;
         let mut unchoked = false;
         loop {
-            while let Some((msg, used)) = PeerMessage::decode(&self.buf[offset..])? {
-                match msg {
-                    PeerMessage::Extended { ext_id: 0, payload } => {
-                        return Ok(Some(PeekedHandshake { payload, unchoked }));
+            // A late peer id precedes every frame, so it is dropped before offset moves.
+            let settled = !self.late_peer_id_possible || self.skip_late_peer_id();
+            if settled {
+                while let Some((msg, used)) = PeerMessage::decode(&self.buf[offset..])? {
+                    match msg {
+                        PeerMessage::Extended { ext_id: 0, payload } => {
+                            return Ok(Some(PeekedHandshake { payload, unchoked }));
+                        }
+                        PeerMessage::Choke => unchoked = false,
+                        PeerMessage::Unchoke => unchoked = true,
+                        _ => {}
                     }
-                    PeerMessage::Choke => unchoked = false,
-                    PeerMessage::Unchoke => unchoked = true,
-                    _ => {}
-                }
-                offset += used;
-                frames += 1;
-                if frames >= max_frames {
-                    return Ok(None);
+                    offset += used;
+                    frames += 1;
+                    if frames >= max_frames {
+                        return Ok(None);
+                    }
                 }
             }
             if self.buf.len() >= max_bytes {
@@ -453,9 +465,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
             {
                 self.receive_peak_capacity = self.receive_peak_capacity.max(self.buf.capacity());
             }
-            if let Some((msg, consumed)) = PeerMessage::decode(&self.buf)? {
-                self.buf.advance(consumed);
-                return Ok(msg);
+            // Only true until the first frame after a late inbound handshake, so the
+            // steady-state cost is one predictable branch.
+            let settled = !self.late_peer_id_possible || self.skip_late_peer_id();
+            if settled {
+                if let Some((msg, consumed)) = PeerMessage::decode(&self.buf)? {
+                    self.buf.advance(consumed);
+                    return Ok(msg);
+                }
             }
             // reserve() takes additional bytes beyond len, not a spare deficit.
             // Keep each poll bounded even if BytesMut has a larger allocation.
@@ -468,6 +485,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
                 return Err(PeerError::Closed);
             }
         }
+    }
+}
+
+impl<S> PeerSession<S> {
+    /// Drop a buffered late peer id. Returns false while the buffer is still a strict
+    /// prefix of one and more bytes are needed to tell it apart from a frame.
+    ///
+    /// No valid frame can be mistaken for an id: the `R` (0x52) that starts every
+    /// official id would make the length prefix exceed `MAX_FRAME_LEN`.
+    #[cold]
+    fn skip_late_peer_id(&mut self) -> bool {
+        const PEER_ID_LEN: usize = 20;
+        let head = &self.buf[..self.buf.len().min(PEER_ID_LEN)];
+        if !looks_like_acestream_peer_id_prefix(head) {
+            self.late_peer_id_possible = false;
+            return true;
+        }
+        if self.buf.len() < PEER_ID_LEN {
+            return false;
+        }
+        self.buf.advance(PEER_ID_LEN);
+        self.late_peer_id_possible = false;
+        true
     }
 }
 
@@ -1474,6 +1514,190 @@ mod tests {
         let client_got = client_task.await.unwrap().unwrap();
         assert_eq!(client_got.infohash, ih);
         assert_eq!(client_got.peer_id, server_id);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_handshake_skips_peer_id_arriving_after_grace() {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let ih = [0x45u8; 20];
+        let client_id = *b"R30------CLIENTPEERy";
+        let ext = PeerMessage::Extended {
+            ext_id: 0,
+            payload: b"d1:md11:ut_metadatai2eee".to_vec(),
+        };
+        let ext_wire = ext.encode();
+
+        let short = Handshake::new(ih, client_id).encode()[..46].to_vec();
+        let client_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            client.write_all(&short).await.unwrap();
+            let mut reply = [0u8; HANDSHAKE_LEN];
+            client.read_exact(&mut reply).await.unwrap();
+            // Well past both grace windows, as on a high-latency link.
+            tokio::time::sleep(INBOUND_PEER_ID_GRACE * 10).await;
+            client.write_all(&client_id).await.unwrap();
+            client.write_all(&ext_wire).await.unwrap();
+            client
+        });
+
+        let mut server_session = PeerSession::new(server).with_timeout(Duration::from_secs(1));
+        let got = server_session
+            .accept_handshake(*b"R30------SERVERPEERy", |peer_ih| *peer_ih == ih)
+            .await
+            .unwrap();
+        assert_eq!(
+            got.peer_id, [0u8; 20],
+            "the id was not seen during the handshake"
+        );
+        assert!(server_session.late_peer_id_possible);
+        assert_eq!(server_session.read_message().await.unwrap(), ext);
+        assert!(!server_session.late_peer_id_possible);
+        drop(client_task.await.unwrap());
+    }
+
+    /// Serves `bytes` in fixed-size reads, then EOF; writes are discarded.
+    struct ChunkedStream {
+        bytes: Vec<u8>,
+        offset: usize,
+        chunk: usize,
+    }
+
+    impl AsyncRead for ChunkedStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            target: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let n = (this.bytes.len() - this.offset)
+                .min(this.chunk)
+                .min(target.remaining());
+            target.put_slice(&this.bytes[this.offset..this.offset + n]);
+            this.offset += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for ChunkedStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(b.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn session_awaiting_late_peer_id(bytes: Vec<u8>, chunk: usize) -> PeerSession<ChunkedStream> {
+        let mut session = PeerSession::new(ChunkedStream {
+            bytes,
+            offset: 0,
+            chunk,
+        });
+        session.late_peer_id_possible = true;
+        session
+    }
+
+    #[tokio::test]
+    async fn read_message_skips_late_peer_id_split_across_reads() {
+        let frame = PeerMessage::Have(7);
+        let mut wire = b"R30------SYNTHETICID".to_vec();
+        wire.extend(frame.encode());
+        wire.extend(PeerMessage::Unchoke.encode());
+        // 1 and 3 split inside the fixed prefix, 7 straddles it, 20 lands on the boundary.
+        for chunk in [1, 3, 7, 20, wire.len()] {
+            let mut session = session_awaiting_late_peer_id(wire.clone(), chunk);
+            assert_eq!(
+                session.read_message().await.unwrap(),
+                frame,
+                "chunk {chunk}"
+            );
+            assert!(!session.late_peer_id_possible);
+            assert_eq!(session.read_message().await.unwrap(), PeerMessage::Unchoke);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_message_without_late_peer_id_decodes_first_frame() {
+        let mut wire = PeerMessage::KeepAlive.encode();
+        wire.extend(PeerMessage::Interested.encode());
+        for chunk in [1, wire.len()] {
+            let mut session = session_awaiting_late_peer_id(wire.clone(), chunk);
+            assert_eq!(
+                session.read_message().await.unwrap(),
+                PeerMessage::KeepAlive
+            );
+            assert!(!session.late_peer_id_possible);
+            assert_eq!(
+                session.read_message().await.unwrap(),
+                PeerMessage::Interested
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_message_keeps_frames_that_carry_a_peer_id_in_their_payload() {
+        // Peer-exchange style payloads embed `R30------` ids; only the frame start counts.
+        let id_like = PeerMessage::Unknown {
+            id: 12,
+            payload: b"R30------SYNTHETICIDR30------SYNTHETICID".to_vec(),
+        };
+        let mut wire = id_like.encode();
+        wire.extend(id_like.encode());
+        let mut session = session_awaiting_late_peer_id(wire, 5);
+        assert_eq!(session.read_message().await.unwrap(), id_like);
+        assert_eq!(session.read_message().await.unwrap(), id_like);
+    }
+
+    #[tokio::test]
+    async fn read_message_does_not_skip_a_diverging_prefix() {
+        // `R3` then a byte outside the fixed prefix is neither an id nor a valid frame.
+        let mut session = session_awaiting_late_peer_id(b"R3X-----SYNTHETICIDx".to_vec(), 2);
+        assert!(matches!(
+            session.read_message().await,
+            Err(PeerError::Wire(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_message_closed_inside_a_late_peer_id_is_closed() {
+        let mut session = session_awaiting_late_peer_id(b"R30------SYNT".to_vec(), 4);
+        assert!(matches!(
+            session.read_message().await,
+            Err(PeerError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn peek_extended_handshake_skips_late_peer_id() {
+        // Inbound adoption peeks before reading, so the late id must not reach the peek.
+        let ext = PeerMessage::Extended {
+            ext_id: 0,
+            payload: b"d1:md11:ut_metadatai2eee".to_vec(),
+        };
+        let mut wire = b"R30------SYNTHETICID".to_vec();
+        wire.extend(PeerMessage::Unchoke.encode());
+        wire.extend(ext.encode());
+        for chunk in [3, wire.len()] {
+            let mut session = session_awaiting_late_peer_id(wire.clone(), chunk);
+            let peeked = session.peek_extended_handshake(8, 64 * 1024).await.unwrap();
+            assert_eq!(
+                peeked,
+                Some(PeekedHandshake {
+                    payload: b"d1:md11:ut_metadatai2eee".to_vec(),
+                    unchoked: true,
+                }),
+                "chunk {chunk}"
+            );
+            assert_eq!(session.read_message().await.unwrap(), PeerMessage::Unchoke);
+            assert_eq!(session.read_message().await.unwrap(), ext);
+        }
     }
 
     #[tokio::test]
