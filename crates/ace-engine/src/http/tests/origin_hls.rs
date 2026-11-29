@@ -795,6 +795,31 @@ async fn hls_as_ts_refused_segments_are_a_relay_error_not_an_empty_200() {
 }
 
 #[tokio::test]
+async fn hls_as_ts_skips_a_failed_first_segment_and_answers_200() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = axum::Router::new()
+        .route(
+            "/live/index.m3u8",
+            route_get(|| async {
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\na.ts\n#EXTINF:1.0,\nb.ts\n#EXT-X-ENDLIST\n"
+            }),
+        )
+        .route("/live/a.ts", route_get(|| async { StatusCode::NOT_FOUND }))
+        .route("/live/b.ts", route_get(|| async { ts_segment(7) }));
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let (mut state, _) = origin_state_for(&format!("http://{address}/live/index.m3u8"), true);
+    enable_ts(&mut state, loopback());
+    let response = get(&state, &format!("/ace/getstream?id={CID}")).await;
+    assert_ts_response(&response);
+    let body = axum::body::to_bytes(response.into_body(), 2 * TS_SEGMENT_BYTES)
+        .await
+        .unwrap();
+    assert_eq!(segment_tags(&body), [7]);
+    server.abort();
+}
+
+#[tokio::test]
 async fn hls_as_ts_only_changes_getstream_when_the_relay_is_also_enabled() {
     let (origin, server) = ts_origin().await;
     let (mut state, _) = origin_state_for(&origin, true);

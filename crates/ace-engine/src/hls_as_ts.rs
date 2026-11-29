@@ -287,7 +287,10 @@ impl HlsAsTs {
     }
 
     /// Resolve the media playlist and open the first segment's response, so a refused or
-    /// broken origin is an HTTP error instead of an empty 200 body.
+    /// broken origin is an HTTP error instead of an empty 200 body. A segment that fails
+    /// with an origin error is skipped, as later segments are, and the next planned one is
+    /// tried; the open fails with the last error only when every planned segment (at most
+    /// [`START_BACK`]) fails.
     async fn start(
         &self,
         url: &FetchUrl,
@@ -296,16 +299,28 @@ impl HlsAsTs {
         let (media_url, playlist, base) = self.resolve_media(url, cancel.clone()).await?;
         let mut cursor = Cursor::default();
         let mut rest = cursor.plan(&playlist, Instant::now()).segments;
-        let first = match rest.next() {
-            Some(index) => {
-                let segment = &playlist.segments()[index];
-                cursor.next = Some(segment.sequence.saturating_add(1));
-                let uri = &playlist.references()[segment.reference_index].uri;
-                let url = base.join_reference(uri, self.policy)?;
-                Some(self.open_segment(&url, cancel).await?)
+        let mut first = None;
+        let mut last_error = None;
+        for index in rest.by_ref() {
+            let segment = &playlist.segments()[index];
+            cursor.next = Some(segment.sequence.saturating_add(1));
+            let uri = &playlist.references()[segment.reference_index].uri;
+            let url = base.join_reference(uri, self.policy)?;
+            match self.open_segment(&url, cancel.clone()).await {
+                Ok(response) => {
+                    first = Some(response);
+                    break;
+                }
+                Err(error) if is_origin_failure(error) => {
+                    crate::alog!("[hls-ts] first segment skipped: {}", error.code());
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(error),
             }
-            None => None,
-        };
+        }
+        if let (None, Some(error)) = (&first, last_error) {
+            return Err(error);
+        }
         Ok(Start {
             media_url,
             playlist,
@@ -409,6 +424,29 @@ impl HlsAsTs {
             source_response: true,
         }
     }
+}
+
+/// An origin failure that is specific to one segment request (an HTTP error status, a
+/// connection failure or reset, a timeout), so the next segment is worth trying. Policy
+/// refusals and cancellation are not.
+fn is_origin_failure(error: OriginError) -> bool {
+    matches!(
+        error,
+        OriginError::Timeout
+            | OriginError::Fetch(
+                FetchError::ResourceHttpStatus(_)
+                    | FetchError::HttpStatus
+                    | FetchError::UnsupportedResponse
+                    | FetchError::DnsTimeout
+                    | FetchError::DnsFailed
+                    | FetchError::ConnectTimeout
+                    | FetchError::ConnectFailed
+                    | FetchError::TlsFailed
+                    | FetchError::HeadersTimeout
+                    | FetchError::BodyFailed
+                    | FetchError::BodyTimeout
+            )
+    )
 }
 
 /// A media playlist whose segments can be joined into one TS body. `EXT-X-KEY` with any
@@ -711,6 +749,11 @@ impl Viewer {
             };
             total += chunk.len() as u64;
             if total > MAX_SEGMENT_BYTES {
+                // Only a body without a usable Content-Length gets this far.
+                crate::alog!(
+                    "[hls-ts] segment cut at the {} MiB size cap",
+                    MAX_SEGMENT_BYTES >> 20
+                );
                 return Err(SegmentError::Origin(OriginError::TooLarge));
             }
             let (joined, body) = aligner
@@ -780,8 +823,10 @@ fn segment_end(error: SegmentError) -> Option<End> {
 struct Cursor {
     next: Option<u64>,
     discontinuity: Option<u64>,
-    /// Since when every reload has ended before `next`.
-    behind_since: Option<Instant>,
+    /// Last media sequence of the previous playlist.
+    last: Option<u64>,
+    /// Since when every reload has ended before `next`, and the last media sequence then.
+    behind_since: Option<(Instant, u64)>,
 }
 
 struct Plan {
@@ -804,17 +849,19 @@ impl Cursor {
     fn plan(&mut self, playlist: &Playlist, now: Instant) -> Plan {
         let segments = playlist.segments();
         let live_edge = segments.len().saturating_sub(START_BACK)..segments.len();
-        // A lower discontinuity sequence can only come from a restarted origin; a higher one
-        // is normal as discontinuities slide out of the window.
+        let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
+            return Plan::new(0..0, 0, false);
+        };
+        let previous_last = self.last.replace(last.sequence);
+        // A lower discontinuity sequence on a playlist that moved forward can only come from
+        // a restarted origin; a higher one is normal as discontinuities slide out of the
+        // window, and a lower one on a playlist that did not move is a stale cached copy.
         let discontinuity = playlist.discontinuity_sequence();
         let restarted = matches!(
             (self.discontinuity, discontinuity),
             (Some(seen), Some(current)) if current < seen
-        );
+        ) && previous_last.is_some_and(|previous| last.sequence > previous);
         self.discontinuity = discontinuity;
-        let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
-            return Plan::new(0..0, 0, false);
-        };
         let Some(next) = self.next else {
             return Plan::new(live_edge, 0, false);
         };
@@ -822,11 +869,14 @@ impl Cursor {
         let reset = restarted
             || end.saturating_add(MAX_SEQUENCE_LAG) < next
             || (end < next && {
-                // Wholly behind: a stale reload, or a restart to a nearby sequence.
-                let since = *self.behind_since.get_or_insert(now);
+                // Wholly behind: a stale reload, or a restart to a nearby sequence. Only a
+                // playlist that keeps advancing while behind is a restart; a frozen one is a
+                // stale cache, which the idle bound ends if it never recovers.
+                let (since, behind_last) = *self.behind_since.get_or_insert((now, last.sequence));
                 let target = playlist.target_duration().unwrap_or(DEFAULT_TARGET);
                 playlist.ended()
-                    || now.duration_since(since) >= (target * 3).clamp(BEHIND_MIN, BEHIND_MAX)
+                    || (last.sequence > behind_last
+                        && now.duration_since(since) >= (target * 3).clamp(BEHIND_MIN, BEHIND_MAX))
             });
         if reset {
             self.behind_since = None;

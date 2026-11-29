@@ -275,7 +275,11 @@ fn cursor_joins_the_live_edge_and_follows_sequences() {
     assert_eq!((plan.segments, plan.reset), (3..3, false));
     let plan = cursor.plan(&restarted, now + Duration::from_secs(2));
     assert_eq!((plan.segments, plan.reset), (3..3, false));
+    // Still frozen after three target durations: a stale cached copy, not a restart.
     let plan = cursor.plan(&restarted, now + Duration::from_secs(3));
+    assert_eq!((plan.segments, plan.reset), (3..3, false));
+    // Advancing while still behind: a restart.
+    let plan = cursor.plan(&parsed(&media(1, 3, false)), now + Duration::from_secs(3));
     assert_eq!((plan.segments, plan.reset), (0..3, true));
     // An empty window plans nothing.
     assert!(cursor
@@ -752,12 +756,63 @@ async fn segments_refused_after_a_good_playlist_are_an_http_error() {
         .expect("refused segments are not a 200");
     assert_eq!(error.upstream_status(), Some(403));
     assert_eq!(error.status(), 502);
-    assert_eq!(
-        fixture.count("/live/seg/2.ts"),
-        1,
-        "the first planned segment"
-    );
+    for sequence in 2..=4 {
+        assert_eq!(
+            fixture.count(&format!("/live/seg/{sequence}.ts")),
+            1,
+            "each planned segment is tried once"
+        );
+    }
     assert_eq!(service.active_viewers(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_first_segment_is_skipped_before_answering() {
+    let fixture = Fixture::new(|path| match path {
+        "/live/index.m3u8" => playlist(media(1, 4, true)),
+        "/live/seg/2.ts" => StatusCode::NOT_FOUND.into_response(),
+        _ => segment_response(path).unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()),
+    })
+    .await;
+    let service = service();
+    let stream = service
+        .open(&fixture.url("/live/index.m3u8"), closed(), None, None)
+        .await
+        .expect("a later planned segment answers");
+    assert_eq!(collect(stream).await.unwrap(), tags(&[3, 4]));
+    assert_eq!(fixture.count("/live/seg/2.ts"), 1);
+    wait_idle(&service).await;
+}
+
+#[tokio::test]
+async fn a_frozen_stale_playlist_does_not_resend_delivered_segments() {
+    // Segments 3 to 5 are delivered, then reloads serve an older cached copy (2 to 4) for
+    // well over three target durations, then the origin moves on to segment 6 and ends.
+    let started = Instant::now();
+    let reloads = Arc::new(AtomicUsize::new(0));
+    let fixture = Fixture::new(move |path| match path {
+        "/live/index.m3u8" => {
+            if reloads.fetch_add(1, Ordering::SeqCst) == 0 {
+                playlist(media(3, 3, false))
+            } else if started.elapsed() < Duration::from_secs(7) {
+                playlist(media(2, 3, false))
+            } else {
+                playlist(media(4, 3, true))
+            }
+        }
+        _ => segment_response(path).unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()),
+    })
+    .await;
+    let stream = service()
+        .open(&fixture.url("/live/index.m3u8"), closed(), None, None)
+        .await
+        .unwrap();
+    let body = tokio::time::timeout(Duration::from_secs(20), collect(stream))
+        .await
+        .expect("the viewer ended")
+        .unwrap();
+    assert_eq!(body, tags(&[3, 4, 5, 6]));
+    assert_eq!(fixture.count("/live/seg/3.ts"), 1);
 }
 
 #[tokio::test]

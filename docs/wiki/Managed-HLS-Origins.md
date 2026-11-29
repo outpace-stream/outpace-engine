@@ -127,9 +127,11 @@ and off, nothing changes.
   `manifest.m3u8` uses the relay.
 - **Direct `getstream`** answers `200 video/mp2t` with the TS body. Outpace fetches the first
   playlist and opens the first segment before answering, so an unusable origin gets an error
-  status (see [Errors](#errors)) instead of an empty body. An origin that serves the playlist
-  but refuses its segments, for example with `403`, gets `502` with
-  [`X-Outpace-Upstream-Status`](#x-outpace-upstream-status) set to the origin's status.
+  status (see [Errors](#errors)) instead of an empty body. A starting segment that fails with
+  an HTTP error, a connection failure or a timeout is skipped and the next one is tried, up to
+  the three starting segments. When all three fail, for example an origin that serves the
+  playlist but refuses every segment with `403`, the answer is `502` with
+  [`X-Outpace-Upstream-Status`](#x-outpace-upstream-status) set to the last segment's status.
 - **Compat `format=json`** returns a local `playback_url`, `/ace/hlsts/<token>`, with a
   `stat_url` (`/ace/hlsts/<token>/stat`) and a `command_url` (`/ace/hlsts/<token>/cmd`) in the
   usual compat envelope. Stat reports `status: "dl"` and the bytes delivered so far, and keeps
@@ -157,8 +159,11 @@ How the body is made:
   of it when nothing new appeared. A viewer that falls out of the window skips ahead.
 - An origin restart is rejoined at the live edge. Outpace treats it as a restart when the
   media sequence falls more than 8 behind the viewer, when the discontinuity sequence goes
-  down, or when the whole playlist stays behind the viewer for three target durations (2 to 20
-  seconds), or at once if that playlist has ended. `EXT-X-DISCONTINUITY` tags are otherwise
+  down on a playlist that moved forward, or when the whole playlist stays behind the viewer
+  and keeps advancing for three target durations (2 to 20 seconds), or at once if that
+  playlist has ended. A behind playlist that does not advance is treated as a stale cached
+  copy: nothing is sent again, and the 45-second idle limit ends the viewer if the origin
+  never recovers. `EXT-X-DISCONTINUITY` tags are otherwise
   passed through as plain segment boundaries, which TS demuxers handle.
 - Segment bodies are forwarded as received, cut on 188-byte packet boundaries. An origin
   error on one segment skips that segment, and a segment cut off mid-transfer ends on a
