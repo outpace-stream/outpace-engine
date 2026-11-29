@@ -167,80 +167,40 @@ impl AceProvider {
             );
         }
 
-        let all = if self.peer_policy.is_private() {
-            self.peer_policy.endpoints()
-        } else if self.bootstrap_peers.is_empty() {
-            discover_peers(
-                &self.default_trackers,
-                &key,
-                &random_peer_id(),
-                self.discovery_announce_port(),
-            )
-            .await
-        } else {
-            self.bootstrap_peers.clone()
+        crate::alog!("[ace] raw-hash content-id fallback: looking up metadata peers");
+        let lookup = self.metadata_transport_via_peers(key).await;
+        let Some(bytes) = lookup.outcome else {
+            crate::alog!(
+                "[ace] raw-hash content-id fallback: no metadata peer responded ({} dialed)",
+                lookup.dialed
+            );
+            return Err(no_metadata_peer());
         };
+        // Verified bytes decide protection and playability: no other peer can serve different
+        // bytes for this key, so these errors end resolution.
+        let info = match stream_info_from_transport(&bytes) {
+            Ok(info) => info,
+            Err(error @ (ResolveError::ProtectedContent | ResolveError::InvalidProtection)) => {
+                return Err(ProviderStartFailure::from(error))
+            }
+            Err(error) => {
+                if !self.peer_policy.is_private() {
+                    crate::alog!(
+                        "[ace] raw-hash content-id fallback: undecodable descriptor: {error:?}"
+                    );
+                }
+                return Err(no_metadata_peer());
+            }
+        };
+        info.ensure_playable().map_err(ProviderStartFailure::from)?;
         crate::alog!(
-            "[ace] raw-hash content-id fallback: {} metadata peer(s)",
-            all.len()
+            "[ace] resolved raw-hash content id via metadata peer ({} dialed)",
+            lookup.dialed
         );
-
-        for addr in all {
-            let Ok(Ok(session)) = tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                self.peer_policy
-                    .dial_with(addr, ace_swarm::proxy::connect_peer),
-            )
-            .await
-            else {
-                continue; // unreachable peer; don't waste the log on it
-            };
-            // Bound each peer's reads so a connected-but-silent peer doesn't stall resolution.
-            let mut session = session.with_timeout(RESOLVE_PEER_TIMEOUT);
-            match async {
-                stream_info_from_transport(
-                    &ace_swarm::resolve::transport_bytes_via_peer_with_policy(
-                        &mut session,
-                        key,
-                        &self.identity,
-                        &self.peer_policy,
-                    )
-                    .await?,
-                )
-            }
-            .await
-            {
-                Ok(info) => {
-                    info.ensure_playable().map_err(ProviderStartFailure::from)?;
-                    crate::alog!("[ace] resolved raw-hash content id via metadata peer");
-                    // A raw transport hash is not catalog authentication: keep the descriptor
-                    // out of the infohash index (#164).
-                    self.peer_resolve_cache.put(content_id, info.clone());
-                    return Ok(ResolvedContentId::Provider(info));
-                }
-                Err(error @ (ResolveError::ProtectedContent | ResolveError::InvalidProtection)) => {
-                    return Err(ProviderStartFailure::from(error))
-                }
-                Err(ResolveError::Peer(why)) => {
-                    if self.peer_policy.is_private() {
-                        crate::alog!("[ace] private metadata peer failed");
-                    } else {
-                        crate::alog!("[ace] resolve {addr}: {why}");
-                    }
-                }
-                Err(e) => {
-                    if self.peer_policy.is_private() {
-                        crate::alog!("[ace] private metadata peer failed");
-                    } else {
-                        crate::alog!("[ace] resolve {addr}: {e:?}");
-                    }
-                }
-            }
-        }
-        Err(ProviderStartFailure::new(
-            StartFailureKind::Discovery,
-            ProviderError::NoPeers("content-id resolution: no metadata peer responded".into()),
-        ))
+        // A raw transport hash is not catalog authentication: keep the descriptor out of the
+        // infohash index (#164).
+        self.peer_resolve_cache.put(content_id, info.clone());
+        Ok(ResolvedContentId::Provider(info))
     }
 
     /// The stored last-known-good descriptor for a content id whose catalog is unreachable.
@@ -660,56 +620,31 @@ impl AceProvider {
         }
     }
 
-    /// Fetch VOD transport bytes over a metadata-swarm peer (BEP-9 `ut_metadata`), trying each
-    /// discovered/bootstrap peer in turn — the VOD analogue of the peer fallback in
+    /// Fetch VOD transport bytes over metadata-swarm peers (BEP-9 `ut_metadata`), dialing
+    /// discovered/bootstrap peers concurrently: the VOD analogue of the peer fallback in
     /// [`Self::resolve_content_id`].
     async fn vod_transport_via_peers(&self, key: [u8; 20]) -> Result<Vec<u8>, ProviderError> {
-        let all = if self.peer_policy.is_private() {
-            self.peer_policy.endpoints()
-        } else if self.bootstrap_peers.is_empty() {
-            discover_peers(
-                &self.default_trackers,
-                &key,
-                &random_peer_id(),
-                self.discovery_announce_port(),
-            )
-            .await
-        } else {
-            self.bootstrap_peers.clone()
-        };
-        for addr in all {
-            let Ok(Ok(session)) = tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                self.peer_policy
-                    .dial_with(addr, ace_swarm::proxy::connect_peer),
-            )
-            .await
-            else {
-                continue;
-            };
-            let mut session = session.with_timeout(RESOLVE_PEER_TIMEOUT);
-            match ace_swarm::resolve::transport_bytes_via_peer_with_policy(
-                &mut session,
-                key,
-                &self.identity,
-                &self.peer_policy,
-            )
-            .await
-            {
-                Ok(b) => return Ok(b),
-                Err(e) => {
-                    if self.peer_policy.is_private() {
-                        crate::alog!("[ace] private VOD metadata peer failed");
-                    } else {
-                        crate::alog!("[ace] vod resolve {addr}: {e:?}");
-                    }
-                }
+        let lookup = self.metadata_transport_via_peers(key).await;
+        match lookup.outcome {
+            Some(bytes) => Ok(bytes),
+            None => {
+                crate::alog!(
+                    "[ace] VOD raw-hash content-id fallback: no metadata peer responded ({} dialed)",
+                    lookup.dialed
+                );
+                Err(ProviderError::NoPeers(
+                    "vod content-id resolution: no metadata peer responded".into(),
+                ))
             }
         }
-        Err(ProviderError::NoPeers(
-            "vod content-id resolution: no metadata peer responded".into(),
-        ))
     }
+}
+
+fn no_metadata_peer() -> ProviderStartFailure {
+    ProviderStartFailure::new(
+        StartFailureKind::Discovery,
+        ProviderError::NoPeers("content-id resolution: no metadata peer responded".into()),
+    )
 }
 
 fn disabled_content_id_fallback(catalog_error: &ResolveError) -> ProviderError {

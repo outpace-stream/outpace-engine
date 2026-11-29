@@ -606,3 +606,176 @@ async fn disk_vod_start_is_refused_with_no_space_when_the_reserve_cannot_fit() {
         let _ = std::fs::remove_dir_all(&cache);
     }
 }
+
+/// A peer that accepts and then never speaks: each costs a full read timeout when dialed.
+async fn silent_peer() -> (SocketAddrV4, MetadataPeer) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    (addr, MetadataPeer(server))
+}
+
+/// A loopback port with no listener: the dial is refused at once.
+async fn refused_peer() -> SocketAddrV4 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    drop(listener);
+    addr
+}
+
+/// #577: the serving peer is listed after silent, refused and mismatched peers. Sequential
+/// dialing spent RESOLVE_PEER_TIMEOUT (6s) per silent peer; bounded concurrent dialing reaches
+/// the server while the silent ones are still pending. Live and VOD.
+#[tokio::test]
+async fn serving_metadata_peer_after_dead_and_mismatched_peers_wins_promptly() {
+    let (live, _) = test_support::synthetic_live_transport(524_288);
+    for bytes in [live, vod_transport()] {
+        let key = transport_file_hash(&bytes);
+        let cid = infohash_hex(&key);
+        let mut servers = Vec::new();
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let (addr, server) = silent_peer().await;
+            peers.push(addr);
+            servers.push(server);
+        }
+        for _ in 0..3 {
+            peers.push(refused_peer().await);
+        }
+        // Serves bytes for this key that do not hash to it: the binding check rejects them.
+        let (wrong, wrong_server) = metadata_peer(key, vod_transport_other()).await;
+        peers.push(wrong);
+        servers.push(wrong_server);
+        let (good, good_server) = metadata_peer(key, bytes.clone()).await;
+        peers.push(good);
+        servers.push(good_server);
+
+        let p = provider()
+            .with_bep9_content_id_fallback(true)
+            .with_bootstrap_peers(peers);
+        let started = std::time::Instant::now();
+        if stream_info_from_transport(&bytes).is_ok() {
+            let info = tokio::time::timeout(
+                Duration::from_secs(5),
+                p.resolve_content_id_with_catalog(&cid, catalog_failure()),
+            )
+            .await
+            .expect("bounded concurrent dial must not wait out each silent peer")
+            .unwrap();
+            assert_eq!(info, stream_info_from_transport(&bytes).unwrap());
+            assert!(p.peer_resolve_cache.get(&cid).is_some());
+            assert!(p.infohash_index.get(&info.infohash).is_none());
+        } else {
+            let vod = tokio::time::timeout(
+                Duration::from_secs(5),
+                p.resolve_vod_info_with_catalog(&format!("cid:{cid}"), catalog_failure()),
+            )
+            .await
+            .expect("bounded concurrent dial must not wait out each silent peer")
+            .unwrap();
+            assert_eq!(vod.total_length, 16_384);
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
+
+fn vod_transport_other() -> Vec<u8> {
+    use ace_wire::bencode::Bencode;
+    let descriptor = Bencode::Dict(std::collections::BTreeMap::from([
+        (
+            b"name".to_vec(),
+            Bencode::Bytes(b"Other synthetic".to_vec()),
+        ),
+        (b"length".to_vec(), Bencode::Int(1)),
+    ]));
+    ace_wire::transport::encode_transport(&descriptor)
+}
+
+/// #577: public discovery hands the dialer a full tracker answer of stale entries first and
+/// the broadcaster later (as the DHT would). The broadcaster must still be dialed.
+#[tokio::test]
+async fn metadata_peer_found_after_a_full_set_of_stale_tracker_entries() {
+    let (live, _) = test_support::synthetic_live_transport(524_288);
+    for bytes in [live, vod_transport()] {
+        let key = transport_file_hash(&bytes);
+        let cid = infohash_hex(&key);
+        let mut stale = Vec::new();
+        for _ in 0..12 {
+            stale.push(refused_peer().await);
+        }
+        let (good, _server) = metadata_peer(key, bytes.clone()).await;
+        let discovery: ace_swarm::live_session::PeerDiscovery = Arc::new(move |_, sender| {
+            let stale = stale.clone();
+            Box::pin(async move {
+                for peer in stale {
+                    let _ = sender.send(peer).await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = sender.send(good).await;
+            })
+        });
+        let p = provider().with_bep9_content_id_fallback(true);
+        let resolved = with_metadata_discovery_for_test(discovery, async {
+            if stream_info_from_transport(&bytes).is_ok() {
+                p.resolve_content_id_with_catalog(&cid, catalog_failure())
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            } else {
+                p.resolve_vod_info_with_catalog(&format!("cid:{cid}"), catalog_failure())
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), resolved)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[test]
+fn content_id_lookup_trackers_compose_default_and_operator_entries() {
+    let default = vec![DEFAULT_ACE_TRACKERS[0].to_string()];
+    assert_eq!(content_id_lookup_trackers(&[]), default);
+    let custom = "udp://tracker.invalid:6969/announce".to_string();
+    assert_eq!(
+        content_id_lookup_trackers(std::slice::from_ref(&custom)),
+        vec![default[0].clone(), custom.clone()]
+    );
+    // Duplicates, including of the default, are listed once and the default stays first.
+    assert_eq!(
+        content_id_lookup_trackers(&[custom.clone(), default[0].clone(), custom.clone()]),
+        vec![default[0].clone(), custom]
+    );
+    let many: Vec<String> = (0..100)
+        .map(|i| format!("udp://tracker{i}.invalid:6969/announce"))
+        .collect();
+    let capped = content_id_lookup_trackers(&many);
+    assert_eq!(capped.len(), ace_swarm::discover::MAX_TRACKERS);
+    assert_eq!(capped[0], default[0]);
+    assert_eq!(capped[1], many[0]);
+}
+
+#[test]
+fn lookup_trackers_apply_publicly_and_never_in_private_mode() {
+    let custom = vec!["udp://tracker.invalid:6969/announce".to_string()];
+    let public = provider().with_trackers(content_id_lookup_trackers(&custom));
+    assert_eq!(public.default_trackers, content_id_lookup_trackers(&custom));
+    let private = provider()
+        .with_peer_policy(
+            ace_swarm::peer_policy::PeerPolicy::from_private_peers(Some("127.0.0.1:6881")).unwrap(),
+        )
+        .with_trackers(content_id_lookup_trackers(&custom));
+    assert!(private.default_trackers.is_empty());
+}

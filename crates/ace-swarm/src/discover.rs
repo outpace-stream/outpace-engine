@@ -324,8 +324,98 @@ pub async fn discover_peers_incremental(
     options: DiscoveryOptions,
     peers: tokio::sync::mpsc::Sender<SocketAddrV4>,
 ) {
+    discover_incremental_with(
+        trackers,
+        infohash,
+        peer_id,
+        port,
+        TrackerPolicy::from_env(),
+        |source_tx| dht_source(*infohash, options, source_tx),
+        peers,
+    )
+    .await;
+}
+
+/// The tracker port a metadata-only lookup announces. A receiver never serves the content-id
+/// key it looks up (only a broadcaster registers descriptor metadata), so it must not list
+/// itself as a dialable peer for that key (#577). Port 0 is the same announce an unreachable
+/// node already sends.
+pub const METADATA_LOOKUP_PORT: u16 = 0;
+
+/// Discover metadata peers for a content-id key (BEP-9 raw-hash fallback). Trackers and the
+/// DHT both stream into `peers` as they answer, so a tracker that already returned
+/// `peer_target` stale entries cannot hide a broadcaster only the DHT knows (#577). The
+/// tracker announce carries [`METADATA_LOOKUP_PORT`], and the DHT half only sends `get_peers`
+/// (never `announce_peer`). Dropping the receiver ends the run.
+pub async fn discover_metadata_peers(
+    trackers: &[String],
+    key: &[u8; 20],
+    peer_id: &[u8; 20],
+    options: DiscoveryOptions,
+    peers: tokio::sync::mpsc::Sender<SocketAddrV4>,
+) {
+    discover_metadata_peers_with(
+        trackers,
+        key,
+        peer_id,
+        TrackerPolicy::from_env(),
+        |source_tx| dht_source(*key, options, source_tx),
+        peers,
+    )
+    .await;
+}
+
+async fn discover_metadata_peers_with<D, F>(
+    trackers: &[String],
+    key: &[u8; 20],
+    peer_id: &[u8; 20],
+    policy: TrackerPolicy,
+    dht: F,
+    peers: tokio::sync::mpsc::Sender<SocketAddrV4>,
+) where
+    F: FnOnce(tokio::sync::mpsc::Sender<SocketAddrV4>) -> D,
+    D: Future<Output = ()>,
+{
+    discover_incremental_with(
+        trackers,
+        key,
+        peer_id,
+        METADATA_LOOKUP_PORT,
+        policy,
+        dht,
+        peers,
+    )
+    .await;
+}
+
+async fn dht_source(
+    infohash: [u8; 20],
+    options: DiscoveryOptions,
+    source_tx: tokio::sync::mpsc::Sender<SocketAddrV4>,
+) {
+    dht_get_peers_incremental(
+        &infohash,
+        options.dht_budget,
+        options.peer_target.max(1),
+        |peer| source_tx.try_send(peer).is_ok(),
+    )
+    .await;
+}
+
+/// Tracker announces plus an injected DHT source, merged by the owning incremental combiner.
+async fn discover_incremental_with<D, F>(
+    trackers: &[String],
+    infohash: &[u8; 20],
+    peer_id: &[u8; 20],
+    port: u16,
+    policy: TrackerPolicy,
+    dht: F,
+    peers: tokio::sync::mpsc::Sender<SocketAddrV4>,
+) where
+    F: FnOnce(tokio::sync::mpsc::Sender<SocketAddrV4>) -> D,
+    D: Future<Output = ()>,
+{
     let (source_tx, source_rx) = tokio::sync::mpsc::channel(MAX_DISCOVERY_PEERS);
-    let tracker_tx = source_tx.clone();
     let tracker = stream_tracker_peers(
         trackers,
         infohash,
@@ -333,19 +423,10 @@ pub async fn discover_peers_incremental(
         port,
         AnnounceEvent::Started,
         u64::MAX,
-        TrackerPolicy::from_env(),
-        tracker_tx,
+        policy,
+        source_tx.clone(),
     );
-    let dht = async move {
-        dht_get_peers_incremental(
-            infohash,
-            options.dht_budget,
-            options.peer_target.max(1),
-            |peer| source_tx.try_send(peer).is_ok(),
-        )
-        .await;
-    };
-    forward_discovery_sources(tracker, dht, source_rx, peers).await;
+    forward_discovery_sources(tracker, dht(source_tx), source_rx, peers).await;
 }
 
 // Both production UDP sources and injected source futures use this owning combiner.
@@ -589,6 +670,75 @@ mod tests {
             .unwrap()
             .unwrap();
     }
+    /// #577: a metadata lookup announces port 0, and a tracker that alone returns more than
+    /// `peer_target` entries does not cut off a later DHT answer.
+    #[tokio::test]
+    async fn metadata_lookup_announces_port_zero_and_keeps_dht_after_full_tracker_answer() {
+        use ace_tracker::codec::{
+            build_announce_response, build_connect_response, parse_announce_request,
+            parse_connect_request,
+        };
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tracker_url = format!("udp://{}/announce", socket.local_addr().unwrap());
+        let stale: Vec<SocketAddrV4> = (1..=DISCOVERY_PEER_TARGET as u16 + 4)
+            .map(|port| SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 2), port))
+            .collect();
+        let tracker_peers = stale.clone();
+        let server = tokio::spawn(async move {
+            let mut packet = [0; 2048];
+            let (n, peer) = socket.recv_from(&mut packet).await.unwrap();
+            let connect = parse_connect_request(&packet[..n]).unwrap();
+            socket
+                .send_to(&build_connect_response(connect.txid, 7), peer)
+                .await
+                .unwrap();
+            let (n, peer) = socket.recv_from(&mut packet).await.unwrap();
+            let request = parse_announce_request(&packet[..n]).unwrap();
+            socket
+                .send_to(
+                    &build_announce_response(request.txid, 1800, 0, 0, &tracker_peers),
+                    peer,
+                )
+                .await
+                .unwrap();
+            request.port
+        });
+        let broadcaster = SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 3), 8621);
+        let dht = move |sender: tokio::sync::mpsc::Sender<SocketAddrV4>| async move {
+            // The DHT answers after the tracker already delivered a full set.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = sender.send(broadcaster).await;
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(MAX_DISCOVERY_PEERS);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            discover_metadata_peers_with(
+                std::slice::from_ref(&tracker_url),
+                &[5; 20],
+                &[6; 20],
+                local_ok(),
+                dht,
+                sender,
+            ),
+        )
+        .await
+        .unwrap();
+        let announced_port = server.await.unwrap();
+        assert_eq!(announced_port, METADATA_LOOKUP_PORT);
+        assert_eq!(METADATA_LOOKUP_PORT, 0);
+        let mut found = Vec::new();
+        while let Some(peer) = receiver.recv().await {
+            found.push(peer);
+        }
+        for peer in &stale {
+            assert!(found.contains(peer));
+        }
+        assert!(
+            found.contains(&broadcaster),
+            "a DHT-only peer must survive a full tracker answer"
+        );
+    }
+
     #[tokio::test]
     async fn tracker_deadline_covers_resolution_and_both_actual_udp_exchanges() {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();

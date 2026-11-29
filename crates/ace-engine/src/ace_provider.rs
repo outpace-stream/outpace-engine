@@ -26,6 +26,9 @@ use descriptor_fallback::DescriptorFallback;
 mod live;
 #[cfg(test)]
 use live::AceSource;
+mod metadata_lookup;
+#[cfg(test)]
+pub(crate) use metadata_lookup::with_metadata_discovery_for_test;
 mod resolution;
 mod vod;
 use ace_swarm::live_session::{DiscoveryRun, LiveOutput, PeerDiscovery, WarmPeerCache};
@@ -140,10 +143,27 @@ const SEEDER_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(4 * 60);
 const DHT_ANNOUNCE_BUDGET: Duration = Duration::from_secs(15);
 /// Per-peer read ceiling while resolving a content-id (a silent peer shouldn't stall us).
 const RESOLVE_PEER_TIMEOUT: Duration = Duration::from_secs(6);
-/// Acestream's hardcoded public UDP tracker (see `docs/protocol/notes/03`). Used for
-/// content-id/metadata discovery and as the fallback list where a descriptor has none. DHT
-/// discovery runs alongside this tracker in `discover_peers`.
+/// Acestream's hardcoded public UDP tracker (see `docs/protocol/notes/03`). Always first in the
+/// raw-hash content-id (BEP-9 metadata) lookup list; see [`content_id_lookup_trackers`]. The DHT
+/// is queried alongside it. Playback itself uses each descriptor's own trackers.
 const DEFAULT_ACE_TRACKERS: &[&str] = &["udp://t1.torrentstream.org:2710/announce"];
+
+/// The trackers a receiver asks during a raw-hash content-id lookup: the built-in default
+/// first, then each `extra` entry (the operator's `OUTPACE_TRACKERS`) not already listed,
+/// capped at [`ace_swarm::discover::MAX_TRACKERS`] (#578). A broadcaster that announces only on
+/// custom trackers is then reachable by receivers configured with the same list.
+pub fn content_id_lookup_trackers(extra: &[String]) -> Vec<String> {
+    let mut trackers: Vec<String> = DEFAULT_ACE_TRACKERS.iter().map(|s| s.to_string()).collect();
+    for tracker in extra {
+        if trackers.len() >= ace_swarm::discover::MAX_TRACKERS {
+            break;
+        }
+        if !trackers.contains(tracker) {
+            trackers.push(tracker.clone());
+        }
+    }
+    trackers
+}
 
 /// How long a resolved content-id → `StreamInfo` stays cached.
 const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -419,9 +439,11 @@ impl AceProvider {
         self.announce_peer_port.borrow().unwrap_or(0)
     }
 
-    /// Trackers used for content-id/metadata discovery and as the fallback where a descriptor
-    /// has none (a bare infohash opens only from a verified descriptor). Transport files supply
-    /// their own. Operators can extend this; DHT discovery runs alongside.
+    /// Replace the trackers asked during a raw-hash content-id (BEP-9 metadata) lookup, live and
+    /// VOD. Nothing else uses them: playback follows each descriptor's own trackers. The daemon
+    /// and `outpace play` pass [`content_id_lookup_trackers`] (the default plus
+    /// `OUTPACE_TRACKERS`). DHT discovery runs alongside. Ignored in private peer mode, which
+    /// never contacts trackers.
     pub fn with_trackers(mut self, trackers: Vec<String>) -> Self {
         if !self.peer_policy.is_private() {
             self.default_trackers = trackers;
