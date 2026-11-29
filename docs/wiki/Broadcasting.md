@@ -187,12 +187,18 @@ With Compose, forward it through `compose.override.yml`; see
 | `piece_length` | power of two, 65536–1048576 | `65536` |
 | `quality` | `auto`, `SD` or `HD` | `auto` |
 | `categories` | up to 32 distinct labels of 1–128 bytes | `["other"]` |
+| `register` | `true` or `false` (edge) | `false` |
 
 Unknown fields, wrong types and out-of-range values stop startup with
 `invalid_broadcast_options`.
 
+`register: true` opts the broadcast into [catalog
+registration](#registering-with-the-acestream-catalog). Unlike the other fields it isn't part
+of the descriptor: it applies to new and existing broadcasts alike, it is saved with the
+identity, and setting it back to `false` or removing it doesn't clear it.
+
 Profiles apply when an identity is **created**. For an existing broadcast, any field you set
-explicitly must match what was stored, or the broadcast fails with
+explicitly (other than `register`) must match what was stored, or the broadcast fails with
 `broadcast_options_conflict`. To change a broadcast's metadata or trackers, use a new name, or
 `DELETE` the broadcast and recreate it. That gives it a new identity and content id.
 
@@ -209,34 +215,55 @@ By default a broadcast's `acestream://` link is the hash of its own descriptor. 
 clients can't resolve it, because they look content ids up in the AceStream catalog and the
 broadcast isn't there.
 
-From v1.3.0, set `OUTPACE_BROADCAST_CATALOG_REGISTER=1` to register each broadcast the way the
-original engine does when you ask it for a content id:
+Registering a broadcast with the catalog, as the original engine does when you ask it for a
+content id, gives it a catalog `acestream://` link that stock clients can play. You can choose
+which broadcasts to register:
+
+- **One broadcast (edge):** run `outpace broadcast <name> --register`, call
+  `POST /broadcast/<name>/register` on a running daemon, or set `"register": true` in the name's
+  [profile](#broadcast-profiles).
+- **Every public broadcast (from v1.3.0):** set `OUTPACE_BROADCAST_CATALOG_REGISTER=1`.
 
 ```bash
-OUTPACE_BROADCAST_CATALOG_REGISTER=1 outpace broadcast my-channel
+outpace broadcast my-channel --register
 # later in the log:
 # [broadcast] my-channel: catalog content id 0123456789abcdef0123456789abcdef01234567
+
+curl -X POST http://127.0.0.1:6878/broadcast/my-channel/register
+# 202 {"name":"my-channel","catalog_content_id":null} while registering
+# 200 {"name":"my-channel","catalog_content_id":"0123456789abcdef0123456789abcdef01234567"} once known
 ```
 
-- Registration starts once the broadcast is announcing. It asks the catalog whether the
+- A per-broadcast choice is **saved with the broadcast's identity** and kept on every later
+  run, including runs without `--register`. Registration can't be withdrawn, so the only way
+  to clear the choice is to `DELETE` the broadcast, which also discards its identity.
+- `POST /broadcast/<name>/register` answers at once. It returns `200` with
+  `catalog_content_id` when the id is already known, and otherwise `202` with
+  `catalog_content_id: null` while registration runs in the background. Repeating it is safe
+  and never starts a second registration. It returns `404 broadcast_not_found` when the
+  broadcast doesn't exist (it never creates one), and `422 catalog_disabled_in_private_mode`
+  in private peer mode.
+- Registration starts once the broadcast is announcing, or straight away after a `POST`. It asks the catalog whether the
   descriptor is already known and uploads it if not. The catalog **assigns** the content id;
   it is a different value from the descriptor hash printed at startup.
 - Failures are logged and retried with backoff from 30 seconds up to 30 minutes.
-- The same descriptor always gets the same catalog id, so restarts reuse it. Deleting a
-  broadcast creates a new identity and therefore a new catalog id.
+- The catalog id is saved next to the identity once known, so a restart reuses it without
+  asking the catalog again, and `outpace broadcast` prints it first. The same descriptor
+  always gets the same catalog id. Deleting a broadcast creates a new identity and therefore a
+  new catalog id.
 - The raw-HTTP `PUT` response includes `catalog_content_id`, which is `null` until
   registration has succeeded.
 - **This publishes the descriptor to the AceStream catalog operator**, including its trackers
   and public key, and makes the broadcast discoverable by its catalog id. There is no
   unregister call. It is off by default and never runs in
-  [private peer mode](Private-Peer-Mode).
+  [private peer mode](Private-Peer-Mode), whatever a broadcast has saved.
 
 ## Watching a broadcast
 
 | From | How |
 | --- | --- |
 | The same daemon | `http://127.0.0.1:6878/streams/ace/<content_id>`. It resolves locally, with no catalog lookup. |
-| A stock AceStream client or any Outpace daemon | The catalog `acestream://` link, once the broadcast is [registered](#registering-with-the-acestream-catalog). |
+| A stock AceStream client or any Outpace daemon | The catalog `acestream://` link, once the broadcast is [registered](#registering-with-the-acestream-catalog). `outpace broadcast` prints it when the id is already saved; otherwise it appears in the log, in the raw-HTTP `PUT` response and in the `POST /broadcast/<name>/register` response. |
 | Another Outpace daemon | Set `OUTPACE_BEP9_CONTENT_ID_FALLBACK=1` on that daemon and play the content id, or play the descriptor URL below. |
 | Any client that takes a transport-file URL | `http://<host>:6878/broadcast/<name>` serves the descriptor. |
 
@@ -249,7 +276,8 @@ it isn't registered in the public catalog.
 | Request | Effect |
 | --- | --- |
 | `GET /broadcast/<name>` | The transport descriptor, or `404` before the identity exists. |
-| `DELETE /broadcast/<name>` | Stops all producers and announcements, and **permanently deletes the identity**. Returns `204` when finished. |
+| `DELETE /broadcast/<name>` | Stops all producers and announcements, and **permanently deletes the identity**, including its saved catalog choice and id. Returns `204` when finished. |
+| `POST /broadcast/<name>/register` | Saves the broadcast's [catalog registration](#registering-with-the-acestream-catalog) choice and starts registering it. `200` with `catalog_content_id` when known, `202` while registering. Publishes the descriptor and can't be undone. |
 | `DELETE /broadcast/<name>/source` | Stops only the pull source. The identity stays. |
 
 Errors use `{"error":{"code":"..."}}`:
@@ -257,7 +285,8 @@ Errors use `{"error":{"code":"..."}}`:
 | Status | Codes |
 | --- | --- |
 | `400` | `invalid_name`, `invalid_source_config`, `invalid_source_url`, `source_address_blocked` |
-| `404` | `broadcasts_disabled`, `source_not_found` |
+| `404` | `broadcasts_disabled`, `source_not_found`, `broadcast_not_found` |
+| `422` | `catalog_disabled_in_private_mode` |
 | `409` | `producer_conflict`, `source_conflict`, `broadcast_options_conflict`, `broadcast_stopping` |
 | `413`, `415` | `source_request_too_large`, `source_content_type_required` |
 | `500` | `broadcast_persistence_failed`, `broadcast_state_invalid`, `piece_index_exhausted` |

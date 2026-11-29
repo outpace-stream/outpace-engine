@@ -928,6 +928,9 @@ pub async fn build_runtime(
     broadcasts.registry.set_catalog_registration(
         config.broadcast_catalog_register && !config.peer_policy.is_private(),
     );
+    broadcasts
+        .registry
+        .set_catalog_allowed(!config.peer_policy.is_private());
 
     // Reconstruct/reserve identities without starting announcements or readers. Serving
     // startup owns network work only after listeners are established.

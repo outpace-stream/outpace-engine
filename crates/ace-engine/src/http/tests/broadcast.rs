@@ -81,6 +81,7 @@ async fn options51_raw_put_uses_the_named_profile() {
                     piece_length: Some(131_072),
                     quality: Some("HD".to_owned()),
                     categories: Some(vec![]),
+                    register: false,
                 },
             ),
         ]))
@@ -465,4 +466,149 @@ async fn private_broadcast_never_constructs_public_announcers() {
             .unwrap();
         assert_eq!(constructed, if private { 0 } else { 2 });
     }
+}
+
+async fn post_register(app: &Router, name: &str) -> (StatusCode, serde_json::Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/broadcast/{name}/register"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+/// A registrar that answers `id` once `release` is set, counting its calls. Never networked.
+fn gated_registrar(
+    registry: &crate::broadcast::BroadcastRegistry,
+    id: [u8; 20],
+) -> (
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::sync::watch::Sender<bool>,
+) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release, gate) = tokio::sync::watch::channel(false);
+    let counter = calls.clone();
+    registry.set_registrar(Arc::new(move |_| -> crate::broadcast::RegistrarFuture {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let mut gate = gate.clone();
+        Box::pin(async move {
+            let _ = gate.wait_for(|open| *open).await;
+            Ok(id)
+        })
+    }));
+    (calls, release)
+}
+
+#[tokio::test]
+async fn broadcast_register_route_is_guarded_like_the_other_broadcast_routes() {
+    let disabled = router(state());
+    let (status, body) = post_register(&disabled, "x").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "broadcasts_disabled");
+
+    let app = router(broadcast_state());
+    let (status, body) = post_register(&app, "bad%20name").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "invalid_name");
+    let (status, body) = post_register(&app, "never-minted").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "broadcast_not_found");
+    let get = app
+        .oneshot(
+            Request::get("/broadcast/x/register")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn broadcast_register_returns_202_then_200_and_starts_one_registration() {
+    const CATALOG_ID: [u8; 20] = [0x5a; 20];
+    let st = broadcast_state();
+    let registry = st.broadcasts.as_ref().unwrap().registry.clone();
+    registry.set_test_announcer(Arc::new(|_, _| Box::pin(std::future::pending())));
+    let (calls, release) = gated_registrar(&registry, CATALOG_ID);
+    let app = router(st);
+    let put = app
+        .clone()
+        .oneshot(
+            Request::put("/broadcast/synthetic-reg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::OK);
+
+    for _ in 0..2 {
+        let (status, body) = post_register(&app, "synthetic-reg").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            body,
+            json!({"name": "synthetic-reg", "catalog_content_id": null})
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one registration task");
+
+    release.send_replace(true);
+    let bc = registry.get("synthetic-reg").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while registry.catalog_content_id(&bc.content_id).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (status, body) = post_register(&app, "synthetic-reg").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["catalog_content_id"], hex::encode(CATALOG_ID));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // DELETE retires the identity, and with it the intent.
+    let del = app
+        .clone()
+        .oneshot(
+            Request::delete("/broadcast/synthetic-reg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::NO_CONTENT);
+    let (status, _) = post_register(&app, "synthetic-reg").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    registry.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn broadcast_register_is_refused_in_private_mode() {
+    let st = broadcast_state();
+    let mut bs = st.broadcasts.clone().unwrap();
+    bs.peer_policy =
+        ace_swarm::peer_policy::PeerPolicy::from_private_peers(Some("127.0.0.1:1234")).unwrap();
+    let (calls, _release) = gated_registrar(&bs.registry, [0x5a; 20]);
+    bs.mint("synthetic-private").await.unwrap();
+    let mut st = st;
+    st.broadcasts = Some(bs.clone());
+    let app = router(st);
+    let (status, body) = post_register(&app, "synthetic-private").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["error"]["code"], "catalog_disabled_in_private_mode");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let bc = bs.registry.get("synthetic-private").await.unwrap();
+    assert!(!bc.cursor.register_intent(), "refusal saves no intent");
+    bs.registry.shutdown().await.unwrap();
 }

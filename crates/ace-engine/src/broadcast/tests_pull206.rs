@@ -288,6 +288,8 @@ async fn pull206_overflow_and_identity_mismatch_fail_closed() {
                 key_pkcs1_pem: broadcast.auth.to_pkcs1_pem(),
                 next_piece: near_end,
                 reserved_until: Some(near_end),
+                register: false,
+                catalog_content_id: None,
             },
         )
         .unwrap();
@@ -313,6 +315,8 @@ async fn pull206_overflow_and_identity_mismatch_fail_closed() {
                 key_pkcs1_pem: mismatched_key.to_pkcs1_pem(),
                 next_piece: 0,
                 reserved_until: Some(CURSOR_PERSIST_INTERVAL),
+                register: false,
+                catalog_content_id: None,
             },
         )
         .unwrap();

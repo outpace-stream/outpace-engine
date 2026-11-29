@@ -102,11 +102,26 @@ registrations by transport, so re-registration is idempotent.
 transport. It rejects replies that are unauthenticated, carry a different nonce, have a
 malformed id, or report an `<infohash>` other than the transport's.
 
-With `OUTPACE_BROADCAST_CATALOG_REGISTER=1`, a broadcast starts registering when it starts
-announcing. Failures retry with backoff from 30 s up to 30 min. The task is cancelled with the
-broadcast. The id is kept in memory, keyed by the transport hash, and is not persisted; after a
-restart, `checktorrent` returns the same id. The setting is off by default and is ignored in
-private peer mode.
+A broadcast registers when it starts announcing if `OUTPACE_BROADCAST_CATALOG_REGISTER=1`
+(every public broadcast) or if its own saved intent is set. The intent is set by
+`outpace broadcast <name> --register`, by `POST /broadcast/<name>/register`, or by a
+`register: true` key in the name's `OUTPACE_BROADCAST_OPTIONS` profile. It is stored in the
+broadcast's state file (`register`) and is sticky: later runs without the flag keep it, and
+only deleting the broadcast, which discards its identity, clears it. This mirrors the engine,
+which registers one broadcast when the user asks for its content id, and the fact that no
+unregister call is known. State files written before this field load with it unset.
+
+`POST /broadcast/<name>/register` saves the intent and, unless an id is already known, starts
+registration at once without waiting for announcing. It returns `200` with
+`catalog_content_id` when the id is known and `202` with `null` otherwise. One registration
+task runs per broadcast identity at most, whichever path starts it.
+
+Failures retry with backoff from 30 s up to 30 min. The task is cancelled with the broadcast.
+Once the catalog answers, the id is kept in memory, keyed by the transport hash, and saved in
+the state file (`catalog_content_id`, 40 hex digits). On resume a saved id is loaded and no
+`checktorrent` round is sent; a malformed saved id is ignored and registration runs again,
+which `checktorrent` answers with the same id. Registration never runs in private peer mode,
+whatever the broadcast has saved, and the global setting stays off by default.
 
 The descriptor-hash content id and the BEP-9 fallback policy (note 63) are unchanged. A catalog
 id is a separate value from the descriptor hash Outpace prints.

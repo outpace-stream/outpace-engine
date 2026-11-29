@@ -141,7 +141,9 @@ journalctl -u outpace-broadcast -o cat | grep 'catalog content id'
 ```
 
 This publishes the descriptor to the catalog operator, and there is no known way to undo it.
-See [Broadcasting](Broadcasting#registering-with-the-acestream-catalog).
+On edge builds you can register only this broadcast instead, by running it with
+`outpace broadcast outpace-bounce --register` once (the choice is saved). See
+[Broadcasting](Broadcasting#registering-with-the-acestream-catalog).
 
 ## 6. Watch it
 

@@ -85,6 +85,12 @@ pub struct BroadcastArgs {
     /// Host advertised in printed ingest and transport URLs.
     #[arg(long = "public-host")]
     pub public_host: Option<String>,
+    /// Register this broadcast with the AceStream catalog so stock AceStream clients can play
+    /// its catalog acestream:// link. This publishes the descriptor (trackers, public key) to
+    /// the catalog operator and cannot be undone. The choice is saved with the broadcast and
+    /// kept on later runs; only deleting the broadcast clears it.
+    #[arg(long)]
+    pub register: bool,
 }
 
 fn parse_broadcast_name(value: &str) -> Result<String, String> {
@@ -231,7 +237,11 @@ fn broadcast_config(
 }
 
 async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let BroadcastArgs { name, public_host } = args;
+    let BroadcastArgs {
+        name,
+        public_host,
+        register,
+    } = args;
     let config = broadcast_config(crate::runtime::config_from_env()?)?;
     let peers = crate::runtime::bootstrap_peers_from_env();
     let runtime = crate::runtime::build_runtime(config, peers).await?;
@@ -243,6 +253,19 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
             return Err(Box::new(error));
         }
     };
+    if register {
+        // Saved before serving starts, so announcing registers it like a resumed opt-in.
+        if let Err(error) = runtime.broadcasts.request_registration(&name, false).await {
+            let _ = runtime.broadcasts.shutdown().await;
+            runtime.manager.shutdown().await;
+            return Err(match error {
+                crate::http::RegistrationRefused::PrivateMode => {
+                    "catalog_disabled_in_private_mode".into()
+                }
+                crate::http::RegistrationRefused::Broadcast(error) => Box::new(error),
+            });
+        }
+    }
     // The serving runtime starts the same entry-owned announcers after listener startup.
 
     let bind = runtime.config.bind;
@@ -255,6 +278,12 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
     let transport_host = public_host.unwrap_or_else(|| bind.ip().to_string());
     let content_id = infohash_hex(&bc.content_id);
     let infohash = infohash_hex(&bc.infohash);
+    let catalog_id = runtime
+        .broadcasts
+        .registry
+        .catalog_content_id(&bc.content_id)
+        .map(|id| infohash_hex(&id));
+    let registering = runtime.config.broadcast_catalog_register || bc.cursor.register_intent();
 
     eprint!(
         "{}",
@@ -266,9 +295,10 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
             &transport_host,
             bind.port(),
             runtime.config.peer_listen,
+            catalog_id.as_deref(),
         )
     );
-    if runtime.config.broadcast_catalog_register {
+    if registering && catalog_id.is_none() {
         eprintln!(
             "Catalog registration: on. The catalog acestream:// link for stock AceStream clients \
              is logged as \"[broadcast] {name}: catalog content id ...\" once registered."
@@ -278,6 +308,7 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
     crate::runtime::serve_http(runtime).await
 }
 
+#[allow(clippy::too_many_arguments)]
 fn broadcast_output(
     name: &str,
     urls: &crate::runtime::BroadcastIngestUrls,
@@ -286,14 +317,27 @@ fn broadcast_output(
     transport_host: &str,
     transport_port: u16,
     peer_listen: std::net::SocketAddr,
+    catalog_id: Option<&str>,
 ) -> String {
+    // A known catalog id is the link stock clients play, so it comes first.
+    let catalog = catalog_id.map_or_else(String::new, |id| {
+        format!(
+            "Catalog content ID: {id}\nAce link for stock AceStream clients: acestream://{id}\n"
+        )
+    });
+    let ace_label = if catalog_id.is_some() {
+        "Outpace-only Ace link"
+    } else {
+        "Ace link"
+    };
     format!(
         concat!(
             "outpace broadcast: {name}\n",
             "RAW Ingest URL: {raw} (MPEG-TS)\n",
             "RTMP Ingest URL: {rtmp}\n",
+            "{catalog}",
             "Content ID: {content_id}\n",
-            "Ace link: acestream://{content_id}\n",
+            "{ace_label}: acestream://{content_id}\n",
             "Remote Outpace consumers need OUTPACE_BEP9_CONTENT_ID_FALLBACK=1 for this raw-hash Ace link.\n",
             "The Transport URL also supports remote playback.\n",
             "Infohash: {infohash}\n",
@@ -301,6 +345,8 @@ fn broadcast_output(
             "Peer listen: {peer_listen}\n"
         ),
         name = name,
+        catalog = catalog,
+        ace_label = ace_label,
         raw = urls.raw.as_str(),
         rtmp = urls.rtmp.as_str(),
         content_id = content_id,
@@ -798,6 +844,7 @@ mod tests {
             "stream.example",
             6878,
             "127.0.0.1:8621".parse().unwrap(),
+            None,
         );
 
         assert!(output
@@ -806,6 +853,71 @@ mod tests {
         assert!(output.contains("(MPEG-TS)"));
         let old_label = ["OBS", " ingest URL"].concat();
         assert!(!output.contains(&old_label));
+    }
+
+    #[test]
+    fn broadcast_output_lists_a_known_catalog_link_first() {
+        let urls = crate::runtime::BroadcastIngestUrls {
+            raw: "http://stream.example:6878/broadcast/sports".to_string(),
+            rtmp: "rtmp://stream.example:1935/live/sports".to_string(),
+        };
+        let content_id = "89abcdef0123456789abcdef0123456789abcdef";
+        let catalog_id = "0123456789abcdef0123456789abcdef01234567";
+        let without = broadcast_output(
+            "sports",
+            &urls,
+            content_id,
+            content_id,
+            "stream.example",
+            6878,
+            "127.0.0.1:8621".parse().unwrap(),
+            None,
+        );
+        assert!(without.contains(&format!("\nAce link: acestream://{content_id}\n")));
+        assert!(!without.contains("Catalog"));
+        assert!(!without.contains("Outpace-only"));
+
+        let with = broadcast_output(
+            "sports",
+            &urls,
+            content_id,
+            content_id,
+            "stream.example",
+            6878,
+            "127.0.0.1:8621".parse().unwrap(),
+            Some(catalog_id),
+        );
+        let stock = format!("Ace link for stock AceStream clients: acestream://{catalog_id}\n");
+        let outpace = format!("Outpace-only Ace link: acestream://{content_id}\n");
+        let (stock_at, outpace_at) = (with.find(&stock).unwrap(), with.find(&outpace).unwrap());
+        assert!(stock_at < outpace_at, "catalog link comes first: {with}");
+        assert!(with.contains(&format!("Catalog content ID: {catalog_id}\n")));
+    }
+
+    #[test]
+    fn broadcast_register_flag_is_explicit_and_off_by_default() {
+        let parse = |args: &[&str]| match Cli::parse_from(args).command {
+            Command::Broadcast(args) => args.register,
+            other => panic!("expected broadcast command, got {other:?}"),
+        };
+        assert!(!parse(&["outpace", "broadcast", "sports"]));
+        assert!(parse(&["outpace", "broadcast", "sports", "--register"]));
+        assert!(parse(&["outpace", "broadcast", "--register", "sports"]));
+        assert!(Cli::try_parse_from(["outpace", "broadcast", "sports", "--register=no"]).is_err());
+    }
+
+    #[test]
+    fn broadcast_register_help_states_publication_is_irreversible() {
+        use clap::CommandFactory;
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("broadcast")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("--register"));
+        assert!(help.contains("catalog operator"));
+        assert!(help.contains("cannot be undone"));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::{routing::get, routing::put, Json, Router};
+use axum::{routing::get, routing::post, routing::put, Json, Router};
 use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::json;
@@ -269,6 +269,22 @@ impl BroadcastState {
             .await
     }
 
+    /// Save the sticky catalog registration intent of an existing broadcast and, with
+    /// `start`, begin registering it. Private peer mode never registers.
+    pub(crate) async fn request_registration(
+        &self,
+        name: &str,
+        start: bool,
+    ) -> Result<crate::broadcast::CatalogRegistration, RegistrationRefused> {
+        if self.peer_policy.is_private() {
+            return Err(RegistrationRefused::PrivateMode);
+        }
+        self.registry
+            .request_registration(name, start)
+            .await
+            .map_err(RegistrationRefused::Broadcast)
+    }
+
     pub fn close_admissions(&self) {
         self.registry.close_admissions();
     }
@@ -280,6 +296,13 @@ impl BroadcastState {
     pub async fn shutdown(&self) -> Result<(), crate::broadcast::BroadcastError> {
         self.registry.shutdown().await
     }
+}
+
+/// Why a catalog registration request was refused.
+#[derive(Debug)]
+pub(crate) enum RegistrationRefused {
+    PrivateMode,
+    Broadcast(crate::broadcast::BroadcastError),
 }
 
 /// `GET /debug/memstats` — diagnostic heap counters. With `--features profiling`
@@ -379,7 +402,8 @@ pub fn router_with_services(
             put(broadcast_ingest)
                 .get(broadcast_transport)
                 .delete(broadcast_delete),
-        );
+        )
+        .route("/broadcast/{name}/register", post(broadcast_register));
     if compat {
         router = router
             .route("/ace/getstream", get(ace_getstream))

@@ -151,9 +151,24 @@ pub struct BroadcastCursor {
     io: Arc<Mutex<()>>,
     pub(crate) publication: Arc<Mutex<()>>,
     io_jobs: StdMutex<Vec<JoinHandle<()>>>,
+    /// Catalog state saved with the identity on every cursor write.
+    catalog: StdMutex<CatalogRecord>,
+    /// Set once a registration task has started for this identity.
+    registering: AtomicBool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct CatalogRecord {
+    register: bool,
+    id: Option<[u8; 20]>,
 }
 
 impl BroadcastCursor {
+    /// Whether this broadcast's identity carries the sticky catalog registration intent.
+    pub fn register_intent(&self) -> bool {
+        self.catalog.lock().unwrap().register
+    }
+
     pub fn start_piece(&self) -> u64 {
         self.next.load(Ordering::SeqCst)
     }
@@ -175,11 +190,14 @@ impl BroadcastCursor {
     }
 
     fn record(&self, reserved_until: u64) -> Option<PersistedBroadcast> {
+        let catalog = *self.catalog.lock().unwrap();
         self.sink.as_ref().map(|sink| PersistedBroadcast {
             transport: sink.transport.clone(),
             key_pkcs1_pem: sink.key_pkcs1_pem.clone(),
             next_piece: self.start_piece(),
             reserved_until: Some(reserved_until),
+            register: catalog.register,
+            catalog_content_id: catalog.id,
         })
     }
 
@@ -480,6 +498,8 @@ pub struct BroadcastRegistry {
     source_policy: StdMutex<FetchPolicy>,
     /// Opt-in AceStream catalog registration of announced broadcasts.
     catalog_registration: AtomicBool,
+    /// False in private peer mode: no broadcast registers, whatever its saved intent.
+    catalog_allowed: AtomicBool,
     /// Catalog content ids by the broadcast's own transport hash. Keyed by transport, so a
     /// deleted and recreated name can never report the old identity's id.
     catalog_ids: Arc<StdMutex<BTreeMap<[u8; 20], [u8; 20]>>>,
@@ -491,11 +511,22 @@ pub struct BroadcastRegistry {
     registrar: StdMutex<Option<RegistrarFactory>>,
 }
 
+/// Outcome of a registration request for one broadcast name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatalogRegistration {
+    /// No broadcast identity exists under the name.
+    Unknown,
+    /// Registered; the catalog content id is known.
+    Registered([u8; 20]),
+    /// Intent saved; registration runs in the background.
+    Pending,
+}
+
 type AnnounceFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 #[cfg(test)]
 pub(crate) type AnnouncerFactory =
     Arc<dyn Fn([u8; 20], Vec<String>) -> AnnounceFuture + Send + Sync>;
-type RegistrarFuture = Pin<Box<dyn Future<Output = Result<[u8; 20], String>> + Send>>;
+pub(crate) type RegistrarFuture = Pin<Box<dyn Future<Output = Result<[u8; 20], String>> + Send>>;
 /// Registers one transport with the catalog. Boxed so the retry task has a single type.
 pub(crate) type RegistrarFactory = Arc<dyn Fn(Arc<Vec<u8>>) -> RegistrarFuture + Send + Sync>;
 
@@ -509,18 +540,19 @@ fn catalog_registrar() -> RegistrarFactory {
     })
 }
 
-/// The cancellable registration task, boxed so `ensure_announcing` spawns one small type.
+/// The cancellable registration task, boxed so both callers spawn one small type.
 #[inline(never)]
 fn catalog_registration_task(
     name: String,
     key: [u8; 20],
     transport: Arc<Vec<u8>>,
+    cursor: Arc<BroadcastCursor>,
     ids: Arc<StdMutex<BTreeMap<[u8; 20], [u8; 20]>>>,
     register: RegistrarFactory,
     mut cancel: watch::Receiver<bool>,
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
-        let registration = register_in_catalog(name, key, transport, ids, register);
+        let registration = register_in_catalog(name, key, transport, cursor, ids, register);
         tokio::select! { biased; () = cancelled(&mut cancel) => {}, () = registration => {} }
     })
 }
@@ -534,6 +566,7 @@ async fn register_in_catalog(
     name: String,
     key: [u8; 20],
     transport: Arc<Vec<u8>>,
+    cursor: Arc<BroadcastCursor>,
     ids: Arc<StdMutex<BTreeMap<[u8; 20], [u8; 20]>>>,
     register: RegistrarFactory,
 ) {
@@ -542,10 +575,15 @@ async fn register_in_catalog(
         match register(transport.clone()).await {
             Ok(id) => {
                 ids.lock().unwrap().insert(key, id);
+                cursor.catalog.lock().unwrap().id = Some(id);
                 crate::alog!(
                     "[broadcast] {name}: catalog content id {}",
                     infohash_hex(&id)
                 );
+                // Saved with the identity so a restart skips the checktorrent round.
+                if let Err(error) = cursor.flush().await {
+                    crate::alog!("[broadcast] {name}: catalog content id not saved ({error})");
+                }
                 return;
             }
             Err(error) => {
@@ -617,6 +655,7 @@ impl BroadcastRegistry {
             shutdown_deadline: StdMutex::new(None),
             source_policy: StdMutex::new(FetchPolicy::default()),
             catalog_registration: AtomicBool::new(false),
+            catalog_allowed: AtomicBool::new(true),
             catalog_ids: Arc::new(StdMutex::new(BTreeMap::new())),
             #[cfg(test)]
             source_hooks: StdMutex::new(crate::broadcast_pull::SourceTestHooks::default()),
@@ -731,6 +770,7 @@ impl BroadcastRegistry {
         let persist = self.persist.clone();
         let cache_type = self.cache_type;
         let cache_dir = self.cache_dir.clone();
+        let catalog_ids = self.catalog_ids.clone();
         let (tx, rx) = watch::channel(None);
         // Ownership is committed before waiting: cancellation of the HTTP/CLI caller cannot
         // drop an in-flight initialization or free its lifecycle/I/O fence.
@@ -758,6 +798,10 @@ impl BroadcastRegistry {
             let mut data = state.data.lock().unwrap();
             let outcome = match result {
                 Ok((bc, lease)) => {
+                    // A saved catalog id replaces the checktorrent round on resume.
+                    if let Some(id) = bc.cursor.catalog.lock().unwrap().id {
+                        catalog_ids.lock().unwrap().insert(bc.content_id, id);
+                    }
                     data.broadcast = Some(bc);
                     data.lease = Some(lease);
                     Self::check_entry(&state, &data)
@@ -914,6 +958,87 @@ impl BroadcastRegistry {
     /// Enable or disable catalog registration for broadcasts that start announcing afterwards.
     pub(crate) fn set_catalog_registration(&self, enabled: bool) {
         self.catalog_registration.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Allow catalog registration at all. Off in private peer mode, which also overrides a
+    /// broadcast's saved registration intent.
+    pub(crate) fn set_catalog_allowed(&self, allowed: bool) {
+        self.catalog_allowed.store(allowed, Ordering::SeqCst);
+    }
+
+    /// Spawn the registration task for `bc` unless its catalog id is known or a task already
+    /// started for this identity. Callers hold the entry data lock after `check_entry`.
+    fn start_registration(
+        &self,
+        entry: &BroadcastEntry,
+        tasks: &mut Vec<JoinHandle<()>>,
+        name: &str,
+        bc: &Broadcast,
+    ) {
+        if !self.catalog_allowed.load(Ordering::SeqCst)
+            || self.catalog_content_id(&bc.content_id).is_some()
+            || bc.cursor.registering.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        #[cfg(test)]
+        let register = self
+            .registrar
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(catalog_registrar);
+        #[cfg(not(test))]
+        let register = catalog_registrar();
+        let task = tokio::spawn(catalog_registration_task(
+            name.to_owned(),
+            bc.content_id,
+            bc.transport_bytes.clone(),
+            bc.cursor.clone(),
+            self.catalog_ids.clone(),
+            register,
+            entry.state.cancel.subscribe(),
+        ));
+        entry.aborters.lock().unwrap().push(task.abort_handle());
+        tasks.push(task);
+    }
+
+    /// Set and save the sticky catalog registration intent of an existing broadcast and, with
+    /// `start`, begin registering it now. Never mints an identity.
+    pub(crate) async fn request_registration(
+        &self,
+        name: &str,
+        start: bool,
+    ) -> Result<CatalogRegistration, BroadcastError> {
+        if !valid_broadcast_name(name) {
+            return Err(BroadcastError::InvalidName);
+        }
+        let Some(entry) = self.by_name.lock().unwrap().get(name).cloned() else {
+            return Ok(CatalogRegistration::Unknown);
+        };
+        let (bc, newly) = {
+            let data = entry.state.data.lock().unwrap();
+            let Some(bc) = data.broadcast.clone() else {
+                return Ok(CatalogRegistration::Unknown);
+            };
+            Self::check_entry(&entry.state, &data)?;
+            bc.cursor.check()?;
+            let newly = !std::mem::replace(&mut bc.cursor.catalog.lock().unwrap().register, true);
+            if start {
+                let mut tasks = entry.tasks.lock().unwrap();
+                tasks.retain(|task| !task.is_finished());
+                self.start_registration(&entry, &mut tasks, name, &bc);
+            }
+            (bc, newly)
+        };
+        if newly {
+            bc.cursor.flush().await?;
+            crate::alog!("[broadcast] {name}: catalog registration requested");
+        }
+        Ok(match self.catalog_content_id(&bc.content_id) {
+            Some(id) => CatalogRegistration::Registered(id),
+            None => CatalogRegistration::Pending,
+        })
     }
 
     /// The AceStream catalog content id registered for the broadcast whose raw transport hash
@@ -1417,28 +1542,8 @@ impl BroadcastRegistry {
             entry.aborters.lock().unwrap().push(task.abort_handle());
             tasks.push(task);
         }
-        if self.catalog_registration.load(Ordering::SeqCst)
-            && self.catalog_content_id(&bc.content_id).is_none()
-        {
-            #[cfg(test)]
-            let register = self
-                .registrar
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(catalog_registrar);
-            #[cfg(not(test))]
-            let register = catalog_registrar();
-            let task = tokio::spawn(catalog_registration_task(
-                name.to_owned(),
-                bc.content_id,
-                bc.transport_bytes.clone(),
-                self.catalog_ids.clone(),
-                register,
-                entry.state.cancel.subscribe(),
-            ));
-            entry.aborters.lock().unwrap().push(task.abort_handle());
-            tasks.push(task);
+        if self.catalog_registration.load(Ordering::SeqCst) || bc.cursor.register_intent() {
+            self.start_registration(&entry, &mut tasks, name, bc);
         }
         data.announcing = true;
         Ok(())
@@ -1836,7 +1941,7 @@ fn initialize(
             state.capacity_invalid.store(true, Ordering::SeqCst);
         })
     };
-    let (auth, transport, key_pkcs1_pem, geometry, trackers, start) = match loaded {
+    let (auth, transport, key_pkcs1_pem, geometry, trackers, start, mut catalog) = match loaded {
         Some(rec) => {
             let validated = validate_persisted(name, &rec, options)?;
             capacity(validated.geometry)?;
@@ -1847,6 +1952,10 @@ fn initialize(
                 validated.geometry,
                 validated.trackers,
                 validated.start,
+                CatalogRecord {
+                    register: rec.register,
+                    id: rec.catalog_content_id,
+                },
             )
         }
         None => {
@@ -1868,9 +1977,12 @@ fn initialize(
             let decoded = decode_transport(&transport).map_err(|_| BroadcastError::StateInvalid)?;
             let geometry = BroadcastGeometry::from_transport(&decoded, auth.signature_len())?;
             let key = auth.to_pkcs1_pem();
-            (auth, transport, key, geometry, decoded.trackers, 0)
+            let catalog = CatalogRecord::default();
+            (auth, transport, key, geometry, decoded.trackers, 0, catalog)
         }
     };
+    // A profile can opt in; like any saved intent it is sticky once written.
+    catalog.register |= options.register;
     let reserved = start
         .checked_add(CURSOR_PERSIST_INTERVAL)
         .ok_or(BroadcastError::PieceIndexExhausted)?;
@@ -1883,6 +1995,8 @@ fn initialize(
                     key_pkcs1_pem: key_pkcs1_pem.clone(),
                     next_piece: start,
                     reserved_until: Some(reserved),
+                    register: catalog.register,
+                    catalog_content_id: catalog.id,
                 },
             )
             .map_err(|_| BroadcastError::PersistenceFailed)?;
@@ -1919,6 +2033,8 @@ fn initialize(
         io: state.io.clone(),
         publication: state.publication.clone(),
         io_jobs: StdMutex::new(Vec::new()),
+        catalog: StdMutex::new(catalog),
+        registering: AtomicBool::new(false),
     });
     Ok((
         Broadcast {
