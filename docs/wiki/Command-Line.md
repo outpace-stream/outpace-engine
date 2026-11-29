@@ -91,26 +91,33 @@ can feed it.
 ```bash
 outpace broadcast my-channel
 outpace broadcast my-channel --public-host stream.example.com
+outpace broadcast my-channel --register
 ```
 
 | Argument | Meaning |
 | --- | --- |
 | `<name>` | 1–64 ASCII letters, digits, `.`, `_` or `-`. Not `.` or `..`. |
 | `--public-host HOST` | Host name or address used in the printed URLs. Defaults to the bind address. |
+| `--register` | (edge) Register this broadcast with the AceStream catalog so stock AceStream clients can play it. This publishes the descriptor (trackers, public key) to the catalog operator and **cannot be undone**. The choice is saved with the broadcast and kept on later runs without the flag; only deleting the broadcast clears it. See [Registering with the AceStream catalog](Broadcasting#registering-with-the-acestream-catalog). |
 
 On standard error it prints:
 
 - the raw HTTP ingest URL, `http://<host>:<port>/broadcast/<name>`;
 - the RTMP ingest URL, `rtmp://<host>:<port>/live/<name>`;
-- the broadcast's `acestream://` link (the descriptor hash);
-- with `OUTPACE_BROADCAST_CATALOG_REGISTER=1`, a note that the catalog link follows in the log
-  once [registration](Broadcasting#registering-with-the-acestream-catalog) succeeds.
+- when the broadcast already has a saved catalog id, first its catalog `acestream://` link,
+  labelled as the link for stock AceStream clients;
+- the broadcast's descriptor-hash `acestream://` link, labelled Outpace-only when a catalog
+  link is also shown;
+- when registration is on (through `--register`, a saved choice, a profile or
+  `OUTPACE_BROADCAST_CATALOG_REGISTER=1`) but no catalog id is known yet, a note that the
+  catalog link follows in the log once
+  [registration](Broadcasting#registering-with-the-acestream-catalog) succeeds.
 
 The command:
 
 - always turns inbound peer serving on, because a broadcast needs it;
 - refuses to run in private peer mode, or with `OUTPACE_PROXY_MODE=on`
-  (see [Outbound Proxy](Outbound-Proxy));
+  (see [Outbound Proxy](Outbound-Proxy)), with or without `--register`;
 - applies the name's profile from `OUTPACE_BROADCAST_OPTIONS`, if there is one.
 
 ## `outpace service` (Windows)

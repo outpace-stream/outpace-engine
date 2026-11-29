@@ -20,6 +20,10 @@ pub struct BroadcastOptions {
     pub quality: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub categories: Option<Vec<String>>,
+    /// Opt this broadcast into AceStream catalog registration. Not part of the descriptor:
+    /// it sets the identity's sticky intent, and `false` never clears a saved one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub register: bool,
 }
 impl fmt::Debug for BroadcastOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -213,6 +217,7 @@ impl<'de> Deserialize<'de> for BroadcastOptions {
                         "categories" => {
                             options.categories = Some(map.next_value::<Categories>()?.0)
                         }
+                        "register" => options.register = map.next_value::<bool>()?,
                         _ => return Err(de::Error::custom(BroadcastOptionsError)),
                     }
                 }

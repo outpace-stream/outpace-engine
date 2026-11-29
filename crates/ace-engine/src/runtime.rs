@@ -889,9 +889,19 @@ pub async fn build_runtime(
     // one value so tracker + DHT + PEX advertise one identical endpoint.
     let inbound_peer_port = config.enable_inbound.then_some(config.peer_listen.port());
     let (announce_port_tx, announce_port_rx) = tokio::sync::watch::channel(inbound_peer_port);
+    // Parsed once, so its warnings are logged once: minted into new broadcasts and added to
+    // the content-id lookup trackers (#578). Private mode contacts no trackers.
+    let process_trackers = if config.peer_policy.is_private() {
+        vec![]
+    } else {
+        broadcast_trackers_from_env()
+    };
     if config.networks.iter().any(|n| n == "ace") {
         let provider = AceProvider::new(identity.clone(), config.peer_listen.port())
             .with_peer_policy(config.peer_policy.clone())
+            .with_trackers(crate::ace_provider::content_id_lookup_trackers(
+                &process_trackers,
+            ))
             .with_local_descriptors(local_descriptors.clone())
             .with_bootstrap_peers(bootstrap_peers)
             .with_seed_registry(seed_registry.clone())
@@ -932,11 +942,7 @@ pub async fn build_runtime(
         seed_registry: seed_registry.clone(),
         // Process trackers select fresh identities only. Resumed announcements use the
         // validated transport's own list, including an empty list.
-        trackers: if config.peer_policy.is_private() {
-            vec![]
-        } else {
-            broadcast_trackers_from_env()
-        },
+        trackers: process_trackers,
         store_bytes: config.seed_store_bytes,
         inbound_peer_port: announce_port_rx,
     };
@@ -946,6 +952,9 @@ pub async fn build_runtime(
     broadcasts.registry.set_catalog_registration(
         config.broadcast_catalog_register && !config.peer_policy.is_private(),
     );
+    broadcasts
+        .registry
+        .set_catalog_allowed(!config.peer_policy.is_private());
 
     // Reconstruct/reserve identities without starting announcements or readers. Serving
     // startup owns network work only after listeners are established.

@@ -18,6 +18,8 @@ fn sample(reserved_until: Option<u64>) -> PersistedBroadcast {
         key_pkcs1_pem: "synthetic test key material".into(),
         next_piece: 7,
         reserved_until,
+        register: false,
+        catalog_content_id: None,
     }
 }
 

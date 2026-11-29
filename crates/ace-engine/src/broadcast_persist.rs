@@ -13,6 +13,11 @@ pub struct PersistedBroadcast {
     pub key_pkcs1_pem: String,
     pub next_piece: u64,
     pub reserved_until: Option<u64>,
+    /// Sticky per-broadcast catalog registration intent. Cleared only by deleting the
+    /// identity, since a catalog registration cannot be withdrawn.
+    pub register: bool,
+    /// The AceStream catalog content id, once a registration round has returned one.
+    pub catalog_content_id: Option<[u8; 20]>,
 }
 
 // Do not expose private key material through diagnostics.
@@ -32,6 +37,22 @@ struct OnDisk {
     next_piece: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reserved_until: Option<u64>,
+    // Any JSON value: only `true` opts in; another value loads as unset, not as corrupt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    register: Option<serde_json::Value>,
+    // Any JSON value: a malformed id is dropped on load instead of rejecting the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_content_id: Option<serde_json::Value>,
+}
+
+/// A saved catalog id is kept only when it is exactly 40 hex digits (20 bytes).
+fn parse_catalog_id(value: Option<serde_json::Value>) -> Option<[u8; 20]> {
+    let serde_json::Value::String(text) = value? else {
+        return None;
+    };
+    let mut id = [0u8; 20];
+    hex::decode_to_slice(text, &mut id).ok()?;
+    Some(id)
 }
 
 /// Observes the actual operation immediately before it runs. A test may block or fail it;
@@ -118,6 +139,10 @@ impl BroadcastPersist {
             key_pkcs1_pem: rec.key_pkcs1_pem.clone(),
             next_piece: rec.next_piece,
             reserved_until: rec.reserved_until,
+            register: rec.register.then_some(serde_json::Value::Bool(true)),
+            catalog_content_id: rec
+                .catalog_content_id
+                .map(|id| serde_json::Value::String(hex::encode(id))),
         })
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid broadcast record"))?;
         let (tmp, mut file) = loop {
@@ -328,6 +353,8 @@ fn load_record(path: &Path) -> io::Result<PersistedBroadcast> {
         key_pkcs1_pem: on_disk.key_pkcs1_pem,
         next_piece: on_disk.next_piece,
         reserved_until: on_disk.reserved_until,
+        register: on_disk.register == Some(serde_json::Value::Bool(true)),
+        catalog_content_id: parse_catalog_id(on_disk.catalog_content_id),
     })
 }
 
@@ -348,6 +375,8 @@ mod tests {
                 .to_string(),
             next_piece: 51234,
             reserved_until: Some(51234),
+            register: false,
+            catalog_content_id: None,
         }
     }
 
@@ -361,6 +390,55 @@ mod tests {
         assert_eq!(loaded[0].0, "news");
         assert_eq!(loaded[0].1.as_ref().unwrap(), &sample());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_fields_round_trip_and_stay_absent_by_default() {
+        let dir = tmp_dir();
+        let p = BroadcastPersist::new(&dir);
+        p.save("plain", &sample()).unwrap();
+        let raw = std::fs::read_to_string(dir.join("broadcasts/plain.json")).unwrap();
+        assert!(!raw.contains("register") && !raw.contains("catalog_content_id"));
+        let registered = PersistedBroadcast {
+            register: true,
+            catalog_content_id: Some([0x5a; 20]),
+            ..sample()
+        };
+        p.save("registered", &registered).unwrap();
+        assert_eq!(p.load("registered").unwrap().unwrap(), registered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_malformed_catalog_id_loads_as_absent() {
+        for bad in [r#""zz""#, r#""5a5a""#, "12", "[]", "null"] {
+            let dir = tmp_dir();
+            let p = BroadcastPersist::new(&dir);
+            p.save("bad", &sample()).unwrap();
+            let path = dir.join("broadcasts/bad.json");
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            json["catalog_content_id"] = serde_json::from_str(bad).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+            assert_eq!(p.load("bad").unwrap().unwrap(), sample(), "{bad}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_non_boolean_register_loads_as_unset() {
+        for bad in [r#""yes""#, "1", "null", "{}", "false"] {
+            let dir = tmp_dir();
+            let p = BroadcastPersist::new(&dir);
+            p.save("odd", &sample()).unwrap();
+            let path = dir.join("broadcasts/odd.json");
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            json["register"] = serde_json::from_str(bad).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+            assert_eq!(p.load("odd").unwrap().unwrap(), sample(), "{bad}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
