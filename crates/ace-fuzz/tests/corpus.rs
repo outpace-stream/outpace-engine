@@ -36,6 +36,11 @@ fn positive_controls_reach_accepted_paths() {
     let metadata = include_bytes!("../corpus/metadata/single-piece");
     assert!(ace_wire::metainfo::decode_metainfo(metadata).is_ok());
     assert!(Bencode::parse(metadata).is_ok());
+    let multi = include_bytes!("../corpus/metadata/multi-file");
+    assert!(ace_wire::metainfo::decode_metainfo(multi)
+        .unwrap()
+        .files
+        .is_some());
     assert_eq!(
         PeerMessage::decode(&[0, 0, 0, 1, 2]).unwrap(),
         Some((PeerMessage::Interested, 5))

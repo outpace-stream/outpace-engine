@@ -103,6 +103,12 @@ impl VodContent for Content {
             _owner: self.0.clone(),
         }))
     }
+    fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+        self.0.inner.files()
+    }
+    async fn prepare_file(&self, index: usize) -> Result<(), ProviderError> {
+        self.0.inner.prepare_file(index).await
+    }
 }
 #[async_trait]
 impl VodByteSource for Range {
@@ -164,6 +170,17 @@ mod tests {
         ) -> Result<Box<dyn VodByteSource>, ProviderError> {
             Ok(Box::new(Inner(self.0.clone())))
         }
+        fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+            const FILES: &[ace_swarm::types::VodFile] = &[ace_swarm::types::VodFile {
+                offset: 0,
+                length: 11,
+                padding: false,
+            }];
+            Some(FILES)
+        }
+        async fn prepare_file(&self, index: usize) -> Result<(), ProviderError> {
+            Err(ProviderError::NoSpace(format!("file {index}")))
+        }
     }
     #[async_trait]
     impl VodByteSource for Inner {
@@ -197,6 +214,13 @@ mod tests {
             _reservation: admission.reserve().unwrap(),
         }));
         assert_eq!(content.content_length(), 11);
+        // The file table and selected-file preflight must reach the provider content, or a
+        // multi-file torrent would look like one aggregate file behind admission.
+        assert_eq!(content.files().map(<[_]>::len), Some(1));
+        assert!(matches!(
+            content.prepare_file(0).await,
+            Err(ProviderError::NoSpace(message)) if message == "file 0"
+        ));
         let mut range = content.open_range(0, 1).await.unwrap();
         drop(content);
         assert_eq!(range.content_length(), 2);
@@ -225,6 +249,12 @@ mod cancellation_tests {
         ) -> Result<Box<dyn VodByteSource>, ProviderError> {
             self.0.notify_one();
             std::future::pending().await
+        }
+        fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+            None
+        }
+        async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+            Ok(())
         }
     }
     #[tokio::test]

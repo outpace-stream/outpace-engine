@@ -9,10 +9,11 @@
 //! infohash carries no geometry, so it is never turned into a `StreamInfo` by guessing
 //! (issue #164); callers keep descriptors they have verified in an [`InfohashIndex`].
 
+use crate::catalog_hosts::CatalogEndpoint;
 use crate::http_fetch::{self, FetchError, FetchLimits, FetchPolicy, FetchUrl, GuardedBody};
 #[cfg(test)]
 use crate::http_fetch::{is_private_or_loopback, is_safe_ip};
-use crate::types::{StreamInfo, StreamMetadata, VodInfo};
+use crate::types::{StreamInfo, StreamMetadata, VodFile, VodInfo};
 use ace_peer::session::PeerSession;
 use ace_wire::extended::{ExtendedHandshake, OutgoingExtendedHandshake};
 use ace_wire::handshake::random_peer_id;
@@ -58,14 +59,10 @@ const MAX_TITLE_BYTES: usize = 256;
 const OUR_UT_METADATA_ID: i64 = 2;
 /// How many messages to read while waiting for the peer's extended handshake.
 const HANDSHAKE_READ_BUDGET: usize = 32;
-/// Official catalog hosts observed from the Linux engine's first `content_id` resolution.
-const CATALOG_HOSTS: &[(&str, u16)] = &[
-    ("5.252.161.191", 8081),
-    ("77.120.105.88", 8081),
-    ("64.227.119.64", 8081),
-    ("163.172.187.185", 8081),
-];
 const CATALOG_HOST_TIMEOUT: Duration = Duration::from_secs(4);
+/// One lookup's overall budget: the four built-in hosts at their per-host timeout. A longer
+/// configured list gives later hosts only what remains.
+const CATALOG_LOOKUP_DEADLINE: Duration = Duration::from_secs(16);
 pub(crate) const CATALOG_RESPONSE_LIMIT: usize = 1024 * 1024;
 pub(crate) const CATALOG_SIGNING_SECRET: &[u8] =
     b"H!+:H1NnvvX\\x0bS'(;0/A\\nR{${\\n/3%1\\x0b*[r0o>QzNGKkXT@v\\x0b3DN;gx_66L2 {`F0,\\tKm>XoG~iY(\\x0bu]6E}\\t~07&H;9qE1d?d-A7S(";
@@ -230,7 +227,7 @@ pub fn stream_info_from_transport(bytes: &[u8]) -> Result<StreamInfo, ResolveErr
     if !ace_wire::infohash::is_transport_file(bytes) {
         // Inspect supported VOD formats even at a live entry point: a protection refusal
         // must not be obscured as a format failure and retried without metadata.
-        let info = vod_info_from_transport(bytes)?;
+        let info = single_file_vod_info(bytes)?;
         info.ensure_playable()?;
         return Err(ResolveError::Transport("not a live transport"));
     }
@@ -290,9 +287,10 @@ pub fn stream_info_from_transport(bytes: &[u8]) -> Result<StreamInfo, ResolveErr
 /// encoded `info` bytes for identity and standard BitTorrent peer handshakes. Legacy wrapped
 /// descriptors retain AceStream peer handshakes and their existing identity formula.
 ///
-/// Errors if the descriptor is live (no `pieces`), advertises a multi-file layout (`files`
-/// present — intentionally unsupported), fails geometry validation, or lacks a single-file
-/// `length`.
+/// Metainfo may carry a multi-file `info.files` table: the result then keeps torrent-wide
+/// geometry plus [`VodInfo::files`], and callers must select one file before serving bytes.
+/// Errors if the descriptor is live (no `pieces`), is a legacy wrapped descriptor with a root
+/// `files` key (unsupported), fails geometry validation, or lacks a single-file `length`.
 pub fn vod_info_from_transport(bytes: &[u8]) -> Result<VodInfo, ResolveError> {
     if !ace_wire::infohash::is_transport_file(bytes) {
         let metainfo = if ace_wire::disk_envelope::is_disk_envelope(bytes) {
@@ -318,6 +316,16 @@ pub fn vod_info_from_transport(bytes: &[u8]) -> Result<VodInfo, ResolveError> {
             trackers: metainfo.trackers,
             piece_hashes: metainfo.piece_hashes,
             total_length: metainfo.total_length,
+            files: metainfo.files.map(|files| {
+                files
+                    .iter()
+                    .map(|file| VodFile {
+                        offset: file.offset,
+                        length: file.length,
+                        padding: file.padding,
+                    })
+                    .collect()
+            }),
         });
     }
     let d = decode_transport(bytes).map_err(protection_wire_error)?;
@@ -347,7 +355,19 @@ pub fn vod_info_from_transport(bytes: &[u8]) -> Result<VodInfo, ResolveError> {
         trackers: d.trackers,
         piece_hashes: d.pieces,
         total_length,
+        files: None,
     })
+}
+
+/// [`vod_info_from_transport`] restricted to single-file content, for callers that report a
+/// whole-content size or classification. A multi-file table keeps the error these callers
+/// returned before multi-file decoding existed, so no aggregate size ever leaks out.
+pub fn single_file_vod_info(bytes: &[u8]) -> Result<VodInfo, ResolveError> {
+    let info = vod_info_from_transport(bytes)?;
+    if info.files.is_some() {
+        return Err(ResolveError::Transport("invalid single-file metainfo"));
+    }
+    Ok(info)
 }
 
 /// Require an ordinary, absolute HTTP(S) URL without ambiguous whitespace or userinfo.
@@ -409,7 +429,7 @@ pub fn inspect_descriptor(bytes: &[u8]) -> Result<DescriptorInspection, ResolveE
             });
         }
     }
-    let info = vod_info_from_transport(bytes)?;
+    let info = single_file_vod_info(bytes)?;
     Ok(DescriptorInspection {
         infohash: info.infohash,
         is_live: false,
@@ -558,7 +578,27 @@ async fn catalog_transport_bytes_query(
     parameter: &str,
     value: &str,
 ) -> Result<Vec<u8>, ResolveError> {
-    catalog_transport_bytes_from(CATALOG_HOSTS, CATALOG_HOST_TIMEOUT, parameter, value).await
+    catalog_transport_bytes_from(
+        crate::catalog_hosts::current(),
+        CatalogTiming::PRODUCTION,
+        parameter,
+        value,
+    )
+    .await
+}
+
+/// Per-host and overall time limits for one catalog lookup.
+#[derive(Clone, Copy)]
+struct CatalogTiming {
+    host: Duration,
+    overall: Duration,
+}
+
+impl CatalogTiming {
+    const PRODUCTION: Self = Self {
+        host: CATALOG_HOST_TIMEOUT,
+        overall: CATALOG_LOOKUP_DEADLINE,
+    };
 }
 
 /// Why one catalog host gave no transport.
@@ -607,16 +647,21 @@ fn catalog_lookup_error(failures: Vec<CatalogHostFailure>) -> ResolveError {
 }
 
 async fn catalog_transport_bytes_from(
-    hosts: &[(&str, u16)],
-    host_timeout: Duration,
+    hosts: &[CatalogEndpoint],
+    timing: CatalogTiming,
     parameter: &str,
     value: &str,
 ) -> Result<Vec<u8>, ResolveError> {
+    let deadline = tokio::time::Instant::now() + timing.overall;
     let mut failures = Vec::with_capacity(hosts.len());
-    for &(host, port) in hosts {
-        let failure = match tokio::time::timeout(
-            host_timeout,
-            fetch_catalog_host(host, port, parameter, value),
+    for endpoint in hosts {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let failure = match tokio::time::timeout_at(
+            deadline.min(now + timing.host),
+            fetch_catalog_host(endpoint, parameter, value),
         )
         .await
         {
@@ -628,14 +673,19 @@ async fn catalog_transport_bytes_from(
         };
         failures.push(failure);
     }
-    // One line per failed lookup names each host's cause. Hosts are the public catalog
-    // constants and causes are static strings; the requested id is never logged.
-    let summary = hosts
+    // One line per failed lookup names each host's cause. Hosts are the built-in constants or
+    // validated operator configuration and causes are static strings; the requested id is
+    // never logged. Hosts past the overall deadline are named as skipped.
+    let mut summary = hosts
         .iter()
         .zip(&failures)
-        .map(|((host, port), failure)| format!("{host}:{port}={failure:?}"))
+        .map(|(endpoint, failure)| format!("{endpoint}={failure:?}"))
         .collect::<Vec<_>>()
         .join(" ");
+    let skipped = hosts.len() - failures.len();
+    if skipped > 0 {
+        summary.push_str(&format!(" ({skipped} skipped: lookup deadline)"));
+    }
     crate::alog!("[catalog] lookup failed on every host: {summary}");
     Err(catalog_lookup_error(failures))
 }
@@ -656,14 +706,14 @@ async fn fetch_catalog_transport_query(
     parameter: &str,
     value: &str,
 ) -> Result<Vec<u8>, ResolveError> {
-    fetch_catalog_host(host, port, parameter, value)
+    let endpoint = CatalogEndpoint::Ip(SocketAddr::new(host.parse().unwrap(), port));
+    fetch_catalog_host(&endpoint, parameter, value)
         .await
         .map_err(CatalogHostFailure::into_error)
 }
 
 async fn fetch_catalog_host(
-    host: &str,
-    port: u16,
+    endpoint: &CatalogEndpoint,
     parameter: &str,
     value: &str,
 ) -> Result<Vec<u8>, CatalogHostFailure> {
@@ -696,19 +746,21 @@ async fn fetch_catalog_host(
         .append_pair(parameter, value)
         .append_pair("_s", &signature);
     let path = format!("{}?{}", url.path(), url.query().expect("catalog query"));
+    // `host:port`, with an IPv6 literal in brackets.
+    let authority = endpoint.to_string();
     let request = match crate::engine_profile::identity() {
         // The engine sends catalog servers a randomized Chrome User-Agent per request.
         Some(identity) => crate::engine_profile::engine_request_head(
             &path,
-            &format!("{host}:{port}"),
+            &authority,
             &identity.random_catalog_user_agent(),
         ),
         None => format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: outpace/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: outpace/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
         ),
     };
 
-    let mut stream = crate::proxy::connect_host(host, port)
+    let mut stream = crate::proxy::connect_catalog(endpoint)
         .await
         .map_err(|_| Unavailable(ResolveError::CatalogNetwork("catalog connect failed")))?;
     stream
@@ -1503,6 +1555,95 @@ mod tests {
         ));
     }
 
+    fn multi_file_metainfo() -> Vec<u8> {
+        use ace_wire::bencode::Bencode;
+        use std::collections::BTreeMap;
+        let file = |length: i64, name: &[u8], attr: Option<&[u8]>| {
+            let mut entry = BTreeMap::from([
+                (b"length".to_vec(), Bencode::Int(length)),
+                (
+                    b"path".to_vec(),
+                    Bencode::List(vec![Bencode::Bytes(name.to_vec())]),
+                ),
+            ]);
+            if let Some(attr) = attr {
+                entry.insert(b"attr".to_vec(), Bencode::Bytes(attr.to_vec()));
+            }
+            Bencode::Dict(entry)
+        };
+        let info = Bencode::Dict(BTreeMap::from([
+            (
+                b"files".to_vec(),
+                Bencode::List(vec![
+                    file(100, b"a", None),
+                    file(16_284, b"pad", Some(b"p")),
+                    file(16_385, b"b", None),
+                ]),
+            ),
+            (b"name".to_vec(), Bencode::Bytes(b"synthetic".to_vec())),
+            (b"piece length".to_vec(), Bencode::Int(16_384)),
+            (b"pieces".to_vec(), Bencode::Bytes(vec![0x11; 60])),
+        ]));
+        Bencode::Dict(BTreeMap::from([(b"info".to_vec(), info)])).encode()
+    }
+
+    #[test]
+    fn multi_file_metainfo_keeps_torrent_geometry_and_a_shared_file_table() {
+        let bytes = multi_file_metainfo();
+        let info = vod_info_from_transport(&bytes).unwrap();
+        assert_eq!(info.total_length, 32_769);
+        assert_eq!(info.piece_count(), 3);
+        assert_eq!(
+            info.peer_protocol,
+            ace_wire::handshake::HandshakeProtocol::BitTorrent
+        );
+        let files = info.files.clone().unwrap();
+        assert_eq!(
+            files.as_ref(),
+            [
+                VodFile {
+                    offset: 0,
+                    length: 100,
+                    padding: false
+                },
+                VodFile {
+                    offset: 100,
+                    length: 16_284,
+                    padding: true
+                },
+                VodFile {
+                    offset: 16_384,
+                    length: 16_385,
+                    padding: false
+                },
+            ]
+        );
+        let clone = info.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &files,
+            clone.files.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn whole_content_callers_keep_rejecting_multi_file_metainfo() {
+        // Inspection (get_media_files, analyze_content) and live entry points must never
+        // report the torrent-wide aggregate as one file's size.
+        let bytes = multi_file_metainfo();
+        assert!(matches!(
+            inspect_descriptor(&bytes),
+            Err(ResolveError::Transport("invalid single-file metainfo"))
+        ));
+        assert!(matches!(
+            single_file_vod_info(&bytes),
+            Err(ResolveError::Transport("invalid single-file metainfo"))
+        ));
+        assert!(matches!(
+            stream_info_from_transport(&bytes),
+            Err(ResolveError::Transport("invalid single-file metainfo"))
+        ));
+    }
+
     #[test]
     fn vod_info_rejects_missing_length() {
         for length in [None, Some(0), Some(-1)] {
@@ -2080,7 +2221,7 @@ mod tests {
         );
     }
 
-    fn signed_catalog_response(unsigned: &str) -> String {
+    pub(super) fn signed_catalog_response(unsigned: &str) -> String {
         let mut hasher = Sha1::new();
         hasher.update(unsigned.as_bytes());
         hasher.update(CATALOG_RESPONSE_KEY);
@@ -2487,6 +2628,18 @@ mod failure_cause_tests {
         b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot <xml>";
     const ID: &str = "0123456789abcdef0123456789abcdef01234567";
 
+    pub(super) fn local(port: u16) -> CatalogEndpoint {
+        CatalogEndpoint::Ip(SocketAddr::from(([127, 0, 0, 1], port)))
+    }
+
+    /// A per-host timeout of `host_ms`, with an overall deadline that never binds first.
+    pub(super) fn timing(host_ms: u64) -> CatalogTiming {
+        CatalogTiming {
+            host: Duration::from_millis(host_ms),
+            overall: Duration::from_secs(60),
+        }
+    }
+
     #[tokio::test]
     async fn timeouts_then_a_non_200_host_report_a_network_failure() {
         // #526: hosts that time out, then one that answers every request with a non-200
@@ -2494,12 +2647,8 @@ mod failure_cause_tests {
         let (silent_a, a) = local_catalog(None).await;
         let (silent_b, b) = local_catalog(None).await;
         let (status, c) = local_catalog(Some(NOT_FOUND)).await;
-        let hosts = [
-            ("127.0.0.1", silent_a),
-            ("127.0.0.1", silent_b),
-            ("127.0.0.1", status),
-        ];
-        let error = catalog_transport_bytes_from(&hosts, Duration::from_millis(150), "pid", ID)
+        let hosts = [local(silent_a), local(silent_b), local(status)];
+        let error = catalog_transport_bytes_from(&hosts, timing(150), "pid", ID)
             .await
             .unwrap_err();
         assert_eq!(format!("{error:?}"), "Catalog(\"catalog timeout\")");
@@ -2514,17 +2663,121 @@ mod failure_cause_tests {
         let (silent, a) = local_catalog(None).await;
         let (rejecting, b) = local_catalog(Some(BAD_XML)).await;
         let (status, c) = local_catalog(Some(NOT_FOUND)).await;
-        let hosts = [
-            ("127.0.0.1", silent),
-            ("127.0.0.1", rejecting),
-            ("127.0.0.1", status),
-        ];
-        let error = catalog_transport_bytes_from(&hosts, Duration::from_millis(150), "pid", ID)
+        let hosts = [local(silent), local(rejecting), local(status)];
+        let error = catalog_transport_bytes_from(&hosts, timing(150), "pid", ID)
             .await
             .unwrap_err();
         assert_eq!(format!("{error:?}"), "Catalog(\"bad catalog xml\")");
         assert_eq!(error.failure_kind(), ResolveFailureKind::RejectedMetadata);
         for task in [a, b, c] {
+            task.abort();
+        }
+    }
+
+    /// A catalog host at `bind` that answers one request with a reply signed and bound to that
+    /// request's nonce, and returns the request head it read.
+    async fn signed_catalog(
+        bind: &str,
+    ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<String>)> {
+        let listener = tokio::net::TcpListener::bind(bind).await?;
+        let address = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap();
+            let random = request
+                .split("_r=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap();
+            let body = super::tests::signed_catalog_response(&format!(
+                "<response r=\"{random}\"><torrent>YWJj</torrent><checksum>a9993e364706816aba3e25717850c26c9cd0d89d</checksum></response>",
+            ));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+            request
+        });
+        Ok((address, task))
+    }
+
+    #[tokio::test]
+    async fn lookup_fails_over_in_order_to_a_signed_reply() {
+        // #575: an unreachable host, then one whose reply is rejected, then a valid one. A
+        // rejection is about that host's reply, so the lookup still tries the next host.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let (rejecting, rejecting_task) = local_catalog(Some(BAD_XML)).await;
+        let (valid, valid_task) = signed_catalog("127.0.0.1:0").await.unwrap();
+        let hosts = [
+            local(closed_port),
+            local(rejecting),
+            CatalogEndpoint::Ip(valid),
+        ];
+        let transport = catalog_transport_bytes_from(&hosts, timing(1000), "pid", ID)
+            .await
+            .unwrap();
+        assert_eq!(transport, b"abc");
+        let request = valid_task.await.unwrap();
+        assert!(
+            request.contains(&format!("\r\nHost: {valid}\r\n")),
+            "{request}"
+        );
+        rejecting_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ipv6_endpoints_send_a_bracketed_host_authority() {
+        let Ok((address, task)) = signed_catalog("[::1]:0").await else {
+            eprintln!("skipping ipv6_endpoints_send_a_bracketed_host_authority: no IPv6 loopback");
+            return;
+        };
+        let hosts = [CatalogEndpoint::Ip(address)];
+        let transport = catalog_transport_bytes_from(&hosts, timing(1000), "pid", ID)
+            .await
+            .unwrap();
+        assert_eq!(transport, b"abc");
+        let request = task.await.unwrap();
+        let expected = format!("\r\nHost: [::1]:{}\r\n", address.port());
+        assert!(request.contains(&expected), "{request}");
+    }
+
+    #[tokio::test]
+    async fn the_overall_deadline_skips_the_remaining_hosts() {
+        // The first silent host takes its full per-host timeout, the second only what remains
+        // of the overall deadline, and the third is never dialed.
+        let (silent_a, a) = local_catalog(None).await;
+        let (silent_b, b) = local_catalog(None).await;
+        let untried = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hosts = [
+            local(silent_a),
+            local(silent_b),
+            local(untried.local_addr().unwrap().port()),
+        ];
+        let timing = CatalogTiming {
+            host: Duration::from_millis(150),
+            overall: Duration::from_millis(200),
+        };
+        let started = tokio::time::Instant::now();
+        let error = catalog_transport_bytes_from(&hosts, timing, "pid", ID)
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(format!("{error:?}"), "Catalog(\"catalog timeout\")");
+        assert_eq!(error.failure_kind(), ResolveFailureKind::Network);
+        // A dial would have completed in the kernel backlog even without an accept.
+        let dialed = tokio::time::timeout(Duration::from_millis(50), untried.accept()).await;
+        assert!(dialed.is_err(), "the host past the deadline was dialed");
+        for task in [a, b] {
             task.abort();
         }
     }

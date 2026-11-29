@@ -51,7 +51,18 @@ impl StreamInfo {
     }
 }
 
-/// What a single-file VOD stream needs to be downloaded and verified, from its transport
+/// One raw metainfo `info.files` entry, positioned inside the torrent-wide byte span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VodFile {
+    /// Offset of the first byte inside the torrent-wide span.
+    pub offset: u64,
+    /// Byte length; zero is valid.
+    pub length: u64,
+    /// BEP 47 padding entry: occupies piece space, never selectable content.
+    pub padding: bool,
+}
+
+/// What a VOD torrent needs to be downloaded and verified, from its transport
 /// descriptor. Unlike [`StreamInfo`] (live, in-band RSA signatures), VOD integrity is the
 /// transport's SHA-1 `pieces` list — standard BitTorrent piece hashing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,8 +81,12 @@ pub struct VodInfo {
     pub trackers: Vec<String>,
     /// Per-piece SHA-1 hashes (20 bytes each) from the transport `pieces` key.
     pub piece_hashes: Vec<[u8; 20]>,
-    /// Total content length in bytes (the final piece is truncated to this).
+    /// Torrent-wide content length in bytes (the final piece is truncated to this). For a
+    /// multi-file torrent this spans every file, padding included, and is never itself a
+    /// playable length.
     pub total_length: u64,
+    /// Immutable raw `info.files` table shared by every clone, or `None` for single-file.
+    pub files: Option<std::sync::Arc<[VodFile]>>,
 }
 
 impl VodInfo {

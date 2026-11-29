@@ -1,7 +1,13 @@
-//! Strict, bounded decoding of exported single-file torrent metainfo.
+//! Strict, bounded decoding of exported torrent metainfo.
 //!
 //! This is deliberately separate from encrypted `AceStreamTransport` decoding. Identity
 //! covers the original encoded `info` value, never a reserialized dictionary.
+//!
+//! A single-file `info` carries `length`; a multi-file `info` carries a `files` list
+//! instead (never both). Multi-file geometry is torrent-wide: pieces span the concatenation
+//! of every listed file in order, BEP 47 padding entries included, and each file's offset is
+//! the checked sum of the lengths before it. File paths are validated display-only text:
+//! they never name anything on disk and are never logged.
 
 use crate::bencode::Bencode;
 use crate::{Result, WireError};
@@ -16,17 +22,51 @@ const BLOCK_LENGTH: u64 = 16_384;
 const MAX_PIECE_LENGTH: u64 = 8 * 1_048_576;
 const MAX_TRACKERS: usize = 128;
 const MAX_TRACKER_BYTES: usize = 2_048;
+/// Upper bound on `info.files` entries; the shared value budget bounds it further.
+pub const MAX_FILES: usize = 8_192;
+const MAX_PATH_COMPONENTS: usize = 64;
+const MAX_PATH_COMPONENT_BYTES: usize = 255;
 
-/// Validated geometry, piece integrity and discovery data for a single-file VOD.
+/// Validated geometry, piece integrity and discovery data for a VOD torrent.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Metainfo {
     /// Content protection from the authoritative info dictionary.
     pub protection: crate::protection::Protection,
     pub infohash: [u8; 20],
     pub piece_length: u64,
+    /// Torrent-wide byte length: the single file, or every `info.files` entry in order
+    /// (padding included).
     pub total_length: u64,
     pub piece_hashes: Vec<[u8; 20]>,
     pub trackers: Vec<String>,
+    /// `info.files` in raw order, or `None` for a single-file `info.length` torrent.
+    pub files: Option<Vec<MetainfoFile>>,
+}
+
+/// One raw `info.files` entry, positioned inside the torrent-wide byte span.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MetainfoFile {
+    /// Offset of the first byte inside the torrent-wide span.
+    pub offset: u64,
+    /// Byte length; zero-length entries are valid.
+    pub length: u64,
+    /// BEP 47 padding entry (`attr` contains `p`). Its bytes occupy piece space but are
+    /// not content.
+    pub padding: bool,
+    /// Validated, display-only path components. Never used to build a filesystem path.
+    pub path: Vec<String>,
+}
+
+impl std::fmt::Debug for MetainfoFile {
+    // Names are user content: keep them out of logs and panic messages.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetainfoFile")
+            .field("offset", &self.offset)
+            .field("length", &self.length)
+            .field("padding", &self.padding)
+            .field("path_components", &self.path.len())
+            .finish()
+    }
 }
 
 /// Decode one complete exported metainfo file. No prefix recovery or framing guesses.
@@ -48,10 +88,23 @@ pub fn decode_metainfo(bytes: &[u8]) -> Result<Metainfo> {
         .get(b"info")
         .filter(|v| matches!(v, Bencode::Dict(_)))
         .ok_or(WireError::Invalid("metainfo missing info dictionary"))?;
-    if info.get(b"files").is_some() {
-        return Err(WireError::Invalid("multi-file metainfo is not supported"));
-    }
-    let total_length = positive(info, b"length")?;
+    let (total_length, files) = match (info.get(b"length"), info.get(b"files")) {
+        (Some(_), Some(_)) => {
+            return Err(WireError::Invalid("metainfo has both length and files"));
+        }
+        (_, Some(files)) => {
+            let files = decode_files(files)?;
+            let total = files
+                .last()
+                .map(|file| file.offset + file.length)
+                .unwrap_or_default();
+            if total == 0 {
+                return Err(WireError::Invalid("multi-file metainfo has no content"));
+            }
+            (total, Some(files))
+        }
+        (_, None) => (positive(info, b"length")?, None),
+    };
     let piece_length = positive(info, b"piece length")?;
     if piece_length > MAX_PIECE_LENGTH
         || !piece_length.is_multiple_of(BLOCK_LENGTH)
@@ -81,7 +134,82 @@ pub fn decode_metainfo(bytes: &[u8]) -> Result<Metainfo> {
         total_length,
         piece_hashes: pieces.as_chunks::<20>().0.to_vec(),
         trackers: trackers(&root)?,
+        files,
     })
+}
+
+/// Decode `info.files` in raw order with checked, contiguous offsets.
+fn decode_files(value: &Bencode) -> Result<Vec<MetainfoFile>> {
+    let Bencode::List(entries) = value else {
+        return Err(WireError::Invalid("invalid metainfo files"));
+    };
+    if entries.is_empty() || entries.len() > MAX_FILES {
+        return Err(WireError::Invalid("invalid metainfo file count"));
+    }
+    let mut offset = 0u64;
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if !matches!(entry, Bencode::Dict(_)) {
+            return Err(WireError::Invalid("invalid metainfo file entry"));
+        }
+        let length = entry
+            .get(b"length")
+            .and_then(Bencode::as_int)
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(WireError::Invalid("invalid metainfo file length"))?;
+        let padding = match entry.get(b"attr") {
+            None => false,
+            Some(Bencode::Bytes(attr)) => attr.contains(&b'p'),
+            Some(_) => return Err(WireError::Invalid("invalid metainfo file attr")),
+        };
+        let path = entry
+            .get(b"path")
+            .ok_or(WireError::Invalid("missing metainfo file path"))
+            .and_then(decode_path)?;
+        let end = offset
+            .checked_add(length)
+            .filter(|end| *end <= i64::MAX as u64)
+            .ok_or(WireError::Invalid("metainfo file offsets overflow"))?;
+        files.push(MetainfoFile {
+            offset,
+            length,
+            padding,
+            path,
+        });
+        offset = end;
+    }
+    Ok(files)
+}
+
+/// Accept only strict UTF-8 components that cannot address anything outside one name:
+/// no separators, NUL or other control characters, and no `.`/`..`.
+fn decode_path(value: &Bencode) -> Result<Vec<String>> {
+    let Bencode::List(components) = value else {
+        return Err(WireError::Invalid("invalid metainfo file path"));
+    };
+    if components.is_empty() || components.len() > MAX_PATH_COMPONENTS {
+        return Err(WireError::Invalid("invalid metainfo file path"));
+    }
+    components
+        .iter()
+        .map(|component| {
+            let bytes = component
+                .as_bytes()
+                .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_PATH_COMPONENT_BYTES)
+                .ok_or(WireError::Invalid("invalid metainfo path component"))?;
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| WireError::Invalid("metainfo path is not utf-8"))?;
+            if text == "."
+                || text == ".."
+                || text
+                    .chars()
+                    .any(|c| c == '/' || c == '\\' || c.is_control())
+            {
+                return Err(WireError::Invalid("unsafe metainfo path component"));
+            }
+            Ok(text.to_owned())
+        })
+        .collect()
 }
 
 fn positive(info: &Bencode, key: &[u8]) -> Result<u64> {

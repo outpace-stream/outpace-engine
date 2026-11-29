@@ -522,6 +522,35 @@ native timeshift; see [managed-origin TS replay](timeshift.md#managed-origin-ts-
 checks must look at it as well as `/streams`, because relay viewers are not stream
 sessions.
 
+### Local engine aliases
+
+A catalog-authenticated content-id entry may name the broadcaster's own stock engine,
+for example `http://127.0.0.1:6878/ace/getstream?id=<content id>`. That URL is a typed
+reference, not an origin: Outpace never fetches it, hands it to a player or relays it.
+It qualifies only when all of these hold, checked on the raw text so that no URL
+normalisation widens the accepted forms:
+
+- scheme `http://`, no userinfo, no fragment;
+- host a literal loopback address in canonical form (`127.0.0.0/8` dotted decimal, or
+  `[::1]`), never a name; an optional canonical decimal port;
+- path exactly `/ace/manifest.m3u8` or `/ace/getstream`;
+- a query of `key=value` pairs, strictly percent-decoded, holding exactly one
+  `infohash`, `id` or `content_id` key with a 40-hex value and nothing else.
+
+A manifest URL on `localhost`, a dotted-digit `127.` host or a loopback IPv6 literal, with a path
+under `/ace/`, that fails any rule is refused: native starts answer `422`
+(`unresolvable`) and compat starts return their in-band error. Any other manifest URL
+keeps the HLS handoff above. A qualifying alias resolves its target
+once through the normal resolver: an infohash target needs an authenticated catalog
+descriptor bound to that infohash, and a content-id target follows the content-id rules
+below, its own HLS origin being handed off as usual. A target that is itself such an
+alias, or the requested content id, is refused. The session stays keyed by the
+requested content id. Nothing about the alias is cached: the requested entry is looked
+up on every resolution, as for any HLS-origin entry (twice on a cold compat start, which
+resolves once to answer and once to open), while the verified target lands in the usual
+infohash index or catalog cache. Private peer mode never consults the catalog,
+so it never sees an alias. Errors and logs name neither the URL nor its identifiers.
+
 ## Content-id resolution
 
 Live and VOD content-id inputs resolve through the catalog by default. Catalog failure

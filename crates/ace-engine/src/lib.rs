@@ -68,6 +68,7 @@ pub mod support_control;
 pub(crate) mod test_media;
 pub mod testprovider;
 pub mod transport_url;
+pub mod vod_select;
 #[cfg(windows)]
 mod win_acl;
 #[cfg(windows)]

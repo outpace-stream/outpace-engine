@@ -183,7 +183,8 @@ played before can still start:
 - The saved copy only helps if the swarm still uses the same infohash. If the start then
   stays in `connecting`, the channel has probably moved to a new swarm. Only a fresh catalog
   answer can fix that: try a VPN or `OUTPACE_PROXY` for the catalog requests (see
-  [Outbound Proxy](Outbound-Proxy)).
+  [Outbound Proxy](Outbound-Proxy)), or, on edge builds, list catalog endpoints your network
+  can reach in [`OUTPACE_CATALOG_HOSTS`](Configuration#catalog-hosts).
 - An error status from every catalog host (such as `403` or `503`) counts as an outage and
   falls back. A page served with status `200` that isn't a catalog reply counts as a
   rejection, so it doesn't fall back. The `[catalog] lookup failed on every host:` line shows
@@ -214,6 +215,9 @@ with `no_peers`:
   content is gone for good.
 - A content id of a broadcast made by another Outpace daemon only resolves with
   `OUTPACE_BEP9_CONTENT_ID_FALLBACK=1`. See [Broadcasting](Broadcasting#watching-a-broadcast).
+  If it still fails with `no metadata peer responded`, check that the receiver can reach the
+  broadcaster's trackers: a broadcaster with custom `OUTPACE_TRACKERS` needs the same entries
+  on the receiver, or a working DHT (no outbound proxy).
 
 `[dht] walk done: ... peers=N` tells you how many peers the DHT found. When a search runs
 out of nodes to ask before finding any peer, it asks the bootstrap routers once more,

@@ -279,6 +279,7 @@ mod seeder_tests {
             trackers: vec![],
             piece_hashes,
             total_length: total_len,
+            files: None,
         };
         (content, info)
     }

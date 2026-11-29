@@ -155,7 +155,7 @@ fn metadata_error(error: ace_swarm::resolve::ResolveError) -> LocalDescriptorErr
     }
 }
 fn decode_descriptor(bytes: &[u8]) -> Result<LocalDescriptor, LocalDescriptorError> {
-    use ace_swarm::resolve::{stream_info_from_transport, vod_info_from_transport};
+    use ace_swarm::resolve::{single_file_vod_info, stream_info_from_transport};
     let live = if ace_wire::infohash::is_transport_file(bytes) {
         ace_wire::transport::decode_transport(bytes)
             .map_err(|error| match error {
@@ -171,7 +171,7 @@ fn decode_descriptor(bytes: &[u8]) -> Result<LocalDescriptor, LocalDescriptorErr
         info.ensure_playable().map_err(metadata_error)?;
         Ok(LocalDescriptor::Live(info))
     } else {
-        let info = vod_info_from_transport(bytes).map_err(metadata_error)?;
+        let info = single_file_vod_info(bytes).map_err(metadata_error)?;
         info.ensure_playable().map_err(metadata_error)?;
         Ok(LocalDescriptor::Vod(info))
     }
@@ -320,6 +320,17 @@ mod tests {
             Some(LocalDescriptor::Vod(_))
         ));
         assert!(!format!("{map:?}").contains(vod.0.to_str().unwrap()));
+    }
+
+    #[test]
+    fn local_map_rejects_multi_file_vod() {
+        let fixture = Fixture::new(include_bytes!(
+            "../../../tests/vectors/metainfo/multi-file-padded.torrent"
+        ));
+        assert!(matches!(
+            LocalDescriptors::from_config(Some(&fixture.config())),
+            Err(LocalDescriptorError::Metadata)
+        ));
     }
 
     #[test]

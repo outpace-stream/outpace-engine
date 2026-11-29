@@ -23,7 +23,8 @@ reads.
 - **Units** are in the setting name: `_MS` is milliseconds, `_SECS`/`_SECONDS` is seconds and
   `_BYTES` is bytes. Byte values are plain integers: write `134217728`, not `128MiB`.
 - **Addresses** are numeric socket addresses: `127.0.0.1:6878`, `0.0.0.0:8621`,
-  `[::1]:6878`. Hostnames aren't accepted. The one exception is the host in `OUTPACE_PROXY`.
+  `[::1]:6878`. Hostnames aren't accepted. The exceptions are the host in `OUTPACE_PROXY` and
+  the entries in `OUTPACE_CATALOG_HOSTS`.
 
 ### Exposed defaults
 
@@ -150,7 +151,7 @@ See [Broadcasting](Broadcasting).
 | `OUTPACE_BROADCAST_SOURCES` | `{}` | JSON object, at most 64 names and 256 KiB | all | HTTP(S) MPEG-TS sources to pull from and broadcast at startup. URLs can contain tokens, so treat this as a secret. An explicitly empty value is an error. |
 | `OUTPACE_BROADCAST_CATALOG_REGISTER` | `false` | boolean | 1.3.0 | Register each public broadcast with the AceStream catalog, as the original engine does, so its catalog `acestream://` id plays on stock clients. Sends the transport descriptor to the catalog operator. Ignored in private peer mode. When off, broadcasts can still opt in one at a time (edge): `outpace broadcast <name> --register`, `POST /broadcast/<name>/register` or a profile's `register` key. Turning the flag off doesn't clear such a saved choice. See [Broadcasting](Broadcasting#registering-with-the-acestream-catalog). |
 | `OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE` | off | exact `1` | all | Let broadcast pull sources use private, loopback, CGNAT and IPv6 ULA addresses. Link-local and cloud-metadata addresses stay blocked. |
-| `OUTPACE_TRACKERS` | built-in public tracker | comma-separated URLs, at most 64 kept | all | Trackers written into **new** broadcast descriptors and used for their announcements. When set, it fully replaces the default. Outpace itself only announces to lowercase `udp://` entries. Existing broadcasts keep the trackers they were created with. |
+| `OUTPACE_TRACKERS` | built-in public tracker | comma-separated URLs, at most 64 kept | all | Trackers written into **new** broadcast descriptors and used for their announcements. When set, it fully replaces the default. Outpace itself only announces to lowercase `udp://` entries. Existing broadcasts keep the trackers they were created with. From `edge` (not yet in a numbered release) the entries are also asked, after the built-in tracker, when this daemon or `outpace play` resolves a content id through `OUTPACE_BEP9_CONTENT_ID_FALLBACK`. |
 | `OUTPACE_SRT_BIND` | unset (off) | numeric socket address | srt build | Turns on the SRT listener (UDP), for example `127.0.0.1:9000`. Starting a non-SRT build with this set fails. |
 | `OUTPACE_SRT_PASSPHRASE_FILE` | unset | absolute file path | srt build | Required with `OUTPACE_SRT_BIND`. The file holds a 10–79 byte passphrase, is owned by the daemon user, and has no group or other permissions. |
 | `OUTPACE_SRT_LATENCY_MS` | `120` | 20–2000 | srt build | SRT receiver latency. |
@@ -199,6 +200,10 @@ fully cached needs nothing. It must fit with a margin to spare: the larger of
 `OUTPACE_VOD_DISK_RESERVE_BYTES` and 5% of the bytes needed. Otherwise the start is refused with
 `507` and the `no_space` code ([error codes](Playing-Streams#native-error-responses)).
 
+For one file of a multi-file torrent ([Multi-file VOD](Playing-Streams#multi-file-vod)), the
+check uses the pieces covering that file, minus those already cached, and runs the first time
+each file is selected instead of once for the whole torrent.
+
 The check is one filesystem query per VOD start. It uses `statvfs` on Linux, Android, macOS
 and the BSDs, and `GetDiskFreeSpaceExW` on Windows. Where free space can't be read, the start
 is allowed. The memory cache and live streams skip it. If the disk fills during a download
@@ -244,8 +249,9 @@ See [Private Peer Mode](Private-Peer-Mode).
 
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
-| `OUTPACE_ACE_PEERS` | unset | comma-separated `IPv4:port` | all | Extra bootstrap peers tried on every live stream. In public mode malformed entries are skipped silently; in private mode they must be in the allowlist. |
-| `OUTPACE_BEP9_CONTENT_ID_FALLBACK` | `false` | boolean | all | If the catalog can't resolve a content id, ask peers for its metadata. Needed to play an Outpace broadcast's `acestream://` link from a **different** daemon. |
+| `OUTPACE_ACE_PEERS` | unset | comma-separated `IPv4:port` | all | Extra bootstrap peers tried on every live stream. In public mode malformed entries are skipped silently; in private mode they must be in the allowlist. For a content-id lookup through `OUTPACE_BEP9_CONTENT_ID_FALLBACK` they are not extra: when set, only they are asked, instead of trackers and the DHT. |
+| `OUTPACE_CATALOG_HOSTS` | the built-in hosts | comma-separated `host[:port]`, at most 8 entries | edge | Catalog endpoints tried in order for content-id and infohash lookups. See [Catalog hosts](#catalog-hosts). |
+| `OUTPACE_BEP9_CONTENT_ID_FALLBACK` | `false` | boolean | all | If the catalog can't resolve a content id, ask peers for its metadata. Needed to play an Outpace broadcast's `acestream://` link from a **different** daemon. Peers come from the built-in tracker, the `udp://` entries of `OUTPACE_TRACKERS` and the DHT, or only from `OUTPACE_ACE_PEERS` when that is set (only from the allowed peers in private mode). Up to four are tried at once. See [Broadcasting](Broadcasting#watching-a-broadcast). |
 | `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` | `64` | integer `0`–`512`, `0` = off | 1.4.0 | How many content ids keep their last good catalog descriptor, so they still play while the catalog is unreachable. See [Last-known-good descriptors](#last-known-good-descriptors). |
 | `OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT` | off | exact `1` | all | Allow transport-file URLs on private, loopback or CGNAT hosts. Link-local, multicast and documentation ranges stay blocked. For self-hosted LAN swarms. |
 | `OUTPACE_TRACKER_ALLOW_NON_GLOBAL` | off | exact `1` | all | Allow announcing to trackers on private or local addresses. For self-hosted or offline swarms. |
@@ -285,6 +291,44 @@ catalog isn't.
 
 The log shows `[resolve] catalog unreachable; using the last-known-good descriptor stored
 <N>m ago` each time a saved descriptor is used.
+
+### Catalog hosts
+
+Outpace looks up content IDs and infohashes in the signed AceStream catalog. By default,
+it tries four built-in catalog hosts in a fixed order. If your network can't reach them, set
+`OUTPACE_CATALOG_HOSTS` (edge) to your own list, tried in the order given:
+
+```dotenv
+OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
+```
+
+- Each entry is an ASCII DNS name, an IPv4 address or an IPv6 address, with an optional port.
+  The default port is `8081`, as used by the built-in hosts. To specify an IPv6 port, enclose
+  the address in brackets. For example, `2001:db8::10` uses `8081` and `[2001:db8::10]:8082`
+  uses `8082`.
+- Spaces around entries are ignored. An empty value, an empty entry, a malformed name or
+  address, a port outside `1` to `65535`, or more than 8 entries fails startup. The error
+  names the entry number and the rule it broke, not the value.
+- The list replaces the built-in hosts rather than adding to them.
+- Every endpoint must serve the AceStream catalog protocol. A lookup tries the next host
+  after a connection failure, timeout or rejected catalog reply. The first reply that passes
+  the signature, nonce and checksum checks supplies the descriptor. Outpace then decodes it
+  and, for an infohash lookup, checks that it matches the requested infohash. A mismatch fails
+  the lookup.
+- Each host gets at most 4 seconds and the whole lookup at most 16 seconds, so later hosts
+  may be skipped. The `[catalog] lookup failed on every host:` log line gives the reason
+  for each failed attempt and the number of hosts skipped.
+- The system resolver resolves names, or the proxy resolves them while
+  [`OUTPACE_PROXY`](#outbound-proxy) is in use. Resolved addresses share the host's timeout,
+  so a slow connection attempt may use the time available to subsequent addresses.
+- The daemon and `outpace play` both read the list, and their startup log shows the number
+  of configured hosts. Private peer mode skips the list because it never contacts the catalog.
+- The first custom list installed at startup applies to the whole process. Restart Outpace
+  to change or remove it. When embedding Outpace, later runtime instances share that list,
+  even if created with the default configuration.
+- Stream search and broadcast catalog registration use other services and ignore it.
+- If every host fails, an HTTP `200` response that fails catalog reply validation counts as
+  a rejection and prevents [last-known-good descriptor fallback](#last-known-good-descriptors).
 
 ## Limits and admission
 
