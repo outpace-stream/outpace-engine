@@ -189,14 +189,14 @@ impl BroadcastCursor {
         Ok(())
     }
 
-    fn record(&self, reserved_until: u64) -> Option<PersistedBroadcast> {
+    fn record(&self, reserved_until: u64, register: bool) -> Option<PersistedBroadcast> {
         let catalog = *self.catalog.lock().unwrap();
         self.sink.as_ref().map(|sink| PersistedBroadcast {
             transport: sink.transport.clone(),
             key_pkcs1_pem: sink.key_pkcs1_pem.clone(),
             next_piece: self.start_piece(),
             reserved_until: Some(reserved_until),
-            register: catalog.register,
+            register: catalog.register || register,
             catalog_content_id: catalog.id,
         })
     }
@@ -204,8 +204,13 @@ impl BroadcastCursor {
     // Called only under publication, so a diagnostic flush cannot race an extension and
     // write an older reservation after it. The blocking guard also fences deletion.
     async fn save(&self, reservation: u64) -> Result<(), BroadcastError> {
+        self.save_as(reservation, false).await
+    }
+
+    /// `save`, writing the registration intent as set when `register` is true.
+    async fn save_as(&self, reservation: u64, register: bool) -> Result<(), BroadcastError> {
         self.check()?;
-        let Some(rec) = self.record(reservation) else {
+        let Some(rec) = self.record(reservation, register) else {
             return Ok(());
         };
         let sink = self.sink.as_ref().unwrap().clone();
@@ -268,6 +273,19 @@ impl BroadcastCursor {
     pub async fn flush(&self) -> Result<(), BroadcastError> {
         let _publication = self.publication.lock().await;
         self.save(self.reserved_until()).await
+    }
+
+    /// Save the registration intent, then set it in memory: a failed save leaves it unset,
+    /// so a retry saves again. Publication fences every other cursor write in between.
+    /// Returns whether the intent was newly set.
+    async fn save_register_intent(&self) -> Result<bool, BroadcastError> {
+        let _publication = self.publication.lock().await;
+        if self.register_intent() {
+            return Ok(false);
+        }
+        self.save_as(self.reserved_until(), true).await?;
+        self.catalog.lock().unwrap().register = true;
+        Ok(true)
     }
 }
 
@@ -764,7 +782,12 @@ impl BroadcastRegistry {
         }
         let state = entry.state.clone();
         let name = name.to_owned();
-        let options = self.options.get(&name).cloned().unwrap_or_default();
+        let mut options = self.options.get(&name).cloned().unwrap_or_default();
+        if options.register && !self.catalog_allowed.load(Ordering::SeqCst) {
+            // A private-era descriptor must never publish later without a fresh opt-in.
+            options.register = false;
+            crate::alog!("[broadcast] {name}: profile register ignored in private peer mode");
+        }
         let trackers = trackers.to_vec();
         let seed_registry = seed_registry.clone();
         let persist = self.persist.clone();
@@ -1003,8 +1026,8 @@ impl BroadcastRegistry {
         tasks.push(task);
     }
 
-    /// Set and save the sticky catalog registration intent of an existing broadcast and, with
-    /// `start`, begin registering it now. Never mints an identity.
+    /// Save and set the sticky catalog registration intent of an existing broadcast and, with
+    /// `start`, begin registering it now if it is announcing. Never mints an identity.
     pub(crate) async fn request_registration(
         &self,
         name: &str,
@@ -1016,24 +1039,36 @@ impl BroadcastRegistry {
         let Some(entry) = self.by_name.lock().unwrap().get(name).cloned() else {
             return Ok(CatalogRegistration::Unknown);
         };
-        let (bc, newly) = {
+        let existing = entry.state.data.lock().unwrap().broadcast.clone();
+        let bc = match existing {
+            Some(bc) => bc,
+            None => {
+                // An identity may still be initializing: wait for it rather than report 404.
+                let _lifecycle = Self::lock_lifecycle(&entry).await?;
+                let data = entry.state.data.lock().unwrap();
+                match data.broadcast.clone() {
+                    Some(bc) => bc,
+                    None => return Ok(CatalogRegistration::Unknown),
+                }
+            }
+        };
+        {
             let data = entry.state.data.lock().unwrap();
-            let Some(bc) = data.broadcast.clone() else {
-                return Ok(CatalogRegistration::Unknown);
-            };
             Self::check_entry(&entry.state, &data)?;
-            bc.cursor.check()?;
-            let newly = !std::mem::replace(&mut bc.cursor.catalog.lock().unwrap().register, true);
-            if start {
+        }
+        bc.cursor.check()?;
+        if bc.cursor.save_register_intent().await? {
+            crate::alog!("[broadcast] {name}: catalog registration requested");
+        }
+        if start {
+            // Only an announcing broadcast registers now; otherwise announcing starts it.
+            let data = entry.state.data.lock().unwrap();
+            Self::check_entry(&entry.state, &data)?;
+            if data.announcing {
                 let mut tasks = entry.tasks.lock().unwrap();
                 tasks.retain(|task| !task.is_finished());
                 self.start_registration(&entry, &mut tasks, name, &bc);
             }
-            (bc, newly)
-        };
-        if newly {
-            bc.cursor.flush().await?;
-            crate::alog!("[broadcast] {name}: catalog registration requested");
         }
         Ok(match self.catalog_content_id(&bc.content_id) {
             Some(id) => CatalogRegistration::Registered(id),
@@ -1043,8 +1078,17 @@ impl BroadcastRegistry {
 
     /// The AceStream catalog content id registered for the broadcast whose raw transport hash
     /// is `content_id`, once registration has succeeded.
+    /// Never reported in private peer mode, where a saved id stays on disk only.
     pub fn catalog_content_id(&self, content_id: &[u8; 20]) -> Option<[u8; 20]> {
+        if !self.catalog_allowed.load(Ordering::SeqCst) {
+            return None;
+        }
         self.catalog_ids.lock().unwrap().get(content_id).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_allowed(&self) -> bool {
+        self.catalog_allowed.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]

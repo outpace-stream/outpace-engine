@@ -111,17 +111,21 @@ only deleting the broadcast, which discards its identity, clears it. This mirror
 which registers one broadcast when the user asks for its content id, and the fact that no
 unregister call is known. State files written before this field load with it unset.
 
-`POST /broadcast/<name>/register` saves the intent and, unless an id is already known, starts
-registration at once without waiting for announcing. It returns `200` with
+`POST /broadcast/<name>/register` saves the intent first, then sets it in memory, so a failed
+save leaves nothing set. If the broadcast is announcing and no id is known it starts
+registration now; otherwise registration starts when the broadcast starts announcing, as with
+`--register`. It returns `200` with
 `catalog_content_id` when the id is known and `202` with `null` otherwise. One registration
 task runs per broadcast identity at most, whichever path starts it.
 
 Failures retry with backoff from 30 s up to 30 min. The task is cancelled with the broadcast.
 Once the catalog answers, the id is kept in memory, keyed by the transport hash, and saved in
 the state file (`catalog_content_id`, 40 hex digits). On resume a saved id is loaded and no
-`checktorrent` round is sent; a malformed saved id is ignored and registration runs again,
-which `checktorrent` answers with the same id. Registration never runs in private peer mode,
-whatever the broadcast has saved, and the global setting stays off by default.
+`checktorrent` round is sent. A malformed saved id (or a non-boolean `register`) is ignored;
+when the intent or the global setting is on, registration then runs again and `checktorrent`
+answers with the same id. Registration never runs in private peer mode, whatever the
+broadcast has saved: a saved id is not reported, and a profile's `register` key is not
+saved. The global setting stays off by default.
 
 The descriptor-hash content id and the BEP-9 fallback policy (note 63) are unchanged. A catalog
 id is a separate value from the descriptor hash Outpace prints.

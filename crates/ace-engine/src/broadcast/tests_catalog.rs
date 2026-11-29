@@ -512,3 +512,160 @@ async fn a_profile_register_option_opts_the_broadcast_in() {
     resumed.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn a_request_waits_for_announcing_before_registering() {
+    let dir = temp_dir();
+    let registry = BroadcastRegistry::with_persist(&dir, CacheType::Memory, PathBuf::new());
+    registry.set_test_announcer(Arc::new(|_, _| Box::pin(std::future::pending::<()>())));
+    let calls = pending_registrar(&registry);
+    registry
+        .mint("synthetic-wait", &[], &SeedRegistry::new(), 8 << 20)
+        .await
+        .unwrap();
+    assert_eq!(
+        registry
+            .request_registration("synthetic-wait", true)
+            .await
+            .unwrap(),
+        CatalogRegistration::Pending
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "not announcing yet");
+    // No inbound port: still not announcing, so still nothing is sent.
+    let (_none_tx, none) = watch::channel(None);
+    registry
+        .ensure_announcing("synthetic-wait", none)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let (_port_tx, port) = watch::channel(Some(4661));
+    registry
+        .ensure_announcing("synthetic-wait", port)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    registry.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Fails every write while armed.
+struct FailWrites(std::sync::atomic::AtomicBool);
+impl crate::broadcast_persist::TestPersistIo for FailWrites {
+    fn before(
+        &self,
+        operation: crate::broadcast_persist::PersistOperation,
+        _: &std::path::Path,
+        _: Option<&std::path::Path>,
+    ) -> std::io::Result<()> {
+        if operation == crate::broadcast_persist::PersistOperation::Write
+            && self.0.load(Ordering::SeqCst)
+        {
+            return Err(std::io::Error::other("synthetic write failure"));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_failed_intent_save_sets_nothing_and_starts_nothing() {
+    let dir = temp_dir();
+    let fail = Arc::new(FailWrites(std::sync::atomic::AtomicBool::new(false)));
+    let registry = BroadcastRegistry::with_test_persist(
+        crate::broadcast_persist::BroadcastPersist::with_test_io(&dir, fail.clone()),
+    );
+    registry.set_test_announcer(Arc::new(|_, _| Box::pin(std::future::pending::<()>())));
+    let calls = pending_registrar(&registry);
+    let bc = registry
+        .mint("synthetic-fail", &[], &SeedRegistry::new(), 8 << 20)
+        .await
+        .unwrap();
+    let (_port_tx, port) = watch::channel(Some(4661));
+    registry
+        .ensure_announcing("synthetic-fail", port)
+        .await
+        .unwrap();
+    fail.0.store(true, Ordering::SeqCst);
+    assert_eq!(
+        registry
+            .request_registration("synthetic-fail", true)
+            .await
+            .unwrap_err(),
+        super::BroadcastError::PersistenceFailed
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!bc.cursor.register_intent(), "no in-memory intent");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no registration started");
+    assert!(state_json(&dir, "synthetic-fail").get("register").is_none());
+    registry.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn private_mode_ignores_a_profile_register_key_and_hides_a_saved_id() {
+    let dir = temp_dir();
+    let (registry, _, _) = registry_with(&dir, vec![Ok(CATALOG_ID)]);
+    registry.set_catalog_registration(true);
+    let bc = registry
+        .mint("synthetic-hidden", &[], &SeedRegistry::new(), 8 << 20)
+        .await
+        .unwrap();
+    let (_port_tx, port) = watch::channel(Some(4661));
+    registry
+        .ensure_announcing("synthetic-hidden", port)
+        .await
+        .unwrap();
+    wait_for_saved_id(&dir, "synthetic-hidden").await;
+    registry.shutdown().await.unwrap();
+
+    let options = std::collections::BTreeMap::from([
+        (
+            "synthetic-hidden".to_owned(),
+            crate::broadcast_options::BroadcastOptions {
+                register: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "synthetic-private-profile".to_owned(),
+            crate::broadcast_options::BroadcastOptions {
+                register: true,
+                ..Default::default()
+            },
+        ),
+    ]);
+    let private = BroadcastRegistry::with_persist_and_options(
+        &dir,
+        CacheType::Memory,
+        PathBuf::new(),
+        options,
+    )
+    .unwrap();
+    private.set_catalog_allowed(false);
+    private
+        .reload_persisted(&SeedRegistry::new(), 8 << 20, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(private.catalog_content_id(&bc.content_id), None);
+    let minted = private
+        .mint(
+            "synthetic-private-profile",
+            &[],
+            &SeedRegistry::new(),
+            8 << 20,
+        )
+        .await
+        .unwrap();
+    assert!(!minted.cursor.register_intent());
+    assert!(state_json(&dir, "synthetic-private-profile")
+        .get("register")
+        .is_none());
+    // The saved id stays on disk for a later public run.
+    assert!(state_json(&dir, "synthetic-hidden")
+        .get("catalog_content_id")
+        .is_some());
+    private.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

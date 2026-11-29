@@ -12,8 +12,8 @@ In private mode outpace:
 - doesn't resolve content ids through the public catalog or fetch descriptor URLs. You play
   local descriptor files instead;
 - never registers broadcasts with the AceStream catalog: `POST /broadcast/<name>/register`
-  returns `422 catalog_disabled_in_private_mode`, and a broadcast's saved registration choice
-  is ignored.
+  returns `422 catalog_disabled_in_private_mode`, a broadcast's saved registration choice and
+  catalog id are ignored, and a profile's `register` key is not saved.
 
 ## Requirements
 

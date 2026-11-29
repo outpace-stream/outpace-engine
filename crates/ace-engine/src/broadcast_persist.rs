@@ -37,8 +37,9 @@ struct OnDisk {
     next_piece: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reserved_until: Option<u64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    register: bool,
+    // Any JSON value: only `true` opts in; another value loads as unset, not as corrupt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    register: Option<serde_json::Value>,
     // Any JSON value: a malformed id is dropped on load instead of rejecting the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     catalog_content_id: Option<serde_json::Value>,
@@ -138,7 +139,7 @@ impl BroadcastPersist {
             key_pkcs1_pem: rec.key_pkcs1_pem.clone(),
             next_piece: rec.next_piece,
             reserved_until: rec.reserved_until,
-            register: rec.register,
+            register: rec.register.then_some(serde_json::Value::Bool(true)),
             catalog_content_id: rec
                 .catalog_content_id
                 .map(|id| serde_json::Value::String(hex::encode(id))),
@@ -352,7 +353,7 @@ fn load_record(path: &Path) -> io::Result<PersistedBroadcast> {
         key_pkcs1_pem: on_disk.key_pkcs1_pem,
         next_piece: on_disk.next_piece,
         reserved_until: on_disk.reserved_until,
-        register: on_disk.register,
+        register: on_disk.register == Some(serde_json::Value::Bool(true)),
         catalog_content_id: parse_catalog_id(on_disk.catalog_content_id),
     })
 }
@@ -420,6 +421,22 @@ mod tests {
             json["catalog_content_id"] = serde_json::from_str(bad).unwrap();
             std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
             assert_eq!(p.load("bad").unwrap().unwrap(), sample(), "{bad}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_non_boolean_register_loads_as_unset() {
+        for bad in [r#""yes""#, "1", "null", "{}", "false"] {
+            let dir = tmp_dir();
+            let p = BroadcastPersist::new(&dir);
+            p.save("odd", &sample()).unwrap();
+            let path = dir.join("broadcasts/odd.json");
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            json["register"] = serde_json::from_str(bad).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+            assert_eq!(p.load("odd").unwrap().unwrap(), sample(), "{bad}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

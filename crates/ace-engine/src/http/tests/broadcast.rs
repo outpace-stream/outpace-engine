@@ -533,9 +533,47 @@ async fn broadcast_register_route_is_guarded_like_the_other_broadcast_routes() {
 }
 
 #[tokio::test]
+async fn broadcast_register_saves_intent_and_waits_until_announcing() {
+    // No inbound port, so the broadcast never announces: the POST only saves the intent.
+    let st = broadcast_state();
+    let registry = st.broadcasts.as_ref().unwrap().registry.clone();
+    registry.set_test_announcer(Arc::new(|_, _| Box::pin(std::future::pending())));
+    let (calls, _release) = gated_registrar(&registry, [0x5a; 20]);
+    let app = router(st);
+    let put = app
+        .clone()
+        .oneshot(
+            Request::put("/broadcast/synthetic-idle")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::OK);
+    let (status, body) = post_register(&app, "synthetic-idle").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["catalog_content_id"], serde_json::Value::Null);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "not announcing: nothing sent"
+    );
+    assert!(registry
+        .get("synthetic-idle")
+        .await
+        .unwrap()
+        .cursor
+        .register_intent());
+    registry.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn broadcast_register_returns_202_then_200_and_starts_one_registration() {
     const CATALOG_ID: [u8; 20] = [0x5a; 20];
-    let st = broadcast_state();
+    let mut st = broadcast_state();
+    // An inbound port makes the PUT start announcing, so the POST registers at once.
+    st.broadcasts.as_mut().unwrap().inbound_peer_port = tokio::sync::watch::channel(Some(1234)).1;
     let registry = st.broadcasts.as_ref().unwrap().registry.clone();
     registry.set_test_announcer(Arc::new(|_, _| Box::pin(std::future::pending())));
     let (calls, release) = gated_registrar(&registry, CATALOG_ID);
@@ -589,6 +627,32 @@ async fn broadcast_register_returns_202_then_200_and_starts_one_registration() {
     assert_eq!(del.status(), StatusCode::NO_CONTENT);
     let (status, _) = post_register(&app, "synthetic-reg").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    // Re-creating the name mints a new identity with no saved intent and no catalog id.
+    let put = app
+        .clone()
+        .oneshot(
+            Request::put("/broadcast/synthetic-reg")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(put.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["catalog_content_id"], serde_json::Value::Null);
+    let fresh = registry.get("synthetic-reg").await.unwrap();
+    assert_ne!(fresh.content_id, bc.content_id, "new identity");
+    assert!(!fresh.cursor.register_intent());
+    assert_eq!(registry.catalog_content_id(&fresh.content_id), None);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the new identity does not register"
+    );
     registry.shutdown().await.unwrap();
 }
 
@@ -615,16 +679,14 @@ async fn broadcast_register_is_refused_in_private_mode() {
 
 #[tokio::test]
 async fn broadcast_register_refuses_cross_site_browser_requests() {
-    let st = broadcast_state();
+    let mut st = broadcast_state();
+    st.broadcasts.as_mut().unwrap().inbound_peer_port = tokio::sync::watch::channel(Some(1234)).1;
     let registry = st.broadcasts.as_ref().unwrap().registry.clone();
     registry.set_test_announcer(Arc::new(|_, _| Box::pin(std::future::pending())));
     let (calls, _release) = gated_registrar(&registry, [0x5a; 20]);
-    st.broadcasts
-        .as_ref()
-        .unwrap()
-        .mint("synthetic-csrf")
-        .await
-        .unwrap();
+    let bs = st.broadcasts.as_ref().unwrap();
+    bs.mint("synthetic-csrf").await.unwrap();
+    bs.ensure_announcing("synthetic-csrf").await.unwrap();
     let app = router(st);
     let post = |origin: Option<&'static str>| {
         let mut request = Request::post("/broadcast/synthetic-csrf/register")
