@@ -167,6 +167,16 @@ not repackage it. No swarm session or stat/command lease is created.
   its status truthfully reports a disabled or unsupported state. Relay statuses,
   limits and the outbound fetch policy are described in
   [Origin HLS](../native-api.md#origin-hls).
+- **Local engine aliases (#569).** A catalog-authenticated content-id entry whose
+  manifest URL is a strict loopback stock-engine URL is not an origin. Outpace reads its
+  single `infohash=`, `id=` or `content_id=` selector and resolves that target as a
+  normal selection, one hop only; it never fetches or returns the alias URL. The session
+  key stays the requested `cid:<id>`; an infohash target sets JSON `infohash` and
+  playback URLs as for any catalog-resolved content id. A malformed, chained or
+  self-referencing alias is an `Unresolvable` failure, reported in-band (`response:
+  null`) like other selection errors.
+  Infohash, magnet and `url=` selectors keep the rules above. See
+  [Local engine aliases](../native-api.md#local-engine-aliases).
 
 ## Selectors and provenance
 
