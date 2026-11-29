@@ -4,6 +4,10 @@
 //! binary checks itself. The probe is a single blocking HTTP/1.1 request over std TCP: no
 //! runtime, no TLS, and no configuration parsing beyond `OUTPACE_BIND`, so a misconfigured
 //! environment cannot make the check itself fail differently from the daemon.
+//!
+//! It talks only to the local daemon, never to the network, and always sends Outpace's own
+//! User-Agent (`outpace/<version>`), even when engine camouflage is configured: the probe
+//! runs in its own process, where no identity is installed.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
@@ -44,7 +48,7 @@ pub fn probe(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
         .map_err(|e| format!("socket {addr}: {e}"))?;
     let request = format!(
         "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: {}\r\nConnection: close\r\n\r\n",
-        ace_swarm::user_agent::outbound()
+        ace_swarm::user_agent::OUTPACE
     );
     stream
         .write_all(request.as_bytes())

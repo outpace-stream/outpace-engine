@@ -785,9 +785,13 @@ async fn a_failed_first_segment_is_skipped_before_answering() {
 }
 
 /// A raw origin: the media playlist plans segments 2 to 4; paths in `refused` get a 503,
-/// and every other segment request is accepted and never answered.
+/// and every other segment request is accepted and never answered. With `playlist_hangs`
+/// the playlist request is never answered either.
 #[cfg(target_os = "linux")]
-async fn hanging_origin(refused: &'static [&'static str]) -> std::net::SocketAddr {
+async fn hanging_origin(
+    refused: &'static [&'static str],
+    playlist_hangs: bool,
+) -> std::net::SocketAddr {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -807,7 +811,7 @@ async fn hanging_origin(refused: &'static [&'static str]) -> std::net::SocketAdd
                 }
                 let head = String::from_utf8_lossy(&head).into_owned();
                 let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
-                let (status, body) = if path == "/live/index.m3u8" {
+                let (status, body) = if path == "/live/index.m3u8" && !playlist_hangs {
                     ("200 OK", media(1, 4, true))
                 } else if refused.contains(&path.as_str()) {
                     ("503 Service Unavailable", String::new())
@@ -837,7 +841,7 @@ async fn the_whole_start_shares_one_request_timeout() {
     // to wait out its own 30 s (60 s and 90 s here). Now the open fails once the one
     // budget runs out, as the header timeout of the attempt still waiting.
     for refused in [&["/live/seg/2.ts"][..], &[][..]] {
-        let address = hanging_origin(refused).await;
+        let address = hanging_origin(refused, false).await;
         let service = service();
         let started = Instant::now();
         let error = service
@@ -859,6 +863,34 @@ async fn the_whole_start_shares_one_request_timeout() {
         );
         assert_eq!(service.active_viewers(), 0);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_hanging_playlist_fails_the_start_within_the_budget() {
+    let address = hanging_origin(&[], true).await;
+    let service = service();
+    let started = Instant::now();
+    let error = service
+        .open(
+            &format!("http://{address}/live/index.m3u8"),
+            closed(),
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("the playlist never answers");
+    let elapsed = started.elapsed();
+    // The playlist's own header timeout and the start budget end together; either way the
+    // open reports a header timeout.
+    assert_eq!(error.code(), "headers_timeout");
+    assert_eq!(error.status(), 504);
+    assert!(
+        elapsed >= REQUEST_TIMEOUT && elapsed < REQUEST_TIMEOUT + Duration::from_secs(1),
+        "{elapsed:?}"
+    );
+    assert_eq!(service.active_viewers(), 0);
 }
 
 #[tokio::test]

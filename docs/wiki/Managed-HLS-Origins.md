@@ -134,8 +134,8 @@ and off, nothing changes.
   [`X-Outpace-Upstream-Status`](#x-outpace-upstream-status) set to the last segment's status.
 - **Start budget.** Everything before the answer, the playlists and every starting-segment
   attempt together, has **30 seconds** in total. An origin that accepts connections but never
-  answers gets `504` after 30 seconds, not 30 seconds per attempt: `headers_timeout` when a
-  segment never answers, `origin_timeout` when a playlist never does.
+  answers gets `504` with `headers_timeout` after 30 seconds, not 30 seconds per attempt,
+  whether a playlist or a segment never answers.
 - **Compat `format=json`** returns a local `playback_url`, `/ace/hlsts/<token>`, with a
   `stat_url` (`/ace/hlsts/<token>/stat`) and a `command_url` (`/ace/hlsts/<token>/cmd`) in the
   usual compat envelope. Stat reports `status: "dl"` and the bytes delivered so far, and keeps

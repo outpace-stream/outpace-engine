@@ -122,13 +122,7 @@ async fn get_json(url: &str) -> Result<String, ()> {
         .await
         .map_err(|_| ())?;
     let client = pinned_client(addr)?;
-    let response = client
-        .get(parsed)
-        .header(reqwest::header::USER_AGENT, crate::user_agent::header())
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(|_| ())?;
+    let response = stat_request(&client, parsed).send().await.map_err(|_| ())?;
     if !response.status().is_success() {
         return Err(());
     }
@@ -141,6 +135,13 @@ async fn get_json(url: &str) -> Result<String, ()> {
         body.extend_from_slice(&chunk);
     }
     String::from_utf8(body).map_err(|_| ())
+}
+
+fn stat_request(client: &reqwest::Client, url: reqwest::Url) -> reqwest::RequestBuilder {
+    client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, crate::user_agent::header())
+        .header(reqwest::header::ACCEPT, "application/json")
 }
 
 fn pinned_client(addr: std::net::SocketAddr) -> Result<reqwest::Client, ()> {
@@ -230,6 +231,21 @@ mod tests {
 
     fn ip(octets: [u8; 4]) -> IpAddr {
         IpAddr::V4(Ipv4Addr::from(octets))
+    }
+
+    #[test]
+    fn stat_requests_send_the_shared_user_agent() {
+        let url = reqwest::Url::parse(&stat_url("geoloc", ip([203, 0, 113, 7])).unwrap()).unwrap();
+        let client = pinned_client("203.0.113.7:443".parse().unwrap()).unwrap();
+        let request = stat_request(&client, url).build().unwrap();
+        assert_eq!(
+            request.headers()[reqwest::header::USER_AGENT],
+            crate::user_agent::OUTPACE
+        );
+        assert_eq!(
+            request.headers()[reqwest::header::ACCEPT],
+            "application/json"
+        );
     }
 
     #[test]

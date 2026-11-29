@@ -1,8 +1,10 @@
 # Engine Camouflage
 
 Outpace normally labels itself as Outpace. Peers, trackers, the search service and the catalog
-can see that. Engine camouflage is an opt-in profile in which those public values match one
-official Linux AceStream engine instead.
+can see that. Engine camouflage is an opt-in profile in which those public values look like one
+official Linux AceStream engine instead. They match it closely, with one deliberate exception:
+the official engine sends catalog servers a randomized Chrome User-Agent, while Outpace sends
+its one fixed engine User-Agent everywhere (see [User-Agent](#user-agent)).
 
 It is off by default and available from v1.1.0, as well as on current `main` and the `edge` image.
 Restart the daemon after changing it. The local API, metrics, logs and the `outpace:` startup
@@ -65,10 +67,16 @@ origins](Managed-HLS-Origins) (relay and HLS-as-TS), search, the network-locatio
   `Mozilla/5.0 (Linux) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.50
   Safari/537.36 AceStream/<version>`, or `OUTPACE_ACESTREAM_IDENTITY_USER_AGENT` when set.
   The engine itself sends catalog servers a randomized Chrome User-Agent per request;
-  Outpace sends the one value there too.
+  Outpace sends the one value there too. HLS origins, broadcast pull sources and the
+  network-location lookup also receive it, so an origin or firewall that blocks AceStream
+  User-Agents refuses those streams while camouflage is on.
 
-UPnP-IGD [port mapping](NAT-and-Port-Mapping) uses a library that sets its own headers and is
-not covered.
+UPnP requests, the SSDP search and [casting](Casting) control requests, add the UPnP protocol
+tokens after the same value: `outpace/<version> UPnP/1.1 DLNADOC/1.50`, or the engine
+User-Agent followed by ` UPnP/1.1 DLNADOC/1.50`.
+
+UPnP-IGD [port mapping](NAT-and-Port-Mapping) goes through a library that sends no
+User-Agent, so it is not covered.
 
 ## Values
 

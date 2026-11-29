@@ -277,8 +277,9 @@ impl HlsAsTs {
     ///
     /// The whole start, playlists and every segment attempt together, shares one request
     /// timeout, so an origin that accepts connections but never answers fails the open
-    /// within that time rather than once per attempt. An attempt still waiting when the
-    /// budget runs out fails as a header timeout, the error it would have reported itself.
+    /// within that time rather than once per attempt. A playlist or segment request still
+    /// waiting when the budget runs out fails as a header timeout, the error it would have
+    /// reported itself, so the code does not depend on which of the two timers fires first.
     async fn start(
         &self,
         url: &FetchUrl,
@@ -288,7 +289,7 @@ impl HlsAsTs {
         let (media_url, playlist, base) =
             tokio::time::timeout_at(budget, self.resolve_media(url, cancel.clone()))
                 .await
-                .map_err(|_| OriginError::Timeout)??;
+                .unwrap_or(Err(FetchError::HeadersTimeout.into()))?;
         let mut cursor = Cursor::default();
         let mut rest = cursor.plan(&playlist, Instant::now()).segments;
         let mut first = None;
