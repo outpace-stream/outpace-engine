@@ -141,3 +141,57 @@ pub(super) async fn broadcast_delete(
         Err(error) => broadcast_error(error),
     }
 }
+
+/// `POST /broadcast/{name}/register`: save the broadcast's sticky catalog registration intent
+/// and start registering it in the background. Answers at once: `200` with the catalog id
+/// when it is known, else `202` with `catalog_content_id: null`. Idempotent; it never mints.
+/// A cross-site browser request (an `Origin` other than the `Host`) gets `403 cross_origin`.
+pub(super) async fn broadcast_register(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    use crate::broadcast::{BroadcastError, CatalogRegistration};
+    // POST needs no CORS preflight, so refuse a web page publishing a descriptor irreversibly.
+    if super::cross_site(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":{"code":"cross_origin"}})),
+        )
+            .into_response();
+    }
+    if !crate::broadcast::valid_broadcast_name(&name) {
+        return broadcast_error(BroadcastError::InvalidName);
+    }
+    let Some(bs) = &s.broadcasts else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":{"code":"broadcasts_disabled"}})),
+        )
+            .into_response();
+    };
+    let (status, catalog_content_id) = match bs.request_registration(&name, true).await {
+        Ok(CatalogRegistration::Unknown) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error":{"code":"broadcast_not_found"}})),
+            )
+                .into_response();
+        }
+        Ok(CatalogRegistration::Registered(id)) => (StatusCode::OK, Some(infohash_hex(&id))),
+        Ok(CatalogRegistration::Pending) => (StatusCode::ACCEPTED, None),
+        Err(super::RegistrationRefused::PrivateMode) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error":{"code":"catalog_disabled_in_private_mode"}})),
+            )
+                .into_response();
+        }
+        Err(super::RegistrationRefused::Broadcast(error)) => return broadcast_error(error),
+    };
+    (
+        status,
+        Json(json!({ "name": name, "catalog_content_id": catalog_content_id })),
+    )
+        .into_response()
+}

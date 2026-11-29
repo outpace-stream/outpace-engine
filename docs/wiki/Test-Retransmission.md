@@ -122,7 +122,8 @@ see [NAT and Port Mapping](NAT-and-Port-Mapping).
 The report records v1.2.1 for the broadcaster and leaves the registration build unspecified.
 The registration steps below use the released feature, available from v1.3.0.
 
-The `acestream://` link that `outpace broadcast` prints is the hash of its descriptor. Stock
+Until a catalog id is saved, the `acestream://` link that `outpace broadcast` prints is the
+hash of its descriptor. Stock
 AceStream clients can't resolve it, because they look ids up in the AceStream catalog. To get
 a link that plays anywhere, register the broadcast as the original engine does. Add this to
 the env file:
@@ -141,7 +142,9 @@ journalctl -u outpace-broadcast -o cat | grep 'catalog content id'
 ```
 
 This publishes the descriptor to the catalog operator, and there is no known way to undo it.
-See [Broadcasting](Broadcasting#registering-with-the-acestream-catalog).
+On edge builds you can register only this broadcast instead, by running it with
+`outpace broadcast outpace-bounce --register` once (the choice is saved). See
+[Broadcasting](Broadcasting#registering-with-the-acestream-catalog).
 
 ## 6. Watch it
 

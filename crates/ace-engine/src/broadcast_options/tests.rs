@@ -338,3 +338,27 @@ fn options51_public_serde_errors_redact_profile_values() {
         "public serde diagnostics must be fixed and redact values: {violations:?}"
     );
 }
+
+#[test]
+fn register_is_an_optional_boolean_profile_key() {
+    let parsed =
+        parse_broadcast_options(Some(r#"{"synthetic-origin":{"register":true}}"#)).unwrap();
+    assert!(parsed["synthetic-origin"].register);
+    let parsed =
+        parse_broadcast_options(Some(r#"{"synthetic-origin":{"register":false}}"#)).unwrap();
+    assert_eq!(parsed["synthetic-origin"], BroadcastOptions::default());
+    for invalid in [
+        r#"{"synthetic-origin":{"register":"yes"}}"#,
+        r#"{"synthetic-origin":{"register":1}}"#,
+        r#"{"synthetic-origin":{"register":true,"register":true}}"#,
+    ] {
+        assert!(parse_broadcast_options(Some(invalid)).is_err(), "{invalid}");
+    }
+    // Not a descriptor field: it never conflicts with a saved identity.
+    let descriptor = ace_wire::bencode::Bencode::Dict(Default::default());
+    assert!(BroadcastOptions {
+        register: true,
+        ..Default::default()
+    }
+    .matches_descriptor(&descriptor));
+}
