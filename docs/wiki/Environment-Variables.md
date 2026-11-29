@@ -34,6 +34,7 @@ See [Releases and Versions](Releases-and-Versions) for publication status.
 | [`OUTPACE_BROADCAST_SOURCES`](Configuration#broadcasting-and-ingest) | `{}` | all | HTTP(S) MPEG-TS pull sources started at boot (JSON). Treat as a secret. |
 | [`OUTPACE_CACHE_DIR`](Configuration#storage-and-cache) | `<data dir>/cache` | all | Disk-cache root. Wiped at startup. |
 | [`OUTPACE_CACHE_TYPE`](Configuration#storage-and-cache) | `memory` | all | Where seeding pieces are kept: `memory` or `disk`. |
+| [`OUTPACE_CATALOG_HOSTS`](Configuration#catalog-hosts) | built-in hosts | edge | Catalog endpoints for content-id and infohash lookups, tried in order: comma-separated `host[:port]`, port `8081` by default, at most 8. |
 | [`OUTPACE_DATA_DIR`](Configuration#storage-and-cache) | platform data dir + `outpace` | all | Identity and broadcast state. The container uses `/var/lib/outpace`. |
 | [`OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES`](Configuration#last-known-good-descriptors) | `64` | 1.4.0 | Content ids whose last catalog descriptor is kept to play while the catalog is unreachable. `0` turns it off. |
 | [`OUTPACE_ENABLE_CAST`](Configuration#casting) | `false` | 1.2.0 | Add the `/cast/*` routes for DLNA/UPnP renderers. Needs a LAN `OUTPACE_BIND`. |
