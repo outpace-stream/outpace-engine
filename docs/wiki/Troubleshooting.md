@@ -124,7 +124,7 @@ Check the stream's `/status` while it stalls:
   just past what Outpace needs next, while another peer that is well ahead was already
   sending pieces. Outpace then keeps that slot for a fresher peer for up to 15 seconds.
   Peers it turns down in that time can be dialled again as soon as the wait ends, and it
-  stops waiting early after turning down 16 peers. Then any usable peer may take the slot.
+  stops waiting early after turning down 15 peers: the 16th usable peer takes the slot.
   Each wait ends with one `lagging-upstream slot reservation ended` line that says whether
   a fresh peer took the slot and how many peers were turned down. Outpace replaces at most
   one peer every 10 seconds, and backs off to one every few minutes when no fresher peer

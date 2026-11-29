@@ -366,6 +366,7 @@ impl UpstreamRefresh {
                     && peer.unchoked
                     && peer.produced_output
                     && peer.max_piece >= floor
+                    && peer.max_piece >= freshness.next_needed
                     && peer.min_piece <= freshness.next_needed
             })
             .then_some(victim.id)
