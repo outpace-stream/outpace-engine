@@ -94,9 +94,9 @@ messages, keys, queries or identifiers. An upstream failure is never presented a
 Use the returned infohash explicitly: native `/streams/ace/ih:<infohash>` (or its `.m3u8`
 form), or `/ace/getstream?infohash=<infohash>` when the compatibility API is enabled (see
 [Configuration](Configuration#acestream-compatibility-api)). Catalog resolution and media
-verification still apply. Some search results describe [HLS origins](Managed-HLS-Origins),
-which require a separate content ID for playback. Use the explicit infohash selector for swarm
-results.
+verification still apply. Some search results describe [HLS origins](Managed-HLS-Origins);
+opening one by its infohash hands the player off to the origin (or the managed relay) instead
+of starting a swarm.
 
 The original request in [#253](https://github.com/outpace-stream/outpace-engine/issues/253#issuecomment-6334792867)
 was for an older scraper workflow that called `/search`, then
