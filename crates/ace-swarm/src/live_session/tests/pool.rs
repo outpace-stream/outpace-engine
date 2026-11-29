@@ -2704,6 +2704,121 @@ async fn withheld_receipt_count_without_assembled_piece_stays_requestable() {
     );
 }
 
+/// #597: after startup, a piece completed ahead of a still-missing cursor piece is held
+/// by the reassembler until output drains to it. It must not be requested again meanwhile.
+#[tokio::test]
+async fn piece_completed_ahead_of_missing_cursor_is_not_requested_again() {
+    let mut stream = info();
+    stream.piece_length = 8;
+    stream.chunk_length = 4;
+    stream.sig_len = 0;
+    let (mut c, _) = Continuity::fresh(&stream, 7, 8, 1, default_live_recovery());
+    assert_eq!(c.reasm.next_needed(), 7);
+    assert!(
+        c.startup_deadline.is_none(),
+        "steady state, not the startup decision"
+    );
+    let addr = "127.0.0.1:1".parse().unwrap();
+    let (peer, mut commands) = test_pool_peer(addr);
+    let mut peers = BTreeMap::from([(1, peer)]);
+    c.register_active_peer(1, addr, live_pos(7, 8));
+    c.set_peer_unchoked(1, true);
+    advance_pool_requests(&mut peers, &mut c, 2).await;
+    let mut first = Vec::new();
+    while let Ok(PeerCommand::RequestPiece { piece, .. }) = commands.try_recv() {
+        first.push(piece);
+    }
+    assert_eq!(first, vec![7, 8]);
+    // Piece 8 lands whole; the cursor piece 7 is still missing.
+    c.reasm.add_block(8, 0, &[1, 2, 3, 4]).unwrap();
+    assert!(!c.note_chunk(8, 0, 2));
+    c.reasm.add_block(8, 4, &[5, 6, 7, 8]).unwrap();
+    assert!(c.note_chunk(8, 1, 2));
+    assert!(c.reasm.ready_piece(8).is_some());
+    assert_eq!(c.reasm.next_needed(), 7);
+    advance_pool_requests(&mut peers, &mut c, 2).await;
+    let retry = commands.try_recv();
+    shutdown_peer_runtimes(&mut peers).await;
+    assert!(
+        retry.is_err(),
+        "a completed piece the reassembler holds must not be downloaded again: {retry:?}"
+    );
+}
+
+/// #597: the cursor piece itself completes before output takes it. Until output drains
+/// it, it must not be requested again; once drained, its memory is pruned.
+#[tokio::test]
+async fn completed_cursor_piece_awaiting_output_is_not_requested_again() {
+    let mut stream = info();
+    stream.piece_length = 8;
+    stream.chunk_length = 4;
+    stream.sig_len = 0;
+    let (mut c, _) = Continuity::fresh(&stream, 7, 7, 0, default_live_recovery());
+    assert!(c.startup_deadline.is_none());
+    let addr = "127.0.0.1:1".parse().unwrap();
+    let (peer, mut commands) = test_pool_peer(addr);
+    let mut peers = BTreeMap::from([(1, peer)]);
+    c.register_active_peer(1, addr, live_pos(7, 7));
+    c.set_peer_unchoked(1, true);
+    advance_pool_requests(&mut peers, &mut c, 2).await;
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(PeerCommand::RequestPiece { piece: 7, .. })
+    ));
+    c.reasm.add_block(7, 0, &[1, 2, 3, 4]).unwrap();
+    assert!(!c.note_chunk(7, 0, 2));
+    c.reasm.add_block(7, 4, &[5, 6, 7, 8]).unwrap();
+    assert!(c.note_chunk(7, 1, 2));
+    advance_pool_requests(&mut peers, &mut c, 2).await;
+    let retry = commands.try_recv();
+    assert!(
+        retry.is_err(),
+        "a completed cursor piece awaiting output must not be requested again: {retry:?}"
+    );
+    // Output drains it and the window moves on: the next piece is requested normally.
+    assert_eq!(c.reasm.take_ready_piece().unwrap().index, 7);
+    c.update_peer_window(1, 7, 8);
+    c.head = 8;
+    advance_pool_requests(&mut peers, &mut c, 2).await;
+    let next = commands.try_recv();
+    shutdown_peer_runtimes(&mut peers).await;
+    assert!(
+        matches!(next, Ok(PeerCommand::RequestPiece { piece: 8, .. })),
+        "{next:?}"
+    );
+    assert_eq!(c.scheduler.in_flight_count(), 1);
+}
+
+/// #521 after startup (#597): a receipt count that reached the chunk total without the
+/// reassembler holding the piece must stay requestable.
+#[tokio::test]
+async fn receipt_count_without_assembled_piece_stays_requestable_after_startup() {
+    let mut stream = info();
+    stream.piece_length = 8;
+    stream.chunk_length = 4;
+    stream.sig_len = 0;
+    let (mut c, _) = Continuity::fresh(&stream, 7, 7, 0, default_live_recovery());
+    assert!(c.startup_deadline.is_none());
+    let addr = "127.0.0.1:1".parse().unwrap();
+    let (peer, mut commands) = test_pool_peer(addr);
+    let mut peers = BTreeMap::from([(1, peer)]);
+    c.register_active_peer(1, addr, live_pos(7, 7));
+    c.set_peer_unchoked(1, true);
+    advance_pool_requests(&mut peers, &mut c, 2).await;
+    commands.try_recv().unwrap();
+    c.reasm.add_block(7, 0, &[1, 2, 3, 4]).unwrap();
+    assert!(!c.note_chunk(7, 0, 2));
+    assert!(c.note_chunk(7, 1, 2));
+    assert!(c.reasm.ready_piece(7).is_none());
+    advance_pool_requests(&mut peers, &mut c, 2).await;
+    let retry = commands.try_recv();
+    shutdown_peer_runtimes(&mut peers).await;
+    assert!(
+        matches!(retry, Ok(PeerCommand::RequestPiece { piece: 7, .. })),
+        "an unassembled piece must stay requestable after startup: {retry:?}"
+    );
+}
+
 #[tokio::test]
 async fn timed_out_piece_without_eligible_peer_retries_on_unchoke_and_keeps_partial_data() {
     let mut stream = info();

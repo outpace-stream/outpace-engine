@@ -36,11 +36,13 @@ impl PeerView {
 pub struct Scheduler {
     max_in_flight: usize,
     requested: BTreeSet<u64>,
-    /// Pieces completed while output was withheld (startup corroboration, #521). The
-    /// reassembler owns them at or beyond `next_needed` until output drains past them,
-    /// and they must not be requested again meanwhile. Bounded by the
-    /// reassembly window; pruned with `requested`. A sorted `Vec` rather than a set: it
-    /// is usually empty or tiny and keeps its capacity, so steady state never allocates.
+    /// Completed pieces the reassembler holds at or beyond `next_needed` until output
+    /// drains past them: during startup corroboration (#521) and whenever a piece lands
+    /// ahead of a still-missing cursor piece (#597). They must not be requested again
+    /// meanwhile. Bounded by the request window (`head - next_needed`); pruned with
+    /// `requested`. A sorted `Vec` rather than a set: completions arrive almost in order,
+    /// so inserts are appends, it is usually tiny, and it keeps its capacity, so steady
+    /// state never allocates.
     completed: Vec<u64>,
 }
 
@@ -464,8 +466,19 @@ impl Scheduler {
     ) -> Vec<(u64, u64)> {
         // Drop bookkeeping for pieces we've moved past.
         self.requested.retain(|&p| p >= next_needed);
-        let passed = self.completed.partition_point(|&p| p < next_needed);
-        if passed > 0 {
+        // Usually output has drained past every remembered piece: clear without a search.
+        if self
+            .completed
+            .last()
+            .is_some_and(|&last| last < next_needed)
+        {
+            self.completed.clear();
+        } else if self
+            .completed
+            .first()
+            .is_some_and(|&first| first < next_needed)
+        {
+            let passed = self.completed.partition_point(|&p| p < next_needed);
             self.completed.drain(..passed);
         }
 
@@ -534,17 +547,20 @@ impl Scheduler {
         out
     }
 
-    /// A request completed: free its slot (the reassembler now owns the bytes).
+    /// A request finished without the reassembler holding the piece: free its slot and
+    /// leave the piece requestable.
     pub fn on_complete(&mut self, piece: u64) {
         self.requested.remove(&piece);
     }
 
-    /// A request completed while output is withheld (the startup decision, #521): the
-    /// cursor cannot pass this piece yet, so remember it rather than re-request it on
-    /// every turn. Ordinary completions keep the cheaper `on_complete`.
-    pub fn on_complete_withheld(&mut self, piece: u64) {
+    /// A request completed and the reassembler holds the piece until output drains past
+    /// it (#521, #597): remember it rather than re-request it on a later turn.
+    pub fn on_complete_held(&mut self, piece: u64) {
         self.requested.remove(&piece);
-        if let Err(at) = self.completed.binary_search(&piece) {
+        // Completions arrive almost in order: the common case is an append.
+        if self.completed.last().is_none_or(|&last| last < piece) {
+            self.completed.push(piece);
+        } else if let Err(at) = self.completed.binary_search(&piece) {
             self.completed.insert(at, piece);
         }
     }
@@ -608,7 +624,8 @@ mod tests {
                 assigned_total += got.len();
                 let mut drained = next;
                 for &(_, piece) in &got {
-                    s.on_complete(piece);
+                    // The production completion path for an assembled piece (#597).
+                    s.on_complete_held(piece);
                     drained = drained.max(piece + 1);
                 }
                 next = drained;
@@ -625,6 +642,83 @@ mod tests {
             per_turn[RUNS - 1],
             black_box(assigned_total)
         );
+    }
+
+    /// Bounded synthetic measurement of completions ahead of a stalled cursor (#597): the
+    /// cursor piece is held back for `STALL` turns while later pieces complete, then
+    /// output drains past every consecutive completed piece. Reports the turn cost and
+    /// the pieces assigned again after they completed (wasted downloads) for the plain
+    /// completion path and the held path production uses. Run with `cargo test --release
+    /// --locked -p ace-swarm scheduler_stalled_cursor_measurement -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "bounded synthetic measurement; run in release with --ignored --nocapture"]
+    fn scheduler_stalled_cursor_measurement() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const TURNS: u64 = 200_000;
+        const RUNS: usize = 7;
+        const STALL: u64 = 16;
+        let peers: Vec<PeerView> = (1..=4)
+            .map(|id| peer(id, 0, u64::MAX / 2, true, 0))
+            .collect();
+        type Complete = fn(&mut Scheduler, u64);
+        let modes: [(&str, Complete); 2] = [
+            ("plain", Scheduler::on_complete),
+            ("held", Scheduler::on_complete_held),
+        ];
+        for (name, complete) in modes {
+            let mut per_turn = Vec::with_capacity(RUNS);
+            let (mut assigned, mut wasted) = (0u64, 0u64);
+            for _ in 0..RUNS {
+                let mut s = Scheduler::new(256);
+                // Completed pieces at or past the cursor, as the reassembler holds them.
+                let mut done = std::collections::VecDeque::<bool>::new();
+                let (mut next, mut head, mut stalled) = (0u64, 64u64, 0u64);
+                let start = Instant::now();
+                for turn in 0..TURNS {
+                    for (_, piece) in s.assign(black_box(next), black_box(head), &peers) {
+                        assigned += 1;
+                        let slot = (piece - next) as usize;
+                        if done.len() <= slot {
+                            done.resize(slot + 1, false);
+                        }
+                        if done[slot] {
+                            wasted += 1;
+                        }
+                        if piece == next {
+                            // The cursor piece arrives only after the stall.
+                            continue;
+                        }
+                        done[slot] = true;
+                        complete(&mut s, piece);
+                    }
+                    stalled += 1;
+                    if stalled >= STALL {
+                        stalled = 0;
+                        // The cursor piece lands; output drains every consecutive piece.
+                        complete(&mut s, next);
+                        if done.is_empty() {
+                            done.push_back(true);
+                        }
+                        done[0] = true;
+                        while done.front() == Some(&true) {
+                            done.pop_front();
+                            next += 1;
+                        }
+                    }
+                    head += turn & 1;
+                }
+                per_turn.push(start.elapsed().as_nanos() as f64 / TURNS as f64);
+            }
+            per_turn.sort_by(f64::total_cmp);
+            eprintln!(
+                "scheduler_stalled_cursor_measurement: mode={name} turns={TURNS} runs={RUNS} stall={STALL} ns/turn min={:.1} median={:.1} max={:.1} assigned={assigned} wasted={wasted} wasted_pct={:.1}",
+                per_turn[0],
+                per_turn[RUNS / 2],
+                per_turn[RUNS - 1],
+                100.0 * wasted as f64 / assigned.max(1) as f64
+            );
+        }
     }
 
     /// Bounded synthetic measurement of one HAVE turn on the active-peer set (#560): a
@@ -830,21 +924,36 @@ mod tests {
         let mut s = Scheduler::new(1);
         let peers = [peer(1, 0, 10, true, 0)];
         assert_eq!(s.assign(0, 10, &peers), vec![(1, 0)]);
-        s.on_complete_withheld(0);
+        s.on_complete_held(0);
         assert_eq!(s.assign(0, 10, &peers), vec![(1, 1)]);
         assert_eq!(s.in_flight_count(), 1, "completed pieces are not in flight");
         // A completed piece later rejected or lost is dropped and becomes requestable.
-        s.on_complete_withheld(1);
+        s.on_complete_held(1);
         s.on_drop(0);
         assert_eq!(s.assign(0, 10, &peers), vec![(1, 0)]);
         // Once the cursor passes completed pieces, their bookkeeping is pruned.
-        s.on_complete_withheld(0);
+        s.on_complete_held(0);
         assert_eq!(s.assign(2, 10, &peers), vec![(1, 2)]);
         assert!(s.completed.is_empty());
         // Retained completions survive clearing in-flight work on reconnect.
-        s.on_complete_withheld(2);
+        s.on_complete_held(2);
         s.clear_in_flight();
         assert_eq!(s.assign(2, 10, &peers), vec![(1, 3)]);
+    }
+
+    #[test]
+    fn held_completions_out_of_order_stay_sorted_and_deduplicated() {
+        // #597: completions arrive mostly in order, sometimes out of order or repeated.
+        let mut s = Scheduler::new(1);
+        for piece in [3, 5, 4, 5, 1, 3] {
+            s.on_complete_held(piece);
+        }
+        assert_eq!(s.completed, vec![1, 3, 4, 5]);
+        s.on_drop(4);
+        assert_eq!(s.completed, vec![1, 3, 5]);
+        let peers = [peer(1, 0, 10, true, 0)];
+        assert_eq!(s.assign(2, 10, &peers), vec![(1, 2)]);
+        assert_eq!(s.completed, vec![3, 5], "pruned below the cursor");
     }
 
     #[test]

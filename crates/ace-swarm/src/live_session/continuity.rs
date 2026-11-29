@@ -365,14 +365,17 @@ impl Continuity {
         silent
     }
 
-    /// While the startup decision withholds output, completed pieces cannot drain, so the
-    /// scheduler must remember them (#521); otherwise use the ordinary completion path.
-    /// Only a piece the reassembler actually holds is remembered: a receipt count that
-    /// reached the chunk total without assembling the piece must stay requestable.
+    /// A completed piece waits in the reassembler until output drains to it: while the
+    /// startup decision withholds output (#521), and after startup whenever it lands ahead
+    /// of a still-missing cursor piece or before output takes it (#597). The scheduler
+    /// remembers it meanwhile so it is never downloaded again; the memory is pruned as
+    /// the cursor passes it. Only a piece the reassembler actually holds is remembered: a
+    /// receipt count that reached the chunk total without assembling the piece must stay
+    /// requestable.
     pub(super) fn complete_scheduled(&mut self, piece: u64) {
         self.received_edge = self.received_edge.max(piece);
-        if self.startup_deadline.is_some() && self.reasm.ready_piece(piece).is_some() {
-            self.scheduler.on_complete_withheld(piece);
+        if self.reasm.ready_piece(piece).is_some() {
+            self.scheduler.on_complete_held(piece);
         } else {
             self.scheduler.on_complete(piece);
         }
