@@ -89,7 +89,7 @@ See [Releases and Versions](Releases-and-Versions) for publication status.
 | [`OUTPACE_STALE_UPSTREAM_TIMEOUT_MS`](Configuration#live-recovery-advanced) | `12000` | all | Rebuild the peer pool after this long without progress. |
 | [`OUTPACE_SUPPORT_SOURCES`](Configuration#support-sources) | unset (off) | all | Streams kept running and seeding with no viewer (JSON). |
 | [`OUTPACE_TRACKER_ALLOW_NON_GLOBAL`](Configuration#discovery-trackers-and-resolution) | off | all | Exact `1`: allow announcing to trackers on private addresses. |
-| [`OUTPACE_TRACKERS`](Configuration#broadcasting-and-ingest) | built-in public tracker | all | Trackers written into new broadcasts. |
+| [`OUTPACE_TRACKERS`](Configuration#broadcasting-and-ingest) | built-in public tracker | all | Trackers written into new broadcasts. From `edge`, also extra trackers for content-id lookups through the peer-metadata fallback. |
 | [`OUTPACE_VOD_DISK_RESERVE_BYTES`](Configuration#vod-free-space-check) | 256 MiB | 1.2.0 | Free space a disk-cached VOD download must leave. For multi-file VOD, edge applies the check to the selected file's covering pieces. |
 
 Variables named `OUTPACE_TEST_*`, `OUTPACE_DHT_COMPARE_*` or `OUTPACE_RUN_*` belong to the test

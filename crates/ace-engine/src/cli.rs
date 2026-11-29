@@ -337,8 +337,18 @@ fn play_provider_from_config(
 ) -> crate::ace_provider::AceProvider {
     // One-shot leech to stdout: it runs no inbound listener, so it discovers on the peer port
     // (never the HTTP port — issue #21) and does not self-announce as a dial-able seeder.
+    // Content-id lookups also ask the operator's OUTPACE_TRACKERS (#578); private mode
+    // contacts no trackers, and `with_trackers` ignores the list there.
+    let lookup_trackers = if config.peer_policy.is_private() {
+        Vec::new()
+    } else {
+        crate::ace_provider::content_id_lookup_trackers(
+            &crate::runtime::broadcast_trackers_from_env(),
+        )
+    };
     crate::ace_provider::AceProvider::new(identity, config.peer_listen.port())
         .with_peer_policy(config.peer_policy.clone())
+        .with_trackers(lookup_trackers)
         .with_bootstrap_peers(peers)
         .with_seed_registry(seed_registry)
         .with_seed_store_bytes(config.seed_store_bytes)
