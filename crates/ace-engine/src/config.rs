@@ -415,6 +415,10 @@ config_with_root_redaction! {
     pub support_sources: crate::support_config::SupportSources,
     /// Address the HTTP API binds to.
     pub bind: SocketAddr,
+    /// Extra `Host` names the HTTP API answers (`OUTPACE_ALLOWED_HOSTS`), on top of IP
+    /// literals, `localhost`, single-label and local-only names. Any other name gets `403`
+    /// to block DNS rebinding; `*` disables the check. See [`crate::http::host_guard`].
+    pub allowed_hosts: Vec<String>,
     /// Provider resources; zero is unlimited.
     pub max_sessions: usize,
     /// Address the RTMP ingest listener binds to.
@@ -581,6 +585,7 @@ impl Default for Config {
             support_sources: Default::default(),
             max_sessions: 0,
             bind: "127.0.0.1:6878".parse().unwrap(),
+            allowed_hosts: Vec::new(),
             rtmp_bind: "127.0.0.1:1935".parse().unwrap(),
             srt: Default::default(),
             data_dir,

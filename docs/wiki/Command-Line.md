@@ -97,7 +97,7 @@ outpace broadcast my-channel --register
 | Argument | Meaning |
 | --- | --- |
 | `<name>` | 1–64 ASCII letters, digits, `.`, `_` or `-`. Not `.` or `..`. |
-| `--public-host HOST` | Host name or address used in the printed URLs. Defaults to the bind address. |
+| `--public-host HOST` | Host name or address used in the printed URLs. Defaults to the bind address. A host name is also added to the HTTP API's [allowed host names](Configuration#allowed-host-names) for this run. |
 | `--register` | (edge) Register this broadcast with the AceStream catalog so stock AceStream clients can play it. This publishes the descriptor (trackers, public key) to the catalog operator and **cannot be undone**. The choice is saved with the broadcast and kept on later runs without the flag; only deleting the broadcast clears it. See [Registering with the AceStream catalog](Broadcasting#registering-with-the-acestream-catalog). |
 
 On standard error it prints:

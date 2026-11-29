@@ -25,6 +25,7 @@ See [Releases and Versions](Releases-and-Versions) for publication status.
 | [`OUTPACE_ACESTREAM_IDENTITY_PLATFORM`](Configuration#acestream-identity) | `linux` | 1.1.0 | Claimed platform. Only `linux` is accepted. |
 | [`OUTPACE_ACESTREAM_IDENTITY_USER_AGENT`](Configuration#acestream-identity) | engine UA | 1.1.0 | User-Agent for search and AceStream web hosts. |
 | [`OUTPACE_ACESTREAM_IDENTITY_VERSION`](Configuration#acestream-identity) | `3.2.11` | 1.1.0 | Claimed engine version, `X.Y.Z`. |
+| [`OUTPACE_ALLOWED_HOSTS`](Configuration#allowed-host-names) | unset | edge | Extra `Host` names the HTTP API answers, comma-separated (`*.suffix` for subdomains, `*` for any). Other public DNS names get `403` (DNS-rebinding guard). |
 | [`OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE`](Configuration#broadcasting-and-ingest) | off | all | Exact `1`: allow private and loopback broadcast pull sources. |
 | [`OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT`](Configuration#discovery-trackers-and-resolution) | off | all | Exact `1`: allow transport-file URLs on private hosts. |
 | [`OUTPACE_BEP9_CONTENT_ID_FALLBACK`](Configuration#discovery-trackers-and-resolution) | `false` | all | Resolve content ids from peer metadata when the catalog fails. |

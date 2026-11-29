@@ -153,6 +153,22 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     if let Ok(bind) = std::env::var("OUTPACE_BIND") {
         config.bind = bind.parse()?;
     }
+    match std::env::var("OUTPACE_ALLOWED_HOSTS") {
+        Ok(raw) => {
+            crate::http::host_guard::AllowedHosts::parse(&raw)
+                .map_err(|error| format!("OUTPACE_ALLOWED_HOSTS {error}"))?;
+            config.allowed_hosts = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(String::from)
+                .collect();
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("OUTPACE_ALLOWED_HOSTS must be valid UTF-8".into());
+        }
+    }
     if let Ok(bind) = std::env::var("OUTPACE_RTMP_BIND") {
         config.rtmp_bind = bind.parse()?;
     }
@@ -367,6 +383,19 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     validate_cache_budget(&config)?;
     config.support_sources.validate(&config)?;
     Ok(config)
+}
+
+/// Build the HTTP `Host` allowlist from [`Config::allowed_hosts`]. Diagnostics never echo it.
+fn allowed_hosts(
+    entries: &[String],
+) -> Result<crate::http::host_guard::AllowedHosts, Box<dyn std::error::Error>> {
+    let mut hosts = crate::http::host_guard::AllowedHosts::default();
+    for entry in entries {
+        hosts
+            .add(entry.trim())
+            .map_err(|error| format!("OUTPACE_ALLOWED_HOSTS {error}"))?;
+    }
+    Ok(hosts)
 }
 
 /// `OUTPACE_CATALOG_HOSTS`: unset keeps the built-in hosts. Diagnostics never echo the value.
@@ -1394,6 +1423,7 @@ async fn serve_http_inner(
         if config.metrics {
             app = crate::metrics::instrument(app, manager, &networks);
         }
+        app = crate::http::host_guard::layer(app, allowed_hosts(&config.allowed_hosts)?);
         if let Some(ready) = ready {
             ready();
         }
@@ -2016,6 +2046,27 @@ mod tests {
         for invalid in ["", "yes", " 1"] {
             std::env::set_var(name, invalid);
             assert!(config_from_env().unwrap_err().to_string().contains(name));
+        }
+    }
+
+    #[test]
+    fn allowed_hosts_env_parses_lists_and_rejects_malformed_entries() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let name = "OUTPACE_ALLOWED_HOSTS";
+        let _restore = EnvRestore::clear(&[name, "OUTPACE_PRIVATE_PEERS"]);
+        assert!(config_from_env().unwrap().allowed_hosts.is_empty());
+        std::env::set_var(name, " outpace.example.com, ,*.tail.example ");
+        let config = config_from_env().unwrap();
+        assert_eq!(
+            config.allowed_hosts,
+            ["outpace.example.com", "*.tail.example"]
+        );
+        assert!(allowed_hosts(&config.allowed_hosts).is_ok());
+        for invalid in ["outpace.example.com:443", "http://secret.example"] {
+            std::env::set_var(name, invalid);
+            let error = config_from_env().unwrap_err().to_string();
+            assert!(error.starts_with(name), "{error}");
+            assert!(!error.contains("secret"), "{error}");
         }
     }
 

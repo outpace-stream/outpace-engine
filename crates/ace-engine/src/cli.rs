@@ -254,13 +254,27 @@ fn broadcast_config(
     Ok(config)
 }
 
+/// The printed URLs use `--public-host`, so the HTTP API must answer that `Host` too. An IP
+/// literal is always allowed, and a value the allowlist cannot hold is left to the guard.
+fn allow_public_host(config: &mut crate::config::Config, public_host: Option<&str>) {
+    let Some(host) = public_host else { return };
+    if host.parse::<std::net::IpAddr>().is_err()
+        && crate::http::host_guard::AllowedHosts::default()
+            .add(host)
+            .is_ok()
+    {
+        config.allowed_hosts.push(host.to_string());
+    }
+}
+
 async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Error>> {
     let BroadcastArgs {
         name,
         public_host,
         register,
     } = args;
-    let config = broadcast_config(crate::runtime::config_from_env()?)?;
+    let mut config = broadcast_config(crate::runtime::config_from_env()?)?;
+    allow_public_host(&mut config, public_host.as_deref());
     let peers = crate::runtime::bootstrap_peers_from_env();
     let runtime = crate::runtime::build_runtime(config, peers).await?;
     let bc = match crate::runtime::mint_broadcast(&runtime, &name).await {
@@ -622,7 +636,8 @@ fn percent_decode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        broadcast_output, play_provider_from_config, write_vod_output, Cli, Command, PlaybackTarget,
+        allow_public_host, broadcast_output, play_provider_from_config, write_vod_output, Cli,
+        Command, PlaybackTarget,
     };
     use bytes::Bytes;
     use clap::{CommandFactory, Parser};
@@ -872,6 +887,15 @@ mod tests {
             Command::Broadcast(args) => assert_eq!(args.name, "sports"),
             other => panic!("expected broadcast command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn broadcast_public_host_joins_the_host_allowlist() {
+        let mut config = crate::config::Config::default();
+        allow_public_host(&mut config, Some("stream.example"));
+        allow_public_host(&mut config, Some("192.0.2.1"));
+        allow_public_host(&mut config, None);
+        assert_eq!(config.allowed_hosts, ["stream.example"]);
     }
 
     #[test]
