@@ -259,6 +259,23 @@ Work through these:
 Playback doesn't need inbound peers. You can also run download-only
 (`OUTPACE_ENABLE_INBOUND=0`).
 
+## The API answers 403 Forbidden
+
+The body says `outpace: Host not allowed`, and the log has
+`[http] refused request with Host ...`. The client reached Outpace by a public DNS name that
+isn't listed. This guard blocks DNS-rebinding attacks from web pages. Either:
+
+- add the name to `OUTPACE_ALLOWED_HOSTS` (comma-separated, `*.example.com` for subdomains);
+- or use the server's IP address, `localhost`, or a local name such as `nas.local`.
+
+Router and VPN names that look local but aren't on the built-in list need an entry too, for
+example `box.fritz.box` (FRITZ!Box), `nas.home`, `server.corp`, or a Tailscale MagicDNS name
+(`*.ts.net`): `OUTPACE_ALLOWED_HOSTS=box.fritz.box,*.ts.net`. With
+`OUTPACE_HOST_CHECK=strict`, single-label and `.local`/`.lan` names need one as well.
+
+See [Allowed host names](Configuration#allowed-host-names). Behind a reverse proxy, the name to
+add is the one the proxy forwards in `Host`.
+
 ## Too many streams
 
 `503` with `Retry-After: 1` when opening a new stream, and

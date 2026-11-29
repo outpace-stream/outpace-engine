@@ -36,6 +36,8 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "tower",
+ "tower-layer",
+ "tower-service",
  "windows-service",
  "windows-sys 0.61.2",
 ]

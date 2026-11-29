@@ -40,6 +40,7 @@ These settings decide what the daemon exposes to the network. Change them delibe
 | `OUTPACE_ENABLE_SEEDING` | `true` | Upload to peers you connect to. |
 | `OUTPACE_ENABLE_PORT_MAPPING` | `false` | Ask your router (UPnP/NAT-PMP) to open the peer port. |
 | `OUTPACE_ENABLE_CAST` | `false` | Add `/cast/*` routes on `OUTPACE_BIND` that discover LAN renderers on request and start or stop playback on them. |
+| `OUTPACE_ALLOWED_HOSTS` | unset | Extra `Host` names the HTTP API answers. Other public DNS names get `403`. See [Allowed host names](#allowed-host-names). |
 | `OUTPACE_DATA_DIR` | platform data dir + `outpace` | Node identity and broadcast signing keys. |
 | `OUTPACE_CACHE_DIR` | `<data dir>/cache` | Disk cache and recent peer hints. **Wiped at startup** when disk caching is on. |
 
@@ -65,8 +66,68 @@ The **Avail.** column shows where each setting is available:
 | `OUTPACE_BIND` | `127.0.0.1:6878` | socket address | all | HTTP API, playback, HLS and ingest. Set `0.0.0.0:6878` to reach it from other machines, and protect it with a firewall or proxy first. Anyone who can reach it can see the IP address of every viewer in `/streams` (see [Playing Streams](Playing-Streams#who-is-watching)). [Casting](Casting) needs a LAN-reachable address here: on loopback, `play` fails with `409 loopback_bind`. |
 | `OUTPACE_RTMP_BIND` | `127.0.0.1:1935` | socket address | all | RTMP ingest for [broadcasting](Broadcasting). Use port `0` for a random local port if you never use RTMP. |
 | `OUTPACE_PEER_LISTEN` | `0.0.0.0:8621` | socket address | all | TCP peer listener. Its port is also the port Outpace announces, so the router's external port must match. See [NAT and Port Mapping](NAT-and-Port-Mapping). |
+| `OUTPACE_ALLOWED_HOSTS` | unset | comma-separated host names, `*.suffix`, or `*` | edge | Extra `Host` names the HTTP API answers, such as a reverse proxy's public name. See [Allowed host names](#allowed-host-names). |
+| `OUTPACE_HOST_CHECK` | `default` | `default` or `strict` | edge | `strict` stops answering single-label and local-suffix names that aren't in `OUTPACE_ALLOWED_HOSTS`. See [Allowed host names](#allowed-host-names). |
 
 SRT listener settings are under [Broadcasting and ingest](#broadcasting-and-ingest).
+
+### Allowed host names
+
+The HTTP API checks each request's `Host` header to block
+[DNS rebinding](https://en.wikipedia.org/wiki/DNS_rebinding). In that attack, a web page you
+open points its own public name at `127.0.0.1` or at your server's LAN address. Your browser
+then sends requests to Outpace with that page's name in `Host`, and it can read the answers. The
+attacker needs a name in public DNS for this, so Outpace answers every `Host` that isn't one:
+
+- IP addresses, IPv4 or IPv6, with or without a port;
+- `localhost` and names ending in `.localhost`;
+- single-label names such as a Docker service name (`outpace`) or a machine's LAN name;
+- names ending in `.local`, `.lan`, `.internal`, `.home.arpa` or `.localdomain`;
+- the names in `OUTPACE_ALLOWED_HOSTS`, plus the `--public-host` of
+  [`outpace broadcast`](Command-Line#outpace-broadcast) (without its port).
+
+Any other name gets `403 Forbidden` with a short plain-text body, on every route. The log shows
+`[http] refused request with Host ...` for the first refusal, then the 2nd, 4th, 8th and so on.
+A request without a `Host` header is allowed: browsers always send one.
+
+If players or a reverse proxy reach Outpace by a public name, list it:
+
+```dotenv
+OUTPACE_ALLOWED_HOSTS=outpace.example.com,*.tail.example
+```
+
+- An entry is an exact host name. Case, a trailing dot and the request's port don't matter.
+- `*.example.com` or `.example.com` matches any subdomain of `example.com`, but not
+  `example.com` itself.
+- Entries can't have a port or scheme, and there can be at most 64 of them. An invalid entry
+  stops startup.
+- `*` turns the check off. Only use it when something in front of Outpace already rejects
+  unexpected `Host` values.
+
+A reverse proxy that rewrites `Host` to the upstream address, such as nginx's default
+`proxy_pass http://127.0.0.1:6878`, needs no entry. The proxy's public name does need one when
+the proxy forwards it, as Caddy and Traefik do by default and nginx does with
+`proxy_set_header Host $host`. See [Deployment](Deployment#behind-a-reverse-proxy).
+
+#### Strict mode
+
+Single-label names and the `.local`, `.lan`, `.internal`, `.home.arpa` and `.localdomain`
+suffixes are safe only while your local DNS resolver is honest. A hostile network, such as
+public Wi-Fi or a compromised router, can push a DHCP search domain that turns `outpace` into
+a name it controls, or run the resolver itself and answer for those suffixes. It can then
+rebind those names like any public one. `localhost` and `*.localhost` are not affected, because
+browsers resolve them to loopback without asking DNS, and IP addresses can't be rebound.
+
+On a laptop that joins untrusted networks, turn the implicit names off:
+
+```dotenv
+OUTPACE_HOST_CHECK=strict
+```
+
+Then only IP addresses, `localhost`, `*.localhost` and the `OUTPACE_ALLOWED_HOSTS` entries are
+answered. List any LAN or Docker names you still use, for example
+`OUTPACE_ALLOWED_HOSTS=outpace,nas.local`. The default value is `default`; any other value
+stops startup.
 
 ## Playback and startup buffering
 
@@ -403,8 +464,8 @@ The repository's `compose.yml` also reads these. They configure Compose, not the
 Compose only passes a fixed list of daemon settings from `.env` into the container:
 `OUTPACE_BROADCAST_SOURCES`, `OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE`,
 `OUTPACE_ENABLE_INBOUND`, `OUTPACE_ENABLE_SEEDING`, `OUTPACE_ENABLE_PORT_MAPPING`,
-`OUTPACE_CACHE_TYPE`, `OUTPACE_CACHE_DIR`, `OUTPACE_SEED_STORE_BYTES`, `OUTPACE_ACE_COMPAT` and
-`OUTPACE_COMPAT_ACESTREAM_SERVICES`.
+`OUTPACE_CACHE_TYPE`, `OUTPACE_CACHE_DIR`, `OUTPACE_SEED_STORE_BYTES`, `OUTPACE_ACE_COMPAT`,
+`OUTPACE_COMPAT_ACESTREAM_SERVICES`, `OUTPACE_ALLOWED_HOSTS` and `OUTPACE_HOST_CHECK`.
 The bind addresses and data directory are fixed in the file. **Any other setting you put in
 `.env` is ignored.** Add those to a `compose.override.yml`; see
 [Deployment](Deployment#passing-other-settings).

@@ -46,6 +46,7 @@ mod broadcast;
 mod broadcast_source;
 mod cast;
 mod compat;
+pub mod host_guard;
 mod origin_history;
 mod origin_hls;
 mod search;
