@@ -268,6 +268,11 @@ isn't listed. This guard blocks DNS-rebinding attacks from web pages. Either:
 - add the name to `OUTPACE_ALLOWED_HOSTS` (comma-separated, `*.example.com` for subdomains);
 - or use the server's IP address, `localhost`, or a local name such as `nas.local`.
 
+Router and VPN names that look local but aren't on the built-in list need an entry too, for
+example `box.fritz.box` (FRITZ!Box), `nas.home`, `server.corp`, or a Tailscale MagicDNS name
+(`*.ts.net`): `OUTPACE_ALLOWED_HOSTS=box.fritz.box,*.ts.net`. With
+`OUTPACE_HOST_CHECK=strict`, single-label and `.local`/`.lan` names need one as well.
+
 See [Allowed host names](Configuration#allowed-host-names). Behind a reverse proxy, the name to
 add is the one the proxy forwards in `Host`.
 

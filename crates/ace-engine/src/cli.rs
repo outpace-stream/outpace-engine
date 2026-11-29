@@ -254,16 +254,26 @@ fn broadcast_config(
     Ok(config)
 }
 
-/// The printed URLs use `--public-host`, so the HTTP API must answer that `Host` too. An IP
-/// literal is always allowed, and a value the allowlist cannot hold is left to the guard.
-fn allow_public_host(config: &mut crate::config::Config, public_host: Option<&str>) {
-    let Some(host) = public_host else { return };
-    if host.parse::<std::net::IpAddr>().is_err()
-        && crate::http::host_guard::AllowedHosts::default()
-            .add(host)
-            .is_ok()
-    {
-        config.allowed_hosts.push(host.to_string());
+/// The printed URLs use `--public-host`, so the HTTP API must answer that `Host` too. Its port
+/// is dropped and an IP literal needs no entry. A value that is not a host name is only warned
+/// about (the guard keeps refusing it); a full allowlist is an error.
+fn allow_public_host(
+    config: &mut crate::config::Config,
+    public_host: Option<&str>,
+) -> Result<(), &'static str> {
+    use crate::http::host_guard::AllowedHostsError;
+    let Some(host) = public_host else {
+        return Ok(());
+    };
+    match config.allowed_hosts.add_authority(host) {
+        Ok(()) => Ok(()),
+        Err(AllowedHostsError::TooMany) => Err(
+            "--public-host cannot be allowed: OUTPACE_ALLOWED_HOSTS already lists 64 hosts; remove one or add this host to it",
+        ),
+        Err(AllowedHostsError::Invalid) => {
+            eprintln!("outpace broadcast: --public-host is not a host name, so the HTTP API will refuse it as Host; add the name to OUTPACE_ALLOWED_HOSTS");
+            Ok(())
+        }
     }
 }
 
@@ -274,7 +284,7 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
         register,
     } = args;
     let mut config = broadcast_config(crate::runtime::config_from_env()?)?;
-    allow_public_host(&mut config, public_host.as_deref());
+    allow_public_host(&mut config, public_host.as_deref())?;
     let peers = crate::runtime::bootstrap_peers_from_env();
     let runtime = crate::runtime::build_runtime(config, peers).await?;
     let bc = match crate::runtime::mint_broadcast(&runtime, &name).await {
@@ -892,10 +902,23 @@ mod tests {
     #[test]
     fn broadcast_public_host_joins_the_host_allowlist() {
         let mut config = crate::config::Config::default();
-        allow_public_host(&mut config, Some("stream.example"));
-        allow_public_host(&mut config, Some("192.0.2.1"));
-        allow_public_host(&mut config, None);
-        assert_eq!(config.allowed_hosts, ["stream.example"]);
+        for host in [
+            Some("stream.example:8443"),
+            Some("192.0.2.1"),
+            Some("not a host"),
+            None,
+        ] {
+            allow_public_host(&mut config, host).unwrap();
+        }
+        assert_eq!(
+            Vec::<String>::from(config.allowed_hosts.clone()),
+            ["stream.example"]
+        );
+        let full = (0..64).map(|i| format!("h{i}.example")).collect::<Vec<_>>();
+        config.allowed_hosts =
+            crate::http::host_guard::AllowedHosts::parse(&full.join(",")).unwrap();
+        let error = allow_public_host(&mut config, Some("new.example")).unwrap_err();
+        assert!(error.contains("64 hosts"), "{error}");
     }
 
     #[test]

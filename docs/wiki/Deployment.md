@@ -24,8 +24,9 @@ So:
 
 The API also refuses requests whose `Host` header is a public DNS name it wasn't told about, so
 a web page can't reach it through DNS rebinding. IP addresses, `localhost`, single-label names
-and local-only names such as `nas.local` always work. If clients or a proxy use a public name,
-add it to `OUTPACE_ALLOWED_HOSTS`; see
+and local-only names such as `nas.local` work by default (`OUTPACE_HOST_CHECK=strict` limits
+this to IP addresses and `localhost`). If clients or a proxy use a public name, add it to
+`OUTPACE_ALLOWED_HOSTS`; see
 [Allowed host names](Configuration#allowed-host-names).
 
 ## Docker Compose

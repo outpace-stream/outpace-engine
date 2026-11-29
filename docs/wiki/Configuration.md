@@ -67,6 +67,7 @@ The **Avail.** column shows where each setting is available:
 | `OUTPACE_RTMP_BIND` | `127.0.0.1:1935` | socket address | all | RTMP ingest for [broadcasting](Broadcasting). Use port `0` for a random local port if you never use RTMP. |
 | `OUTPACE_PEER_LISTEN` | `0.0.0.0:8621` | socket address | all | TCP peer listener. Its port is also the port Outpace announces, so the router's external port must match. See [NAT and Port Mapping](NAT-and-Port-Mapping). |
 | `OUTPACE_ALLOWED_HOSTS` | unset | comma-separated host names, `*.suffix`, or `*` | edge | Extra `Host` names the HTTP API answers, such as a reverse proxy's public name. See [Allowed host names](#allowed-host-names). |
+| `OUTPACE_HOST_CHECK` | `default` | `default` or `strict` | edge | `strict` stops answering single-label and local-suffix names that aren't in `OUTPACE_ALLOWED_HOSTS`. See [Allowed host names](#allowed-host-names). |
 
 SRT listener settings are under [Broadcasting and ingest](#broadcasting-and-ingest).
 
@@ -83,7 +84,7 @@ attacker needs a name in public DNS for this, so Outpace answers every `Host` th
 - single-label names such as a Docker service name (`outpace`) or a machine's LAN name;
 - names ending in `.local`, `.lan`, `.internal`, `.home.arpa` or `.localdomain`;
 - the names in `OUTPACE_ALLOWED_HOSTS`, plus the `--public-host` of
-  [`outpace broadcast`](Command-Line#outpace-broadcast).
+  [`outpace broadcast`](Command-Line#outpace-broadcast) (without its port).
 
 Any other name gets `403 Forbidden` with a short plain-text body, on every route. The log shows
 `[http] refused request with Host ...` for the first refusal, then the 2nd, 4th, 8th and so on.
@@ -107,6 +108,26 @@ A reverse proxy that rewrites `Host` to the upstream address, such as nginx's de
 `proxy_pass http://127.0.0.1:6878`, needs no entry. The proxy's public name does need one when
 the proxy forwards it, as Caddy and Traefik do by default and nginx does with
 `proxy_set_header Host $host`. See [Deployment](Deployment#behind-a-reverse-proxy).
+
+#### Strict mode
+
+Single-label names and the `.local`, `.lan`, `.internal`, `.home.arpa` and `.localdomain`
+suffixes are safe only while your local DNS resolver is honest. A hostile network, such as
+public Wi-Fi or a compromised router, can push a DHCP search domain that turns `outpace` into
+a name it controls, or run the resolver itself and answer for those suffixes. It can then
+rebind those names like any public one. `localhost` and `*.localhost` are not affected, because
+browsers resolve them to loopback without asking DNS, and IP addresses can't be rebound.
+
+On a laptop that joins untrusted networks, turn the implicit names off:
+
+```dotenv
+OUTPACE_HOST_CHECK=strict
+```
+
+Then only IP addresses, `localhost`, `*.localhost` and the `OUTPACE_ALLOWED_HOSTS` entries are
+answered. List any LAN or Docker names you still use, for example
+`OUTPACE_ALLOWED_HOSTS=outpace,nas.local`. The default value is `default`; any other value
+stops startup.
 
 ## Playback and startup buffering
 
@@ -444,7 +465,7 @@ Compose only passes a fixed list of daemon settings from `.env` into the contain
 `OUTPACE_BROADCAST_SOURCES`, `OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE`,
 `OUTPACE_ENABLE_INBOUND`, `OUTPACE_ENABLE_SEEDING`, `OUTPACE_ENABLE_PORT_MAPPING`,
 `OUTPACE_CACHE_TYPE`, `OUTPACE_CACHE_DIR`, `OUTPACE_SEED_STORE_BYTES`, `OUTPACE_ACE_COMPAT`,
-`OUTPACE_COMPAT_ACESTREAM_SERVICES` and `OUTPACE_ALLOWED_HOSTS`.
+`OUTPACE_COMPAT_ACESTREAM_SERVICES`, `OUTPACE_ALLOWED_HOSTS` and `OUTPACE_HOST_CHECK`.
 The bind addresses and data directory are fixed in the file. **Any other setting you put in
 `.env` is ignored.** Add those to a `compose.override.yml`; see
 [Deployment](Deployment#passing-other-settings).

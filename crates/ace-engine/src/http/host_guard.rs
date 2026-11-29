@@ -19,30 +19,63 @@
 //!
 //! Every other dotted name gets `403` on every route. A request without `Host` (HTTP/1.0 tools)
 //! is allowed, because browsers always send one.
+//!
+//! # Residual risk: the local resolver
+//!
+//! The single-label and special-use-suffix rules (`.lan`, `.internal`, `.local`,
+//! `.localdomain`, `.home.arpa`) are safe only while the local resolver is honest. A hostile
+//! network (public Wi-Fi, a compromised router) can push a DHCP search domain that turns
+//! `outpace` into a name it controls, or run the resolver itself and answer for those
+//! suffixes, and then rebind them like any public name. `localhost` and `*.localhost` are not
+//! affected, because browsers resolve them to loopback without asking DNS. IP literals are
+//! never rebindable. `OUTPACE_HOST_CHECK=strict` ([`HostCheck::Strict`]) drops the implicit
+//! single-label and suffix rules, leaving IP literals, `localhost`, `*.localhost` and the
+//! explicit `OUTPACE_ALLOWED_HOSTS` entries.
 
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Suffixes that public DNS never delegates, so an attacker cannot point them at a victim.
-const LOCAL_SUFFIXES: &[&str] = &[
-    ".localhost",
-    ".local",
-    ".internal",
-    ".home.arpa",
-    ".lan",
-    ".localdomain",
-];
+/// Suffixes that public DNS never delegates, so a public attacker cannot point them at a
+/// victim. Only [`HostCheck::Default`] trusts them; see the module docs for the resolver caveat.
+const LOCAL_SUFFIXES: &[&str] = &[".local", ".internal", ".home.arpa", ".lan", ".localdomain"];
 
 /// Longest `OUTPACE_ALLOWED_HOSTS` entry, the DNS name limit.
 const MAX_HOST_LEN: usize = 253;
 /// Most `OUTPACE_ALLOWED_HOSTS` entries; matching is a linear scan.
 const MAX_ENTRIES: usize = 64;
 
-/// Operator-allowed `Host` names, parsed from `OUTPACE_ALLOWED_HOSTS`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Which names the guard accepts without an `OUTPACE_ALLOWED_HOSTS` entry
+/// (`OUTPACE_HOST_CHECK`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostCheck {
+    /// Also trust single-label names and the special-use suffixes, which rely on an honest
+    /// local resolver.
+    #[default]
+    Default,
+    /// Only IP literals, `localhost`, `*.localhost` and explicit entries.
+    Strict,
+}
+
+impl HostCheck {
+    /// Parse an `OUTPACE_HOST_CHECK` value (`default` or `strict`, any case).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "default" => Some(Self::Default),
+            "strict" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+}
+
+/// Operator-allowed `Host` names, parsed from `OUTPACE_ALLOWED_HOSTS`. Serialized as the
+/// entry list; deserializing validates it like [`Self::parse`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
 pub struct AllowedHosts {
     any: bool,
     /// Lowercase exact names.
@@ -52,12 +85,20 @@ pub struct AllowedHosts {
 }
 
 /// An invalid `OUTPACE_ALLOWED_HOSTS` value. The message never echoes the value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AllowedHostsError(&'static str);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowedHostsError {
+    /// More than [`MAX_ENTRIES`] entries.
+    TooMany,
+    /// An entry that is not a host name, `*.suffix` or `*`.
+    Invalid,
+}
 
 impl std::fmt::Display for AllowedHostsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(match self {
+            Self::TooMany => "lists more than 64 hosts",
+            Self::Invalid => "entries must be host names (no port or scheme), *.suffix, or *",
+        })
     }
 }
 
@@ -78,7 +119,7 @@ impl AllowedHosts {
     /// Add one entry with the [`Self::parse`] syntax.
     pub fn add(&mut self, entry: &str) -> Result<(), AllowedHostsError> {
         if self.exact.len() + self.suffixes.len() >= MAX_ENTRIES {
-            return Err(AllowedHostsError("lists more than 64 hosts"));
+            return Err(AllowedHostsError::TooMany);
         }
         if entry == "*" {
             self.any = true;
@@ -91,14 +132,10 @@ impl AllowedHosts {
         };
         if name.is_empty()
             || name.len() > MAX_HOST_LEN
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+            || !host_chars(name)
             || name.split('.').any(str::is_empty)
         {
-            return Err(AllowedHostsError(
-                "entries must be host names (no port or scheme), *.suffix, or *",
-            ));
+            return Err(AllowedHostsError::Invalid);
         }
         if suffix {
             self.suffixes.push(format!(".{name}"));
@@ -106,6 +143,18 @@ impl AllowedHosts {
             self.exact.push(name.to_string());
         }
         Ok(())
+    }
+
+    /// Add a `host[:port]` authority, such as `outpace broadcast --public-host`: the port is
+    /// dropped, and an IP literal needs no entry.
+    pub fn add_authority(&mut self, authority: &str) -> Result<(), AllowedHostsError> {
+        let name = host_name(authority)
+            .ok_or(AllowedHostsError::Invalid)?
+            .to_ascii_lowercase();
+        if name.starts_with('[') || name.parse::<IpAddr>().is_ok() || self.contains(&name) {
+            return Ok(());
+        }
+        self.add(&name)
     }
 
     /// Whether the guard accepts every `Host`.
@@ -120,17 +169,44 @@ impl AllowedHosts {
     }
 }
 
+impl TryFrom<Vec<String>> for AllowedHosts {
+    type Error = AllowedHostsError;
+    fn try_from(entries: Vec<String>) -> Result<Self, Self::Error> {
+        let mut hosts = Self::default();
+        for entry in &entries {
+            hosts.add(entry.trim())?;
+        }
+        Ok(hosts)
+    }
+}
+
+impl From<AllowedHosts> for Vec<String> {
+    fn from(hosts: AllowedHosts) -> Self {
+        let suffixes = hosts.suffixes.into_iter().map(|s| format!("*{s}"));
+        let any = hosts.any.then(|| "*".to_string());
+        hosts.exact.into_iter().chain(suffixes).chain(any).collect()
+    }
+}
+
+/// Host-name bytes: letters, digits, `-`, `_` and `.`.
+fn host_chars(name: &str) -> bool {
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+}
+
 /// The guard's shared state.
 #[derive(Debug)]
 pub struct HostGuard {
     allowed: AllowedHosts,
+    check: HostCheck,
     rejected: AtomicU64,
 }
 
 impl HostGuard {
-    pub fn new(allowed: AllowedHosts) -> Arc<Self> {
+    pub fn new(allowed: AllowedHosts, check: HostCheck) -> Arc<Self> {
         Arc::new(Self {
             allowed,
+            check,
             rejected: AtomicU64::new(0),
         })
     }
@@ -158,6 +234,10 @@ impl HostGuard {
         if name.parse::<IpAddr>().is_ok() {
             return true;
         }
+        // Reject userinfo, spaces and other non-name bytes before any implicit rule.
+        if !host_chars(name) {
+            return false;
+        }
         let lower;
         let name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
             lower = name.to_ascii_lowercase();
@@ -166,8 +246,9 @@ impl HostGuard {
             name
         };
         name == "localhost"
-            || !name.contains('.')
-            || LOCAL_SUFFIXES.iter().any(|s| name.ends_with(s))
+            || name.ends_with(".localhost")
+            || (self.check == HostCheck::Default
+                && (!name.contains('.') || LOCAL_SUFFIXES.iter().any(|s| name.ends_with(s))))
             || self.allowed.contains(name)
     }
 }
@@ -262,6 +343,8 @@ where
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
+        // A refused request consumes this readiness without calling `inner`. That is fine for
+        // axum's `Router`, which is always ready and holds no per-readiness reservation.
         self.inner.poll_ready(cx)
     }
 
@@ -274,11 +357,11 @@ where
 }
 
 /// Wrap `router` (every route, including merged and instrumented ones) in the guard.
-pub fn layer(router: axum::Router, allowed: AllowedHosts) -> axum::Router {
+pub fn layer(router: axum::Router, allowed: AllowedHosts, check: HostCheck) -> axum::Router {
     if allowed.allows_any() {
         return router;
     }
-    router.layer(GuardLayer(HostGuard::new(allowed)))
+    router.layer(GuardLayer(HostGuard::new(allowed, check)))
 }
 
 #[cfg(test)]
@@ -289,7 +372,7 @@ mod tests {
     use tower::ServiceExt;
 
     fn guard_with(raw: &str) -> Arc<HostGuard> {
-        HostGuard::new(AllowedHosts::parse(raw).unwrap())
+        HostGuard::new(AllowedHosts::parse(raw).unwrap(), HostCheck::Default)
     }
 
     #[test]
@@ -335,10 +418,75 @@ mod tests {
             "[::1",
             "[not-an-ip]:6878",
             "a.example:99999999",
+            "u@evil",
+            "u@evil:6878",
+            "a b",
         ] {
             assert!(!g.allows(host.as_bytes()), "{host}");
         }
         assert!(!g.allows(b"\xff.example"));
+    }
+
+    #[test]
+    fn strict_mode_trusts_only_loopback_names_literals_and_entries() {
+        let g = HostGuard::new(AllowedHosts::parse("nas.lan").unwrap(), HostCheck::Strict);
+        for host in [
+            "127.0.0.1:6878",
+            "[::1]",
+            "localhost",
+            "app.localhost",
+            "nas.lan",
+        ] {
+            assert!(g.allows(host.as_bytes()), "{host}");
+        }
+        for host in [
+            "outpace",
+            "box.lan",
+            "nas.local",
+            "outpace.internal",
+            "x.home.arpa",
+        ] {
+            assert!(!g.allows(host.as_bytes()), "{host}");
+        }
+        assert_eq!(HostCheck::parse(" Strict "), Some(HostCheck::Strict));
+        assert_eq!(HostCheck::parse(""), Some(HostCheck::Default));
+        assert_eq!(HostCheck::parse("off"), None);
+    }
+
+    #[test]
+    fn authority_entries_drop_the_port_and_skip_ip_literals() {
+        let mut hosts = AllowedHosts::default();
+        for authority in [
+            "Stream.Example:8443",
+            "stream.example",
+            "192.0.2.1:80",
+            "[::1]:80",
+        ] {
+            hosts.add_authority(authority).unwrap();
+        }
+        assert_eq!(Vec::<String>::from(hosts.clone()), ["stream.example"]);
+        assert_eq!(
+            hosts.add_authority("u@evil:80"),
+            Err(AllowedHostsError::Invalid)
+        );
+        let full = (0..64).map(|i| format!("h{i}.example")).collect::<Vec<_>>();
+        let mut full = AllowedHosts::parse(&full.join(",")).unwrap();
+        assert_eq!(
+            full.add_authority("new.example"),
+            Err(AllowedHostsError::TooMany)
+        );
+    }
+
+    #[test]
+    fn allowlist_round_trips_through_serde_and_validates() {
+        let hosts = AllowedHosts::parse("a.example, *.b.example, *").unwrap();
+        let json = serde_json::to_string(&hosts).unwrap();
+        assert_eq!(json, r#"["a.example","*.b.example","*"]"#);
+        assert_eq!(serde_json::from_str::<AllowedHosts>(&json).unwrap(), hosts);
+        let error = serde_json::from_str::<AllowedHosts>(r#"["secret.example:1"]"#)
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("secret"), "{error}");
     }
 
     #[test]
@@ -392,6 +540,7 @@ mod tests {
             layer(
                 axum::Router::new().route("/healthz", get(|| async { "ok" })),
                 AllowedHosts::parse("outpace.example.com").unwrap(),
+                HostCheck::Default,
             )
         };
         assert_eq!(
