@@ -539,6 +539,10 @@ config_with_root_redaction! {
     /// serialized config cannot carry proxy credentials; `Debug` redacts them.
     #[serde(skip)]
     pub proxy: ace_swarm::proxy::ProxySettings,
+    /// Ordered signed `/gettorrent` catalog endpoints (`OUTPACE_CATALOG_HOSTS`). The default
+    /// is the built-in public hosts; private mode never contacts the catalog.
+    #[serde(skip)]
+    pub catalog_hosts: ace_swarm::catalog_hosts::CatalogHosts,
 }
 
 /// The descriptor fallback store's directory under the data directory.
@@ -617,6 +621,7 @@ impl Default for Config {
             allow_non_global_broadcast_source: false,
             acestream_identity: AcestreamIdentitySettings::default(),
             proxy: Default::default(),
+            catalog_hosts: Default::default(),
         }
     }
 }

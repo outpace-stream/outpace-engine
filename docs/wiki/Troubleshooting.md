@@ -183,7 +183,8 @@ played before can still start:
 - The saved copy only helps if the swarm still uses the same infohash. If the start then
   stays in `connecting`, the channel has probably moved to a new swarm. Only a fresh catalog
   answer can fix that: try a VPN or `OUTPACE_PROXY` for the catalog requests (see
-  [Outbound Proxy](Outbound-Proxy)).
+  [Outbound Proxy](Outbound-Proxy)), or, on edge builds, list catalog endpoints your network
+  can reach in [`OUTPACE_CATALOG_HOSTS`](Configuration#catalog-hosts).
 - An error status from every catalog host (such as `403` or `503`) counts as an outage and
   falls back. A page served with status `200` that isn't a catalog reply counts as a
   rejection, so it doesn't fall back. The `[catalog] lookup failed on every host:` line shows
