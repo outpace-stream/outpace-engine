@@ -112,6 +112,12 @@ most players retry on their own.
 
 Check the stream's `/status` while it stalls:
 
+- `stalled: true` (with `idle_ms` climbing): the server itself has sent no media for 10 seconds
+  or more, so the stall isn't in the player or the network between you and Outpace. If
+  `stalled` stays `false` and `idle_ms` stays low, the server is still sending: look at the
+  player or that network instead.
+- `phase` is `ended` with `reason: "source_ended"`: Outpace gave up on the source, or it ended.
+  Open the stream again.
 - `peers` dropping, or `recovery.upstream_reconnects` and `recovery.stale_teardowns` climbing:
   the swarm is losing peers. Outpace reconnects on its own.
 - `recovery.skipped_evicted_gaps` climbing: peers no longer had the pieces Outpace needed, so

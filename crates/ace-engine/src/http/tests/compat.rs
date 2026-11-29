@@ -646,6 +646,8 @@ async fn ace_playback_start_failures_are_distinct_from_unregistered_network() {
                     .into(),
                 )),
                 "unresolvable" => Err(ProviderError::Unresolvable("no verified metadata".into())),
+                "typed-no-peers" => Err(ProviderError::NoPeers("synthetic diagnostic".into())),
+                "capacity" => Err(ProviderError::CapacityExhausted),
                 // Models the manager's unregistered-network error. AceProvider itself
                 // never returns NotFound, even for unknown or unpublished content ids.
                 _ => Err(ProviderError::NotFound),
@@ -696,6 +698,86 @@ async fn ace_playback_start_failures_are_distinct_from_unregistered_network() {
             assert_eq!(response_text(response).await, reason, "{key}");
         }
     }
+
+    // `Accept: application/json` receives the typed code and compat category instead.
+    for (key, status, code, category) in [
+        ("no-peers", StatusCode::BAD_GATEWAY, "internal", "Backend"),
+        (
+            "typed-no-peers",
+            StatusCode::BAD_GATEWAY,
+            "no_peers",
+            "NoPeers",
+        ),
+        (
+            "unresolvable",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unresolvable",
+            "Unresolvable",
+        ),
+        (
+            "capacity",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "capacity",
+            "CapacityExhausted",
+        ),
+        (
+            "unregistered-network",
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "NotFound",
+        ),
+    ] {
+        let token = sessions.mint(
+            "0123456789abcdef0123456789abcdef01234567".into(),
+            key.into(),
+        );
+        let path = format!("/ace/r/0123456789abcdef0123456789abcdef01234567/{token}");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header(header::ACCEPT, "text/html, application/json;q=0.9")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{key}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json",
+            "{key}"
+        );
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        }
+        let body: serde_json::Value = serde_json::from_str(&response_text(response).await).unwrap();
+        assert_eq!(body["error"]["code"], code, "{key}: {body}");
+        assert_eq!(body["error"]["category"], category, "{key}: {body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("diagnostic"), "{key}: {message}");
+        assert!(!message.contains("peers (no"), "{key}: {message}");
+    }
+
+    // A zero quality excludes JSON: the plain-text body is kept.
+    let token = sessions.mint(
+        "0123456789abcdef0123456789abcdef01234567".into(),
+        "no-peers".into(),
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/ace/r/0123456789abcdef0123456789abcdef01234567/{token}"
+            ))
+            .header(header::ACCEPT, "text/plain, application/json; Q=0.0")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response_text(response).await, "stream start failed");
 }
 
 #[tokio::test]

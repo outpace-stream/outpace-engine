@@ -8,6 +8,7 @@ use crate::provider::{
 };
 use crate::session::{StreamSession, Subscription};
 use crate::start_failure::{ProviderStartFailure, StartFailureKind};
+use crate::start_status::EndReason;
 use ace_swarm::types::{StreamInfo, StreamMetadata};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -1006,6 +1007,7 @@ impl StreamManager {
                 return Ok(false);
             }
             sessions.remove(&key);
+            self.record_session_end(&key, &session, EndReason::Idle);
             self.record_stop(&key, session.completion_receiver());
             session.cancel();
             let entry = packagers.remove(&key);
@@ -1252,8 +1254,31 @@ impl StreamManager {
         Ok(acquire(map.entry(key).or_insert(session).clone()))
     }
 
+    /// Remember why `session` left the map, so the status route can report it for a while
+    /// before it answers `404`. Called before the session is cancelled: a failed audio
+    /// normalization reports `failed`, a source that already stopped producing reports
+    /// `source_ended` (unless an operator stopped it), and anything else ends with `fallback`.
+    fn record_session_end(&self, key: &StreamKey, session: &StreamSession, fallback: EndReason) {
+        use crate::start_status::{AttemptStatus, StartError};
+        let failure = session
+            .playback_state()
+            .and_then(|state| match state.snapshot().phase {
+                crate::audio_normalize::PlaybackPhase::Failed(reason) => Some(reason),
+                _ => None,
+            });
+        let status = match failure {
+            Some(reason) => AttemptStatus::Failed(StartError::from_normalization(reason)),
+            None if fallback != EndReason::Stopped && session.source_ended() => {
+                AttemptStatus::Ended(EndReason::SourceEnded)
+            }
+            None => AttemptStatus::Ended(fallback),
+        };
+        self.start_attempts.record_end(key.clone(), status);
+    }
+
     /// The recorded live start attempt for `(network, id)` when no session answers for it:
-    /// in progress (`resolving`/`connecting`) or failed within the retention window.
+    /// in progress (`resolving`/`connecting`), failed within the retention window, or a
+    /// session that ended (or failed) after it started, within the same window.
     pub fn start_status(
         &self,
         network: &str,
@@ -1516,7 +1541,16 @@ impl StreamManager {
             }
             let variants = self.hls_variants.take_stream(&key);
             drop(self.retire_hls_variants(variants.into_iter().map(|e| (key.clone(), e))));
-            let session = self.sessions.lock().await.remove(&key);
+            let session = {
+                // Record the end while the map lock is held, as every retirement path does:
+                // a status read that misses the session then always finds its end record.
+                let mut sessions = self.sessions.lock().await;
+                let session = sessions.remove(&key);
+                if let Some(session) = &session {
+                    self.record_session_end(&key, session, EndReason::Stopped);
+                }
+                session
+            };
             if let Some(session) = &session {
                 self.record_stop(&key, session.completion_receiver());
                 session.cancel();
@@ -1658,6 +1692,7 @@ impl StreamManager {
                     .collect();
                 for key in expired {
                     if let Some(session) = sessions.remove(&key) {
+                        self.record_session_end(&key, &session, EndReason::Idle);
                         self.record_stop(&key, session.completion_receiver());
                         session.cancel();
                         retired_sessions.push(session);
@@ -1752,13 +1787,14 @@ impl StreamManager {
             }
             controls.extend(entries.drain().map(|(_, entry)| entry.control));
             controls.extend(self.retire_hls_variants(self.hls_variants.take_all()));
-            sessions.extend(
-                self.sessions
-                    .lock()
-                    .await
-                    .drain()
-                    .map(|(_, session)| session),
-            );
+            {
+                // Record each end under the map lock, as the other retirement paths do.
+                let mut map = self.sessions.lock().await;
+                for (key, session) in map.drain() {
+                    self.record_session_end(&key, &session, EndReason::Stopped);
+                    sessions.push(session);
+                }
+            }
             for session in &sessions {
                 session.cancel();
             }
