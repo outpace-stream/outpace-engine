@@ -114,8 +114,42 @@ requests (peers asking for the descriptor) don't need a slot.
   handshakes count against the global limit.
 - Upload to the peers **you** connected to (reciprocal seeding) isn't counted against these
   inbound limits.
+- An inbound peer that a live stream [adopts as a download source](#inbound-peers-as-download-sources)
+  leaves these limits and takes one of that stream's `OUTPACE_MAX_ACTIVE_UPSTREAMS` slots instead.
 - Stopping a stream doesn't cut peers that are already connected. They can keep reading the
   pieces they already had access to until they disconnect.
+
+## Inbound peers as download sources
+
+By default Outpace only *serves* the peers that connect to it, and downloads only from peers it
+dialled itself. With `OUTPACE_ADOPT_INBOUND=1` (off by default) a live stream can also download
+from peers that dialled in, which matters when many peers sit behind NAT and can't be dialled.
+
+When a peer connects for a live stream that is playing:
+
+1. Outpace reads the live window the peer advertises in its handshake (waiting up to a second).
+2. If the stream has a free upstream slot (`OUTPACE_MAX_ACTIVE_UPSTREAMS`) and the peer's newest
+   piece is at or past the stream's **floor**, the peer is offered to the stream. The floor is
+   the oldest newest-piece the stream still accepts from any upstream: the piece it needs next,
+   or the live edge once it has caught up.
+3. The stream applies its usual checks. If it takes the peer, the peer becomes an upstream
+   like any other, and Outpace still uploads to it on the same connection when seeding is on.
+
+A peer behind the floor, one the stream turns down, one whose window doesn't arrive in time, and
+every peer while no live stream for that infohash is playing, is served exactly as without the
+setting. A peer the stream has taken is an upstream from then on: when the stream drops it, the
+connection closes like that of any other upstream.
+
+At most one peer per stream waits to be taken at a time. A stream that doesn't take a peer
+within a second hands it back for serving. Private peer mode streams never adopt inbound peers.
+
+The decisions are logged:
+
+```text
+[inbound] <peer>: offered to live pool (window max=1209 floor=1205)
+[inbound] <peer>: window max=1100 below pool floor 1205; serving
+[inbound] <peer>: not adopted; serving
+```
 
 ## Checking that peers can reach you
 

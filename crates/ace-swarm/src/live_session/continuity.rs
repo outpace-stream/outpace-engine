@@ -25,6 +25,12 @@ impl ResumeCursor {
         let head = i64::try_from(self.head).unwrap_or(i64::MAX);
         needed > head && window.max_piece >= head
     }
+
+    /// The lowest window `max_piece` [`Self::window_can_resume`] accepts: exactly its edge,
+    /// `min(next_needed, head)`. A peer whose window ends below it can only download from us.
+    pub(super) fn floor(&self) -> u64 {
+        self.next_needed.min(self.head)
+    }
 }
 
 /// First piece to request given a peer window and a configured prefetch depth.
@@ -317,6 +323,11 @@ impl Continuity {
 
     pub(super) fn window_can_resume(&self, window: &WireLivePosition) -> bool {
         self.resume_cursor().window_can_resume(window)
+    }
+
+    /// See [`ResumeCursor::floor`]; published for inbound adoption (#589).
+    pub(super) fn resume_floor(&self) -> u64 {
+        self.resume_cursor().floor()
     }
 
     /// Rejected bytes cannot complete a request. Forget the partial chunk count and all
@@ -684,4 +695,39 @@ fn slice_credit(
             (start < end).then(|| (start - range.start..end - range.start, credit.clone()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod resume_floor_tests {
+    use super::*;
+
+    fn window(max_piece: i64) -> WireLivePosition {
+        WireLivePosition {
+            min_piece: 0,
+            max_piece,
+            position: -1,
+            distance_from_source: 1,
+        }
+    }
+
+    /// Inbound adoption keeps a peer below the floor with the seeder, so the floor must be
+    /// exactly the edge the pool's own stale-window check applies: accepted at the floor,
+    /// rejected one piece below it.
+    #[test]
+    fn floor_is_the_exact_edge_of_window_can_resume() {
+        // Behind the head, at the head, caught up past the head, and the very first piece.
+        for (next_needed, head) in [(100, 120), (120, 120), (121, 120), (0, 0), (5, 3)] {
+            let cursor = ResumeCursor { next_needed, head };
+            let floor = cursor.floor() as i64;
+            assert!(
+                cursor.window_can_resume(&window(floor)),
+                "accepted at the floor: next_needed={next_needed} head={head}"
+            );
+            assert!(
+                !cursor.window_can_resume(&window(floor - 1)),
+                "rejected below the floor: next_needed={next_needed} head={head}"
+            );
+            assert!(cursor.window_can_resume(&window(floor + 1000)));
+        }
+    }
 }

@@ -39,6 +39,15 @@ enum WakeOutcome {
     End(FollowEnd),
 }
 
+/// Drop a refill the pool does not take. A declined inbound peer goes back to the listener
+/// task, which serves it with the seeder (#589); any other transport just closes.
+fn decline(inbound: Option<inbound::InboundReturn>, upstream: ConnectedUpstream) -> WakeOutcome {
+    if let Some(back) = inbound {
+        back.decline(upstream);
+    }
+    WakeOutcome::Continue
+}
+
 // Fields owning resources follow the original locals' reverse declaration order.
 // In particular peers retire before connect tasks, channel endpoints, then stats.
 pub(super) struct PoolActor<'a> {
@@ -58,6 +67,8 @@ pub(super) struct PoolActor<'a> {
     pub(super) learned_pending: HashSet<SocketAddrV4>,
     pub(super) learned_connects:
         tokio::task::JoinSet<(SocketAddrV4, Option<PeerConnectFailure>, bool)>,
+    /// Inbound adoption registration (#589); `None` while adoption is off.
+    pub(super) inbound: Option<inbound::Registration>,
     pub(super) pex_tx: mpsc::Sender<PoolRefill>,
     pub(super) refill_rx: mpsc::Receiver<PoolRefill>,
     pub(super) event_rx: mpsc::Receiver<PeerEvent>,
@@ -251,6 +262,12 @@ impl PoolActor<'_> {
             }
             self.peer_count
                 .store(self.peers.len() as u32, Ordering::Relaxed);
+            if let Some(inbound) = &self.inbound {
+                inbound.publish(
+                    self.continuity.resume_floor(),
+                    self.peers.len() < self.live_recovery.max_active_upstreams,
+                );
+            }
 
             // Wake at least every configured request-check interval for credit
             // admission and retransmit checks, even while no peer sends anything.
@@ -466,18 +483,39 @@ impl PoolActor<'_> {
     }
 
     async fn on_refill(&mut self, upstream: PoolRefill) -> WakeOutcome {
-        let Some(upstream) =
+        let Some((upstream, inbound)) =
             receive_pool_refill(upstream, &mut self.learned_pending, self.candidates)
         else {
             self.maybe_refill(true);
             return WakeOutcome::Continue;
         };
-        self.candidates
-            .learn(upstream.addr, CandidateKind::Discovered);
+        // An inbound peer's source port is ephemeral: never learn it as a dial candidate.
+        if inbound.is_none() {
+            self.candidates
+                .learn(upstream.addr, CandidateKind::Discovered);
+        } else if !self.candidates.policy().permits(upstream.addr) {
+            return decline(inbound, upstream);
+        }
         if self.peers.values().any(|p| p.addr == upstream.addr) {
-            return WakeOutcome::Continue;
+            return decline(inbound, upstream);
+        }
+        // An inbound peer only fills a free slot: it never displaces an upstream we dialled,
+        // nor stands in for one as start corroboration while the pool is full.
+        if inbound.is_some() && self.peers.len() >= self.live_recovery.max_active_upstreams {
+            return decline(inbound, upstream);
         }
         if !self.continuity.window_can_resume(&upstream.window) {
+            if inbound.is_some() {
+                // The floor moved after the listener checked it. The peer dialled us to
+                // download, so the seeder serves it rather than the connection closing (#571).
+                crate::alog!(
+                    "[ace] {}: inbound window max={} now below pool floor {}; returning to seeder",
+                    self.seed.peer_policy.log_endpoint(upstream.addr),
+                    upstream.window.max_piece,
+                    self.continuity.resume_floor()
+                );
+                return decline(inbound, upstream);
+            }
             crate::alog!(
                 "[ace] {}: background refill stale window min={} max={} cannot cover next needed piece {}; dropping",
                 self.seed.peer_policy.log_endpoint(upstream.addr),
@@ -517,7 +555,7 @@ impl PoolActor<'_> {
         {
             // Preserve the opportunity of a less-explored peer still connecting
             // or queued. Dropping this older transport consumes no new opportunity.
-            return WakeOutcome::Continue;
+            return decline(inbound, upstream);
         }
         let corroborates = self.continuity.startup_deadline.is_some()
             && upstream.window.max_piece.max(0) as u64 >= self.continuity.request_head();
@@ -527,6 +565,7 @@ impl PoolActor<'_> {
         {
             // Independent matching evidence is enough to start. Keep the sole
             // healthy provisional transport rather than churn it for capacity.
+            decline(inbound, upstream);
             self.continuity.startup_deadline = None;
             self.continuity.output_budget(Instant::now());
             self.continuity.last_progress = self.continuity.output_clock.now(Instant::now());
@@ -541,7 +580,7 @@ impl PoolActor<'_> {
         }
         let replacement = if self.peers.len() >= self.live_recovery.max_active_upstreams {
             if !corroborates {
-                return WakeOutcome::Continue;
+                return decline(inbound, upstream);
             }
             self.peers
                 .iter()
@@ -550,8 +589,10 @@ impl PoolActor<'_> {
         } else {
             None
         };
-        self.candidates
-            .learn(upstream.addr, CandidateKind::Discovered);
+        if inbound.is_none() {
+            self.candidates
+                .learn(upstream.addr, CandidateKind::Discovered);
+        }
         let peer_id = self.next_peer_id;
         self.next_peer_id += 1;
         // Once output exists, the claim joins the trusted head only after admission,
@@ -564,6 +605,7 @@ impl PoolActor<'_> {
             addr: upstream.addr,
             peer_id,
             replacement,
+            inbound,
             write: activation::prepare_with_policy(
                 activation::Start {
                     cursor: self.continuity.reasm.next_needed(),
@@ -592,10 +634,15 @@ impl PoolActor<'_> {
     async fn finish_activation(&mut self, result: activation::WriteResult) {
         let job = self.activation.take().expect("completed activation");
         if self.tx.is_closed() {
+            if let (Some(back), Ok(prepared)) = (job.inbound, result) {
+                back.decline(prepared.upstream);
+            }
             return;
         }
         let peer_id = job.peer_id;
         let replacement = job.replacement;
+        // A claimed inbound peer the pool no longer takes goes back to the seeder (#589).
+        let mut declined = None;
         let result = result.map(|activation::Prepared { upstream, permit }| {
             let active = self.peers.values().map(|peer| peer.addr).collect();
             let corroborates = self.continuity.startup_deadline.is_some()
@@ -607,6 +654,7 @@ impl PoolActor<'_> {
                     .exploration_cohort(Instant::now(), &active, &self.learned_pending)
                     .is_some_and(|cohort| self.candidates.explorations(upstream.addr) > cohort);
             if !eligible {
+                declined = Some(upstream);
                 return None;
             }
             let candidate_max = upstream.window.max_piece.max(0) as u64;
@@ -623,6 +671,7 @@ impl PoolActor<'_> {
                 self.continuity.startup_deadline = None;
                 self.continuity.output_budget(Instant::now());
                 self.continuity.last_progress = self.continuity.output_clock.now(Instant::now());
+                declined = Some(upstream);
                 return None;
             }
             let valid = match replacement {
@@ -636,6 +685,7 @@ impl PoolActor<'_> {
                 }
             };
             if !valid {
+                declined = Some(upstream);
                 return None;
             }
             let runtime = commit_upstream_peer(
@@ -653,6 +703,9 @@ impl PoolActor<'_> {
             );
             Some((runtime, corroborates))
         });
+        if let (Some(back), Some(upstream)) = (job.inbound, declined) {
+            back.decline(upstream);
+        }
         match result {
             Ok(Some(((runtime, replaced), corroborates))) => {
                 let addr = runtime.addr;

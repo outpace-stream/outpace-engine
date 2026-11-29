@@ -176,7 +176,10 @@ use support::{
     advance_head_from_window, pool_progress_budget, schedule_piece_assignments,
     stale_upstream_budget,
 };
-use support::{read_peer_window, read_window_max, should_refresh_stale_deadline};
+use support::{
+    parse_peer_window, read_peer_window, read_window_max, should_refresh_stale_deadline,
+};
+pub(crate) mod inbound;
 
 mod reconnect;
 mod solo;
@@ -719,6 +722,8 @@ pub(super) struct TransportRecovery {
 pub(super) enum PoolRefill {
     ReservedDiscovered(ConnectedUpstream),
     Learned(ConnectedUpstream),
+    /// A peer that dialled us, offered by the listener (#589). It holds no reservation.
+    Inbound(inbound::InboundOffer),
 }
 
 type CandidateConnectCompletion = (SocketAddrV4, Option<PeerConnectFailure>, bool);

@@ -491,6 +491,11 @@ config_with_root_redaction! {
     /// localhost by default; the exposed listener is the peer port (`peer_listen`), as with
     /// Acestream. Set `OUTPACE_ENABLE_INBOUND=0` for a pure-leecher deployment.
     pub enable_inbound: bool,
+    /// Offer an inbound peer to the live pool following its infohash when its live window can
+    /// feed that pool, so peers that dial us also serve as download sources (#589). Peers
+    /// below the pool's floor, or that the pool declines, are seeded as before. Only takes
+    /// effect with `enable_inbound`. Off by default. `OUTPACE_ADOPT_INBOUND`.
+    pub adopt_inbound: bool,
     /// Map the inbound peer port on the home gateway (UPnP-IGD / NAT-PMP) so peers behind NAT
     /// can dial us, mirroring the reference engine's `acestream.upnp __forward`. Best-effort and
     /// non-fatal — a mapping failure logs a warning and the daemon continues. Only takes effect
@@ -614,6 +619,7 @@ impl Default for Config {
             seed_ttl_secs: 300,
             enable_seeding: true,
             enable_inbound: true,
+            adopt_inbound: false,
             enable_port_mapping: false,
             port_map_backend: ace_swarm::portmap::PortMapBackend::Auto,
             port_map_external_port: None,

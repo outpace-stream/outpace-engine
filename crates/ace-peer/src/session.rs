@@ -58,6 +58,15 @@ impl<S: AsyncRead + Unpin, F: FnMut(HandshakeProgress)> AsyncRead
     }
 }
 
+/// A peer's BEP-10 extended handshake found among buffered frames, which stay unconsumed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeekedHandshake {
+    /// The handshake payload (bencoded dictionary).
+    pub payload: Vec<u8>,
+    /// Choke state left by any Choke/Unchoke frames that precede the handshake.
+    pub unchoked: bool,
+}
+
 pub struct PeerSession<S> {
     stream: S,
     /// Bytes read from the stream but not yet consumed into a message.
@@ -79,6 +88,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
             timeout: DEFAULT_PEER_TIMEOUT,
             protocol: HandshakeProtocol::default(),
         }
+    }
+
+    /// The underlying transport, for example to read a TCP peer address.
+    pub fn get_ref(&self) -> &S {
+        &self.stream
     }
 
     /// Override the per-operation I/O timeout.
@@ -386,6 +400,50 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
             }
         }
         Ok(blob)
+    }
+
+    /// Buffer input until the peer's BEP-10 extended handshake (id 20, sub-id 0) has arrived
+    /// and return a copy of it without consuming anything: later [`Self::read_message`] calls
+    /// still yield every frame, the handshake included. `Ok(None)` when `max_frames` other
+    /// frames, or `max_bytes` of buffered input, come first. Cancel-safe: dropping the future
+    /// keeps whatever was already buffered, so an outer timeout loses no frame.
+    pub async fn peek_extended_handshake(
+        &mut self,
+        max_frames: usize,
+        max_bytes: usize,
+    ) -> Result<Option<PeekedHandshake>> {
+        let mut offset = 0;
+        let mut frames = 0;
+        let mut unchoked = false;
+        loop {
+            while let Some((msg, used)) = PeerMessage::decode(&self.buf[offset..])? {
+                match msg {
+                    PeerMessage::Extended { ext_id: 0, payload } => {
+                        return Ok(Some(PeekedHandshake { payload, unchoked }));
+                    }
+                    PeerMessage::Choke => unchoked = false,
+                    PeerMessage::Unchoke => unchoked = true,
+                    _ => {}
+                }
+                offset += used;
+                frames += 1;
+                if frames >= max_frames {
+                    return Ok(None);
+                }
+            }
+            if self.buf.len() >= max_bytes {
+                return Ok(None);
+            }
+            if self.buf.capacity() - self.buf.len() < 16 * 1024 {
+                self.buf.reserve(16 * 1024);
+            }
+            let room = (max_bytes - self.buf.len()).min(16 * 1024);
+            let mut writable = (&mut self.buf).limit(room);
+            let n = with_timeout(self.timeout, self.stream.read_buf(&mut writable)).await??;
+            if n == 0 {
+                return Err(PeerError::Closed);
+            }
+        }
     }
 
     /// Read exactly one peer message, buffering until a full frame is available.
@@ -1416,6 +1474,69 @@ mod tests {
         let client_got = client_task.await.unwrap().unwrap();
         assert_eq!(client_got.infohash, ih);
         assert_eq!(client_got.peer_id, server_id);
+    }
+
+    #[tokio::test]
+    async fn peek_extended_handshake_leaves_every_frame_readable() {
+        let (mut peer, ours) = tokio::io::duplex(4096);
+        let ext = PeerMessage::Extended {
+            ext_id: 0,
+            payload: b"d2:mid9:max_piecei7eee".to_vec(),
+        };
+        let mut wire = PeerMessage::Choke.encode();
+        wire.extend(PeerMessage::Unchoke.encode());
+        wire.extend(ext.encode());
+        wire.extend(PeerMessage::Have(7).encode());
+        // Split mid-frame so the peek must read more than once.
+        peer.write_all(&wire[..7]).await.unwrap();
+        let mut session = PeerSession::new(ours).with_timeout(Duration::from_millis(500));
+        let rest = wire[7..].to_vec();
+        let writer = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            peer.write_all(&rest).await.unwrap();
+            peer
+        });
+        let peeked = session.peek_extended_handshake(8, 64 * 1024).await.unwrap();
+        assert_eq!(
+            peeked,
+            Some(PeekedHandshake {
+                payload: b"d2:mid9:max_piecei7eee".to_vec(),
+                unchoked: true,
+            })
+        );
+        for expected in [
+            PeerMessage::Choke,
+            PeerMessage::Unchoke,
+            ext,
+            PeerMessage::Have(7),
+        ] {
+            assert_eq!(session.read_message().await.unwrap(), expected);
+        }
+        drop(writer.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn peek_extended_handshake_gives_up_after_its_bounds() {
+        let (mut peer, ours) = tokio::io::duplex(4096);
+        let mut wire = Vec::new();
+        for piece in 0..3 {
+            wire.extend(PeerMessage::Have(piece).encode());
+        }
+        peer.write_all(&wire).await.unwrap();
+        let mut session = PeerSession::new(ours).with_timeout(Duration::from_millis(500));
+        assert_eq!(
+            session.peek_extended_handshake(3, 64 * 1024).await.unwrap(),
+            None
+        );
+        // A byte bound below the buffered input also stops the peek without consuming it.
+        assert_eq!(session.peek_extended_handshake(8, 4).await.unwrap(), None);
+        for piece in 0..3 {
+            assert_eq!(
+                session.read_message().await.unwrap(),
+                PeerMessage::Have(piece)
+            );
+        }
+        drop(peer);
     }
 
     #[tokio::test]

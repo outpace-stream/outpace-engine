@@ -14,6 +14,8 @@ pub(super) struct Activation {
     pub addr: SocketAddrV4,
     pub peer_id: u64,
     pub replacement: Option<u64>,
+    /// The way back to the listener for an inbound peer (#589).
+    pub inbound: Option<super::inbound::InboundReturn>,
     pub write: WriteJob,
 }
 #[cfg(test)]
