@@ -336,6 +336,9 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     if let Some(v) = bool_from_env("OUTPACE_MANAGED_HLS")? {
         config.managed_hls = v;
     }
+    if let Some(v) = bool_from_env("OUTPACE_HLS_AS_TS")? {
+        config.hls_as_ts = v;
+    }
     if let Some(v) = bool_from_env("OUTPACE_METRICS")? {
         config.metrics = v;
     }
@@ -1214,6 +1217,10 @@ async fn serve_http_inner(
         let (history, budget) = manager.history_context();
         crate::origin_hls::OriginHls::new_with_history(FetchPolicy::default(), history, budget)
     });
+    // Like the relay, HLS-as-TS always applies the public-destination policy.
+    let hls_as_ts = config
+        .hls_as_ts
+        .then(|| crate::hls_as_ts::HlsAsTs::new(FetchPolicy::default()));
     let search = if config.acestream_services.enabled {
         Some(Arc::new(
             crate::acestream_search::SearchService::new(config.acestream_services.clone())
@@ -1231,6 +1238,7 @@ async fn serve_http_inner(
         experimental_ace_compat: config.experimental_ace_compat,
         search,
         origin_hls,
+        hls_as_ts,
         broadcasts: Some(broadcasts.clone()),
     };
 
@@ -1856,6 +1864,7 @@ mod tests {
             experimental_ace_compat: config.experimental_ace_compat,
             search: None,
             origin_hls: None,
+            hls_as_ts: None,
             broadcasts: None,
         });
         drop(_restore);
@@ -2021,6 +2030,22 @@ mod tests {
         for (value, expected) in [("1", true), ("true", true), ("0", false), ("false", false)] {
             std::env::set_var(name, value);
             assert_eq!(config_from_env().unwrap().managed_hls, expected);
+        }
+        for invalid in ["", "yes", "ture", " 1"] {
+            std::env::set_var(name, invalid);
+            assert!(config_from_env().unwrap_err().to_string().contains(name));
+        }
+    }
+
+    #[test]
+    fn hls_as_ts_env_defaults_off_and_parses_strictly() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let name = "OUTPACE_HLS_AS_TS";
+        let _restore = EnvRestore::clear(&[name]);
+        assert!(!config_from_env().unwrap().hls_as_ts);
+        for (value, expected) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+            std::env::set_var(name, value);
+            assert_eq!(config_from_env().unwrap().hls_as_ts, expected);
         }
         for invalid in ["", "yes", "ture", " 1"] {
             std::env::set_var(name, invalid);

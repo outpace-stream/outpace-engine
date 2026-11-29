@@ -28,6 +28,7 @@ fn private_state_with_descriptors(
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     }
 }

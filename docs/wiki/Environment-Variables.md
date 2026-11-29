@@ -48,6 +48,7 @@ See [Releases and Versions](Releases-and-Versions) for publication status.
 | [`OUTPACE_HISTORY_BYTES`](Configuration#timeshift) | 128 MiB | all | Timeshift memory per source. |
 | [`OUTPACE_HISTORY_SECONDS`](Configuration#timeshift) | `0` (off) | all | How far back viewers can rewind, up to 3600 seconds. |
 | [`OUTPACE_HISTORY_TOTAL_BYTES`](Configuration#timeshift) | 256 MiB | all | Timeshift memory shared by all sources. |
+| [`OUTPACE_HLS_AS_TS`](Configuration#managed-hls-origins) | `false` | edge | Serve HLS-origin descriptors from `/ace/getstream` as MPEG-TS. |
 | [`OUTPACE_HLS_AUDIO_NORMALIZE`](Configuration#audio-normalisation) | `false` | all | Convert AC3 and MPEG audio to AAC for live HLS. |
 | [`OUTPACE_HLS_SEGMENT_DURATION_MS`](Configuration#hls) | `5000` | all | Target HLS segment length. |
 | [`OUTPACE_HLS_SEGMENT_PACKETS`](Configuration#hls) | `65536` | all | Size ceiling per segment, in 188-byte packets. |

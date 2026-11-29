@@ -51,6 +51,17 @@ pub struct MediaSegment {
     pub discontinuity_sequence: u64,
 }
 
+/// One `EXT-X-STREAM-INF` entry of a master playlist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Variant {
+    reference: usize,
+    /// Declared `BANDWIDTH`; 0 when missing or malformed.
+    bandwidth: u64,
+    /// Its `AUDIO` group names a rendition with its own URI, so the variant's segments
+    /// may carry no audio.
+    external_audio: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Playlist {
     text: String,
@@ -60,6 +71,10 @@ pub struct Playlist {
     retention: Duration,
     segments: Vec<MediaSegment>,
     simple_replay: bool,
+    variants: Vec<Variant>,
+    target_duration: Option<Duration>,
+    ended: bool,
+    whole_segments: bool,
 }
 
 impl Playlist {
@@ -85,6 +100,36 @@ impl Playlist {
     /// The consumer must still validate TS bytes, URI uniqueness and complete responses.
     pub fn supports_simple_replay(&self) -> bool {
         self.simple_replay
+    }
+    /// `EXT-X-STREAM-INF` variant references, in playlist order. Alternate renditions,
+    /// I-frame playlists and session data are not variants.
+    pub fn variants(&self) -> impl DoubleEndedIterator<Item = &Reference> {
+        self.variants
+            .iter()
+            .map(|variant| &self.references[variant.reference])
+    }
+    /// The highest-`BANDWIDTH` variant (the later one on a tie) whose segments carry their
+    /// own audio: no `AUDIO` group, or a group whose renditions have no URI of their own.
+    pub fn best_self_contained_variant(&self) -> Option<&Reference> {
+        self.variants
+            .iter()
+            .filter(|variant| !variant.external_audio)
+            .max_by_key(|variant| variant.bandwidth)
+            .map(|variant| &self.references[variant.reference])
+    }
+    /// The declared `EXT-X-TARGETDURATION`, when present and well formed.
+    pub fn target_duration(&self) -> Option<Duration> {
+        self.target_duration
+    }
+    /// Whether the media playlist declared `EXT-X-ENDLIST`.
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+    /// A media playlist whose every segment is a whole, self-addressed resource: no
+    /// `EXT-X-MAP` initialization section and no `EXT-X-BYTERANGE` sub-range, and every
+    /// segment carries a representable duration. Only such segments can be joined end to end.
+    pub fn has_whole_segments(&self) -> bool {
+        self.whole_segments
     }
     pub fn parse(body: &[u8], retention_cap: Duration) -> Result<Self, PlaylistError> {
         if body.len() > MAX_PLAYLIST_BYTES {
@@ -113,6 +158,12 @@ impl Playlist {
         let mut segments = Vec::new();
         let mut independent = false;
         let mut replay_excluded = false;
+        let mut variants: Vec<(usize, u64, Option<String>)> = Vec::new();
+        let mut next_variant: (u64, Option<String>) = (0, None);
+        let mut external_audio_groups: Vec<String> = Vec::new();
+        let mut target_duration = None;
+        let mut ended = false;
+        let mut whole_segments = true;
         for raw in text.split_inclusive('\n') {
             let line = raw.strip_suffix('\n').unwrap_or(raw);
             let line = line.strip_suffix('\r').unwrap_or(line);
@@ -147,6 +198,10 @@ impl Playlist {
                     ResourceKind::Media
                 };
                 push(line, kind, 0..line.len())?;
+                if kind == ResourceKind::Playlist {
+                    let (bandwidth, audio) = std::mem::take(&mut next_variant);
+                    variants.push((references.len() - 1, bandwidth, audio));
+                }
                 if kind == ResourceKind::Media {
                     let duration = next_duration.take().ok_or(PlaylistError::Invalid)?;
                     let parsed_duration = Duration::try_from_secs_f64(duration);
@@ -163,6 +218,7 @@ impl Playlist {
                         });
                     } else {
                         replay_excluded = true;
+                        whole_segments = false;
                     }
                     duration_sum += duration;
                     max_duration = max_duration.max(duration);
@@ -194,6 +250,9 @@ impl Playlist {
                     return Err(PlaylistError::Invalid);
                 }
                 independent = true;
+            } else if line == "#EXT-X-ENDLIST" {
+                // Recorded only; acceptance is unchanged for the relay.
+                ended = true;
             } else if line == "#EXT-X-GAP" || line == "#EXT-X-I-FRAMES-ONLY" {
                 replay_excluded = true;
             } else if line == "#EXT-X-DISCONTINUITY" {
@@ -212,7 +271,18 @@ impl Playlist {
                         if next_playlist {
                             return Err(PlaylistError::Invalid);
                         }
-                        parse_attributes(attributes)?;
+                        let attrs = parse_attributes(attributes)?;
+                        next_variant = (
+                            attrs
+                                .iter()
+                                .find(|a| a.name == "BANDWIDTH")
+                                .and_then(|a| a.value.parse().ok())
+                                .unwrap_or(0),
+                            attrs
+                                .iter()
+                                .find(|a| a.name == "AUDIO")
+                                .map(|a| a.value.to_owned()),
+                        );
                         master = true;
                         next_playlist = true;
                     }
@@ -222,6 +292,16 @@ impl Playlist {
                         if let Some(uri) = attrs.iter().find(|a| a.name == "URI") {
                             if !uri.quoted {
                                 return Err(PlaylistError::Invalid);
+                            }
+                            let audio =
+                                attrs.iter().any(|a| a.name == "TYPE" && a.value == "AUDIO");
+                            if let Some(group) = attrs.iter().find(|a| a.name == "GROUP-ID") {
+                                if tag == "#EXT-X-MEDIA"
+                                    && audio
+                                    && !external_audio_groups.iter().any(|g| g == group.value)
+                                {
+                                    external_audio_groups.push(group.value.to_owned());
+                                }
                             }
                             let kind = if tag == "#EXT-X-SESSION-DATA" {
                                 ResourceKind::Media
@@ -240,6 +320,7 @@ impl Playlist {
                     }
                     "#EXT-X-MAP" => {
                         replay_excluded = true;
+                        whole_segments = false;
                         media = true;
                         let attrs = parse_attributes(attributes)?;
                         let uri = attrs
@@ -290,6 +371,7 @@ impl Playlist {
                     }
                     "#EXT-X-BYTERANGE" => {
                         replay_excluded = true;
+                        whole_segments = false;
                         media = true;
                         if pending_range.is_some() {
                             return Err(PlaylistError::Invalid);
@@ -359,9 +441,18 @@ impl Playlist {
                             return Err(PlaylistError::Unsupported);
                         }
                     }
-                    "#EXT-X-TARGETDURATION"
-                    | "#EXT-X-PROGRAM-DATE-TIME"
-                    | "#EXT-X-PLAYLIST-TYPE" => {
+                    "#EXT-X-TARGETDURATION" => {
+                        media = true;
+                        // Informational only: a malformed value leaves the default.
+                        if attributes.len() <= 5 && attributes.bytes().all(|b| b.is_ascii_digit()) {
+                            target_duration = attributes
+                                .parse::<u64>()
+                                .ok()
+                                .filter(|seconds| *seconds > 0)
+                                .map(Duration::from_secs);
+                        }
+                    }
+                    "#EXT-X-PROGRAM-DATE-TIME" | "#EXT-X-PLAYLIST-TYPE" => {
                         media = true;
                     }
                     _ if attributes.contains("URI=") => {
@@ -396,6 +487,18 @@ impl Playlist {
             retention,
             segments,
             simple_replay: media && !master && independent && !replay_excluded,
+            variants: variants
+                .into_iter()
+                .map(|(reference, bandwidth, group)| Variant {
+                    reference,
+                    bandwidth,
+                    external_audio: group
+                        .is_some_and(|group| external_audio_groups.contains(&group)),
+                })
+                .collect(),
+            target_duration,
+            ended,
+            whole_segments: media && whole_segments,
             discontinuity_sequence: media.then_some(discontinuity_sequence),
             media_timeline: if media {
                 Some((
@@ -773,5 +876,71 @@ mod tests {
                 format!("#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n{tag}\n#EXTINF:1,\nmedia.ts\n");
             assert!(!parse(source.as_bytes()).unwrap().supports_simple_replay());
         }
+    }
+
+    #[test]
+    fn variants_exclude_renditions_and_iframe_playlists() {
+        let master = parse(
+            b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"x\",URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=1,URI=\"iframe.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2\nhigh.m3u8\n",
+        )
+        .unwrap();
+        let variants: Vec<_> = master.variants().map(|r| r.uri.as_str()).collect();
+        assert_eq!(variants, ["low.m3u8", "high.m3u8"]);
+        assert_eq!(master.variants().next_back().unwrap().uri, "high.m3u8");
+        assert!(!master.has_whole_segments());
+        assert!(master.media_timeline().is_none());
+    }
+
+    #[test]
+    fn best_variant_prefers_bandwidth_and_skips_external_audio() {
+        // The audio group defined after its use still counts; a URI-less group is muxed.
+        let master = parse(
+            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5000,AUDIO=\"muxed\"\nhigh.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=9000,AUDIO=\"ext\"\nvideo-only.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nlow.m3u8\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"muxed\",NAME=\"m\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"ext\",NAME=\"x\",URI=\"audio.m3u8\"\n",
+        )
+        .unwrap();
+        let all: Vec<_> = master.variants().map(|r| r.uri.as_str()).collect();
+        assert_eq!(all, ["high.m3u8", "video-only.m3u8", "low.m3u8"]);
+        assert_eq!(
+            master.best_self_contained_variant().unwrap().uri,
+            "high.m3u8"
+        );
+        // Ties, and missing bandwidths, go to the later variant.
+        let tied = parse(
+            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=7\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=7\nb.m3u8\n",
+        )
+        .unwrap();
+        assert_eq!(tied.best_self_contained_variant().unwrap().uri, "b.m3u8");
+        let only_external = parse(
+            b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"x\",URI=\"a.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"\nv.m3u8\n",
+        )
+        .unwrap();
+        assert!(only_external.best_self_contained_variant().is_none());
+    }
+
+    #[test]
+    fn media_metadata_for_joining_segments() {
+        let live =
+            parse(b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:7\n#EXTINF:4,\na.ts\n")
+                .unwrap();
+        assert_eq!(live.target_duration(), Some(Duration::from_secs(4)));
+        assert!(!live.ended());
+        assert!(live.has_whole_segments());
+        assert_eq!(live.variants().count(), 0);
+        let ended =
+            parse(b"#EXTM3U\n#EXT-X-TARGETDURATION:x\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n").unwrap();
+        assert!(ended.ended());
+        assert_eq!(ended.target_duration(), None);
+        for source in [
+            "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\na.mp4\n",
+            "#EXTM3U\n#EXTINF:1,\n#EXT-X-BYTERANGE:10@0\na.ts\n",
+            "#EXTM3U\n#EXTINF:100000000000000000000000000000,\na.ts\n",
+        ] {
+            assert!(
+                !parse(source.as_bytes()).unwrap().has_whole_segments(),
+                "{source}"
+            );
+        }
+        // ENDLIST alone is still not an acceptable playlist.
+        assert!(parse(b"#EXTM3U\n#EXT-X-ENDLIST\n").is_err());
     }
 }

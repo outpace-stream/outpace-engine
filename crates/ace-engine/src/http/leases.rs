@@ -5,7 +5,7 @@ use crate::session::{Subscription, SupportPin};
 use crate::start_status::StartError;
 use ace_media::audio::AudioLanguage;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -53,8 +53,9 @@ enum WarmState {
         _pin: SupportPin,
     },
     Failed(StartError),
-    /// The start resolved to an HLS origin, which `playback_url` redirects to. Holds nothing.
-    Origin,
+    /// The start resolved to an HLS origin, which `playback_url` redirects to, or which
+    /// HLS-as-TS serves with this byte counter. Holds no source.
+    Origin(Option<Arc<AtomicU64>>),
     /// Playback opened. Never warmed again.
     Done,
 }
@@ -89,8 +90,11 @@ pub(super) enum WarmPoll {
     },
     Starting,
     Failed(StartError),
-    /// The start resolved to an HLS origin; `playback_url` redirects to it.
-    Origin,
+    /// The start resolved to an HLS origin; `playback_url` redirects to it, or HLS-as-TS
+    /// serves it (`downloaded` counts the bytes sent).
+    Origin {
+        downloaded: u64,
+    },
     /// Not starting anything: an HLS lease, a held source, or playback already opened.
     Settled,
 }
@@ -555,7 +559,9 @@ impl AceSessionStore {
             }
             WarmState::Starting { .. } => WarmPoll::Starting,
             WarmState::Failed(error) => WarmPoll::Failed(error.clone()),
-            WarmState::Origin => WarmPoll::Origin,
+            WarmState::Origin(counter) => WarmPoll::Origin {
+                downloaded: counter.as_ref().map_or(0, |c| c.load(Ordering::Relaxed)),
+            },
             WarmState::Cold | WarmState::Held { .. } | WarmState::Done => WarmPoll::Settled,
         };
         let session_key = lease.session_key.clone();
@@ -599,10 +605,27 @@ impl AceSessionStore {
                 _pin: pin,
             },
             // Playback redirects to the origin; this lease never owns a local source.
-            Err(ProviderError::DirectHls(_)) => WarmState::Origin,
+            Err(ProviderError::DirectHls(_)) => WarmState::Origin(None),
             Err(error) => WarmState::Failed(StartError::from_provider(&error)),
         };
         drop(leases);
+    }
+
+    /// Late resolution found an origin that HLS-as-TS serves on this lease: report it as
+    /// playable and return the counter of bytes sent, shared by the lease's viewers.
+    pub(super) fn serve_origin(&self, playback_id: &str, token: &str) -> Option<Arc<AtomicU64>> {
+        let mut leases = self.leases.lock().unwrap();
+        let lease = leases
+            .get_mut(token)
+            .filter(|lease| lease.playback_id == playback_id)?;
+        if let WarmState::Origin(Some(counter)) = &lease.warm {
+            return Some(counter.clone());
+        }
+        let counter = Arc::new(AtomicU64::new(0));
+        let previous = std::mem::replace(&mut lease.warm, WarmState::Origin(Some(counter.clone())));
+        drop(leases);
+        drop(previous);
+        Some(counter)
     }
 
     /// Playback opened with its own subscription: release the warm hold, if any.

@@ -484,6 +484,7 @@ async fn ace_direct_and_json_playback_share_source_and_disconnect_independently(
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     });
 
@@ -608,6 +609,7 @@ async fn ace_direct_start_failure_revokes_its_hidden_lease() {
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     });
     let response = app
@@ -1061,6 +1063,7 @@ async fn ace_stop_isolates_two_compat_clients_and_preserves_native_consumer() {
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     });
 

@@ -46,6 +46,7 @@ mod broadcast;
 mod broadcast_source;
 mod cast;
 mod compat;
+mod hls_as_ts;
 pub mod host_guard;
 mod origin_history;
 mod origin_hls;
@@ -57,6 +58,7 @@ mod vod;
 use broadcast::*;
 use broadcast_source::*;
 use compat::*;
+use hls_as_ts::*;
 use origin_history::*;
 use origin_hls::*;
 use streams::*;
@@ -170,6 +172,9 @@ pub struct AppState {
     pub search: Option<Arc<crate::acestream_search::SearchService>>,
     /// Opt-in managed origin-HLS relay (`OUTPACE_MANAGED_HLS`); `None` keeps direct handoff.
     pub origin_hls: Option<Arc<crate::origin_hls::OriginHls>>,
+    /// Opt-in HLS-as-TS output for `/ace/getstream` (`OUTPACE_HLS_AS_TS`); `None` keeps the
+    /// handoff or relay.
+    pub hls_as_ts: Option<Arc<crate::hls_as_ts::HlsAsTs>>,
     /// B1: origination state. `None` disables `PUT /broadcast/{name}` (404) — e.g. in tests
     /// that don't need it.
     pub broadcasts: Option<BroadcastState>,
@@ -383,6 +388,7 @@ pub fn router_with_services(
     cast: Option<Arc<crate::cast::CastService>>,
 ) -> Router {
     let compat = state.experimental_ace_compat;
+    let hls_as_ts = state.hls_as_ts.is_some();
     let mut router = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/origin-hls/status", get(origin_hls_status))
@@ -441,6 +447,12 @@ pub fn router_with_services(
             .route("/ace/cmd/{id}/{token}", get(ace_command))
             .route("/server/api", get(server_api))
             .route("/webui/api/service", get(server_api));
+        // Registered only when enabled, so a disabled daemon answers exactly as before.
+        if hls_as_ts {
+            router = router
+                .route("/ace/hlsts/{token}", get(hls_ts_playback))
+                .route("/ace/hlsts/{token}/{action}", get(hls_ts_control));
+        }
     }
     if state.search.is_some() && !state.peer_policy.is_private() {
         router = router.route("/search", get(search::search));

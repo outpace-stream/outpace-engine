@@ -502,6 +502,7 @@ fn synthetic_app(manager: Arc<StreamManager>) -> axum::Router {
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     })
 }
@@ -589,6 +590,7 @@ async fn vod_http_contract_is_identical_with_normalization_enabled_or_disabled()
             experimental_ace_compat: true,
             search: None,
             origin_hls: None,
+            hls_as_ts: None,
             broadcasts: None,
         });
         let mut observed = Vec::new();

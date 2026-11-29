@@ -894,6 +894,7 @@ fn ace_provider_state() -> AppState {
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     }
 }

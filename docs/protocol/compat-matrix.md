@@ -152,7 +152,8 @@ established official-engine error matrix.
 
 A descriptor that names an HTTP(S) HLS manifest takes precedence over the requested
 output route: `/ace/getstream` does not relabel it as TS and `/ace/manifest.m3u8` does
-not repackage it. No swarm session or stat/command lease is created.
+not repackage it. No swarm session or stat/command lease is created. The one exception
+is the opt-in `OUTPACE_HLS_AS_TS` for `/ace/getstream`, below.
 
 - **Default (direct handoff).** Default and `redirect` playback answer `302` to the
   origin URL with `no-store`. Early-resolved `format=json` returns `playback_url` (the
@@ -167,6 +168,14 @@ not repackage it. No swarm session or stat/command lease is created.
   its status truthfully reports a disabled or unsupported state. Relay statuses,
   limits and the outbound fetch policy are described in
   [Origin HLS](../native-api.md#origin-hls).
+- **`OUTPACE_HLS_AS_TS=1` (HLS-as-TS, default off).** Only `/ace/getstream` changes,
+  and it takes precedence over the relay there. Direct getstream streams the origin as
+  one `video/mp2t` body. `format=json` returns `playback_url` `/ace/hlsts/<token>`,
+  `stat_url` `/ace/hlsts/<token>/stat` and `command_url` `/ace/hlsts/<token>/cmd`, with
+  `infohash`, `playback_session_id`, `is_live: 1` and no `is_direct` or `transport`.
+  Stat reports `dl` with the bytes delivered; `method=stop` is the only command, and
+  `timeshift_*` returns an error. A TS JSON lease whose source resolves late plays the
+  origin as TS and keeps its lease. See [HLS-as-TS](../native-api.md#hls-as-ts).
 - **Local engine aliases (#569).** A catalog-authenticated content-id entry whose
   manifest URL is a strict loopback stock-engine URL is not an origin. Outpace reads its
   single `infohash=`, `id=` or `content_id=` selector and resolves that target as a
