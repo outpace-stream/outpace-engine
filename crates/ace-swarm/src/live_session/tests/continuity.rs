@@ -1021,7 +1021,7 @@ fn trusted_head_needs_corroboration_and_forgets_departed_votes() {
     c.active_peers.remove(2);
     c.register_active_peer(3, addr(3), win(0, (100 + step) as i64));
     for edge in 101 + step..110 + step {
-        c.complete_scheduled(edge - 1);
+        c.complete_scheduled(edge - 1, false);
         c.update_peer_window(3, 0, edge);
         c.refresh_trusted_head();
         assert_eq!(c.head, edge);
