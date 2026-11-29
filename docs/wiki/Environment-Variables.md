@@ -26,7 +26,6 @@ See [Releases and Versions](Releases-and-Versions) for publication status.
 | [`OUTPACE_ACESTREAM_IDENTITY_USER_AGENT`](Configuration#acestream-identity) | engine UA | 1.1.0 | User-Agent for search and AceStream web hosts. |
 | [`OUTPACE_ACESTREAM_IDENTITY_VERSION`](Configuration#acestream-identity) | `3.2.11` | 1.1.0 | Claimed engine version, `X.Y.Z`. |
 | [`OUTPACE_ALLOWED_HOSTS`](Configuration#allowed-host-names) | unset | edge | Extra `Host` names the HTTP API answers, comma-separated (`*.suffix` for subdomains, `*` for any). Other public DNS names get `403` (DNS-rebinding guard). |
-| [`OUTPACE_HOST_CHECK`](Configuration#allowed-host-names) | `default` | edge | `strict`: stop trusting single-label and `.local`/`.lan`/`.internal`/`.home.arpa`/`.localdomain` names without an `OUTPACE_ALLOWED_HOSTS` entry. |
 | [`OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE`](Configuration#broadcasting-and-ingest) | off | all | Exact `1`: allow private and loopback broadcast pull sources. |
 | [`OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT`](Configuration#discovery-trackers-and-resolution) | off | all | Exact `1`: allow transport-file URLs on private hosts. |
 | [`OUTPACE_BEP9_CONTENT_ID_FALLBACK`](Configuration#discovery-trackers-and-resolution) | `false` | all | Resolve content ids from peer metadata when the catalog fails. |
@@ -54,6 +53,7 @@ See [Releases and Versions](Releases-and-Versions) for publication status.
 | [`OUTPACE_HLS_STARTUP_SEGMENTS`](Configuration#hls) | `6` | all | Segments ready before the first playlist is returned. |
 | [`OUTPACE_HLS_STARTUP_TIMEOUT_MS`](Configuration#hls) | `45000` | all | HLS startup wait before answering `503`. |
 | [`OUTPACE_HLS_WINDOW_SEGMENTS`](Configuration#hls) | `8` | all | Segments kept in the live playlist. |
+| [`OUTPACE_HOST_CHECK`](Configuration#allowed-host-names) | `default` | edge | `strict`: stop trusting single-label and `.local`/`.lan`/`.internal`/`.home.arpa`/`.localdomain` names without an `OUTPACE_ALLOWED_HOSTS` entry. |
 | [`OUTPACE_LIVE_AUDIO_NORMALIZE`](Configuration#audio-normalisation) | `false` | all | Convert audio once per source, for TS and HLS. |
 | [`OUTPACE_MANAGED_HLS`](Configuration#managed-hls-origins) | `false` | all | Relay HLS-origin descriptors locally instead of redirecting players. |
 | [`OUTPACE_MAX_ACTIVE_UPSTREAMS`](Configuration#live-recovery-advanced) | `4` | all | Peers one stream downloads from at once. |
