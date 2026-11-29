@@ -125,6 +125,12 @@ jobs:
           # The dist profile (Cargo.toml) is the size-optimised release profile.
           cargo build --locked --profile dist -p ace-engine --bin "$BIN_NAME" --target "${{ matrix.target }}"
 
+      - name: Check Windows runtime imports
+        # The archive must start on Windows without the Visual C++ Redistributable.
+        if: contains(matrix.target, 'windows')
+        shell: bash
+        run: sh tools/ci/check_windows_imports.sh "target/${{ matrix.target }}/dist/${BIN_NAME}.exe"
+
       - name: Package binary
         shell: bash
         run: |
