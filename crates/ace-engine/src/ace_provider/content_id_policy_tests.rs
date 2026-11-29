@@ -700,10 +700,11 @@ fn vod_transport_other() -> Vec<u8> {
     ace_wire::transport::encode_transport(&descriptor)
 }
 
-/// #577: public discovery hands the dialer a full tracker answer of stale entries first and
-/// the broadcaster later (as the DHT would). The broadcaster must still be dialed.
+/// #577: discovery yields twelve refused candidates first and the broadcaster later (as a
+/// late DHT answer would). The dialer keeps consuming the stream and reaches the broadcaster.
+/// The tracker/DHT merge itself is covered in `ace_swarm::discover`.
 #[tokio::test]
-async fn metadata_peer_found_after_a_full_set_of_stale_tracker_entries() {
+async fn late_metadata_candidate_is_dialed_after_refused_ones() {
     let (live, _) = test_support::synthetic_live_transport(524_288);
     for bytes in [live, vod_transport()] {
         let key = transport_file_hash(&bytes);
@@ -778,4 +779,80 @@ fn lookup_trackers_apply_publicly_and_never_in_private_mode() {
         )
         .with_trackers(content_id_lookup_trackers(&custom));
     assert!(private.default_trackers.is_empty());
+}
+
+/// Restores `OUTPACE_TRACKER_ALLOW_NON_GLOBAL` on drop (even on panic).
+struct TrackerPolicyEnv(Option<std::ffi::OsString>);
+impl Drop for TrackerPolicyEnv {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => std::env::set_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL", value),
+            None => std::env::remove_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL"),
+        }
+    }
+}
+
+/// #577: the production metadata discovery (no injected seam) announces port 0 to the lookup
+/// trackers even when this daemon advertises an inbound peer port, and drops port-0 entries.
+#[tokio::test]
+async fn production_metadata_discovery_never_announces_the_inbound_port() {
+    use ace_tracker::codec::{
+        build_announce_response, build_connect_response, parse_announce_request,
+        parse_connect_request,
+    };
+    let _restore = TrackerPolicyEnv(std::env::var_os("OUTPACE_TRACKER_ALLOW_NON_GLOBAL"));
+    // The tracker below is on loopback, which the default tracker policy refuses.
+    std::env::set_var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL", "1");
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tracker = format!("udp://{}/announce", socket.local_addr().unwrap());
+    let serving = SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 9), 8621);
+    let undialable = SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 9), 0);
+    let server = tokio::spawn(async move {
+        let mut packet = [0; 2048];
+        let (n, peer) = socket.recv_from(&mut packet).await.unwrap();
+        let connect = parse_connect_request(&packet[..n]).unwrap();
+        socket
+            .send_to(&build_connect_response(connect.txid, 9), peer)
+            .await
+            .unwrap();
+        let (n, peer) = socket.recv_from(&mut packet).await.unwrap();
+        let request = parse_announce_request(&packet[..n]).unwrap();
+        socket
+            .send_to(
+                &build_announce_response(request.txid, 1800, 0, 0, &[undialable, serving]),
+                peer,
+            )
+            .await
+            .unwrap();
+        (request.port, request.infohash)
+    });
+    let key = hex20(CID).unwrap();
+    let p = provider()
+        .with_bep9_content_id_fallback(true)
+        .with_inbound_announce_port(Some(6881))
+        .with_trackers(vec![tracker]);
+    assert_eq!(p.discovery_announce_port(), 6881);
+    let discovery = p.metadata_discovery(key);
+    let (sender, mut receiver) = mpsc::channel(16);
+    let run = tokio::spawn(discovery(
+        DiscoveryOptions {
+            peer_target: 1,
+            dht_budget: Duration::from_millis(1),
+        },
+        sender,
+    ));
+    let first = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap();
+    run.abort();
+    let (port, infohash) = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        port, 0,
+        "a metadata lookup must not advertise the inbound port"
+    );
+    assert_eq!(infohash, key);
+    assert_eq!(first, Some(serving), "the port-0 entry must be dropped");
 }

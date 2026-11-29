@@ -69,6 +69,8 @@ where
             _ = &mut discovering, if running => running = false,
             candidate = candidates.recv(), if open && in_flight.len() < METADATA_DIAL_CONCURRENCY => {
                 match candidate {
+                    // Never dialable, and a connect to it can take the full timeout.
+                    Some(addr) if addr.port() == 0 => {}
                     Some(addr) => {
                         dialed += 1;
                         in_flight.push(attempt(addr));
@@ -265,6 +267,19 @@ mod tests {
         .await;
         assert_eq!(lookup.outcome, Some(9));
         assert_eq!(lookup.dialed, 9);
+    }
+
+    #[tokio::test]
+    async fn port_zero_candidates_are_never_dialed() {
+        let zero = SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 1), 0);
+        let candidates = vec![zero, addr(0), zero, addr(5)];
+        let lookup = first_metadata_peer(fixed_candidates(candidates), |peer| {
+            assert_ne!(peer.port(), 0, "a port-0 candidate was dialed");
+            std::future::ready(Some(peer.port()))
+        })
+        .await;
+        assert_eq!(lookup.outcome, Some(5));
+        assert_eq!(lookup.dialed, 1);
     }
 
     #[tokio::test]

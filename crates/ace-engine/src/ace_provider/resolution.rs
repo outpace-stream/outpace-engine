@@ -183,13 +183,12 @@ impl AceProvider {
             Err(error @ (ResolveError::ProtectedContent | ResolveError::InvalidProtection)) => {
                 return Err(ProviderStartFailure::from(error))
             }
+            // Verified but undecodable: the descriptor itself is bad, not the discovery.
             Err(error) => {
-                if !self.peer_policy.is_private() {
-                    crate::alog!(
-                        "[ace] raw-hash content-id fallback: undecodable descriptor: {error:?}"
-                    );
-                }
-                return Err(no_metadata_peer());
+                return Err(ProviderStartFailure::new(
+                    StartFailureKind::Resolution(error.failure_kind()),
+                    ProviderError::Backend(format!("invalid descriptor metadata: {error:?}")),
+                ))
             }
         };
         info.ensure_playable().map_err(ProviderStartFailure::from)?;

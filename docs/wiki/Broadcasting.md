@@ -205,10 +205,15 @@ private address, also set `OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1`.
 
 The same variable also matters on the **receiving** side. When another Outpace daemon or
 `outpace play` looks up a broadcast's content id through the peer-metadata fallback, it asks
-the built-in public tracker plus every entry of its own `OUTPACE_TRACKERS`, and the public DHT
-alongside. If your broadcaster uses custom trackers only, set the same `OUTPACE_TRACKERS` on
-the receivers (and `OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1` for a private address), or they can
-only meet the broadcaster on the DHT. The DHT is not used while an outbound proxy is active.
+the built-in public tracker plus the `udp://` entries of its own `OUTPACE_TRACKERS`, and the
+public DHT alongside. If your broadcaster uses custom trackers only, set the same
+`OUTPACE_TRACKERS` on the receivers (and `OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1` for a private
+address), or they can only meet the broadcaster on the DHT. The DHT is not used while an
+outbound proxy is active.
+
+Bootstrap peers take precedence: when a receiver has `OUTPACE_ACE_PEERS` (or `outpace play
+--peer`) set, the lookup asks only those peers and skips trackers and the DHT. In
+[private peer mode](Private-Peer-Mode) it asks only the allowed peers.
 
 ## Registering with the AceStream catalog
 
@@ -251,8 +256,8 @@ The `acestream://` link that Outpace prints uses the descriptor's own hash as it
 Other Outpace daemons can only resolve it through the peer-metadata fallback above, because
 it isn't registered in the public catalog.
 
-How the fallback finds the broadcaster: the receiver asks its lookup trackers (see
-`OUTPACE_TRACKERS` above) and the DHT at the same time, and tries up to four candidate peers
+How the fallback finds the broadcaster: without bootstrap peers, the receiver asks its lookup
+trackers (see `OUTPACE_TRACKERS` above) and the DHT at the same time, and tries up to four candidate peers
 at once as they arrive. The first peer whose descriptor matches the content id wins. The
 lookup does not advertise the receiver on the tracker (it announces port 0), because a
 receiver has nothing to serve under that key.

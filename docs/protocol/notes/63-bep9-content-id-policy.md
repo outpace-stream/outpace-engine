@@ -31,7 +31,9 @@ private endpoints in private peer mode, from bootstrap peers when any are set, a
 from UDP trackers and the DHT together. The lookup trackers are the built-in default tracker
 followed by the receiver's `OUTPACE_TRACKERS` entries, deduplicated and capped at 64. Both
 sources stream candidates as they answer, so a tracker reply that already reaches the peer
-target does not discard later DHT results. The tracker announce carries port 0 and the DHT
+target does not discard later DHT results. Tracker entries with port 0 (such as other
+receivers' lookups) are dropped before dialing, because a connect to them can wait out the
+full connect timeout. The tracker announce carries port 0 and the DHT
 half sends only `get_peers`: a receiver never serves the key, so it must not list itself as a
 metadata peer for it. Up to four candidates are dialed at once; the first verified result
 cancels the rest, and a verified protected descriptor still ends resolution immediately.

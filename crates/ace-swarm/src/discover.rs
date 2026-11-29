@@ -265,7 +265,9 @@ async fn stream_tracker_peers(
             break;
         };
         if let Ok(found) = result {
-            for peer in found {
+            // Port 0 is never dialable; a metadata lookup announces it (#577), so trackers
+            // can hand such entries back. Dialing one can cost a full connect timeout.
+            for peer in found.into_iter().filter(|peer| peer.port() != 0) {
                 if peers.send(peer).await.is_err() {
                     return;
                 }
@@ -673,7 +675,7 @@ mod tests {
     /// #577: a metadata lookup announces port 0, and a tracker that alone returns more than
     /// `peer_target` entries does not cut off a later DHT answer.
     #[tokio::test]
-    async fn metadata_lookup_announces_port_zero_and_keeps_dht_after_full_tracker_answer() {
+    async fn metadata_lookup_announces_port_zero_drops_port_zero_and_keeps_late_dht_peer() {
         use ace_tracker::codec::{
             build_announce_response, build_connect_response, parse_announce_request,
             parse_connect_request,
@@ -683,7 +685,10 @@ mod tests {
         let stale: Vec<SocketAddrV4> = (1..=DISCOVERY_PEER_TARGET as u16 + 4)
             .map(|port| SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 2), port))
             .collect();
-        let tracker_peers = stale.clone();
+        let mut tracker_peers = stale.clone();
+        // Another receiver's port-0 lookup announce, echoed back by the tracker.
+        let undialable = SocketAddrV4::new(std::net::Ipv4Addr::new(127, 0, 0, 4), 0);
+        tracker_peers.push(undialable);
         let server = tokio::spawn(async move {
             let mut packet = [0; 2048];
             let (n, peer) = socket.recv_from(&mut packet).await.unwrap();
@@ -724,8 +729,7 @@ mod tests {
         .await
         .unwrap();
         let announced_port = server.await.unwrap();
-        assert_eq!(announced_port, METADATA_LOOKUP_PORT);
-        assert_eq!(METADATA_LOOKUP_PORT, 0);
+        assert_eq!(announced_port, 0);
         let mut found = Vec::new();
         while let Some(peer) = receiver.recv().await {
             found.push(peer);
@@ -736,6 +740,10 @@ mod tests {
         assert!(
             found.contains(&broadcaster),
             "a DHT-only peer must survive a full tracker answer"
+        );
+        assert!(
+            !found.contains(&undialable),
+            "a port-0 tracker entry must never become a candidate"
         );
     }
 
