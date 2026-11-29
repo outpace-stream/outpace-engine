@@ -67,6 +67,7 @@ mod tests {
             output_reservation: None,
             activation: None,
             reciprocal: Default::default(),
+            refresh: Default::default(),
             publication: None,
             gossip: None,
             closed_peer_events: BTreeMap::new(),

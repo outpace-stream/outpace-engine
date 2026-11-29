@@ -405,6 +405,10 @@ pub(super) async fn follow_peer_pool_with_discovery(
         output_reservation: None,
         activation: None,
         reciprocal: Default::default(),
+        refresh: actor::refresh::UpstreamRefresh::resuming(
+            Instant::now(),
+            continuity.refresh_backoff,
+        ),
         publication: None,
         gossip: None,
         closed_peer_events,

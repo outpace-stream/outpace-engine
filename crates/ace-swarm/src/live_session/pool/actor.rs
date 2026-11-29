@@ -17,6 +17,9 @@ mod output_bench;
 mod output_schedules;
 mod publication;
 mod reciprocal;
+pub(in crate::live_session) mod refresh;
+#[cfg(test)]
+mod refresh_tests;
 use publication::PublicationOperation;
 
 type OutputReservation = std::pin::Pin<
@@ -56,6 +59,8 @@ pub(super) struct PoolActor<'a> {
     pub(super) output_reservation: Option<OutputReservation>,
     pub(super) activation: Option<activation::Activation>,
     pub(super) reciprocal: reciprocal::Reciprocal,
+    /// Lagging-upstream replacement state (#601).
+    pub(super) refresh: refresh::UpstreamRefresh,
     pub(super) publication: Option<PublicationOperation>,
     pub(super) closed_peer_events: BTreeMap<u64, (SocketAddrV4, usize)>,
     pub(super) observed_retry: Instant,
@@ -96,6 +101,12 @@ pub(super) struct PoolActor<'a> {
 impl PoolActor<'_> {
     pub(super) async fn run(mut self) -> FollowEnd {
         let result = catch_owned_panic(self.run_inner()).await;
+        // The next pool keeps the replacement pacing (#601). An open reservation ends with
+        // this pool: log its summary like any other end and release what it declined.
+        self.continuity.refresh_backoff = self.refresh.backoff();
+        if let Some(end) = self.refresh.end_with_pool() {
+            self.finish_reservation(end, Instant::now());
+        }
         self.activation.take();
         self.gossip.take();
         self.learned_connects.abort_all();
@@ -242,6 +253,9 @@ impl PoolActor<'_> {
                     lost: self.loss_count,
                 };
             }
+            // Replace a lagging upstream before this turn reschedules, so its released
+            // requests go straight to the peers that stay (#601).
+            self.replace_lagging_upstream(now);
             // Self-heal a single stuck piece well before the whole-pool stale timeout: re-request
             // pieces outstanding past the request timeout (to a faster peer where possible) and
             // skip a piece evicted from every upstream window.
@@ -267,7 +281,7 @@ impl PoolActor<'_> {
             self.peer_count
                 .store(self.peers.len() as u32, Ordering::Relaxed);
             if let Some(registration) = &self.inbound.registration {
-                registration.publish(self.continuity.resume_floor(), self.inbound_room());
+                registration.publish(self.admission_floor(now), self.inbound_room());
             }
 
             // Wake at least every configured request-check interval for credit
@@ -392,6 +406,122 @@ impl PoolActor<'_> {
             && self.activation.is_none()
             && self.adopted_inbound().is_none()
             && self.peers.len() < self.live_recovery.max_active_upstreams
+    }
+
+    /// The cursor and corroborated head refill holds a candidate to while the slot a
+    /// lagging-upstream replacement freed is reserved for a fresh peer (#601). `None`
+    /// admits any peer that can resume.
+    fn freshness_gate(&self, now: Instant) -> Option<refresh::Freshness> {
+        (self.refresh.holding()
+            && self.continuity.emitted > 0
+            && self.continuity.startup_deadline.is_none()
+            && self.refresh.gate_applies(
+                now,
+                self.peers.len(),
+                self.live_recovery.max_active_upstreams,
+            ))
+        .then(|| refresh::Freshness::of(self.continuity))
+    }
+
+    /// The lowest window end refill admits now: the resume floor, raised by the freshness
+    /// gate when it applies. Published for inbound adoption, so the listener only offers
+    /// peers the pool would take.
+    fn admission_floor(&self, now: Instant) -> u64 {
+        let floor = self.continuity.resume_floor();
+        self.freshness_gate(now)
+            .map_or(floor, |freshness| floor.max(freshness.admission_floor()))
+    }
+
+    /// Replace at most one lagging upstream of a full pool (#601). The freed slot goes
+    /// through the usual refill, whose freshness gate holds out for a fresher peer.
+    fn replace_lagging_upstream(&mut self, now: Instant) {
+        if let Some(end) = self.refresh.expire(now) {
+            self.finish_reservation(end, now);
+            // Fill the slot now rather than at the next candidate retry.
+            self.maybe_refill(false);
+        }
+        let max = self.live_recovery.max_active_upstreams;
+        if max < 2
+            || self.peers.len() < max
+            || self.continuity.emitted == 0
+            || self.continuity.startup_deadline.is_some()
+            || self.activation.is_some()
+            || !self
+                .refresh
+                .due(now, self.live_recovery.request_check_interval())
+        {
+            return;
+        }
+        let freshness = refresh::Freshness::of(self.continuity);
+        let views: Vec<refresh::UpstreamView> = self
+            .peers
+            .iter()
+            .map(|(&id, peer)| refresh::UpstreamView {
+                id,
+                min_piece: peer.min_piece,
+                max_piece: peer.max_piece,
+                in_flight: self.continuity.active_peers.in_flight_count(id),
+                unchoked: self.continuity.active_peers.is_unchoked(id),
+                produced_output: peer.produced_output,
+            })
+            .collect();
+        let Some(victim) = self.refresh.lagging_victim(now, freshness, &views) else {
+            return;
+        };
+        // An adopted inbound peer is closed once it is the last upstream
+        // (`retire_lone_inbound`), so evicting the only other outbound peer would end a
+        // pool that is still serving media.
+        let inbound = self.adopted_inbound();
+        if !self
+            .peers
+            .keys()
+            .any(|&id| id != victim && Some(id) != inbound)
+        {
+            return;
+        }
+        let active = self.peers.values().map(|peer| peer.addr).collect();
+        if !self
+            .candidates
+            .has_untried(now, &active, &self.learned_pending)
+        {
+            return;
+        }
+        let max_piece = self.peers.get(&victim).map_or(0, |peer| peer.max_piece);
+        let Some(addr) = drop_peer_runtime(victim, &mut self.peers, self.continuity) else {
+            return;
+        };
+        self.refresh.record_eviction(now);
+        self.candidates
+            .cool_down(addr, now + refresh::LAGGING_PEER_COOLDOWN);
+        crate::alog!(
+            "[ace] {}: lagging upstream window max={max_piece} (next needed {}, corroborated head {}); replacing it",
+            self.seed.peer_policy.log_endpoint(addr),
+            freshness.next_needed,
+            freshness.head
+        );
+        self.peer_count
+            .store(self.peers.len() as u32, Ordering::Relaxed);
+        self.maybe_refill(false);
+    }
+
+    /// A reservation ended: make the candidates it declined dialable again and log one
+    /// summary line.
+    fn finish_reservation(&mut self, end: refresh::ReservationEnd, now: Instant) {
+        for &addr in &end.declined {
+            self.candidates.release_cool_down(addr, now);
+        }
+        crate::alog!(
+            "[ace] lagging-upstream slot reservation ended: {}; declined {} candidate(s) behind the freshness floor{}",
+            match end.outcome {
+                refresh::ReservationOutcome::Filled => "filled by a fresh peer",
+                refresh::ReservationOutcome::Unfilled => "no fresh peer, slot open to any peer",
+                refresh::ReservationOutcome::PoolEnded => "pool ended before a fresh peer arrived",
+            },
+            end.declined.len(),
+            end.best_declined
+                .map(|max| format!(" (best window max={max})"))
+                .unwrap_or_default()
+        );
     }
 
     /// Start the cooldown of an adopted inbound peer the pool dropped (stale, lost or
@@ -609,6 +739,27 @@ impl PoolActor<'_> {
             ));
             return WakeOutcome::Continue;
         }
+        let now = Instant::now();
+        if let Some(freshness) = self.freshness_gate(now) {
+            let max_piece = upstream.window.max_piece.max(0) as u64;
+            if max_piece < freshness.admission_floor() {
+                // It could serve the cursor, but the slot a lagging upstream left is
+                // held for a fresher peer rather than one this far behind (#601). Hold
+                // the candidate back only until the reservation ends, then it may take
+                // the slot; the reservation's end logs one summary line. The decline
+                // that uses up the reservation's budget opens the slot, so that
+                // candidate is admitted as usual instead.
+                if inbound.is_some() {
+                    return decline(inbound, upstream);
+                }
+                self.candidates
+                    .cool_down(upstream.addr, self.refresh.reserved_until().unwrap_or(now));
+                let Some(end) = self.refresh.note_declined(upstream.addr, max_piece) else {
+                    return decline(inbound, upstream);
+                };
+                self.finish_reservation(end, now);
+            }
+        }
         let active = self.peers.values().map(|peer| peer.addr).collect();
         if self
             .candidates
@@ -709,6 +860,12 @@ impl PoolActor<'_> {
         let peer_id = job.peer_id;
         let replacement = job.replacement;
         let inbound = job.inbound;
+        // The freshness gate as it stands now, not at dial receipt: the cursor and head
+        // may have moved while the handshake writes were pending (#601).
+        let now = Instant::now();
+        let gate_floor = self
+            .freshness_gate(now)
+            .map(|freshness| freshness.admission_floor());
         // A declined inbound peer has our handshake already, so it is closed, not served.
         let mut declined = None;
         let result = result.map(|activation::Prepared { upstream, permit }| {
@@ -754,6 +911,16 @@ impl PoolActor<'_> {
                 }
             };
             if !valid {
+                declined = Some(upstream.addr);
+                return None;
+            }
+            if replacement.is_none() && gate_floor.is_some_and(|floor| candidate_max < floor) {
+                // The reserved last slot is held for a fresher peer. Held back only until
+                // the reservation ends, as at dial receipt.
+                if !inbound {
+                    self.candidates
+                        .cool_down(upstream.addr, self.refresh.reserved_until().unwrap_or(now));
+                }
                 declined = Some(upstream.addr);
                 return None;
             }
@@ -806,7 +973,19 @@ impl PoolActor<'_> {
                     self.inbound.adopted = Some((peer_id, addr));
                     self.inbound.last_addr = Some(addr);
                 }
+                // Only an admission into the reserved last slot ends the reservation; one
+                // that fills an ordinary vacancy leaves the slot held.
+                let fresh = replacement.is_none()
+                    && gate_floor.is_some_and(|floor| runtime.max_piece >= floor);
+                let unchoked = self.continuity.active_peers.is_unchoked(peer_id);
                 self.peers.insert(peer_id, runtime);
+                let peers = &self.peers;
+                let end = self
+                    .refresh
+                    .note_admitted(peer_id, now, fresh, unchoked, |id| peers.contains_key(&id));
+                if let Some(end) = end {
+                    self.finish_reservation(end, now);
+                }
                 self.peer_count
                     .store(self.peers.len() as u32, Ordering::Relaxed);
                 let newly_lost =
@@ -864,6 +1043,7 @@ impl PoolActor<'_> {
         match msg {
             PeerMessage::Unchoke => {
                 self.continuity.set_peer_unchoked(peer_id, true);
+                self.refresh.note_unchoked(peer_id);
                 crate::alog!(
                     "[ace] {addr}: UNCHOKE -> scheduling from piece {} toward head {}",
                     self.continuity.reasm.next_needed(),

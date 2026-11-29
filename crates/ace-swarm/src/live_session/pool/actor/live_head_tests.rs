@@ -97,6 +97,7 @@ async fn bogus_haves(hosts: &[u32], liars: usize, honest_max: u64, claim: u32) -
         output_reservation: None,
         activation: None,
         reciprocal: Default::default(),
+        refresh: Default::default(),
         publication: None,
         gossip: None,
         closed_peer_events: BTreeMap::new(),

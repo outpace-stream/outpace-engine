@@ -419,6 +419,11 @@ impl ActivePeers {
             .unwrap_or(0)
     }
 
+    /// Whether peer `id` has unchoked us.
+    pub fn is_unchoked(&self, id: u64) -> bool {
+        self.peers.get(&id).is_some_and(|peer| peer.unchoked)
+    }
+
     /// A piece finished: clear it from every peer's in-flight set (it may be tracked against
     /// more than one peer after a timeout re-request). Keeps a slow peer's slot occupied until
     /// the piece it was asked for actually lands, so [`assign`](Self::assign) keeps steering
