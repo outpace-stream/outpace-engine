@@ -215,7 +215,7 @@ pub fn default_user_agent(platform: Platform, version_name: &str) -> String {
 
 /// Validate a User-Agent override: printable ASCII, bounded, no header injection.
 pub fn parse_user_agent(raw: &str) -> Result<String, IdentityError> {
-    if raw.is_empty() || raw.len() > 256 || !raw.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+    if raw.is_empty() || raw.len() > 256 || !crate::user_agent::is_header_safe(raw) {
         return Err(IdentityError::UserAgent);
     }
     Ok(raw.to_owned())
@@ -268,6 +268,13 @@ impl EngineIdentity {
         hardware_key: [u8; 20],
         user_agent: String,
     ) -> Self {
+        // Every outbound request sends this as a header, so it must be printable ASCII.
+        // `parse_user_agent` already rejects anything else from the environment.
+        let user_agent = if crate::user_agent::is_header_safe(&user_agent) {
+            user_agent
+        } else {
+            default_user_agent(platform, &version_name)
+        };
         Self {
             version_name,
             version_code,
@@ -564,6 +571,18 @@ mod tests {
             String::new(),
         );
         assert_eq!(id.port_mapping_description(), "AS abab");
+    }
+
+    #[test]
+    fn a_user_agent_that_is_no_header_value_falls_back_to_the_default() {
+        let id = EngineIdentity::new(
+            ("3.2.11".into(), 3_021_100),
+            Platform::Linux,
+            [0; 20],
+            [0; 20],
+            "bad\r\nEvil: 1".into(),
+        );
+        assert_eq!(id.user_agent, default_user_agent(Platform::Linux, "3.2.11"));
     }
 
     #[test]

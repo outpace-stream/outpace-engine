@@ -27,7 +27,7 @@ pub struct SearchLimits {
 pub fn m_search(target: &str, mx: u8) -> String {
     format!(
         "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: {mx}\r\nST: {target}\r\nUSER-AGENT: {}\r\n\r\n",
-        ace_swarm::user_agent::outbound()
+        ace_swarm::user_agent::upnp()
     )
 }
 
@@ -129,6 +129,11 @@ mod tests {
         assert!(request.contains("MAN: \"ssdp:discover\"\r\n"));
         assert!(request.contains("ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n"));
         assert!(request.contains("MX: 2\r\n"));
+        assert!(request.contains(&format!(
+            "\r\nUSER-AGENT: {}{}\r\n",
+            ace_swarm::user_agent::OUTPACE,
+            ace_swarm::user_agent::UPNP_SUFFIX
+        )));
         assert!(request.ends_with("\r\n\r\n"));
     }
 
