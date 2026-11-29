@@ -49,6 +49,7 @@ async fn native_protection_refusals_preserve_policy_text_before_source_work() {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     });
     let mut observed = Vec::new();
@@ -249,6 +250,7 @@ async fn url_protection_preparation_refuses_raw_and_disk_without_leases_or_opens
                 experimental_ace_compat: true,
                 search: None,
                 origin_hls: None,
+                hls_as_ts: None,
                 broadcasts: None,
             };
             let response = URL_DESCRIPTOR_BYTES.scope(

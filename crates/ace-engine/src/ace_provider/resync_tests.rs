@@ -860,6 +860,7 @@ async fn run_http_reconnect_case(
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     });
 

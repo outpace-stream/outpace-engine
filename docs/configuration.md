@@ -221,6 +221,12 @@ Other environment variables parsed by the daemon include:
   the daemon itself fetches origin playlists and media (public destinations only, with DNS
   pinning, deadlines and byte limits). With `OUTPACE_HISTORY_SECONDS` also set, qualifying TS
   origins gain bounded replay. See [origin HLS](native-api.md#origin-hls).
+- `OUTPACE_HLS_AS_TS` - serve descriptors that resolve to an HTTP(S) HLS origin from
+  `/ace/getstream` as one MPEG-TS body, default off. Accepts exactly `1`, `true`, `0`, or
+  `false`; anything else fails startup. Only `getstream` changes: there it takes precedence
+  over `OUTPACE_MANAGED_HLS`, and every other route keeps the handoff or relay. On, the daemon
+  fetches origin playlists and segments itself under the same public-destination policy as
+  the relay. See [HLS-as-TS](native-api.md#hls-as-ts).
 - `OUTPACE_ENABLE_CAST` - adds the `/cast/*` routes for DLNA/UPnP media renderers, default
   off; strict boolean. Off, those paths return `404`. Discovery runs only when
   `GET /cast/targets` asks for it and is cached for 60 seconds (`?refresh=1` searches again);

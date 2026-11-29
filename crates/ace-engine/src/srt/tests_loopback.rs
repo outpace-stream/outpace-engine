@@ -273,6 +273,7 @@ async fn generated_srt_reaches_signed_peer_http_body_and_decoded_video_audio() {
             experimental_ace_compat: false,
             search: None,
             origin_hls: None,
+            hls_as_ts: None,
             broadcasts: Some(state.clone()),
         });
         let Ok(descriptor_response) = origin
@@ -317,6 +318,7 @@ async fn generated_srt_reaches_signed_peer_http_body_and_decoded_video_audio() {
             experimental_ace_compat: false,
             search: None,
             origin_hls: None,
+            hls_as_ts: None,
             broadcasts: None,
         });
         let Ok(response) = app

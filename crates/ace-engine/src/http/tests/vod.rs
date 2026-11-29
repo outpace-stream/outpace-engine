@@ -150,6 +150,7 @@ fn memvod_router(data: Vec<u8>) -> Router {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     })
 }
@@ -248,6 +249,7 @@ fn memvod_hls_router(data: Vec<u8>, seg_packets: usize) -> Router {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     })
 }
@@ -394,6 +396,7 @@ fn nospace_router(full_on_open: bool) -> (Router, Arc<std::sync::atomic::AtomicU
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     });
     (router, resolutions)
@@ -533,6 +536,7 @@ fn multivod_router() -> (Router, Arc<std::sync::atomic::AtomicUsize>) {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     });
     (app, resolutions)

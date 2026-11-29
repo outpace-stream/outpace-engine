@@ -195,6 +195,7 @@ Off by default. See [Timeshift](Timeshift).
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
 | `OUTPACE_MANAGED_HLS` | `false` | boolean | all | Serve descriptors that point at an HTTP(S) HLS origin through a local relay instead of redirecting the player to the origin. The daemon then fetches public origin URLs itself. See [Managed HLS Origins](Managed-HLS-Origins). |
+| `OUTPACE_HLS_AS_TS` | `false` | boolean | edge | Serve such origins from `/ace/getstream` as one MPEG-TS body, for clients that only accept TS. Only `getstream` changes; it takes precedence over the relay there. The daemon then fetches public origin URLs itself. See [HLS-as-TS output](Managed-HLS-Origins#hls-as-ts-output). |
 
 ## Casting
 

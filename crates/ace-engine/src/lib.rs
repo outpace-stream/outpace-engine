@@ -38,6 +38,7 @@ mod engine_identity;
 pub mod healthcheck;
 pub mod history;
 pub mod hls;
+pub mod hls_as_ts;
 pub mod hls_audio;
 pub mod http;
 mod live_stats;

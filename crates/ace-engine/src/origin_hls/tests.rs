@@ -1963,6 +1963,7 @@ async fn generated_origin_hls_ts_and_fmp4_decode() {
             search: None,
             broadcasts: None,
             origin_hls: Some(relay.clone()),
+            hls_as_ts: None,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2210,6 +2211,7 @@ async fn generated_origin_ts_archive_decodes_after_origin_removal() {
         search: None,
         broadcasts: None,
         origin_hls: Some(relay.clone()),
+        hls_as_ts: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

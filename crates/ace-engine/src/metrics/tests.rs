@@ -166,6 +166,7 @@ fn app(manager: Arc<StreamManager>) -> Router {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     };
     instrument(crate::http::router(state), manager, &["test".into()])
@@ -182,6 +183,7 @@ async fn metrics_route_is_absent_unless_instrumented() {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     };
     let (status, _) = get(&crate::http::router(state), "/metrics").await;

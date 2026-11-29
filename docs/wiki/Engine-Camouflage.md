@@ -37,6 +37,10 @@ With the profile on:
   Page 0 omits `h`. `s` and `t` are not sent.
 - **Catalog** requests use the profile's version and platform in the signed query, a fresh
   Chrome User-Agent on each request, and the engine's header order.
+- **[HLS-as-TS](Managed-HLS-Origins#hls-as-ts-output)** origin playlist and segment requests
+  send a Chrome User-Agent of the same shape instead of `outpace/<version>`. It is picked
+  once when the daemon starts, not per request. The managed relay sends no User-Agent either
+  way.
 - **Peer handshakes** use the profile's version and platform. After Outpace knows its public
   address, they also carry the ASN and country. Until then those keys are omitted.
 - **UPnP** mapping descriptions are `AS` plus the first four hex digits of the device id,

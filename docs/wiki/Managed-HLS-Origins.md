@@ -2,7 +2,8 @@
 
 Some AceStream descriptors don't point at a peer-to-peer swarm. Instead they name an ordinary
 HTTP(S) HLS stream (an "origin"). Outpace recognises these and never tries to open a swarm for
-them. What it does next depends on `OUTPACE_MANAGED_HLS`.
+them. What it does next depends on `OUTPACE_MANAGED_HLS` and, for `/ace/getstream` only,
+`OUTPACE_HLS_AS_TS`.
 
 This is HTTP playback handoff or relay, not original-engine HLS transport origination or
 peer-to-peer HLS support-node parity. That protocol scope (#272) is explicitly deferred.
@@ -15,7 +16,8 @@ When a content ID, infohash or magnet resolves to an HLS origin and `OUTPACE_MAN
 unset or `0`,
 direct playback answers **`302`** with the origin's URL and `Cache-Control: no-store`. The
 player then talks to the origin directly. This applies to `/streams/...`, `/ace/getstream`,
-`/ace/manifest.m3u8` and an existing compat lease's `playback_url`.
+`/ace/manifest.m3u8` and an existing compat lease's `playback_url`, unless
+[HLS-as-TS output](#hls-as-ts-output) is on for `/ace/getstream`.
 
 An HLS-origin entry in the AceStream catalog is handed off whether you ask for it by content
 ID, infohash or magnet ([#569](https://github.com/outpace-stream/outpace-engine/issues/569)).
@@ -110,10 +112,95 @@ Use the relay when:
 With Compose, `OUTPACE_MANAGED_HLS` must go in `compose.override.yml`; see
 [Deployment](Deployment#passing-other-settings).
 
+## HLS-as-TS output
+
+Some clients only accept MPEG-TS from `/ace/getstream`: gateways, aceproxy-style relays and
+IPTV players fed from AceStream playlists. A handoff or a relay playlist is no use to them.
+Set `OUTPACE_HLS_AS_TS=1` (and restart) to have `/ace/getstream` serve the origin as one
+continuous MPEG-TS body instead, as the original engine does
+([#592](https://github.com/outpace-stream/outpace-engine/issues/592)). It is off by default,
+and off, nothing changes.
+
+- **Only `/ace/getstream` changes.** `/ace/manifest.m3u8`, native `/streams/...` routes and
+  `get_media_files` keep the handoff or the [managed relay](#managed-relay). With both
+  `OUTPACE_HLS_AS_TS` and `OUTPACE_MANAGED_HLS` set, `getstream` serves TS and
+  `manifest.m3u8` uses the relay.
+- **Direct `getstream`** answers `200 video/mp2t` with the TS body. Outpace fetches the first
+  playlist and opens the first segment before answering, so an unusable origin gets an error
+  status (see [Errors](#errors)) instead of an empty body. A starting segment that fails with
+  an HTTP error, a connection failure or a timeout is skipped and the next one is tried, up to
+  the three starting segments. When all three fail, for example an origin that serves the
+  playlist but refuses every segment with `403`, the answer is `502` with
+  [`X-Outpace-Upstream-Status`](#x-outpace-upstream-status) set to the last segment's status.
+- **Compat `format=json`** returns a local `playback_url`, `/ace/hlsts/<token>`, with a
+  `stat_url` (`/ace/hlsts/<token>/stat`) and a `command_url` (`/ace/hlsts/<token>/cmd`) in the
+  usual compat envelope. Stat reports `status: "dl"` and the bytes delivered so far, and keeps
+  the lease alive. The only command is `method=stop`, which ends the lease and every viewer
+  on it. There is no timeshift, so the `timeshift_*` methods return an error. Minting a lease
+  fetches nothing; each open of `playback_url` is one viewer.
+- **Late resolution.** For an infohash or magnet, Outpace learns that the entry is an origin
+  only when playback opens. A compat lease's `playback_url` then plays the origin as TS
+  instead of redirecting, and the lease is kept, so its stat, stop and expiry work as for a
+  swarm.
+
+How the body is made:
+
+- A master playlist is followed one level only, to the variant with the highest `BANDWIDTH`
+  (the later one on a tie). Variants whose `AUDIO` group is a separate rendition with its own
+  URI are skipped, since their segments may carry no audio; a master with only such variants
+  is refused with `415 unsupported_origin_playlist`.
+- The media playlist must be plain MPEG-TS segments. Encryption (`EXT-X-KEY` AES-128 or
+  SAMPLE-AES), fMP4 (`EXT-X-MAP`), byte-range segments, and a segment or target duration
+  over **20 seconds** are refused with `415 unsupported_origin_playlist`. The duration limit
+  exists because each segment must arrive within the 30-second request deadline while the
+  client reads it in real time.
+- A viewer starts **three segments back** from the live edge and then fetches each new
+  segment in order, one at a time. The playlist is reloaded after its target duration, or half
+  of it when nothing new appeared. A viewer that falls out of the window skips ahead.
+- An origin restart is rejoined at the live edge. Outpace treats it as a restart when the
+  media sequence falls more than 8 behind the viewer, when the discontinuity sequence goes
+  down on a playlist that moved forward, or when the whole playlist stays behind the viewer
+  and keeps advancing for three target durations (2 to 20 seconds), or at once if that
+  playlist has ended. A behind playlist that does not advance is treated as a stale cached
+  copy: nothing is sent again, and the 45-second idle limit ends the viewer if the origin
+  never recovers. `EXT-X-DISCONTINUITY` tags are otherwise
+  passed through as plain segment boundaries, which TS demuxers handle.
+- Segment bodies are forwarded as received, cut on 188-byte packet boundaries. An origin
+  error on one segment skips that segment, and a segment cut off mid-transfer ends on a
+  packet boundary and is never fetched again.
+- A viewer ends when the client disconnects, the lease is stopped or expires, the playlist
+  ends (`EXT-X-ENDLIST`, so a finished playlist plays only its last three segments), or no new
+  segment arrives for **45 seconds**.
+- The body ends with an error, not a clean end, when a segment is not MPEG-TS, the playlist
+  becomes unsupported, no data could be delivered at all, or the client reads slower than
+  real time (it is still waiting to take a segment when that segment's 30-second deadline
+  passes).
+
+Every request follows the [security posture](#security-posture) below, including redirects
+(at most three, each re-checked). A segment response may be up to 32 MiB.
+
+Origin requests send `User-Agent: outpace/<version>`, or a browser-like Chrome User-Agent
+when [engine camouflage](Engine-Camouflage) is on. The managed relay sends no User-Agent.
+
+| Limit | Value |
+| --- | --- |
+| Concurrent viewers | 16, each with one task and at most one origin request at a time |
+| Outstanding JSON leases | 256. When full, a new lease replaces the least recently used one that has no viewer |
+| Data held per viewer | About 10 pieces of at most 256 KiB (8 queued, one waiting for queue space, one being written to the client), each holding at most one 408 KiB HTTP read buffer: about 4 MiB per viewer. A playlist reload adds up to 1 MiB, or 2 MiB when gzip-compressed. About 96 MiB at most across 16 viewers |
+| Idle end | 45 seconds without a new segment |
+| Unopened lease expiry | 60 seconds without a stat poll or viewer |
+
+When the viewer limit is reached, new viewers get `503 origin_capacity`. HLS-as-TS
+viewers are not stream sessions or relay viewers, so they don't appear in `/streams` or
+`/origin-hls/status`.
+
+With Compose, `OUTPACE_HLS_AS_TS` must go in `compose.override.yml`; see
+[Deployment](Deployment#passing-other-settings).
+
 ## Security posture
 
-Turning the relay on makes the daemon fetch URLs that come from descriptors, so every fetch is
-locked down. These rules can't be relaxed:
+Turning the relay or HLS-as-TS on makes the daemon fetch URLs that come from descriptors, so
+every fetch is locked down. These rules can't be relaxed:
 
 - **Public destinations only.** Every request and every redirect is resolved, and the resulting
   address is checked. Loopback, private, link-local (including cloud metadata endpoints),
