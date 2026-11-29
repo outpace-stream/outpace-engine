@@ -122,7 +122,8 @@ see [NAT and Port Mapping](NAT-and-Port-Mapping).
 The report records v1.2.1 for the broadcaster and leaves the registration build unspecified.
 The registration steps below use the released feature, available from v1.3.0.
 
-The `acestream://` link that `outpace broadcast` prints is the hash of its descriptor. Stock
+Until a catalog id is saved, the `acestream://` link that `outpace broadcast` prints is the
+hash of its descriptor. Stock
 AceStream clients can't resolve it, because they look ids up in the AceStream catalog. To get
 a link that plays anywhere, register the broadcast as the original engine does. Add this to
 the env file:

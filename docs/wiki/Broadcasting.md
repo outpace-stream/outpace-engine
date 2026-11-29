@@ -243,8 +243,8 @@ curl -X POST http://127.0.0.1:6878/broadcast/my-channel/register
   and never starts a second registration. It returns `404 broadcast_not_found` when the
   broadcast doesn't exist (it never creates one), and `422 catalog_disabled_in_private_mode`
   in private peer mode.
-- Registration starts once the broadcast is announcing, or straight away after a `POST`. It asks the catalog whether the
-  descriptor is already known and uploads it if not. The catalog **assigns** the content id;
+- Registration starts once the broadcast is announcing, or straight away after a `POST`. It
+  asks the catalog whether the descriptor is already known and uploads it if not. The catalog **assigns** the content id;
   it is a different value from the descriptor hash printed at startup.
 - Failures are logged and retried with backoff from 30 seconds up to 30 minutes.
 - The catalog id is saved next to the identity once known, so a restart reuses it without
@@ -267,9 +267,10 @@ curl -X POST http://127.0.0.1:6878/broadcast/my-channel/register
 | Another Outpace daemon | Set `OUTPACE_BEP9_CONTENT_ID_FALLBACK=1` on that daemon and play the content id, or play the descriptor URL below. |
 | Any client that takes a transport-file URL | `http://<host>:6878/broadcast/<name>` serves the descriptor. |
 
-The `acestream://` link that Outpace prints uses the descriptor's own hash as its content id.
-Other Outpace daemons can only resolve it through the peer-metadata fallback above, because
-it isn't registered in the public catalog.
+The descriptor-hash `acestream://` link that Outpace prints (labelled Outpace-only when a
+catalog link is printed too) uses the descriptor's own hash as its content id. Other Outpace
+daemons can only resolve it through the peer-metadata fallback above, because that value
+isn't the id the public catalog knows.
 
 ## Managing broadcasts
 

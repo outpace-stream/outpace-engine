@@ -10,7 +10,10 @@ In private mode outpace:
 - doesn't use public trackers or the DHT;
 - doesn't announce itself, and doesn't save peer hints for later;
 - doesn't resolve content ids through the public catalog or fetch descriptor URLs. You play
-  local descriptor files instead.
+  local descriptor files instead;
+- never registers broadcasts with the AceStream catalog: `POST /broadcast/<name>/register`
+  returns `422 catalog_disabled_in_private_mode`, and a broadcast's saved registration choice
+  is ignored.
 
 ## Requirements
 
