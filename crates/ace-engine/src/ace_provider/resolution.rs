@@ -501,9 +501,17 @@ impl AceProvider {
             .then(move |step| async move {
                 match step? {
                     InfohashStep::Resolved(info) => Ok(info),
+                    // A refused or failed alias cools the requested infohash down like any
+                    // failed lookup, so a chained or self-referencing entry is not re-asked on
+                    // every start.
                     InfohashStep::Alias(target) => Box::pin(self.follow_engine_alias(id, target))
                         .await
-                        .map(ResolvedContentId::into_info),
+                        .map(ResolvedContentId::into_info)
+                        .inspect_err(|_| {
+                            if let Ok(requested) = hex20(id) {
+                                self.remember_infohash_failure(requested);
+                            }
+                        }),
                 }
             })
     }

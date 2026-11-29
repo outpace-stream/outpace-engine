@@ -42,8 +42,9 @@ This is the safe default. Its drawbacks:
 
 Some catalog entries name the broadcaster's own local engine instead of a public origin, for
 example `http://127.0.0.1:6878/ace/manifest.m3u8?infohash=<swarm>`. No player can use that
-URL. When the catalog entry for a content ID, infohash or magnet names one, Outpace reads the swarm or content ID out of
-the URL and plays that instead, as if you had asked for it, with the usual verification. This
+URL. When the catalog entry for a content ID, infohash or magnet names one, Outpace reads the
+swarm or content ID out of the URL and plays that instead, as if you had asked for it, with the
+usual verification. This
 happens with and without `OUTPACE_MANAGED_HLS`.
 
 - Outpace makes **no** request to the alias URL, and never hands it to the player.
@@ -72,12 +73,13 @@ Only catalog entries are treated this way. Compat `url=` descriptors and
 other HLS origin URL is still handed off as before.
 
 An alias costs extra catalog lookups, because Outpace doesn't cache an HLS-origin answer. A
-native start looks up the entry and then its target. A compat content ID start looks the entry up when it
-answers and again when playback opens, so a cold compat start makes three lookups instead of
+native start looks up the entry and then its target. A compat content ID start looks the entry
+up when it answers and again when playback opens, so a cold compat start makes three lookups instead of
 one. An infohash or magnet start looks the entry up only when playback opens, then its
 target, so a cold start makes two lookups. The verified target is remembered, so later starts
-skip its lookup, but every start still looks the entry up. A refused alias counts as a failed
-infohash lookup and is not retried for a short while; an ordinary origin handoff is not a
+skip its lookup, but every start still looks the entry up. For an infohash or magnet start, a
+refused alias (or one whose target fails) counts as a failed infohash lookup and is not retried
+for a short while; an ordinary origin handoff is not a
 failure and is looked up again on the next start.
 
 ## Managed relay

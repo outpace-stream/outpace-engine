@@ -491,14 +491,22 @@ async fn bare_infohash_chained_self_and_malformed_aliases_are_refused() {
             origin(alias("infohash", &last))
         }
     });
-    let failure = resolve_infohash(&provider, &lookups, no_content_id_lookup(), chained)
+    let failure = resolve_infohash(&provider, &lookups, no_content_id_lookup(), chained.clone())
         .await
         .err()
         .unwrap();
     assert_refused(&failure, ALIAS_CHAINED);
     assert_names_nothing(&failure, &[requested(), middle, last]);
     assert_eq!(lookups.take(), [ih(&requested()), ih(&middle)]);
+    // The refusal cools the requested infohash down: the next start asks nothing.
+    let cooled = resolve_infohash(&provider, &lookups, no_content_id_lookup(), chained)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(cooled.kind, StartFailureKind::Cooldown);
+    assert!(lookups.take().is_empty());
 
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
     let content_ids: Answer = Arc::new(move |_| origin(alias("id", &last)));
     let to_content_id: Answer = Arc::new(move |_| origin(alias("id", &middle)));
     let failure = resolve_infohash(&provider, &lookups, content_ids, to_content_id)
@@ -509,6 +517,7 @@ async fn bare_infohash_chained_self_and_malformed_aliases_are_refused() {
     assert_eq!(lookups.take(), [ih(&requested()), cid(&middle)]);
 
     for key in ["infohash", "id"] {
+        let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
         let looping: Answer = Arc::new(move |_| origin(alias(key, &requested())));
         let failure = resolve_infohash(&provider, &lookups, no_content_id_lookup(), looping)
             .await
@@ -520,6 +529,7 @@ async fn bare_infohash_chained_self_and_malformed_aliases_are_refused() {
     }
 
     // A malformed alias is refused, never handed off, and cools down like a failed lookup.
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
     let target = infohash_hex(&[0x11; 20]);
     let malformed: Answer = Arc::new(move |_| {
         origin(format!(
