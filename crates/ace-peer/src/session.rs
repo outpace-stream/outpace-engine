@@ -1509,6 +1509,8 @@ mod tests {
             .unwrap();
         assert_eq!(got.infohash, ih);
         assert_eq!(got.peer_id, client_id);
+        // The id arrived within the grace read, so no late id is expected afterwards.
+        assert!(!server_session.late_peer_id_possible);
         assert_eq!(server_session.read_message().await.unwrap(), ext);
 
         let client_got = client_task.await.unwrap().unwrap();
