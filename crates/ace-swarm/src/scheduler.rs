@@ -96,6 +96,8 @@ impl ActivePeers {
 
     pub fn insert(&mut self, id: u64, addr: SocketAddrV4, window: LivePosition) {
         let edge = window.max_piece.max(0) as u64;
+        // Peers are IPv4-only today; IPv6 support would need `to_canonical()` here so an
+        // IPv4-mapped address keys the same host.
         let host = *addr.ip();
         let replaced = self.peers.insert(
             id,
@@ -151,25 +153,52 @@ impl ActivePeers {
     }
 
     /// Fold one connection's new edge into the per-host top two.
+    ///
+    /// Branch order follows the HAVE hot path (#598): the connection already holding a
+    /// slot (a rising best connection) is checked by id first, then the top host, and
+    /// only then the second slot, so the common case touches one or two slots.
     fn note_edge(&mut self, vote: HostEdge) {
-        let slot = self
-            .top_edges
-            .iter()
-            .position(|top| top.is_some_and(|top| top.host == vote.host));
-        if let Some(slot) = slot {
-            let held = self.top_edges[slot].expect("position found a vote");
-            if vote.edge > held.edge || (vote.id == held.id && vote.edge == held.edge) {
-                self.top_edges[slot] = Some(vote);
-            } else if vote.id == held.id {
-                // The host's best connection shrank; another connection on the host (or
-                // another host) may now hold the vote.
+        let [first, second] = &mut self.top_edges;
+        let Some(high) = first else {
+            *first = Some(vote);
+            return;
+        };
+        if high.id == vote.id {
+            // The top host's best connection moved. A slot's id keeps its host: a
+            // re-registration of a slot holder rebuilds instead (see `insert`).
+            if vote.edge < high.edge {
                 return self.rebuild_top_edges();
             }
-            // Otherwise a weaker connection on the host changed: its vote is unchanged.
-        } else {
-            Self::offer(&mut self.top_edges, vote);
+            high.edge = vote.edge;
+            return;
         }
-        Self::order(&mut self.top_edges);
+        if let Some(low) = second {
+            if low.id == vote.id {
+                if vote.edge < low.edge {
+                    return self.rebuild_top_edges();
+                }
+                low.edge = vote.edge;
+                if low.edge > high.edge {
+                    std::mem::swap(high, low);
+                }
+                return;
+            }
+        }
+        // `vote` holds no slot, so it can only raise its host's vote.
+        if high.host == vote.host {
+            if vote.edge > high.edge {
+                *high = vote;
+            }
+        } else if vote.edge > high.edge {
+            // A new top host. The old top becomes second, replacing either the old
+            // second or this host's own weaker vote there.
+            *second = Some(*high);
+            *high = vote;
+        } else if second.is_none_or(|low| vote.edge > low.edge) {
+            // At most the second edge: a new or raised second vote, whether or not the
+            // second slot already belonged to this host.
+            *second = Some(vote);
+        }
     }
 
     fn order(top: &mut [Option<HostEdge>; 2]) {
@@ -773,8 +802,10 @@ mod tests {
 
     /// Bounded synthetic measurement of one HAVE turn on the active-peer set (#560): a
     /// window update, the trusted-head edge query, and assignment, at the default and at
-    /// the maximum active-upstream count. Run with `cargo test --release --locked -p
-    /// ace-swarm live_head_have_measurement -- --ignored --nocapture`.
+    /// the maximum active-upstream count, plus a #598 case with two connections per host
+    /// and an occasional shrink (one in 64 turns) that forces a rebuild. Run with `cargo
+    /// test --release --locked -p ace-swarm live_head_have_measurement -- --ignored
+    /// --nocapture`.
     #[test]
     #[ignore = "bounded synthetic measurement; run in release with --ignored --nocapture"]
     fn live_head_have_measurement() {
@@ -782,13 +813,15 @@ mod tests {
         use std::time::Instant;
         const TURNS: u64 = 200_000;
         const RUNS: usize = 9;
-        for peer_count in [4u64, 256] {
+        // (peers, connections per host, shrink every n turns; 0 = never)
+        for (peer_count, per_host, shrink_every) in [(4u64, 1u64, 0u64), (256, 1, 0), (8, 2, 64)] {
             let mut per_turn = Vec::with_capacity(RUNS);
             let mut sink = 0u64;
             for _ in 0..RUNS {
                 let mut peers = ActivePeers::new();
                 for id in 1..=peer_count {
-                    peers.insert(id, host_addr(id as u32, 6000), win(0, 8));
+                    let host = id.div_ceil(per_host) as u32;
+                    peers.insert(id, host_addr(host, 6000 + id as u16), win(0, 8));
                     peers.set_unchoked(id, true);
                 }
                 let mut scheduler = Scheduler::new(256);
@@ -796,7 +829,10 @@ mod tests {
                 let start = Instant::now();
                 for turn in 0..TURNS {
                     let edge = 8 + turn;
-                    peers.update_window(black_box(1 + turn % peer_count), 0, edge);
+                    let id = black_box(1 + turn % peer_count);
+                    let shrink = shrink_every != 0 && turn % shrink_every == shrink_every - 1;
+                    let advertised = if shrink { edge / 2 } else { edge };
+                    peers.update_window(id, 0, advertised);
                     if let Some((first, second)) = peers.top_two_edges() {
                         sink = sink.wrapping_add(first ^ second.unwrap_or(0));
                     }
@@ -810,7 +846,7 @@ mod tests {
             }
             per_turn.sort_by(f64::total_cmp);
             eprintln!(
-                "live_head_have_measurement: peers={peer_count} turns={TURNS} runs={RUNS} ns/turn min={:.1} median={:.1} max={:.1} sink={}",
+                "live_head_have_measurement: peers={peer_count} per_host={per_host} shrink_every={shrink_every} turns={TURNS} runs={RUNS} ns/turn min={:.1} median={:.1} max={:.1} sink={}",
                 per_turn[0],
                 per_turn[RUNS / 2],
                 per_turn[RUNS - 1],
@@ -1372,35 +1408,65 @@ mod tests {
         edges.first().map(|&first| (first, edges.get(1).copied()))
     }
 
+    /// Every held vote is a live connection's current edge on its own host, and the two
+    /// slots name distinct hosts, highest first.
+    fn assert_top_edges_consistent(peers: &ActivePeers) {
+        for vote in peers.top_edges.iter().flatten() {
+            let peer = peers.peers.get(&vote.id).expect("held vote is a live peer");
+            assert_eq!((peer.host, peer.max_piece), (vote.host, vote.edge));
+        }
+        match peers.top_edges {
+            [Some(high), Some(low)] => {
+                assert_ne!(high.host, low.host);
+                assert!(high.edge >= low.edge);
+            }
+            [None, Some(_)] => panic!("second slot held without a first"),
+            _ => {}
+        }
+    }
+
     #[test]
     fn incremental_top_two_edges_match_a_full_scan() {
-        // Deterministic xorshift walk over inserts (including re-registrations on another
+        // Deterministic xorshift walks over inserts (including re-registrations on another
         // host), raises, shrinks and removals, with several connections per host (#598).
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut rand = move |bound: u64| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state % bound
-        };
-        let mut peers = ActivePeers::new();
-        for _ in 0..50_000 {
-            let id = rand(12);
-            match rand(6) {
-                0 => {
-                    let addr = host_addr(rand(4) as u32, 6000 + rand(3) as u16);
-                    peers.insert(id, addr, win(0, rand(64) as i64));
+        for seed in [
+            0x9e37_79b9_7f4a_7c15u64,
+            0x0123_4567_89ab_cdef,
+            0xdead_beef_cafe_f00d,
+            0x5555_aaaa_3333_cccc,
+            1,
+        ] {
+            let mut state = seed;
+            let mut rand = move |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % bound
+            };
+            let mut peers = ActivePeers::new();
+            for _ in 0..50_000 {
+                let id = rand(12);
+                match rand(6) {
+                    0 => {
+                        let addr = host_addr(rand(4) as u32, 6000 + rand(3) as u16);
+                        peers.insert(id, addr, win(0, rand(64) as i64));
+                    }
+                    1 => {
+                        peers.remove(id);
+                    }
+                    2 => peers.update_window(id, 0, rand(64)),
+                    _ => {
+                        let edge = peers.peers.get(&id).map_or(0, |peer| peer.max_piece);
+                        peers.update_window(id, 0, edge + rand(4));
+                    }
                 }
-                1 => {
-                    peers.remove(id);
-                }
-                2 => peers.update_window(id, 0, rand(64)),
-                _ => {
-                    let edge = peers.peers.get(&id).map_or(0, |peer| peer.max_piece);
-                    peers.update_window(id, 0, edge + rand(4));
-                }
+                assert_eq!(
+                    peers.top_two_edges(),
+                    scanned_top_two(&peers),
+                    "seed {seed:#x}"
+                );
+                assert_top_edges_consistent(&peers);
             }
-            assert_eq!(peers.top_two_edges(), scanned_top_two(&peers));
         }
     }
 
