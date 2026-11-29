@@ -376,14 +376,18 @@ impl Continuity {
         silent
     }
 
-    /// While the startup decision withholds output, completed pieces cannot drain, so the
-    /// scheduler must remember them (#521); otherwise use the ordinary completion path.
-    /// Only a piece the reassembler actually holds is remembered: a receipt count that
-    /// reached the chunk total without assembling the piece must stay requestable.
-    pub(super) fn complete_scheduled(&mut self, piece: u64) {
+    /// A completed piece waits in the reassembler until output drains to it: while the
+    /// startup decision withholds output (#521), and after startup whenever it lands ahead
+    /// of a still-missing cursor piece or before output takes it (#597). The scheduler
+    /// remembers it meanwhile so it is never downloaded again; the memory is pruned as
+    /// the cursor passes it. Only a piece the reassembler actually holds is remembered: a
+    /// receipt count that reached the chunk total without assembling the piece must stay
+    /// requestable. Callers pass `held` because they already know it: the publication
+    /// path only completes a piece the reassembler holds, so the hot path pays no lookup.
+    pub(super) fn complete_scheduled(&mut self, piece: u64, held: bool) {
         self.received_edge = self.received_edge.max(piece);
-        if self.startup_deadline.is_some() && self.reasm.ready_piece(piece).is_some() {
-            self.scheduler.on_complete_withheld(piece);
+        if held {
+            self.scheduler.on_complete_held(piece);
         } else {
             self.scheduler.on_complete(piece);
         }
@@ -395,7 +399,9 @@ impl Continuity {
         chunks.insert(chunk);
         if chunks.len() >= chunks_per_piece {
             self.received_chunks.remove(&piece);
-            self.complete_scheduled(piece);
+            // Cold path (once per piece, usually the #521 not-assembled case): check here.
+            let held = self.reasm.ready_piece(piece).is_some();
+            self.complete_scheduled(piece, held);
             // The piece may have been re-requested from more than one peer (retransmission);
             // clear it from every peer's slot and stop its retransmit timer.
             self.active_peers.complete_everywhere(piece);
