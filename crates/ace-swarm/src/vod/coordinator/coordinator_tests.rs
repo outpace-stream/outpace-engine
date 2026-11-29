@@ -148,6 +148,7 @@ fn test_info(piece_count: usize, piece_length: usize) -> (Vec<u8>, VodInfo) {
         trackers: Vec::new(),
         piece_hashes,
         total_length: content.len() as u64,
+        files: None,
     };
     (content, info)
 }
@@ -178,6 +179,7 @@ async fn fetch_piece_keeps_at_most_eight_requests_outstanding_and_requests_short
         trackers: Vec::new(),
         piece_hashes: vec![<[u8; 20]>::from(Sha1::digest(&content))],
         total_length: content.len() as u64,
+        files: None,
     };
     let (client, server) = duplex(4096);
     let mut session = PeerSession::new(client);
@@ -351,6 +353,7 @@ async fn conflicting_partial_overlap_fails_piece_hash_verification() {
         trackers: Vec::new(),
         piece_hashes: vec![<[u8; 20]>::from(Sha1::digest(&content))],
         total_length: 32,
+        files: None,
     };
     let (client, server) = duplex(4096);
     let mut session = PeerSession::new(client);
@@ -470,6 +473,7 @@ async fn duplicate_bytes_and_choke_chatter_do_not_extend_progress_deadline() {
         trackers: Vec::new(),
         piece_hashes: vec![<[u8; 20]>::from(Sha1::digest(&content))],
         total_length: 32,
+        files: None,
     };
     let (client, server) = duplex(4096);
     let mut session = PeerSession::new(client);
@@ -557,6 +561,7 @@ async fn fetch_piece_absolute_deadline_stops_unique_byte_dribble_at_120_seconds(
         trackers: Vec::new(),
         piece_hashes: vec![<[u8; 20]>::from(Sha1::digest(&content))],
         total_length: content.len() as u64,
+        files: None,
     };
     let (client, server) = duplex(4096);
     let mut session = PeerSession::new(client);

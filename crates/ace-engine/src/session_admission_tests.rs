@@ -29,6 +29,12 @@ impl VodContent for Content {
     async fn open_range(&self, _: u64, _: u64) -> Result<Box<dyn VodByteSource>, ProviderError> {
         Ok(Box::new(Range))
     }
+    fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+        None
+    }
+    async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+        Ok(())
+    }
 }
 #[async_trait]
 impl VodByteSource for Range {

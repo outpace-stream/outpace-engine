@@ -215,6 +215,9 @@ with `no_peers`:
   content is gone for good.
 - A content id of a broadcast made by another Outpace daemon only resolves with
   `OUTPACE_BEP9_CONTENT_ID_FALLBACK=1`. See [Broadcasting](Broadcasting#watching-a-broadcast).
+  If it still fails with `no metadata peer responded`, check that the receiver can reach the
+  broadcaster's trackers: a broadcaster with custom `OUTPACE_TRACKERS` needs the same entries
+  on the receiver, or a working DHT (no outbound proxy).
 
 `[dht] walk done: ... peers=N` tells you how many peers the DHT found. When a search runs
 out of nodes to ask before finding any peer, it asks the bootstrap routers once more,

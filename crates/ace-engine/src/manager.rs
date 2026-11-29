@@ -2961,6 +2961,12 @@ mod tests {
         ) -> Result<Box<dyn crate::provider::VodByteSource>, ProviderError> {
             Err(ProviderError::NotFound)
         }
+        fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+            None
+        }
+        async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -3065,6 +3071,12 @@ mod tests {
                 _end: u64,
             ) -> Result<Box<dyn VodByteSource>, ProviderError> {
                 Err(ProviderError::NotFound)
+            }
+            fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+                None
+            }
+            async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+                Ok(())
             }
         }
         #[async_trait]

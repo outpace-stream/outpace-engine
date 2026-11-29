@@ -45,19 +45,19 @@ outpace play --vod acestream://0123456789abcdef0123456789abcdef01234567 > movie.
 
 | Flag | Meaning |
 | --- | --- |
-| `--vod` | Treat the input as a single-file VOD. Every piece is checked against its hash before it is written, and the command exits when the file is complete. |
+| `--vod` | Treat the input as a VOD. Every piece is checked against its hash before it is written, and the command exits when the file is complete. A multi-file torrent needs `index=<n>` in the URI; see [Multi-file VOD](Playing-Streams#multi-file-vod). |
 | `--peer IP:PORT` | An extra IPv4 bootstrap peer. Repeat it for several. In [private mode](Private-Peer-Mode) it must be in the allowlist. |
 
 ### Accepted inputs
 
 | Form | Meaning |
 | --- | --- |
-| `acestream://<content-id>` | A content id (40 hex characters). The only option accepted after `?` is `index=0`. |
+| `acestream://<content-id>` | A content id (40 hex characters). The only option accepted after `?` is `index`: `index=0` for live, or any zero-based file index with `--vod`. |
 | `acestream:?content_id=<id>` | The same, in query form. |
 | `acestream:?infohash=<hash>` | An infohash. It needs a verified descriptor from the catalog. |
 | `acestream:?url=<encoded URL>` | A transport-file URL. Percent-encode its own query, e.g. `%26` for `&`. |
 | `acestream:?magnet=<encoded magnet>` | A BitTorrent v1 magnet, reduced to its infohash. |
-| `https://host/path.acelive?a=1&b=2` | A transport-file URL given directly. Use this form when the URL has its own `&` query. |
+| `https://host/path.acelive?a=1&b=2` | A transport-file URL given directly. Use this form when the URL has its own `&` query. It can't carry a file index; for one file of a multi-file torrent use `acestream:?url=<encoded URL>&index=<n>`. |
 | `magnet:?xt=urn:btih:<hash>` | A v1 magnet (40 hex or 32 base32 characters). `urn:btmh:` (v2) isn't supported. |
 | `local:<alias>` | A local descriptor in [private peer mode](Private-Peer-Mode). |
 

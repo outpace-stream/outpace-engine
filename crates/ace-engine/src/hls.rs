@@ -1136,6 +1136,16 @@ impl VodHlsLayout {
     /// terminated by `#EXT-X-ENDLIST`. Per-segment `#EXTINF` durations are the nominal segment
     /// duration, with the trailing partial segment scaled by its byte fraction.
     pub fn playlist(&self, network: &str, id: &str) -> String {
+        self.playlist_for_file(network, id, None)
+    }
+
+    /// [`Self::playlist`] for an explicitly selected file: every segment URL carries the same
+    /// `?index=N`, so each segment request selects that file again. `None` renders exactly
+    /// the selector-free playlist.
+    pub fn playlist_for_file(&self, network: &str, id: &str, index: Option<u32>) -> String {
+        let selector = index
+            .map(|index| format!("?index={index}"))
+            .unwrap_or_default();
         let count = self.segment_count();
         let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n");
         out.push_str(&format!(
@@ -1147,7 +1157,7 @@ impl VodHlsLayout {
             let (start, end) = self.segment_range(i).expect("i < count");
             let dur = self.seg_duration * (end - start + 1) as f32 / self.seg_bytes as f32;
             out.push_str(&format!("#EXTINF:{dur:.3},\n"));
-            out.push_str(&format!("/vod/{network}/{id}/seg/{i}.ts\n"));
+            out.push_str(&format!("/vod/{network}/{id}/seg/{i}.ts{selector}\n"));
         }
         out.push_str("#EXT-X-ENDLIST\n");
         out

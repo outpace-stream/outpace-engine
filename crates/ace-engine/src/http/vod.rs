@@ -1,15 +1,19 @@
 use super::*;
+use axum::extract::RawQuery;
 
-/// `GET /vod/{network}/{id}` — resolve `id` as a single-file VOD, then stream its verified
-/// bytes with a `Content-Length`. The resolved VOD is cached by the manager and shared with the
-/// HLS routes, so a playback resolves the descriptor once and reuses downloaded pieces.
+/// `GET /vod/{network}/{id}[?index=N]` — resolve `id` as a VOD, select one file (the whole
+/// content of a single-file VOD, or raw `info.files` entry `N` of a multi-file torrent), then
+/// stream its verified bytes with a `Content-Length`. The resolved torrent is cached by the
+/// manager and shared with the HLS routes and every file of it, so a playback resolves the
+/// descriptor once and reuses downloaded pieces.
 pub(super) async fn vod_stream(
     State(s): State<AppState>,
     Path((network, id)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    let vod = match resolve_vod(&s, &network, &id).await {
-        Ok(v) => v,
+    let vod = match resolve_selected_vod(&s, &network, &id, query.as_deref()).await {
+        Ok((vod, _)) => vod,
         Err(resp) => return *resp,
     };
     let total = vod.content_length();
@@ -21,11 +25,11 @@ pub(super) async fn vod_stream(
         // Whole file (no usable Range): 200 with Accept-Ranges so players know they *can* seek.
         RangeOutcome::Full => match vod.open_range(0, total - 1).await {
             Ok(source) => vod_response_from_source(source),
-            Err(e) => vod_range_error(&s, &network, &id, &vod, e).await,
+            Err(e) => vod_range_error(&s, &network, &id, vod.torrent(), e).await,
         },
         RangeOutcome::Satisfiable(start, end) => match vod.open_range(start, end).await {
             Ok(source) => vod_partial_response(source, start, end, total),
-            Err(e) => vod_range_error(&s, &network, &id, &vod, e).await,
+            Err(e) => vod_range_error(&s, &network, &id, vod.torrent(), e).await,
         },
         // A well-formed range that can't be met: 416 with the resource's true length.
         RangeOutcome::Unsatisfiable => axum::http::Response::builder()
@@ -151,7 +155,7 @@ fn vod_partial_response(
         .into_response()
 }
 
-/// Resolve `id` on `network` to a single-file VOD via the manager's shared cache, or the HTTP
+/// Resolve `id` on `network` to a VOD torrent via the manager's shared cache, or the HTTP
 /// error response to return: `404` for an unknown network, `422` for protection
 /// policy refusal, `507` when the download would not fit in the disk cache, `502` for other
 /// resolution failures.
@@ -186,6 +190,54 @@ pub(super) async fn resolve_vod(
     )))
 }
 
+/// Resolve `id` and return the selected file and parsed `index`, or the HTTP error
+/// response to return. A malformed selector is refused before resolution; a missing,
+/// out-of-range or padding selector after it (only the descriptor knows its file list).
+pub(super) async fn resolve_selected_vod(
+    s: &AppState,
+    network: &str,
+    id: &str,
+    query: Option<&str>,
+) -> Result<(crate::vod_select::SelectedVod, Option<u32>), Box<Response>> {
+    let index =
+        crate::vod_select::index_from_query(query).map_err(|e| Box::new(selection_error(e)))?;
+    let torrent = resolve_vod(s, network, id).await?;
+    match crate::vod_select::select(torrent, index).await {
+        Ok(selected) => Ok((selected, index)),
+        Err(crate::vod_select::SelectError::Selection(error)) => {
+            Err(Box::new(selection_error(error)))
+        }
+        Err(crate::vod_select::SelectError::Provider(error)) => {
+            let status = if matches!(error, ProviderError::NoSpace(_)) {
+                StatusCode::INSUFFICIENT_STORAGE
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            let error = StartError::from_provider(&error);
+            crate::alog!("[vod] file selection failed: code={}", error.code.as_str());
+            Err(Box::new(super::streams::start_error_response(
+                status, &error,
+            )))
+        }
+    }
+}
+
+/// The typed JSON refusal of a file selector: `400` for a missing or malformed selector,
+/// `404` for one that names no content entry.
+fn selection_error(error: crate::vod_select::FileSelectionError) -> Response {
+    use crate::vod_select::FileSelectionError;
+    let status = match error {
+        FileSelectionError::Required | FileSelectionError::Invalid => StatusCode::BAD_REQUEST,
+        FileSelectionError::OutOfRange | FileSelectionError::Padding => StatusCode::NOT_FOUND,
+    };
+    crate::alog!("[vod] file selection refused: code={}", error.code());
+    (
+        status,
+        Json(json!({ "error": { "code": error.code(), "message": error.message() } })),
+    )
+        .into_response()
+}
+
 /// A failed VOD range open: the typed JSON error body, `507` for `no_space` (the disk filled
 /// during an earlier download) and `502` otherwise. A `no_space` handle is dropped from the
 /// manager's cache, so it releases its pieces once in-flight reads end and the next request
@@ -208,38 +260,41 @@ async fn vod_range_error(
     super::streams::start_error_response(status, &error)
 }
 
-/// `GET /vod/{network}/{id}/manifest.m3u8` — a static VOD HLS media playlist for the resolved
-/// single-file VOD. The whole file's length is known, so the playlist lists every byte-range
-/// segment up front and ends with `#EXT-X-ENDLIST`; segments are fetched lazily via
-/// [`vod_hls_segment`]. Segment geometry comes from the shared HLS config (same knobs as live).
+/// `GET /vod/{network}/{id}/manifest.m3u8[?index=N]` — a static VOD HLS media playlist for the
+/// selected file. Its length is known, so the playlist lists every byte-range segment up front
+/// and ends with `#EXT-X-ENDLIST`; segments are fetched lazily via [`vod_hls_segment`], and an
+/// explicit selector is carried into every segment URL. Segment geometry comes from the shared
+/// HLS config (same knobs as live).
 pub(super) async fn vod_manifest(
     State(s): State<AppState>,
     Path((network, id)): Path<(String, String)>,
+    RawQuery(query): RawQuery,
 ) -> Response {
-    let vod = match resolve_vod(&s, &network, &id).await {
-        Ok(v) => v,
+    let (vod, selector) = match resolve_selected_vod(&s, &network, &id, query.as_deref()).await {
+        Ok(selection) => selection,
         Err(resp) => return *resp,
     };
     let layout = crate::hls::VodHlsLayout::new(vod.content_length(), s.manager.hls_config());
     (
         [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
-        layout.playlist(&network, &id),
+        layout.playlist_for_file(&network, &id, selector),
     )
         .into_response()
 }
 
-/// `GET /vod/{network}/{id}/seg/{n}.ts` — HLS segment `n` of the resolved VOD, served as the
-/// verified byte range the [`VodHlsLayout`](crate::hls::VodHlsLayout) assigns to it. A segment
-/// index past the last segment (or a malformed name) 404s.
+/// `GET /vod/{network}/{id}/seg/{n}.ts[?index=N]` — HLS segment `n` of the selected file,
+/// served as the verified byte range the [`VodHlsLayout`](crate::hls::VodHlsLayout) assigns to
+/// it. A segment index past the last segment (or a malformed name) 404s.
 pub(super) async fn vod_hls_segment(
     State(s): State<AppState>,
     Path((network, id, seg)): Path<(String, String, String)>,
+    RawQuery(query): RawQuery,
 ) -> Response {
     let Some(index) = seg.strip_suffix(".ts").and_then(|n| n.parse::<u64>().ok()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let vod = match resolve_vod(&s, &network, &id).await {
-        Ok(v) => v,
+    let vod = match resolve_selected_vod(&s, &network, &id, query.as_deref()).await {
+        Ok((vod, _)) => vod,
         Err(resp) => return *resp,
     };
     let layout = crate::hls::VodHlsLayout::new(vod.content_length(), s.manager.hls_config());
@@ -248,7 +303,7 @@ pub(super) async fn vod_hls_segment(
     };
     match vod.open_range(start, end).await {
         Ok(source) => vod_hls_segment_response(source),
-        Err(e) => vod_range_error(&s, &network, &id, &vod, e).await,
+        Err(e) => vod_range_error(&s, &network, &id, vod.torrent(), e).await,
     }
 }
 
