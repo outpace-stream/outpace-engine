@@ -145,11 +145,21 @@ pub(super) async fn broadcast_delete(
 /// `POST /broadcast/{name}/register`: save the broadcast's sticky catalog registration intent
 /// and start registering it in the background. Answers at once: `200` with the catalog id
 /// when it is known, else `202` with `catalog_content_id: null`. Idempotent; it never mints.
+/// A cross-site browser request (an `Origin` other than the `Host`) gets `403 cross_origin`.
 pub(super) async fn broadcast_register(
     State(s): State<AppState>,
     Path(name): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
     use crate::broadcast::{BroadcastError, CatalogRegistration};
+    // POST needs no CORS preflight, so refuse a web page publishing a descriptor irreversibly.
+    if super::cross_site(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":{"code":"cross_origin"}})),
+        )
+            .into_response();
+    }
     if !crate::broadcast::valid_broadcast_name(&name) {
         return broadcast_error(BroadcastError::InvalidName);
     }

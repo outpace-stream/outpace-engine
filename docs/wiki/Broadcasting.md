@@ -242,7 +242,8 @@ curl -X POST http://127.0.0.1:6878/broadcast/my-channel/register
   `catalog_content_id: null` while registration runs in the background. Repeating it is safe
   and never starts a second registration. It returns `404 broadcast_not_found` when the
   broadcast doesn't exist (it never creates one), and `422 catalog_disabled_in_private_mode`
-  in private peer mode.
+  in private peer mode. A cross-site browser request (an `Origin` that doesn't match the
+  `Host`) gets `403 cross_origin`.
 - Registration starts once the broadcast is announcing, or straight away after a `POST`. It
   asks the catalog whether the descriptor is already known and uploads it if not. The catalog **assigns** the content id;
   it is a different value from the descriptor hash printed at startup.
@@ -278,7 +279,7 @@ isn't the id the public catalog knows.
 | --- | --- |
 | `GET /broadcast/<name>` | The transport descriptor, or `404` before the identity exists. |
 | `DELETE /broadcast/<name>` | Stops all producers and announcements, and **permanently deletes the identity**, including its saved catalog choice and id. Returns `204` when finished. |
-| `POST /broadcast/<name>/register` | Saves the broadcast's [catalog registration](#registering-with-the-acestream-catalog) choice and starts registering it. `200` with `catalog_content_id` when known, `202` while registering. Publishes the descriptor and can't be undone. |
+| `POST /broadcast/<name>/register` | Saves the broadcast's [catalog registration](#registering-with-the-acestream-catalog) choice and starts registering it. `200` with `catalog_content_id` when known, `202` while registering. Publishes the descriptor and can't be undone. A browser request whose `Origin` differs from the `Host` it was sent to gets `403 cross_origin`, so a web page can't trigger it; curl and other clients that send no `Origin` are unaffected. |
 | `DELETE /broadcast/<name>/source` | Stops only the pull source. The identity stays. |
 
 Errors use `{"error":{"code":"..."}}`:
@@ -286,6 +287,7 @@ Errors use `{"error":{"code":"..."}}`:
 | Status | Codes |
 | --- | --- |
 | `400` | `invalid_name`, `invalid_source_config`, `invalid_source_url`, `source_address_blocked` |
+| `403` | `cross_origin` (cross-site browser `POST /broadcast/<name>/register`) |
 | `404` | `broadcasts_disabled`, `source_not_found`, `broadcast_not_found` |
 | `422` | `catalog_disabled_in_private_mode` |
 | `409` | `producer_conflict`, `source_conflict`, `broadcast_options_conflict`, `broadcast_stopping` |

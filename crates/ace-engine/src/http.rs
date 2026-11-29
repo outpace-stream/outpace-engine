@@ -298,6 +298,23 @@ impl BroadcastState {
     }
 }
 
+/// Refuse a cross-site browser request. Browsers send `Origin` on every cross-origin `POST`,
+/// including the "simple" ones a page can send without a CORS preflight; native clients such
+/// as curl and the Android app send none. State-changing `POST` routes (renderer control, catalog
+/// registration) must not be driven by whatever web page a local browser happens to open.
+pub(super) fn cross_site(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return false;
+    };
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    let origin_host = origin.to_str().ok().and_then(|origin| {
+        origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+    });
+    !matches!((origin_host, host), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
+}
+
 /// Why a catalog registration request was refused.
 #[derive(Debug)]
 pub(crate) enum RegistrationRefused {

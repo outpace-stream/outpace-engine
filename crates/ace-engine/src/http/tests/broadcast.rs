@@ -612,3 +612,59 @@ async fn broadcast_register_is_refused_in_private_mode() {
     assert!(!bc.cursor.register_intent(), "refusal saves no intent");
     bs.registry.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn broadcast_register_refuses_cross_site_browser_requests() {
+    let st = broadcast_state();
+    let registry = st.broadcasts.as_ref().unwrap().registry.clone();
+    registry.set_test_announcer(Arc::new(|_, _| Box::pin(std::future::pending())));
+    let (calls, _release) = gated_registrar(&registry, [0x5a; 20]);
+    st.broadcasts
+        .as_ref()
+        .unwrap()
+        .mint("synthetic-csrf")
+        .await
+        .unwrap();
+    let app = router(st);
+    let post = |origin: Option<&'static str>| {
+        let mut request = Request::post("/broadcast/synthetic-csrf/register")
+            .header(header::HOST, "127.0.0.1:6878");
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        }
+    };
+
+    for origin in ["http://evil.example", "null", "http://127.0.0.1:9999"] {
+        let (status, body) = post(Some(origin)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{origin}");
+        assert_eq!(body["error"]["code"], "cross_origin");
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no registration started");
+    let bc = registry.get("synthetic-csrf").await.unwrap();
+    assert!(!bc.cursor.register_intent(), "refusal saves no intent");
+
+    // Same-origin browser requests and native clients without Origin are accepted.
+    let (status, _) = post(Some("http://127.0.0.1:6878")).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, _) = post(None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    registry.shutdown().await.unwrap();
+}
