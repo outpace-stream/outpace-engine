@@ -118,12 +118,12 @@ impl AllowedHosts {
 
     /// Add one entry with the [`Self::parse`] syntax.
     pub fn add(&mut self, entry: &str) -> Result<(), AllowedHostsError> {
-        if self.exact.len() + self.suffixes.len() >= MAX_ENTRIES {
-            return Err(AllowedHostsError::TooMany);
-        }
         if entry == "*" {
             self.any = true;
             return Ok(());
+        }
+        if self.exact.len() + self.suffixes.len() >= MAX_ENTRIES {
+            return Err(AllowedHostsError::TooMany);
         }
         let entry = entry.trim_end_matches('.').to_ascii_lowercase();
         let (suffix, name) = match entry.strip_prefix("*.").or_else(|| entry.strip_prefix('.')) {
@@ -151,7 +151,16 @@ impl AllowedHosts {
         let name = host_name(authority)
             .ok_or(AllowedHostsError::Invalid)?
             .to_ascii_lowercase();
-        if name.starts_with('[') || name.parse::<IpAddr>().is_ok() || self.contains(&name) {
+        if let Some(inner) = name.strip_prefix('[') {
+            return match inner
+                .strip_suffix(']')
+                .map(str::parse::<std::net::Ipv6Addr>)
+            {
+                Some(Ok(_)) => Ok(()),
+                _ => Err(AllowedHostsError::Invalid),
+            };
+        }
+        if name.parse::<IpAddr>().is_ok() || self.contains(&name) {
             return Ok(());
         }
         self.add(&name)
@@ -474,6 +483,12 @@ mod tests {
         assert_eq!(
             full.add_authority("new.example"),
             Err(AllowedHostsError::TooMany)
+        );
+        full.add("*").unwrap();
+        assert!(full.allows_any());
+        assert_eq!(
+            hosts.add_authority("[not-an-ip]:80"),
+            Err(AllowedHostsError::Invalid)
         );
     }
 
