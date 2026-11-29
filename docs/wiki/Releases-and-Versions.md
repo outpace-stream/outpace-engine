@@ -88,7 +88,8 @@ first if you use the disk cache or expose the HTTP API beyond loopback:
 - Known limit: an [HLS-origin](Managed-HLS-Origins#default-direct-handoff) entry in the AceStream
   catalog plays only through its content ID, not its infohash or a magnet (#569). A compat
   `url=` selector that points directly at an HLS-origin transport descriptor can still be
-  handed off.
+  handed off. Later builds lift this limit; see
+  [Managed HLS Origins](Managed-HLS-Origins#default-direct-handoff).
 
 ## v1.3.0 changes
 

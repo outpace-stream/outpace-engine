@@ -369,3 +369,217 @@ async fn live_open_follows_an_alias_under_the_requested_cid() {
     assert_eq!(info, swarm);
     assert_eq!(lookups.take(), [cid(&requested()), ih(&target)]);
 }
+
+/// Resolve [`REQUESTED`] as a bare infohash, the way `/ace/getstream?infohash=` opens it.
+async fn resolve_infohash(
+    provider: &AceProvider,
+    lookups: &Lookups,
+    content_ids: Answer,
+    infohashes: Answer,
+) -> Result<StreamInfo, ProviderStartFailure> {
+    Box::pin(with_catalog_fetch_for_test(
+        lookups.fetch("cid:", content_ids),
+        with_infohash_catalog_fetch_for_test(
+            lookups.fetch("ih:", infohashes),
+            provider.resolve_infohash_with_catalog_classified(
+                REQUESTED,
+                catalog_infohash_info(REQUESTED),
+            ),
+        ),
+    ))
+    .await
+}
+
+fn no_content_id_lookup() -> Answer {
+    Arc::new(|_| panic!("no content-id lookup expected"))
+}
+
+#[tokio::test]
+async fn bare_infohash_origin_is_handed_off_without_cooldown_or_caching() {
+    const URL: &str = "https://cdn.example.test/live/master.m3u8?token=synthetic";
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
+    let lookups = Lookups::default();
+    let infohashes: Answer = Arc::new(|_| origin(URL.into()));
+    for _ in 0..2 {
+        let failure = resolve_infohash(
+            &provider,
+            &lookups,
+            no_content_id_lookup(),
+            infohashes.clone(),
+        )
+        .await
+        .err()
+        .unwrap();
+        let ProviderError::DirectHls(handoff) = &failure.error else {
+            panic!("expected an origin handoff, got {:?}", failure.error);
+        };
+        assert_eq!(handoff.manifest_url, URL);
+        // A handoff is not a failed lookup: the next start asks the catalog again.
+        assert_eq!(lookups.take(), [ih(&requested())]);
+    }
+    assert!(provider.verified_info_for_infohash(REQUESTED).is_err());
+}
+
+#[tokio::test]
+async fn bare_infohash_alias_resolves_the_bound_swarm_without_caching_the_alias() {
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
+    let lookups = Lookups::default();
+    let swarm = info(0x11);
+    let target = swarm.infohash;
+    let bound = swarm.clone();
+    let infohashes: Answer = Arc::new(move |id| {
+        if id == REQUESTED {
+            origin(alias("infohash", &target))
+        } else {
+            assert_eq!(id, infohash_hex(&target));
+            Ok(bound.clone())
+        }
+    });
+    let resolved = resolve_infohash(
+        &provider,
+        &lookups,
+        no_content_id_lookup(),
+        infohashes.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved, swarm);
+    assert_eq!(lookups.take(), [ih(&requested()), ih(&target)]);
+    // The alias is not a descriptor for the requested hash: it is never indexed under it.
+    assert!(provider.verified_info_for_infohash(REQUESTED).is_err());
+
+    // Later starts ask about the entry again; the verified target comes from the index.
+    let again = resolve_infohash(&provider, &lookups, no_content_id_lookup(), infohashes)
+        .await
+        .unwrap();
+    assert_eq!(again, swarm);
+    assert_eq!(lookups.take(), [ih(&requested())]);
+}
+
+#[tokio::test]
+async fn bare_infohash_content_id_alias_resolves_one_hop() {
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
+    let lookups = Lookups::default();
+    let target = [0x33; 20];
+    let swarm = info(0x44);
+    let found = swarm.clone();
+    let content_ids: Answer = Arc::new(move |id| {
+        assert_eq!(id, infohash_hex(&target));
+        Ok(found.clone())
+    });
+    let infohashes: Answer = Arc::new(move |_| origin(alias("content_id", &target)));
+    let resolved = resolve_infohash(&provider, &lookups, content_ids, infohashes)
+        .await
+        .unwrap();
+    assert_eq!(resolved, swarm);
+    assert_eq!(lookups.take(), [ih(&requested()), cid(&target)]);
+    assert!(provider.resolve_cache.get(&infohash_hex(&target)).is_some());
+}
+
+#[tokio::test]
+async fn bare_infohash_chained_self_and_malformed_aliases_are_refused() {
+    let middle = [0x33; 20];
+    let last = [0x55; 20];
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
+    let lookups = Lookups::default();
+
+    // An infohash target whose own answer is an alias, and a content-id target likewise.
+    let chained: Answer = Arc::new(move |id| {
+        if id == REQUESTED {
+            origin(alias("infohash", &middle))
+        } else {
+            origin(alias("infohash", &last))
+        }
+    });
+    let failure = resolve_infohash(&provider, &lookups, no_content_id_lookup(), chained.clone())
+        .await
+        .err()
+        .unwrap();
+    assert_refused(&failure, ALIAS_CHAINED);
+    assert_names_nothing(&failure, &[requested(), middle, last]);
+    assert_eq!(lookups.take(), [ih(&requested()), ih(&middle)]);
+    // The refusal cools the requested infohash down: the next start asks nothing.
+    let cooled = resolve_infohash(&provider, &lookups, no_content_id_lookup(), chained)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(cooled.kind, StartFailureKind::Cooldown);
+    assert!(lookups.take().is_empty());
+
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
+    let content_ids: Answer = Arc::new(move |_| origin(alias("id", &last)));
+    let to_content_id: Answer = Arc::new(move |_| origin(alias("id", &middle)));
+    let failure = resolve_infohash(&provider, &lookups, content_ids, to_content_id)
+        .await
+        .err()
+        .unwrap();
+    assert_refused(&failure, ALIAS_CHAINED);
+    assert_eq!(lookups.take(), [ih(&requested()), cid(&middle)]);
+
+    for key in ["infohash", "id"] {
+        let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
+        let looping: Answer = Arc::new(move |_| origin(alias(key, &requested())));
+        let failure = resolve_infohash(&provider, &lookups, no_content_id_lookup(), looping)
+            .await
+            .err()
+            .unwrap();
+        assert_refused(&failure, ALIAS_SELF);
+        assert_names_nothing(&failure, &[requested()]);
+        assert_eq!(lookups.take(), [ih(&requested())], "{key}");
+    }
+
+    // A malformed alias is refused, never handed off, and cools down like a failed lookup.
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
+    let target = infohash_hex(&[0x11; 20]);
+    let malformed: Answer = Arc::new(move |_| {
+        origin(format!(
+            "http://127.0.0.1:6878/ace/getstream?infohash={target}&pid=1"
+        ))
+    });
+    let failure = resolve_infohash(
+        &provider,
+        &lookups,
+        no_content_id_lookup(),
+        malformed.clone(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_refused(&failure, ALIAS_UNSUPPORTED);
+    assert_names_nothing(&failure, &[requested(), [0x11; 20]]);
+    let cooled = resolve_infohash(&provider, &lookups, no_content_id_lookup(), malformed)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(cooled.kind, StartFailureKind::Cooldown);
+    assert_eq!(lookups.take(), [ih(&requested())]);
+}
+
+#[tokio::test]
+async fn content_id_alias_to_an_infohash_origin_hands_it_off_and_refuses_chains() {
+    const URL: &str = "https://cdn.example.test/live/master.m3u8?token=synthetic";
+    let target = [0x33; 20];
+    let content_ids: Answer = Arc::new(move |_| origin(alias("infohash", &target)));
+
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
+    let lookups = Lookups::default();
+    let ordinary: Answer = Arc::new(|_| origin(URL.into()));
+    let failure = resolve(&provider, &lookups, content_ids.clone(), ordinary)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&failure.error, ProviderError::DirectHls(handoff) if handoff.manifest_url == URL),
+        "{:?}",
+        failure.error
+    );
+    assert_eq!(lookups.take(), [cid(&requested()), ih(&target)]);
+
+    let chained: Answer = Arc::new(|_| origin(alias("infohash", &[0x55; 20])));
+    let failure = resolve(&provider, &lookups, content_ids, chained)
+        .await
+        .err()
+        .unwrap();
+    assert_refused(&failure, ALIAS_CHAINED);
+    assert_names_nothing(&failure, &[requested(), target, [0x55; 20]]);
+}

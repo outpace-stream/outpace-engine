@@ -11,18 +11,21 @@ Native MPEG-TS-to-HLS packaging is also a separate supported feature; see
 
 ## Default: direct handoff
 
-When a content ID resolves to an HLS origin and `OUTPACE_MANAGED_HLS` is unset or `0`,
+When a content ID, infohash or magnet resolves to an HLS origin and `OUTPACE_MANAGED_HLS` is
+unset or `0`,
 direct playback answers **`302`** with the origin's URL and `Cache-Control: no-store`. The
 player then talks to the origin directly. This applies to `/streams/...`, `/ace/getstream`,
 `/ace/manifest.m3u8` and an existing compat lease's `playback_url`.
 
-Which selector you use matters. Infohash and magnet playback require a verified swarm
-descriptor, so an HLS-origin entry in the AceStream catalog plays only through its content ID
-([#569](https://github.com/outpace-stream/outpace-engine/issues/569)). This limit is about
-catalog entries: outside private peer mode, a compat `url=` selector that points directly at a
-transport descriptor for an HLS origin can still be handed off the same way as a content ID.
-A catalog entry whose "origin" is the broadcaster's own local engine is not handed off at all;
-see [Local engine aliases](#local-engine-aliases).
+An HLS-origin entry in the AceStream catalog is handed off whether you ask for it by content
+ID, infohash or magnet ([#569](https://github.com/outpace-stream/outpace-engine/issues/569)).
+For an infohash or magnet, Outpace only learns that the entry is an origin when the stream
+opens, so a compat `format=json` start returns an ordinary lease and its `playback_url`
+redirects to the origin. Asking for it costs no extra catalog lookup: an infohash Outpace has
+already verified as a swarm never asks the catalog at all. Outside private peer mode, a compat
+`url=` selector that points directly at a transport descriptor for an HLS origin is handed off
+the same way. A catalog entry whose "origin" is the broadcaster's own local engine is not
+handed off at all; see [Local engine aliases](#local-engine-aliases).
 
 - Outpace makes **no** request to the origin.
 - Compat `format=json` returns `playback_url` (the origin URL), `is_direct: true` and
@@ -39,8 +42,9 @@ This is the safe default. Its drawbacks:
 
 Some catalog entries name the broadcaster's own local engine instead of a public origin, for
 example `http://127.0.0.1:6878/ace/manifest.m3u8?infohash=<swarm>`. No player can use that
-URL. When a content ID's catalog entry names one, Outpace reads the swarm or content ID out of
-the URL and plays that instead, as if you had asked for it, with the usual verification. This
+URL. When the catalog entry for a content ID, infohash or magnet names one, Outpace reads the
+swarm or content ID out of the URL and plays that instead, as if you had asked for it, with the
+usual verification. This
 happens with and without `OUTPACE_MANAGED_HLS`.
 
 - Outpace makes **no** request to the alias URL, and never hands it to the player.
@@ -55,24 +59,28 @@ happens with and without `OUTPACE_MANAGED_HLS`.
   `content_id=` target is resolved as a content ID; if its own entry is an ordinary HLS origin,
   that origin is handed off or relayed as described on this page.
 - Only one hop is followed. A target that is itself a local engine alias, or that names the
-  requested content ID again, is refused.
-- The stream keeps the content ID you asked for: `/streams` status, compat leases and stop
-  requests use it, as for any other content ID.
+  requested content ID or infohash again, is refused.
+- The stream keeps the content ID or infohash you asked for: `/streams` status, compat leases
+  and stop requests use it, as for any other selector.
 - Outpace checks URLs under `/ace/` on `localhost`, dotted-decimal `127.` hosts and bracketed
   IPv6 loopback addresses as possible aliases. A URL in that group fails the start if it
   breaks the rules above. Native routes return `422` (`unresolvable`) and compat starts
   return their usual in-band error (`200` with `response: null`). Neither error includes the
   URL or identifier.
 
-Only catalog content IDs are treated this way. Infohash and magnet selectors, compat `url=`
-descriptors and [private peer mode](Private-Peer-Mode), which does not use the catalog, are
-unchanged, and any other HLS origin URL is still handed off as before.
+Only catalog entries are treated this way. Compat `url=` descriptors and
+[private peer mode](Private-Peer-Mode), which does not use the catalog, are unchanged, and any
+other HLS origin URL is still handed off as before.
 
 An alias costs extra catalog lookups, because Outpace doesn't cache an HLS-origin answer. A
-native start looks up the entry and then its target. A compat start looks the entry up when it
-answers and again when playback opens, so a cold compat start makes three lookups instead of
-one. The verified target is remembered, so later starts skip its lookup, but every start
-still looks the entry up.
+native start looks up the entry and then its target. A compat content ID start looks the entry
+up when it answers and again when playback opens, so a cold compat start makes three lookups instead of
+one. An infohash or magnet start looks the entry up only when playback opens, then its
+target, so a cold start makes two lookups. The verified target is remembered, so later starts
+skip its lookup, but every start still looks the entry up. For an infohash or magnet start, a
+refused alias (or one whose target fails) counts as a failed infohash lookup and is not retried
+for a short while; an ordinary origin handoff is not a
+failure and is looked up again on the next start.
 
 ## Managed relay
 

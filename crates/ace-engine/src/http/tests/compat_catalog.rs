@@ -2034,3 +2034,140 @@ async fn refused_local_engine_alias_names_nothing_and_starts_nothing() {
             .is_none());
     }
 }
+
+/// An infohash catalog whose entry for [`SYNTHETIC_CID`] (used as a bare infohash) is an HLS
+/// descriptor naming `manifest_url`, and which binds `info` to its own infohash.
+fn hls_infohash_catalog(
+    manifest_url: String,
+    info: Option<StreamInfo>,
+    polls: Arc<AtomicUsize>,
+) -> CatalogFetch {
+    Arc::new(move |infohash: String| {
+        polls.fetch_add(1, Ordering::SeqCst);
+        let answer = if infohash == SYNTHETIC_CID {
+            Err(ResolveError::HlsOrigin(Box::new(
+                ace_swarm::resolve::HlsOrigin {
+                    manifest_url: manifest_url.clone(),
+                    metadata: Default::default(),
+                },
+            )))
+        } else {
+            let info = info.clone().expect("only the alias target is looked up");
+            assert_eq!(infohash, ace_swarm::resolve::infohash_hex(&info.infohash));
+            Ok(info)
+        };
+        Box::pin(async move { answer })
+    })
+}
+
+#[tokio::test]
+async fn bare_infohash_local_engine_alias_plays_the_bound_swarm_under_the_requested_key() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+        unreachable!("loopback listener must be IPv4");
+    };
+    let (transport, auth) = synthetic_transport_with_auth(524_288);
+    let info = stream_info_from_transport(&transport).unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let server = tokio::spawn(serve_media_peer(
+        listener,
+        super::FIXTURE.to_vec(),
+        auth,
+        accepted.clone(),
+    ));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let infohash_fetch = hls_infohash_catalog(infohash_alias(&info), Some(info), polls.clone());
+    let no_cid: CatalogFetch = Arc::new(|_| panic!("a bare infohash never asks by content id"));
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0)
+        .with_test_catalogs(no_cid.clone(), infohash_fetch.clone())
+        .with_bootstrap_peers(vec![addr])
+        .with_live_recovery(LiveRecoveryConfig {
+            max_active_upstreams: 1,
+            max_parallel_connect: 1,
+            ..LiveRecoveryConfig::default()
+        })
+        .with_startup_buffer(StartupBufferConfig {
+            target_ms: 0,
+            ..StartupBufferConfig::default()
+        });
+    let state = ace_state(provider, true);
+    let manager = state.manager.clone();
+    let media = tokio::time::timeout(
+        Duration::from_secs(5),
+        Box::pin(crate::ace_provider::with_infohash_catalog_fetch_for_test(
+            infohash_fetch,
+            direct_media_request(
+                router(state),
+                no_cid,
+                format!("/ace/getstream?infohash={SYNTHETIC_CID}"),
+            ),
+        )),
+    )
+    .await;
+    server.abort();
+    let media = media
+        .expect("bare infohash alias exceeded its watchdog")
+        .expect("bare infohash alias failed");
+    assert_ts_media(&media);
+    assert!(
+        manager.get("ace", SYNTHETIC_CID).await.is_some(),
+        "the session stays keyed by the requested infohash"
+    );
+    // The entry once when the session opens, then its target once.
+    assert_eq!(polls.load(Ordering::SeqCst), 2);
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn bare_infohash_hls_origin_is_handed_off_on_compat_routes() {
+    const URL: &str = "https://cdn.example.test/live/master.m3u8?token=synthetic";
+    let polls = Arc::new(AtomicUsize::new(0));
+    let infohash_fetch = hls_infohash_catalog(URL.into(), None, polls.clone());
+    let no_cid: CatalogFetch = Arc::new(|_| panic!("a bare infohash never asks by content id"));
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0)
+        .with_test_catalogs(no_cid.clone(), infohash_fetch.clone());
+    let app = router(ace_state(provider, true));
+
+    // Direct getstream: the late-resolved origin is a redirect, never a 422.
+    let request = Request::get(format!("/ace/getstream?infohash={SYNTHETIC_CID}"))
+        .header(header::HOST, "localhost:6900")
+        .body(Body::empty())
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(request))
+        .await
+        .expect("direct handoff exceeded its watchdog")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], URL);
+
+    // JSON getstream asks nothing up front; opening its lease hands the origin off.
+    let (status, json) = tokio::time::timeout(
+        Duration::from_secs(5),
+        json_request(
+            app.clone(),
+            no_cid,
+            format!("/ace/getstream?format=json&infohash={SYNTHETIC_CID}"),
+        ),
+    )
+    .await
+    .expect("JSON start exceeded its watchdog")
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "no up-front catalog lookup"
+    );
+    let path = returned_playback_path(&json).unwrap();
+    let request = Request::get(path)
+        .header(header::HOST, "localhost:6900")
+        .body(Body::empty())
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), app.oneshot(request))
+        .await
+        .expect("lease handoff exceeded its watchdog")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], URL);
+    assert_eq!(polls.load(Ordering::SeqCst), 2);
+}
