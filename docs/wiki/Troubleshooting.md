@@ -126,9 +126,9 @@ Check the stream's `/status` while it stalls:
   Peers it turns down in that time can be dialled again as soon as the wait ends, and it
   stops waiting early after turning down 15 peers: the 16th usable peer takes the slot.
   Each wait ends with one `lagging-upstream slot reservation ended` line that says whether
-  a fresh peer took the slot and how many peers were turned down. Outpace replaces at most
-  one peer every 10 seconds, and backs off to one every few minutes when no fresher peer
-  turns up, also across pool rebuilds. A few of these lines are normal on busy channels.
+  a fresh peer took the slot, or the pool was rebuilt first, and how many peers were turned
+  down. Outpace replaces at most one peer every 10 seconds, and backs off to one every few
+  minutes when no fresher peer turns up, also across pool rebuilds. A few of these lines are normal on busy channels.
   From `edge` (not yet in a numbered release).
 - `recovery.skipped_evicted_gaps` climbing: peers no longer had the pieces Outpace needed, so
   it skipped ahead. That shows up as a jump or glitch in the picture.

@@ -9,10 +9,12 @@
 //! The policy is relative to two values the pool already trusts:
 //!
 //! - our own cursor (`next_needed`), and
-//! - the corroborated live head ([`Continuity::trusted_head`]): once output exists and two
-//!   or more peers are active, the second-highest advertised edge, so one peer's claim can
-//!   never make the others look behind (#560). The highest single claim (`request_head`)
-//!   is deliberately **not** used.
+//! - the corroborated live head ([`Continuity::trusted_head`]). It is a ratchet: once
+//!   output exists it only advances, either when two or more active hosts corroborate a
+//!   higher edge (the second-highest advertised edge, so one peer's claim can never make
+//!   the others look behind, #560) or to the last piece our cursor has passed. It never
+//!   falls back when an edge drops or a peer leaves, so neither lowers the eviction floor.
+//!   The highest single claim (`request_head`) is deliberately **not** used.
 //!
 //! With `lag` pieces (a quarter of the live cushion, see [`lag_pieces`]):
 //!
@@ -37,7 +39,8 @@
 //!   as before, and the eviction interval doubles (up to [`MAX_EVICTION_INTERVAL`]): a
 //!   swarm without fresher peers sees a handful of replacements, not a steady churn. A
 //!   fresh peer filling the slot resets the interval once it unchokes us; one that keeps
-//!   us choked does not. The interval and the last replacement survive a pool rebuild
+//!   us choked does not. A fresh peer filling some other vacancy leaves the slot held. A
+//!   pool that ends with the slot still held logs the same summary line. The interval and the last replacement survive a pool rebuild
 //!   ([`RefreshBackoff`], kept in [`Continuity`]).
 //!
 //! Refill never holds out for more than that one slot. A pool that lost peers for any other
@@ -149,6 +152,17 @@ impl RefreshBackoff {
     }
 }
 
+/// Why a reservation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReservationOutcome {
+    /// A fresh peer took the slot.
+    Filled,
+    /// It expired, or used up its decline budget: the slot is open to any peer.
+    Unfilled,
+    /// The pool ended (rebuild or session end) while the slot was still held.
+    PoolEnded,
+}
+
 /// How a reservation ended, for one summary log line.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ReservationEnd {
@@ -156,8 +170,7 @@ pub(super) struct ReservationEnd {
     pub(super) declined: Vec<SocketAddrV4>,
     /// The highest window end among them.
     pub(super) best_declined: Option<u64>,
-    /// Whether a fresh peer took the slot.
-    pub(super) filled: bool,
+    pub(super) outcome: ReservationOutcome,
 }
 
 #[derive(Debug)]
@@ -223,17 +236,24 @@ impl UpstreamRefresh {
         self.backoff.interval
     }
 
-    fn end_reservation(&mut self, filled: bool) -> ReservationEnd {
+    fn end_reservation(&mut self, outcome: ReservationOutcome) -> ReservationEnd {
         self.reserved_until = None;
         ReservationEnd {
             declined: std::mem::take(&mut self.declined),
             best_declined: self.best_declined.take(),
-            filled,
+            outcome,
         }
     }
 
-    /// Record an admission. `fresh` says whether its window met the admission floor: a
-    /// fresh peer filling a reserved slot ends the reservation, and the interval resets
+    /// End a reservation still open when the pool ends. Call after [`Self::backoff`],
+    /// which counts it as one that found no fresh peer.
+    pub(super) fn end_with_pool(&mut self) -> Option<ReservationEnd> {
+        self.holding()
+            .then(|| self.end_reservation(ReservationOutcome::PoolEnded))
+    }
+
+    /// Record an admission. `fresh` says whether it filled the reserved last slot with a
+    /// window at the admission floor: such a peer ends the reservation, and the interval resets
     /// once it has unchoked us (`unchoked` now, or later through [`Self::note_unchoked`]).
     pub(super) fn note_admitted(
         &mut self,
@@ -252,7 +272,7 @@ impl UpstreamRefresh {
         if unchoked {
             self.note_unchoked(id);
         }
-        Some(self.end_reservation(true))
+        Some(self.end_reservation(ReservationOutcome::Filled))
     }
 
     /// A peer unchoked us. If it is the fresh peer that took a reserved slot, the
@@ -285,7 +305,7 @@ impl UpstreamRefresh {
             return None;
         }
         self.backoff.back_off();
-        Some(self.end_reservation(false))
+        Some(self.end_reservation(ReservationOutcome::Unfilled))
     }
 
     /// A candidate behind the admission floor was declined for the reserved slot. The
@@ -307,7 +327,7 @@ impl UpstreamRefresh {
             return None;
         }
         self.backoff.back_off();
-        Some(self.end_reservation(false))
+        Some(self.end_reservation(ReservationOutcome::Unfilled))
     }
 
     /// Whether this turn may evaluate a replacement: the scan runs at most once per

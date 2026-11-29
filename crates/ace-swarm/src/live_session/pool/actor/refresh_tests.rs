@@ -168,7 +168,7 @@ fn replacements_are_rate_limited_and_back_off_when_no_fresh_peer_arrives() {
     assert!(!refresh.due(at(9), check));
     // The reservation ends unfilled: the slot opens and the interval doubles.
     let end = refresh.expire(at(30)).expect("expired");
-    assert!(!end.filled);
+    assert_eq!(end.outcome, ReservationOutcome::Unfilled);
     assert!(!refresh.reserved(at(30)));
     assert!(!refresh.gate_applies(at(30), 3, 4));
     assert!(!refresh.due(at(15), check), "now twice the base interval");
@@ -180,7 +180,7 @@ fn replacements_are_rate_limited_and_back_off_when_no_fresh_peer_arrives() {
     let end = refresh
         .note_admitted(9, at(25), true, true, |_| true)
         .expect("filled");
-    assert!(end.filled);
+    assert_eq!(end.outcome, ReservationOutcome::Filled);
     assert!(!refresh.reserved(at(25)));
     assert_eq!(refresh.interval(), EVICTION_INTERVAL);
     assert!(refresh.due(at(30), check));
@@ -198,7 +198,7 @@ fn a_fresh_peer_that_keeps_choking_us_does_not_reset_the_backoff() {
     // The slot is taken, but the peer has not unchoked us.
     assert!(refresh
         .note_admitted(9, at(21), true, false, |_| true)
-        .is_some_and(|end| end.filled));
+        .is_some_and(|end| end.outcome == ReservationOutcome::Filled));
     assert!(!refresh.holding());
     assert_eq!(refresh.interval(), 2 * EVICTION_INTERVAL, "not reset yet");
     refresh.note_unchoked(3);
@@ -235,7 +235,7 @@ fn declined_candidates_are_released_when_the_reservation_ends_or_its_budget_runs
         ReservationEnd {
             declined: (0..3).map(candidate).collect(),
             best_declined: Some(82),
-            filled: false,
+            outcome: ReservationOutcome::Unfilled,
         }
     );
     // The budget: the last candidate behind the floor ends the reservation early.
@@ -247,7 +247,7 @@ fn declined_candidates_are_released_when_the_reservation_ends_or_its_budget_runs
         .note_declined(candidate(99), 81)
         .expect("budget used up");
     assert_eq!(end.declined.len(), MAX_DECLINES_PER_RESERVATION);
-    assert!(!end.filled);
+    assert_eq!(end.outcome, ReservationOutcome::Unfilled);
     assert!(!refresh.reserved(at(41)));
     assert_eq!(refresh.interval(), 4 * EVICTION_INTERVAL);
 }
@@ -1090,18 +1090,90 @@ async fn a_rebuilt_pool_keeps_the_replacement_pacing() {
     // replacement still reserved.
     let (tx, _) = mpsc::channel(1);
     f.tx = tx;
+    f.candidates.learn(LAGGARD, CandidateKind::Pex);
     let mut actor = f.actor(MIN_UPSTREAM_TENURE);
     actor.refresh.record_eviction(Instant::now());
+    let until = actor.refresh.reserved_until().unwrap();
+    actor.candidates.cool_down(LAGGARD, until);
+    assert!(actor.refresh.note_declined(LAGGARD, 86).is_none());
     let end = tokio::time::timeout(Duration::from_secs(5), actor.run())
         .await
         .unwrap();
     assert!(matches!(end, FollowEnd::ConsumerGone));
+    // The pool's end also ends the reservation, with its summary: what it declined may
+    // be dialled again at once.
+    let (_, retry_at) = f.candidates.failure_snapshot(LAGGARD).unwrap();
+    assert!(retry_at < until, "released with the pool");
     // The open reservation ended with the pool: that counts as no fresh peer, and the
     // next pool starts from the doubled interval and the same last replacement.
     let rebuilt = UpstreamRefresh::resuming(Instant::now(), f.continuity.refresh_backoff);
     assert_eq!(rebuilt.interval(), 2 * EVICTION_INTERVAL);
     let mut rebuilt = rebuilt;
     assert!(!rebuilt.due(Instant::now(), Duration::from_secs(1)));
+}
+
+#[tokio::test]
+async fn the_last_outbound_upstream_stays_when_only_an_adopted_inbound_peer_covers() {
+    // Two slots: upstream 1 is fresh but an adopted inbound peer, upstream 2 lags. Alone,
+    // the inbound peer would be closed on the same turn and the pool would end.
+    let mut f = Fixture::new(100, 80, &[(0, 100), (0, 82)]);
+    f.policy.max_active_upstreams = 2;
+    f.candidates.learn(CANDIDATE, CandidateKind::Pex);
+    let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    assert_eq!(actor.continuity.trusted_head(), 100);
+    actor.inbound.adopted = Some((1, addr(1)));
+    actor.replace_lagging_upstream(Instant::now());
+    assert_eq!(actor.peers.len(), 2);
+    assert_eq!(actor.refresh.evictions, 0);
+
+    // With an outbound cover the laggard is replaced as usual.
+    actor.inbound.adopted = None;
+    actor.refresh = UpstreamRefresh::starting(Instant::now() - MIN_UPSTREAM_TENURE);
+    actor.replace_lagging_upstream(Instant::now());
+    assert_eq!(actor.peers.keys().copied().collect::<Vec<_>>(), [1]);
+    shutdown_peer_runtimes(&mut actor.peers).await;
+}
+
+#[tokio::test]
+async fn a_candidate_the_floor_overtook_during_activation_does_not_take_the_reserved_slot() {
+    let mut f = Fixture::new(100, 80, &[(0, 100), (0, 100), (0, 84), (0, 82)]);
+    f.candidates.learn(CANDIDATE, CandidateKind::Pex);
+    let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    actor.replace_lagging_upstream(Instant::now());
+    assert_eq!(actor.peers.len(), 3);
+    // At the admission floor (90) when it was dialled...
+    let _remote = refill(&mut actor, CANDIDATE, 90).await;
+    assert!(actor.activation.is_some());
+    // ...but the cursor moved on while the handshake writes were pending: floor 92.
+    actor.continuity.reasm.skip_to(82);
+    finish(&mut actor).await;
+    assert_eq!(actor.peers.len(), 3, "not committed into the reserved slot");
+    assert!(actor.refresh.holding());
+    let (failures, retry_at) = actor.candidates.failure_snapshot(CANDIDATE).unwrap();
+    assert_eq!(failures, 0);
+    assert_eq!(Some(retry_at), actor.refresh.reserved_until());
+    shutdown_peer_runtimes(&mut actor.peers).await;
+}
+
+#[tokio::test]
+async fn a_fresh_peer_filling_an_ordinary_vacancy_leaves_the_reserved_slot_held() {
+    let mut f = Fixture::new(100, 80, &[(0, 100), (0, 100), (0, 84), (0, 82)]);
+    f.candidates.learn(CANDIDATE, CandidateKind::Pex);
+    let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    actor.replace_lagging_upstream(Instant::now());
+    // Another upstream leaves: two of four slots are used.
+    drop_peer_runtime(3, &mut actor.peers, actor.continuity).unwrap();
+    let _remote = refill(&mut actor, CANDIDATE, 97).await;
+    finish(&mut actor).await;
+    assert_eq!(actor.peers.len(), 3);
+    assert!(
+        actor.refresh.holding(),
+        "the fresh peer took the ordinary vacancy, not the reserved slot"
+    );
+    // The last slot still waits for a fresh peer.
+    let _laggard = refill(&mut actor, LAGGARD, 86).await;
+    assert!(actor.activation.is_none());
+    shutdown_peer_runtimes(&mut actor.peers).await;
 }
 
 #[tokio::test]

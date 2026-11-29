@@ -101,8 +101,12 @@ pub(super) struct PoolActor<'a> {
 impl PoolActor<'_> {
     pub(super) async fn run(mut self) -> FollowEnd {
         let result = catch_owned_panic(self.run_inner()).await;
-        // The next pool keeps the replacement pacing (#601).
+        // The next pool keeps the replacement pacing (#601). An open reservation ends with
+        // this pool: log its summary like any other end and release what it declined.
         self.continuity.refresh_backoff = self.refresh.backoff();
+        if let Some(end) = self.refresh.end_with_pool() {
+            self.finish_reservation(end, Instant::now());
+        }
         self.activation.take();
         self.gossip.take();
         self.learned_connects.abort_all();
@@ -464,6 +468,17 @@ impl PoolActor<'_> {
         let Some(victim) = self.refresh.lagging_victim(now, freshness, &views) else {
             return;
         };
+        // An adopted inbound peer is closed once it is the last upstream
+        // (`retire_lone_inbound`), so evicting the only other outbound peer would end a
+        // pool that is still serving media.
+        let inbound = self.adopted_inbound();
+        if !self
+            .peers
+            .keys()
+            .any(|&id| id != victim && Some(id) != inbound)
+        {
+            return;
+        }
         let active = self.peers.values().map(|peer| peer.addr).collect();
         if !self
             .candidates
@@ -497,10 +512,10 @@ impl PoolActor<'_> {
         }
         crate::alog!(
             "[ace] lagging-upstream slot reservation ended: {}; declined {} candidate(s) behind the freshness floor{}",
-            if end.filled {
-                "filled by a fresh peer"
-            } else {
-                "no fresh peer, slot open to any peer"
+            match end.outcome {
+                refresh::ReservationOutcome::Filled => "filled by a fresh peer",
+                refresh::ReservationOutcome::Unfilled => "no fresh peer, slot open to any peer",
+                refresh::ReservationOutcome::PoolEnded => "pool ended before a fresh peer arrived",
             },
             end.declined.len(),
             end.best_declined
@@ -845,6 +860,12 @@ impl PoolActor<'_> {
         let peer_id = job.peer_id;
         let replacement = job.replacement;
         let inbound = job.inbound;
+        // The freshness gate as it stands now, not at dial receipt: the cursor and head
+        // may have moved while the handshake writes were pending (#601).
+        let now = Instant::now();
+        let gate_floor = self
+            .freshness_gate(now)
+            .map(|freshness| freshness.admission_floor());
         // A declined inbound peer has our handshake already, so it is closed, not served.
         let mut declined = None;
         let result = result.map(|activation::Prepared { upstream, permit }| {
@@ -890,6 +911,16 @@ impl PoolActor<'_> {
                 }
             };
             if !valid {
+                declined = Some(upstream.addr);
+                return None;
+            }
+            if replacement.is_none() && gate_floor.is_some_and(|floor| candidate_max < floor) {
+                // The reserved last slot is held for a fresher peer. Held back only until
+                // the reservation ends, as at dial receipt.
+                if !inbound {
+                    self.candidates
+                        .cool_down(upstream.addr, self.refresh.reserved_until().unwrap_or(now));
+                }
                 declined = Some(upstream.addr);
                 return None;
             }
@@ -942,10 +973,10 @@ impl PoolActor<'_> {
                     self.inbound.adopted = Some((peer_id, addr));
                     self.inbound.last_addr = Some(addr);
                 }
-                let now = Instant::now();
-                let fresh = self.refresh.reserved(now)
-                    && runtime.max_piece
-                        >= refresh::Freshness::of(self.continuity).admission_floor();
+                // Only an admission into the reserved last slot ends the reservation; one
+                // that fills an ordinary vacancy leaves the slot held.
+                let fresh = replacement.is_none()
+                    && gate_floor.is_some_and(|floor| runtime.max_piece >= floor);
                 let unchoked = self.continuity.active_peers.is_unchoked(peer_id);
                 self.peers.insert(peer_id, runtime);
                 let peers = &self.peers;
