@@ -190,7 +190,7 @@ fn rejects_zero_oversized_and_mixed_pkcs7_padding() {
 }
 
 #[test]
-fn encrypted_metainfo_keeps_duplicate_trailing_and_multifile_rejections() {
+fn encrypted_metainfo_keeps_duplicate_trailing_and_length_files_conflict_rejections() {
     let duplicate =
         b"d4:infod6:lengthi1e6:lengthi1e12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee";
     let trailing = b"d4:infod6:lengthi1e12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaeex";
@@ -209,9 +209,10 @@ fn encrypted_metainfo_keeps_duplicate_trailing_and_multifile_rejections() {
     ] {
         assert!(vod_info_from_transport(&reference_encrypt_padded(bytes)).is_err());
     }
+    // `files` alongside `length` is ambiguous geometry, never a multi-file table.
     assert_eq!(
         decode_disk_metainfo(&reference_encrypt_padded(multifile.as_slice())),
-        Err(WireError::Invalid("multi-file metainfo is not supported"))
+        Err(WireError::Invalid("metainfo has both length and files"))
     );
     assert_eq!(
         decode_disk_metainfo(&reference_encrypt_padded(bad_geometry)),
@@ -248,4 +249,26 @@ fn encrypted_metainfo_keeps_duplicate_trailing_and_multifile_rejections() {
 #[test]
 fn live_transport_decoder_does_not_accept_a_vod_disk_envelope() {
     assert!(stream_info_from_transport(ENCRYPTED_VECTOR).is_err());
+}
+
+#[test]
+fn encrypted_multi_file_metainfo_resolves_with_its_raw_file_table() {
+    let bytes = [
+        b"d4:infod5:filesld6:lengthi3e4:pathl1:aeed4:attr1:p6:lengthi16381e4:pathl4:.pad1:1eed6:lengthi2e4:pathl1:beee12:piece lengthi16384e6:pieces40:".as_slice(),
+        &[b'a'; 40],
+        b"ee",
+    ]
+    .concat();
+    let info = vod_info_from_transport(&reference_encrypt_padded(&bytes)).unwrap();
+    assert_eq!(info.total_length, 16_386);
+    let layout: Vec<_> = info
+        .files
+        .unwrap()
+        .iter()
+        .map(|file| (file.offset, file.length, file.padding))
+        .collect();
+    assert_eq!(
+        layout,
+        [(0, 3, false), (3, 16_381, true), (16_384, 2, false)]
+    );
 }

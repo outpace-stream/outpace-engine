@@ -34,8 +34,9 @@ handshake and work with compat off.
   HTTP compatibility alone does not enable it. Older clients that need
   reverse content-ID lookup still require an integration change; use explicit infohash selectors.
 - **No legacy seek or file selection**, and no VOD through the compat API. Native `/vod` supports
-  single-file content with byte ranges. Multi-file selection and PCR/keyframe-based VOD HLS
-  seeking are outside the supported subset; see [Playing Streams](Playing-Streams#live-and-vod).
+  byte ranges, and picks one file of a multi-file torrent with `?index=<n>` (raw metainfo file
+  order; whether it matches the original engine's numbering is unverified). PCR/keyframe-based
+  VOD HLS seeking is outside the supported subset; see [Playing Streams](Playing-Streams#multi-file-vod).
 - **No port 62062** and no UDP 8621 listener.
 - **No access-token authentication** on the compat API. Protect it with your network.
 - **Different timings.** Startup buffering, error codes and discovery differ. Outpace waits for a

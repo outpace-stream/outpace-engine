@@ -36,6 +36,16 @@ pub fn metadata(data: &[u8]) {
         );
         assert!(value.piece_hashes.len() <= data.len() / 20);
         assert!(value.trackers.len() <= 128);
+        if let Some(files) = &value.files {
+            assert!(!files.is_empty() && files.len() <= ace_wire::metainfo::MAX_FILES);
+            let mut offset = 0u64;
+            for file in files {
+                assert_eq!(file.offset, offset);
+                assert!(!file.path.is_empty());
+                offset += file.length;
+            }
+            assert_eq!(offset, value.total_length);
+        }
         // Never allocate from advertised geometry or fetch any tracker.
         assert_eq!(decode_metainfo(data), Ok(value));
     }

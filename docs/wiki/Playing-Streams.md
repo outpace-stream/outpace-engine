@@ -195,6 +195,16 @@ the status route answers `404`: read the `error` from the start response itself.
 | `no_space` | `507` | VOD only, with the disk cache: the file doesn't fit in the free space on the cache disk, or the disk filled during the download. `message` gives the required and available sizes. See [VOD free-space check](Configuration#vod-free-space-check). |
 | `internal` | `404` (`502` for VOD; see below for audio normalisation) | Any other failure. The daemon log shows how far the start got. |
 
+The VOD routes also refuse a file selector (see [Multi-file VOD](#multi-file-vod)) with the same
+JSON body and one of these codes:
+
+| `code` | Status | Meaning |
+| --- | --- | --- |
+| `file_index_required` | `400` | The content is a multi-file torrent and the request has no `index`. |
+| `invalid_file_index` | `400` | `index` isn't one plain non-negative decimal number, or appears twice. |
+| `file_index_out_of_range` | `404` | `index` is past the last file (a single-file VOD has only file `0`). |
+| `padding_file` | `404` | `index` names a padding entry, which isn't content. |
+
 When [live audio normalisation](HLS-Output#audio-normalisation) fails before a continuous
 MPEG-TS stream (`/streams/<network>/<id>` or `.ts`) is ready, so before any response headers are
 sent, the response uses the same JSON body: `capacity` with `503` + `Retry-After: 1` when audio
@@ -214,7 +224,7 @@ The [compatibility API](#acestream-compatible-api) keeps its own error format.
 Most AceStream content is **live**: a continuous signed stream with no fixed length. Outpace
 follows the live edge and keeps only a short window.
 
-**VOD** content is a single file with a fixed length and per-piece hashes. Outpace verifies
+**VOD** content is a file with a fixed length and per-piece hashes. Outpace verifies
 every piece before sending it:
 
 | URL | Returns |
@@ -222,6 +232,9 @@ every piece before sending it:
 | `GET /vod/ace/cid:<id>` | The whole file, with `Content-Length` and `Accept-Ranges: bytes`. Single byte ranges (`206`) work, so players can seek. An unsatisfiable range gives `416`. |
 | `GET /vod/ace/cid:<id>/manifest.m3u8` | A static HLS playlist for the file. |
 | `GET /vod/ace/cid:<id>/seg/<n>.ts` | One verified HLS segment. |
+
+Each route also takes `?index=<n>` to pick one file of a multi-file torrent; see
+[Multi-file VOD](#multi-file-vod).
 
 ```bash
 mpv "http://127.0.0.1:6878/vod/ace/cid:0123456789abcdef0123456789abcdef01234567"
@@ -240,8 +253,36 @@ If the disk fills during a download anyway, the response ends early and the next
 that VOD gets the same `507` `no_space` error. The memory cache writes nothing to disk and skips
 the check.
 
-Multi-file VOD isn't supported and fails with a clear error; selected-file support (#79) is
-explicitly deferred. VOD isn't available through the compatibility API.
+VOD isn't available through the compatibility API.
+
+### Multi-file VOD
+
+A torrent metainfo descriptor (exported metainfo or the original disk envelope) can list
+several files. The native VOD routes and `outpace play --vod` play **one selected file** of it,
+named by `index`: the zero-based position in the descriptor's raw `info.files` list, counting
+padding entries. A multi-file torrent is never served as one combined file, so a request
+without `index` gets `400` `file_index_required`.
+
+```bash
+curl -o episode.mkv "http://127.0.0.1:6878/vod/ace/cid:0123456789abcdef0123456789abcdef01234567?index=2"
+mpv "http://127.0.0.1:6878/vod/ace/cid:0123456789abcdef0123456789abcdef01234567/manifest.m3u8?index=2"
+```
+
+- Lengths, `206` ranges and `416` are relative to the selected file. Its HLS playlist carries
+  the same `?index=<n>` into every segment URL.
+- Only the pieces covering the requested bytes are downloaded and verified. A piece shared by
+  two neighbouring files is downloaded once and reused from the cache. A range that needs to
+  download pieces can delay later requests for other files in the same torrent.
+- [Private Peer Mode](Private-Peer-Mode) accepts single-file VOD descriptors for local aliases.
+- A single-file VOD keeps working without `index`; `index=0` names its only file.
+- Padding entries and indexes past the end are refused. A zero-length file answers like any
+  empty VOD: an empty `200` and a playlist with no segments.
+- With the disk cache, the [free-space check](Configuration#vod-free-space-check) runs for the
+  selected file, not for the whole torrent.
+- The compatibility API, `get_media_files` and live playback don't select files. They keep
+  refusing a non-default index and don't report multi-file sizes.
+- The original engine reported the same raw file indexes for synthetic torrent metadata.
+  Multi-file playback interoperability with it remains unverified.
 
 VOD HLS segments use byte-based cuts and approximate durations. They are not keyframe-aligned,
 and PCR-based media-time seeking (#128) remains conditional on a demonstrated player failure.
@@ -260,7 +301,8 @@ outpace play https://example.com/channel.acelive | mpv -
 outpace play --peer 192.0.2.10:8621 acestream://0123456789abcdef0123456789abcdef01234567 > live.ts
 ```
 
-- `--vod` downloads and verifies a VOD file.
+- `--vod` downloads and verifies a VOD file. Add `index=<n>` to the URI for one file of a
+  multi-file torrent.
 - `--peer IP:PORT` adds a bootstrap peer. You can repeat it.
 - Infohash and magnet inputs need a verified descriptor from the catalog. A one-shot process
   has no local history, so they fail if the catalog can't help.

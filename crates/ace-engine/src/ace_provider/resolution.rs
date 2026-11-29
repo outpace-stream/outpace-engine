@@ -606,9 +606,9 @@ impl AceProvider {
         self.remember_infohash_failure(hex20(id).expect("synthetic infohash"));
     }
 
-    /// Resolve `id` to a single-file VOD, returning a handle that knows its total length and can
-    /// open verified byte ranges. Errors if the id is live, multi-file, or carries no VOD
-    /// descriptor (a bare infohash has no piece hashes). Peer discovery and the actual download
+    /// Resolve `id` to a torrent handle for opening verified byte ranges. Multi-file VOD
+    /// requires file selection at the playback boundary. A live id or one without a VOD
+    /// descriptor (such as a bare infohash) returns an error. Peer discovery and downloading
     /// are deferred to [`AceVodContent::open_range`], so a seek fetches only its covering pieces.
     pub(super) async fn resolve_vod_inner(
         &self,
@@ -643,9 +643,22 @@ impl AceProvider {
                 &infohash,
             )
         });
-        self.check_vod_disk_space(&store.0, info.total_length, info.chunk_length)
-            .await?;
+        // A multi-file torrent is never served whole: its free-space check runs per selected
+        // file, over that file's covering pieces only (`AceVodContent::prepare_file`).
+        let file_preflight = match &info.files {
+            Some(files) => Some(super::vod::FilePreflight::new(
+                files.len(),
+                self.cache_dir.clone(),
+                self.vod_disk_reserve,
+            )),
+            None => {
+                self.check_vod_disk_space(&store.0, info.total_length, info.chunk_length)
+                    .await?;
+                None
+            }
+        };
         Ok(Box::new(AceVodContent {
+            file_preflight,
             peer_policy: self.peer_policy.clone(),
             info,
             bootstrap_peers: self.bootstrap_peers.clone(),
