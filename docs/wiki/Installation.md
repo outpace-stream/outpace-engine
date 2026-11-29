@@ -32,6 +32,8 @@ file on the [releases page](https://github.com/outpace-stream/outpace-engine/rel
 | Windows ARM64 | `aarch64-pc-windows-msvc` | `.zip` |
 
 The Linux binaries are statically linked (musl) and run on any reasonably recent distribution.
+The Windows binaries link the C runtime statically, so they don't need the Visual C++
+Redistributable.
 
 Download, verify and install on Linux or macOS. Set `target` to the row for your platform from
 the table above:
@@ -398,6 +400,10 @@ flash. To build the same way:
 cargo build --profile dist --locked -p ace-engine --bin outpace
 ./target/dist/outpace --version
 ```
+
+Windows builds link the MSVC C runtime statically through `.cargo/config.toml`, like the release
+binaries. Setting `RUSTFLAGS` replaces that setting, so include `-C target-feature=+crt-static`
+in it if you set it, or `outpace.exe` will need the Visual C++ Redistributable.
 
 To build the container image yourself:
 

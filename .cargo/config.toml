@@ -1,0 +1,6 @@
+# Link the MSVC C runtime statically into Windows builds, so outpace.exe starts on a clean
+# Windows install without the Visual C++ Redistributable (VCRUNTIME140.dll). Release and
+# portability CI check the resulting imports with tools/ci/check_windows_imports.sh.
+# A RUSTFLAGS environment variable replaces this setting, so keep it out of Windows builds.
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
