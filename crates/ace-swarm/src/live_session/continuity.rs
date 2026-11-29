@@ -285,8 +285,12 @@ impl Continuity {
 
     /// Advance the trusted head from the active peers' advertised edges (#560).
     ///
-    /// Once media has been emitted, two or more peers trust the second-highest edge, so
-    /// a lone outlier cannot move playback. A single peer is the only evidence there is
+    /// Once media has been emitted, two or more hosts trust the second-highest edge, so
+    /// a lone outlier cannot move playback. Each host votes once, however many
+    /// connections it holds (#598); "host" is the IP alone, so peers behind one public
+    /// address (CGNAT, a NAT'd LAN, several engines on 127.0.0.1) also share one vote.
+    /// That errs conservative: such a group falls back to the single-host cap below.
+    /// A single host is the only evidence there is
     /// and is trusted, but only up to one request horizon beyond the highest piece
     /// actually received, however many claims it sends. Requests still follow its full
     /// claim, so received pieces keep lifting the cap behind an honest peer (and
