@@ -58,10 +58,11 @@ happens with and without `OUTPACE_MANAGED_HLS`.
   requested content ID again, is refused.
 - The stream keeps the content ID you asked for: `/streams` status, compat leases and stop
   requests use it, as for any other content ID.
-- A refused alias fails the start, and the error names no URL or identifier. Native routes
-  answer `422` (`unresolvable`); compat starts return their usual in-band error (`200` with
-  `response: null`). A loopback `/ace/` URL that doesn't follow these rules is refused, never
-  handed off.
+- Outpace checks URLs under `/ace/` on `localhost`, dotted-decimal `127.` hosts and bracketed
+  IPv6 loopback addresses as possible aliases. A URL in that group fails the start if it
+  breaks the rules above. Native routes return `422` (`unresolvable`) and compat starts
+  return their usual in-band error (`200` with `response: null`). Neither error includes the
+  URL or identifier.
 
 Only catalog content IDs are treated this way. Infohash and magnet selectors, compat `url=`
 descriptors and [private peer mode](Private-Peer-Mode), which does not use the catalog, are
