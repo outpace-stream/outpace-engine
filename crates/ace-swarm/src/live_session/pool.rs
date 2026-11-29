@@ -331,6 +331,7 @@ pub(super) async fn follow_peer_pool_with_discovery(
             continuity.resume_floor(),
         )
     };
+    let inbound = inbound::PoolInbound::new(inbound);
     let learned_connects: tokio::task::JoinSet<(SocketAddrV4, Option<PeerConnectFailure>, bool)> =
         tokio::task::JoinSet::new();
     let learned_pending = HashSet::new();

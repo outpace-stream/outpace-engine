@@ -1,0 +1,318 @@
+//! Pool-side checks for inbound adoption (#589). Offers go straight onto `on_refill`, past the
+//! listener's `room` hint, so each check here is the pool's own.
+use super::*;
+use tokio::io::AsyncReadExt;
+
+const HONEST: SocketAddrV4 = SocketAddrV4::new(std::net::Ipv4Addr::new(10, 0, 0, 1), 7000);
+
+fn info() -> StreamInfo {
+    StreamInfo {
+        protection: None,
+        infohash: [0; 20],
+        piece_length: 4,
+        chunk_length: 2,
+        trackers: vec![],
+        metadata: Default::default(),
+        sig_len: 0,
+        source_pubkey: vec![],
+    }
+}
+
+fn window(min_piece: i64, max_piece: i64) -> WireLivePosition {
+    WireLivePosition {
+        min_piece,
+        max_piece,
+        position: -1,
+        distance_from_source: 1,
+    }
+}
+
+/// Everything a `PoolActor` borrows, owned by the test.
+struct Fixture {
+    info: StreamInfo,
+    identity: Identity,
+    policy: LiveRecoveryConfig,
+    seed: SeedConfig,
+    store: Arc<tokio::sync::Mutex<PieceStore>>,
+    tx: mpsc::Sender<LiveOutput>,
+    _output: mpsc::Receiver<LiveOutput>,
+    downloaded: Arc<AtomicU64>,
+    uploaded: Arc<AtomicU64>,
+    served: Arc<AtomicU32>,
+    count: Arc<AtomicU32>,
+    continuity: Continuity,
+    candidates: SessionCandidates,
+    discovery: Option<DiscoveryRun>,
+}
+
+impl Fixture {
+    /// A pool with one dialled upstream at window 0..`head`, its cursor at `cursor`, and
+    /// `emitted` bytes of output so far.
+    fn new(head: u64, cursor: u64, emitted: u64) -> Self {
+        let info = info();
+        let policy = LiveRecoveryConfig::default();
+        let (mut continuity, _) = Continuity::fresh(&info, 0, head, 0, policy);
+        continuity.reasm.skip_to(cursor);
+        continuity.emitted = emitted;
+        continuity.register_active_peer(1, HONEST, window(0, head as i64));
+        let (tx, output) = mpsc::channel(1);
+        Self {
+            seed: SeedConfig {
+                peer_policy: Default::default(),
+                metrics: None,
+                registry: SeedRegistry::new(),
+                store_factory: test_store_factory(4096, None),
+                enabled: false,
+                prefetch_pieces: 0,
+                live_recovery: policy,
+                warm_peers: WarmPeerCache::memory(),
+            },
+            store: Arc::new(tokio::sync::Mutex::new(PieceStore::new(4, 2, 4096))),
+            info,
+            identity: Identity::generate(),
+            policy,
+            tx,
+            _output: output,
+            downloaded: Default::default(),
+            uploaded: Default::default(),
+            served: Default::default(),
+            count: Default::default(),
+            continuity,
+            candidates: SessionCandidates::default(),
+            discovery: None,
+        }
+    }
+
+    fn actor(&mut self) -> PoolActor<'_> {
+        let (commands, _) = mpsc::channel(64);
+        let honest = PeerRuntime {
+            addr: HONEST,
+            min_piece: 0,
+            max_piece: self.continuity.head,
+            unchoked_peer: false,
+            produced_output: true,
+            seen_ids: HashSet::new(),
+            commands,
+            worker: tokio::spawn(std::future::pending()),
+        };
+        let (event_tx, event_rx) = mpsc::channel(128);
+        let (pex_tx, refill_rx) = mpsc::channel(2);
+        PoolActor {
+            output_reservation: None,
+            activation: None,
+            reciprocal: Default::default(),
+            publication: None,
+            gossip: None,
+            closed_peer_events: BTreeMap::new(),
+            observed_retry: Instant::now(),
+            observed_capacity: (1, 0),
+            refill_closed: true,
+            next_peer_id: 2,
+            loss_count: 0,
+            peers: BTreeMap::from([(1, honest)]),
+            learned_pending: HashSet::new(),
+            learned_connects: tokio::task::JoinSet::new(),
+            inbound: Default::default(),
+            pex_tx,
+            refill_rx,
+            event_rx,
+            event_tx,
+            _stats_guard: LiveStatsGuard(None),
+            live_recovery: self.policy,
+            info: &self.info,
+            identity: &self.identity,
+            chunks_per_piece: 2,
+            tx: &self.tx,
+            downloaded: &self.downloaded,
+            uploaded: &self.uploaded,
+            peers_served: &self.served,
+            seed: &self.seed,
+            store: &self.store,
+            candidates: &mut self.candidates,
+            peer_count: &self.count,
+            reachability: None,
+            discovery_run: &mut self.discovery,
+            continuity: &mut self.continuity,
+        }
+    }
+}
+
+/// A loopback connection: our end (as the listener accepted it) and the remote peer's end.
+async fn connection() -> (TcpStream, SocketAddrV4, TcpStream) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (ours, from) = listener.accept().await.unwrap();
+    let std::net::SocketAddr::V4(from) = from else {
+        unreachable!()
+    };
+    (ours, from, remote)
+}
+
+/// Offer `ours` to the actor as the listener would, returning the listener's verdict end.
+async fn offer(
+    actor: &mut PoolActor<'_>,
+    ours: TcpStream,
+    from: SocketAddrV4,
+    max_piece: i64,
+) -> tokio::sync::oneshot::Receiver<PeerSession<TcpStream>> {
+    let (offer, verdict) = inbound::test_offer(PeerSession::new(ours), from, window(0, max_piece));
+    assert!(matches!(
+        actor.on_refill(PoolRefill::Inbound(offer)).await,
+        WakeOutcome::Continue
+    ));
+    verdict
+}
+
+async fn finish(actor: &mut PoolActor<'_>) {
+    let result = actor
+        .activation
+        .as_mut()
+        .expect("activation started")
+        .write
+        .as_mut()
+        .await;
+    actor.finish_activation(result).await;
+}
+
+#[tokio::test]
+async fn an_inbound_claim_during_startup_moves_neither_head_nor_cursor() {
+    // Before the first byte (with and without a pending start deadline): declined before
+    // anything is written, and the claim never reaches the head.
+    for deadline in [true, false] {
+        let mut f = Fixture::new(10, 0, 0);
+        if deadline {
+            f.continuity.startup_deadline = Some(Instant::now() + Duration::from_secs(5));
+        }
+        let mut actor = f.actor();
+        let cursor = actor.continuity.reasm.next_needed();
+        let (ours, from, _remote) = connection().await;
+        let verdict = offer(&mut actor, ours, from, u32::MAX as i64).await;
+        assert!(actor.activation.is_none(), "never activated");
+        assert!(!actor.inbound_room());
+        assert_eq!(actor.continuity.head, 10);
+        assert_eq!(actor.continuity.trusted_head(), 10);
+        assert_eq!(actor.continuity.request_head(), 10);
+        assert_eq!(actor.continuity.reasm.next_needed(), cursor);
+        assert_eq!(
+            actor.continuity.startup_deadline.is_some(),
+            deadline,
+            "an inbound window is never start corroboration"
+        );
+        verdict.await.expect("handed back to the seeder untouched");
+    }
+
+    // After output, the same claim is adopted, yet moves nothing before admission either.
+    let mut f = Fixture::new(10, 10, 1);
+    let mut actor = f.actor();
+    let (ours, from, _remote) = connection().await;
+    let verdict = offer(&mut actor, ours, from, u32::MAX as i64).await;
+    assert!(actor.activation.as_ref().is_some_and(|job| job.inbound));
+    assert!(verdict.await.is_err(), "the listener let go at activation");
+    assert_eq!(actor.continuity.head, 10);
+    assert_eq!(actor.continuity.request_head(), 10);
+    assert_eq!(actor.continuity.reasm.next_needed(), 10);
+}
+
+#[tokio::test]
+async fn one_host_with_inflated_windows_cannot_drive_the_live_head() {
+    let mut f = Fixture::new(10, 10, 1);
+    let mut actor = f.actor();
+    let (first, first_from, _first_remote) = connection().await;
+    let verdict = offer(&mut actor, first, first_from, 1000).await;
+    finish(&mut actor).await;
+    assert!(verdict.await.is_err());
+    let adopted = actor.adopted_inbound().expect("first socket adopted");
+    assert_eq!(actor.peers.len(), 2);
+    assert!(!actor.inbound_room(), "one inbound peer per pool");
+
+    // A second socket from the same host, with a free slot, goes to the seeder.
+    let (second, second_from, _second_remote) = connection().await;
+    assert_eq!(first_from.ip(), second_from.ip());
+    let verdict = offer(&mut actor, second, second_from, 1000).await;
+    assert!(actor.activation.is_none());
+    verdict.await.expect("declined before any write");
+    assert_eq!(actor.peers.len(), 2);
+
+    // The adopted socket's inflated edge is the highest; the head follows the second-highest
+    // (the dialled peer), so the cursor is not skipped toward the claim.
+    actor
+        .on_message(adopted, first_from, PeerMessage::Have(u32::MAX))
+        .await;
+    assert_eq!(actor.continuity.head, 10);
+    assert_eq!(
+        actor
+            .continuity
+            .skip_far_behind_live(actor.continuity.output_clock.now(Instant::now())),
+        None
+    );
+    assert_eq!(actor.continuity.reasm.next_needed(), 10);
+
+    // Left alone, the inbound peer is closed rather than kept as the only edge evidence.
+    actor.peers.remove(&1);
+    actor.retire_lone_inbound();
+    assert!(actor.peers.is_empty());
+    assert!(actor.adopted_inbound().is_none());
+}
+
+#[tokio::test]
+async fn an_inbound_peer_declined_after_our_handshake_is_closed_not_served() {
+    let mut f = Fixture::new(10, 10, 1);
+    let mut actor = f.actor();
+    let (ours, from, mut remote) = connection().await;
+    // Fill our send path so the activation's writes stay pending while state changes.
+    let padding = [0x5a; 65536];
+    let mut written = 0;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while written < 32 * 1024 * 1024 && Instant::now() < deadline {
+        match ours.try_write(&padding) {
+            Ok(n) => written += n,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(Duration::from_millis(10)).await
+            }
+            Err(error) => panic!("prefill: {error}"),
+        }
+    }
+    let verdict = offer(&mut actor, ours, from, 15).await;
+    let pending =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(actor.poll_activation(cx).is_none()))
+            .await;
+    assert!(pending, "the activation write must be pending");
+    // The listener has already let go: nothing can hand this peer to the seeder now.
+    assert!(verdict.await.is_err());
+
+    // The live edge moves past the peer's window while our handshake is in flight.
+    actor.continuity.head = 20;
+    actor.continuity.reasm.skip_to(21);
+    let drain = tokio::spawn(async move {
+        let mut remaining = written;
+        let mut scratch = [0; 65536];
+        while remaining > 0 {
+            let n = remaining.min(scratch.len());
+            remote.read_exact(&mut scratch[..n]).await.unwrap();
+            remaining -= n;
+        }
+        remote
+    });
+    finish(&mut actor).await;
+    assert_eq!(actor.peers.len(), 1, "not adopted");
+    assert!(actor.adopted_inbound().is_none());
+    let mut remote = PeerSession::new(
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    // Our client handshake and Interested, then the connection closes: never a second
+    // (seeder) handshake.
+    assert!(matches!(
+        remote.read_message().await.unwrap(),
+        PeerMessage::Extended { ext_id: 0, .. }
+    ));
+    assert_eq!(
+        remote.read_message().await.unwrap(),
+        PeerMessage::Interested
+    );
+    assert!(remote.read_message().await.is_err(), "closed");
+}

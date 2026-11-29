@@ -14,8 +14,9 @@ pub(super) struct Activation {
     pub addr: SocketAddrV4,
     pub peer_id: u64,
     pub replacement: Option<u64>,
-    /// The way back to the listener for an inbound peer (#589).
-    pub inbound: Option<super::inbound::InboundReturn>,
+    /// A peer that dialled us (#589). The listener let go of it when this activation
+    /// started, so a decline after the write closes it.
+    pub inbound: bool,
     pub write: WriteJob,
 }
 #[cfg(test)]

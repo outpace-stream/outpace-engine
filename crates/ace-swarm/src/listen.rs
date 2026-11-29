@@ -837,6 +837,8 @@ type LivePoolOffer<S> =
 
 /// Start offering a TCP inbound peer to a live pool (see `live_session::inbound`), taking it
 /// out of `slot`. `None` leaves the session in place: adoption is off, or another transport.
+/// Adoption is TCP only: pool upstreams are `PeerSession<TcpStream>`, so a uTP session (or
+/// any other stream type) is never offered and the seeder always serves it.
 /// Boxed, so an inbound connection's future grows by one pointer, not by the offer's state.
 fn offer_to_live_pool<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     slot: &mut Option<PeerSession<S>>,
@@ -892,8 +894,9 @@ async fn handle_inbound<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             offer_to_live_pool(&mut session, &handshake.infohash, &registry),
         )
     };
-    // The admission permits stay held while a pool considers the peer, and are released once
-    // it adopts it: an adopted peer occupies a pool upstream slot instead.
+    // The admission permits stay held while a pool considers the peer (bounded by the offer
+    // waits), and are released once the pool starts activating it: from then on the peer
+    // occupies the pool's single activation and then one of its upstream slots instead.
     if let Some(offer) = offer {
         match offer.await {
             Some(back) => session = Some(back),

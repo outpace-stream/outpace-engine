@@ -1,17 +1,22 @@
 //! Inbound adoption (#589): offer a peer that dialled us to the live pool following the same
 //! infohash, so it can become a download source like a peer we dialled. Off unless
 //! `OUTPACE_ADOPT_INBOUND` is set. The idea, and the adoption floor, come from the fork
-//! discussed in #571.
+//! discussed in #571. Only TCP inbound connections are offered; peers on other transports
+//! (uTP) are always served by the seeder.
 //!
 //! The listener reads the peer's extended handshake *without consuming it*, so a peer that is
 //! not adopted reaches the seeder exactly as it would have without this feature. A peer is
-//! offered only when a pool has a free upstream slot and the peer's `mi.max_piece` is at or
-//! above the pool's floor: the exact edge of the pool's own stale-window check
-//! (`ResumeCursor::floor`), published lock-free. Every decline (late floor change, capacity,
-//! duplicate, policy, or an activation that is no longer eligible) hands the untouched session
-//! back to the listener task, which serves it with the seeder. Each pool holds at most one
-//! queued offer, the waiting is done by the listener's existing connection task, and the pool
-//! admits an adopted peer through its normal refill path and slot limits.
+//! offered only when a pool has emitted output, has no adopted inbound peer yet, has a free
+//! upstream slot, and the peer's `mi.max_piece` is at or above the pool's floor: the exact
+//! edge of the pool's own stale-window check (`ResumeCursor::floor`), published lock-free.
+//! Every decline the pool makes before writing to the peer (late floor change, capacity,
+//! duplicate host, policy) hands the untouched session back to the listener task, which serves
+//! it with the seeder. Once the pool starts its activation the listener lets go: the pool has
+//! then written its own handshake, so a later decline closes the connection instead (a
+//! seeder answering after our client handshake would send the peer a second, conflicting
+//! one). Each pool holds at most one queued offer and at most one adopted inbound peer, the
+//! waiting is done by the listener's existing connection task, and the pool admits an
+//! adopted peer through its normal refill path and slot limits.
 use super::*;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex as StdMutex;
@@ -24,7 +29,9 @@ const WINDOW_PEEK: Duration = Duration::from_secs(1);
 const PEEK_FRAMES: usize = 32;
 /// Input the peek may buffer before giving up; the seeder reads it afterwards as usual.
 const PEEK_BYTES: usize = 64 * 1024;
-/// Longest wait for a queued offer to be claimed before the seeder serves the peer.
+/// Longest wait for a queued offer to be claimed before the seeder serves the peer, and again
+/// for the pool's verdict once it has claimed it. The pool decides without awaiting, so the
+/// second wait is only a backstop that bounds how long the listener holds admission permits.
 const OFFER_WAIT: Duration = Duration::from_secs(1);
 
 type Slot = Arc<StdMutex<Option<PeerSession<TcpStream>>>>;
@@ -115,7 +122,8 @@ pub(crate) struct Registration {
 
 impl Registration {
     /// Two relaxed stores per pool turn; the listener only reads them as a hint and the pool
-    /// re-checks every offer against its current state.
+    /// re-checks every offer against its current state. `room` is set only while the pool
+    /// would take an inbound peer at all (see `PoolActor::inbound_room`).
     pub(super) fn publish(&self, floor: u64, room: bool) {
         self.port.floor.store(floor, Ordering::Relaxed);
         self.port.room.store(room, Ordering::Relaxed);
@@ -130,6 +138,26 @@ impl Drop for Registration {
             if list.is_empty() {
                 ports.remove(&self.infohash);
             }
+        }
+    }
+}
+
+/// A pool's inbound adoption state (#589), owned by its actor.
+#[derive(Default)]
+pub(crate) struct PoolInbound {
+    /// `None` while adoption is off (or in private peer mode): nothing is ever offered.
+    pub(super) registration: Option<Registration>,
+    /// The one adopted inbound peer (pool peer id and address), while it may still be active.
+    /// One per pool, so an unsolicited host can never be the second edge that the trusted
+    /// head follows once output exists (#560).
+    pub(super) adopted: Option<(u64, SocketAddrV4)>,
+}
+
+impl PoolInbound {
+    pub(super) fn new(registration: Option<Registration>) -> Self {
+        Self {
+            registration,
+            adopted: None,
         }
     }
 }
@@ -175,8 +203,8 @@ impl InboundOffer {
     }
 }
 
-/// The way back to the listener for a claimed inbound peer. Dropping it means the pool kept
-/// the peer (or the connection could not be used any more).
+/// The way back to the listener for a claimed inbound peer, valid only until the pool first
+/// writes to it. Dropping it means the pool owns the connection from then on.
 pub(crate) struct InboundReturn(oneshot::Sender<PeerSession<TcpStream>>);
 
 impl InboundReturn {
@@ -291,8 +319,38 @@ async fn resolve(
     if let Some(session) = take(&slot) {
         return Some(session);
     }
-    // Claimed and being activated: the pool either keeps it or gives it back.
-    verdict.await.ok()
+    // Claimed: the pool gives it back at once or keeps it. Should it ever not answer, the
+    // pool owns the connection and the listener stops waiting.
+    tokio::time::timeout(OFFER_WAIT, verdict).await.ok()?.ok()
+}
+
+/// A queued offer for `session`, as the listener would send it, and the listener's end of its
+/// verdict channel.
+#[cfg(test)]
+pub(super) fn test_offer(
+    session: PeerSession<TcpStream>,
+    addr: SocketAddrV4,
+    window: WireLivePosition,
+) -> (InboundOffer, oneshot::Receiver<PeerSession<TcpStream>>) {
+    let (refill, _) = mpsc::channel(1);
+    let port = Arc::new(AdoptionPort {
+        floor: AtomicU64::new(0),
+        room: AtomicBool::new(true),
+        queued: AtomicBool::new(true),
+        refill,
+    });
+    let (verdict, rx) = oneshot::channel();
+    (
+        InboundOffer {
+            slot: Arc::new(StdMutex::new(Some(session))),
+            verdict,
+            addr,
+            window,
+            unchoked: true,
+            _queued: Queued(port),
+        },
+        rx,
+    )
 }
 
 #[cfg(test)]
