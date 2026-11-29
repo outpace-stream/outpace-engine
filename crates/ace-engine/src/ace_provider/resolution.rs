@@ -8,6 +8,13 @@ enum ContentIdStep {
     Alias(AliasTarget),
 }
 
+/// One bare-infohash resolution step: a verified descriptor bound to the requested hash, or
+/// a catalog local engine alias still to be followed (#569).
+enum InfohashStep {
+    Resolved(StreamInfo),
+    Alias(AliasTarget),
+}
+
 const ALIAS_UNSUPPORTED: &str = "catalog entry names a local engine alias in an unsupported form";
 const ALIAS_CHAINED: &str =
     "catalog entry names a local engine alias whose target is another alias";
@@ -107,26 +114,29 @@ impl AceProvider {
 
     /// Resolve a local engine alias target through the normal resolver, once. Nothing about
     /// the alias is cached: the target lands in the usual infohash index or catalog cache, and
-    /// the requested content id keeps its session key upstream.
+    /// the requested content id or infohash keeps its session key upstream.
     async fn follow_engine_alias(
         &self,
-        content_id: &str,
+        requested: &str,
         target: AliasTarget,
     ) -> Result<ResolvedContentId, ProviderStartFailure> {
-        if hex20(content_id).is_ok_and(|requested| requested == *target.bytes()) {
+        if hex20(requested).is_ok_and(|requested| requested == *target.bytes()) {
             crate::alog!("[ace] local engine alias refused: reason=self_reference");
             return Err(alias_refusal(ALIAS_SELF));
         }
         let target_hex = infohash_hex(target.bytes());
         match target {
-            AliasTarget::Infohash(_) => self
-                .resolve_infohash_with_catalog_classified(
-                    &target_hex,
-                    catalog_infohash_info(&target_hex),
-                )
+            AliasTarget::Infohash(_) => match self
+                .resolve_infohash_step(&target_hex, catalog_infohash_info(&target_hex))
                 .await
-                .map(ResolvedContentId::Catalog)
-                .map_err(alias_target_failure),
+                .map_err(alias_target_failure)?
+            {
+                InfohashStep::Resolved(info) => Ok(ResolvedContentId::Catalog(info)),
+                InfohashStep::Alias(_) => {
+                    crate::alog!("[ace] local engine alias refused: reason=chained");
+                    Err(alias_refusal(ALIAS_CHAINED))
+                }
+            },
             AliasTarget::ContentId(_) => {
                 let catalog = catalog_lookup(target_hex.clone());
                 match self.resolve_content_id_step(&target_hex, catalog).await? {
@@ -466,18 +476,43 @@ impl AceProvider {
     pub(super) async fn resolve_infohash_with_catalog(
         &self,
         id: &str,
-        catalog: impl std::future::Future<Output = Result<StreamInfo, ResolveError>>,
+        catalog: impl std::future::Future<Output = Result<StreamInfo, ResolveError>> + Send,
     ) -> Result<StreamInfo, ProviderError> {
         self.resolve_infohash_with_catalog_classified(id, catalog)
             .await
             .map_err(|failure| failure.error)
     }
 
-    pub(super) async fn resolve_infohash_with_catalog_classified(
+    /// Resolve a bare infohash: own broadcast, verified index, then the authenticated catalog
+    /// bound to the requested hash. A catalog answer that is an HLS origin is handed off like a
+    /// content id's, and one naming the broadcaster's own local engine is followed one hop
+    /// ([`engine_alias`]). The catalog is only asked when the index cannot answer, so ordinary
+    /// swarms pay no extra lookup (#569).
+    pub(super) fn resolve_infohash_with_catalog_classified<'a>(
+        &'a self,
+        id: &'a str,
+        catalog: impl std::future::Future<Output = Result<StreamInfo, ResolveError>> + Send + 'a,
+    ) -> impl std::future::Future<Output = Result<StreamInfo, ProviderStartFailure>> + Send + 'a
+    {
+        // A combinator for the same reason as the content-id resolver: only an alias pays for
+        // the boxed second resolver frame.
+        use futures::FutureExt;
+        self.resolve_infohash_step(id, catalog)
+            .then(move |step| async move {
+                match step? {
+                    InfohashStep::Resolved(info) => Ok(info),
+                    InfohashStep::Alias(target) => Box::pin(self.follow_engine_alias(id, target))
+                        .await
+                        .map(ResolvedContentId::into_info),
+                }
+            })
+    }
+
+    async fn resolve_infohash_step(
         &self,
         id: &str,
         catalog: impl std::future::Future<Output = Result<StreamInfo, ResolveError>>,
-    ) -> Result<StreamInfo, ProviderStartFailure> {
+    ) -> Result<InfohashStep, ProviderStartFailure> {
         let requested = hex20(id).map_err(|_| {
             ProviderStartFailure::new(
                 StartFailureKind::Resolution(
@@ -487,7 +522,7 @@ impl AceProvider {
             )
         })?;
         if let Ok(info) = self.verified_info_for_infohash(id) {
-            return Ok(info);
+            return Ok(InfohashStep::Resolved(info));
         }
         if self.peer_policy.is_private() {
             return Err(ProviderStartFailure::new(
@@ -514,6 +549,28 @@ impl AceProvider {
             Ok(info) => info,
             Err(error @ (ResolveError::ProtectedContent | ResolveError::InvalidProtection)) => {
                 return Err(ProviderStartFailure::from(error))
+            }
+            // An authenticated HLS descriptor is neither a swarm nor a failure: it has no
+            // swarm infohash to bind, so nothing is indexed, cached or cooled down, and the
+            // signed URL is handed off per playback exactly as for a content id.
+            Err(ResolveError::HlsOrigin(origin)) => {
+                return match engine_alias::classify(&origin.manifest_url) {
+                    engine_alias::Classification::Origin => {
+                        Err(ResolveError::HlsOrigin(origin).into())
+                    }
+                    engine_alias::Classification::Alias(target) => {
+                        crate::alog!(
+                            "[ace] catalog infohash entry is a local engine alias; resolving its {} target",
+                            target.kind()
+                        );
+                        Ok(InfohashStep::Alias(target))
+                    }
+                    engine_alias::Classification::Refused(reason) => {
+                        crate::alog!("[ace] local engine alias refused: reason={reason}");
+                        self.remember_infohash_failure(requested);
+                        Err(alias_refusal(ALIAS_UNSUPPORTED))
+                    }
+                };
             }
             Err(error) => {
                 self.remember_infohash_failure(requested);
@@ -548,7 +605,7 @@ impl AceProvider {
         }
         self.infohash_index.put(info.clone());
         crate::alog!("[ace] resolved infohash via authenticated catalog");
-        Ok(info)
+        Ok(InfohashStep::Resolved(info))
     }
 
     pub(super) fn remember_infohash_failure(&self, requested: [u8; 20]) {
