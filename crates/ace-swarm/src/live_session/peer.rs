@@ -38,6 +38,13 @@ pub(super) async fn peer_worker<S>(
                             return;
                         }
                     }
+                    Some(PeerCommand::LiveHave(piece)) => {
+                        let frame = ace_wire::live_codec::live_have_frame(piece);
+                        if session.send_frame(&frame).await.is_err() {
+                            let _ = events.send(PeerEvent::Lost { peer_id, addr }).await;
+                            return;
+                        }
+                    }
                     Some(PeerCommand::Stop) | None => return,
                 }
             }

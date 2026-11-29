@@ -217,8 +217,14 @@ pub(super) enum PeerConnectStage {
 
 #[derive(Debug)]
 pub(super) enum PeerCommand {
-    RequestPiece { piece: u64, chunks_per_piece: u16 },
+    RequestPiece {
+        piece: u64,
+        chunks_per_piece: u16,
+    },
     Send(PeerMessage),
+    /// Announce a newly stored live piece (Acestream id=4), encoded by the worker on the
+    /// stack so the per-peer fan-out allocates nothing.
+    LiveHave(u32),
     Stop,
 }
 
@@ -723,7 +729,8 @@ enum PoolWake {
     Activation(pool::activation::WriteResult),
     WorkerCleanup,
     Reciprocal(Option<(u64, Option<crate::seed::protocol::PreparedReply>)>),
-    Publication,
+    /// A publication step finished; carries the piece it made servable, if any.
+    Publication(Option<u64>),
     Gossip(SessionCandidates),
     ConsumerGone,
     Peer(Option<PeerEvent>),

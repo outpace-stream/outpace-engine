@@ -24,20 +24,80 @@ pub(super) fn update_runtime_window(
     }
 }
 
-/// Return the address on failed admission, not an already-accounted peer loss.
-/// Keep its generation current until queued events reach terminal handling.
+/// How [`send_peer_command`] disposed of a message.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PeerSend {
+    /// Queued for the peer worker to write.
+    Queued,
+    /// The command queue was full, so the message was dropped and the peer kept. Only
+    /// best-effort replies go through here (reciprocal chunks, Unchoke), and a peer that
+    /// really stops reading is lost by the worker's own write timeout.
+    Dropped,
+    /// The worker is gone and has been aborted. This is a marker, not an accounted
+    /// loss: the generation stays current until its closed-peer event reaches terminal
+    /// handling, which records the loss exactly once.
+    Lost(SocketAddrV4),
+    /// No such peer.
+    Absent,
+}
+
 pub(super) async fn send_peer_command(
     peer_id: u64,
     msg: PeerMessage,
     peers: &mut BTreeMap<u64, PeerRuntime>,
     _continuity: &mut Continuity,
-) -> Option<SocketAddrV4> {
-    let peer = peers.get(&peer_id)?;
-    if peer.commands.try_send(PeerCommand::Send(msg)).is_err() {
-        peer.worker.abort();
-        Some(peer.addr)
-    } else {
-        None
+) -> PeerSend {
+    let Some(peer) = peers.get(&peer_id) else {
+        return PeerSend::Absent;
+    };
+    match peer.commands.try_send(PeerCommand::Send(msg)) {
+        Ok(()) => PeerSend::Queued,
+        Err(mpsc::error::TrySendError::Full(_)) => PeerSend::Dropped,
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            peer.worker.abort();
+            PeerSend::Lost(peer.addr)
+        }
+    }
+}
+
+/// How many commands a peer's queue may already hold for a reciprocal reply to still be
+/// queued (#570). The queue is shared with our own `RequestPiece` commands, and request
+/// admission only uses its free slots. Without a limit, a peer that requests from us
+/// faster than our uplink drains could fill the queue with replies and leave admission
+/// no slot to request the live head from it. A quarter of the queue (16 of 64) keeps at
+/// least three quarters for requests, and bounds what a new request waits behind at 16
+/// chunks (256 KiB at 16 KiB chunks). The kernel send buffer keeps the socket busy past
+/// that, so a deeper reply backlog would add little upload.
+///
+/// The peer worker also stops reading its socket while it writes a command, so a slow
+/// uplink delays what the peer sends us too. That predates #570; this limit bounds it to
+/// the time the uplink takes to drain at most 16 replies. Removing it fully would need
+/// split read and write halves or a separate priority channel for requests.
+fn reply_backlog_limit(max_capacity: usize) -> usize {
+    (max_capacity / 4).max(1)
+}
+
+/// Whether a reciprocal reply to this peer still fits under [`reply_backlog_limit`].
+/// A closed queue answers true so the send reports the closed worker.
+pub(super) fn has_reply_room(peer: &PeerRuntime) -> bool {
+    let max = peer.commands.max_capacity();
+    peer.commands.is_closed()
+        || max.saturating_sub(peer.commands.capacity()) < reply_backlog_limit(max)
+}
+
+/// [`send_peer_command`] for a reciprocal reply: past [`reply_backlog_limit`] the reply
+/// is [`PeerSend::Dropped`] like a full queue, keeping the rest of the queue for our
+/// requests to that peer.
+pub(super) async fn send_peer_reply(
+    peer_id: u64,
+    msg: PeerMessage,
+    peers: &mut BTreeMap<u64, PeerRuntime>,
+    continuity: &mut Continuity,
+) -> PeerSend {
+    match peers.get(&peer_id) {
+        None => PeerSend::Absent,
+        Some(peer) if !has_reply_room(peer) => PeerSend::Dropped,
+        Some(_) => send_peer_command(peer_id, msg, peers, continuity).await,
     }
 }
 

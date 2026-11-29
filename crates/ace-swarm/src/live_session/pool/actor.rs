@@ -6,6 +6,8 @@ mod delivery_tests;
 #[cfg(test)]
 mod drain_tests;
 #[cfg(test)]
+mod live_have_tests;
+#[cfg(test)]
 mod live_head_tests;
 #[cfg(test)]
 mod output_bench;
@@ -293,7 +295,7 @@ impl PoolActor<'_> {
             let event = match pending_event {
             Some(event) => PoolWake::Peer(Some(event)),
             None if reciprocal_completed => PoolWake::Reciprocal(None),
-            None if ready => PoolWake::Publication,
+            None if ready => PoolWake::Publication(None),
             None if output_completed => PoolWake::Stats,
             None => match tokio::time::timeout(wait, async {
                 tokio::select! {
@@ -311,8 +313,9 @@ impl PoolActor<'_> {
                         if !worker_cleanup_completed && self.continuity.workers.poll_retired(cx).is_ready() {
                             return std::task::Poll::Ready(PoolWake::WorkerCleanup);
                         }
+                        let before = self.publication.as_ref().map(publication::PublicationOperation::piece);
                         if publication::poll_operation(&mut self.publication, self.continuity, self.store, cx) {
-                            return std::task::Poll::Ready(PoolWake::Publication);
+                            return std::task::Poll::Ready(PoolWake::Publication(publication::stored_piece(before, &self.publication, self.continuity)));
                         }
                         std::task::Poll::Pending
                     }), if self.publication.is_some() || (!worker_cleanup_completed && self.continuity.workers.has_retired()) => event,
@@ -405,7 +408,13 @@ impl PoolActor<'_> {
                 WakeOutcome::Continue
             }
             PoolWake::Stats | PoolWake::WorkerCleanup => WakeOutcome::Continue,
-            PoolWake::Publication => {
+            PoolWake::Publication(stored) => {
+                if let Some(piece) = stored {
+                    #[cfg(test)]
+                    self.reciprocal
+                        .record_announce(reciprocal::AnnouncePath::Select);
+                    self.announce_live_have(piece);
+                }
                 self.start_publication();
                 WakeOutcome::Continue
             }
@@ -792,14 +801,21 @@ impl PoolActor<'_> {
                 } else {
                     false
                 };
-                if should_unchoke {
-                    let _ = send_peer_command(
+                // A full queue drops the Unchoke; forget it so their next Interested
+                // retries. A closed worker's loss is accounted by its terminal event.
+                if should_unchoke
+                    && send_peer_command(
                         peer_id,
                         PeerMessage::Unchoke,
                         &mut self.peers,
                         self.continuity,
                     )
-                    .await;
+                    .await
+                        == PeerSend::Dropped
+                {
+                    if let Some(peer) = self.peers.get_mut(&peer_id) {
+                        peer.unchoked_peer = false;
+                    }
                 }
             }
             PeerMessage::Unknown { id: 6, payload } if self.seed.enabled => {

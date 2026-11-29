@@ -272,6 +272,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerSession<S> {
         Ok(())
     }
 
+    /// Send one already encoded, length-prefixed frame, such as
+    /// [`ace_wire::live_codec::live_have_frame`]. The caller owns the framing.
+    pub async fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
+        with_timeout(self.timeout, self.stream.write_all(frame)).await??;
+        Ok(())
+    }
+
     /// Send our BEP-10 extended handshake (id 20, sub-id 0), unsigned (no node identity).
     /// Real peers require a signed identity — see [`send_signed_extended_handshake`].
     ///
