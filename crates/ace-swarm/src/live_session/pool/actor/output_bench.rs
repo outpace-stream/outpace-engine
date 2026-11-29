@@ -74,6 +74,7 @@ async fn live_output_measurement() {
                         seed: &seed,
                         downloaded: &downloaded,
                         tx: &tx,
+                        adopted_inbound: None,
                     },
                     permit,
                 );

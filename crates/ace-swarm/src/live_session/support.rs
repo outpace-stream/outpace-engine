@@ -68,6 +68,29 @@ pub(super) fn schedule_piece_assignments(
     active_peers.assign(scheduler, next_needed, head)
 }
 
+/// Parse an extended-handshake payload into its live `mi` window and echoed `yourip`.
+/// `None` without a usable window (negative, inverted, or past the 32-bit piece space).
+pub(super) fn parse_peer_window(payload: &[u8]) -> Option<(WireLivePosition, Option<IpAddr>)> {
+    let eh = ExtendedHandshake::parse(payload).ok()?;
+    let yourip = eh.yourip();
+    let mi = eh.raw.get(b"mi")?;
+    let get = |k: &[u8]| mi.get(k).and_then(|v| v.as_int()).unwrap_or(-1);
+    let min_piece = get(b"min_piece");
+    let max_piece = get(b"max_piece");
+    if min_piece < 0 || max_piece < min_piece || max_piece > u32::MAX as i64 {
+        return None;
+    }
+    Some((
+        WireLivePosition {
+            min_piece,
+            max_piece,
+            position: get(b"position"),
+            distance_from_source: get(b"distance_from_source"),
+        },
+        yourip,
+    ))
+}
+
 /// Read messages until the peer's extended handshake arrives; return its live `mi` window and
 /// the `yourip` public address it echoed to us (issue #22 — the swarm telling us how it sees us
 /// on this outbound connection; `None` when the peer sent no usable `yourip`).
@@ -82,25 +105,8 @@ pub(super) async fn read_peer_window(
             PeerMessage::Choke => unchoked = false,
             PeerMessage::Unchoke => unchoked = true,
             PeerMessage::Extended { ext_id: 0, payload } => {
-                let eh = ExtendedHandshake::parse(&payload).ok()?;
-                let yourip = eh.yourip();
-                let mi = eh.raw.get(b"mi")?;
-                let get = |k: &[u8]| mi.get(k).and_then(|v| v.as_int()).unwrap_or(-1);
-                let min_piece = get(b"min_piece");
-                let max_piece = get(b"max_piece");
-                if min_piece < 0 || max_piece < min_piece || max_piece > u32::MAX as i64 {
-                    return None;
-                }
-                return Some((
-                    WireLivePosition {
-                        min_piece,
-                        max_piece,
-                        position: get(b"position"),
-                        distance_from_source: get(b"distance_from_source"),
-                    },
-                    yourip,
-                    unchoked,
-                ));
+                let (window, yourip) = parse_peer_window(&payload)?;
+                return Some((window, yourip, unchoked));
             }
             _ => {}
         }

@@ -295,6 +295,9 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     if let Some(v) = bool_from_env("OUTPACE_ENABLE_INBOUND")? {
         config.enable_inbound = v;
     }
+    if let Some(v) = bool_from_env("OUTPACE_ADOPT_INBOUND")? {
+        config.adopt_inbound = v;
+    }
     if let Some(v) = bool_from_env("OUTPACE_ENABLE_PORT_MAPPING")? {
         config.enable_port_mapping = v;
     }
@@ -893,6 +896,13 @@ pub async fn build_runtime(
 
     // Register enabled providers. Only "ace" exists today; the registry is the path for more.
     let seed_registry = ace_swarm::listen::SeedRegistry::new();
+    if config.adopt_inbound {
+        if config.enable_inbound {
+            seed_registry.enable_inbound_adoption();
+        } else {
+            crate::alog!("[inbound] OUTPACE_ADOPT_INBOUND has no effect while inbound is off");
+        }
+    }
     // Public-reachability monitor (issue #22): only created when inbound serving is on. With
     // inbound off we can never be dialed, so nothing harvests `yourip` or counts inbound peers
     // and the whole feature is inert — no behavior change (issue #22 task 5).
@@ -2671,6 +2681,7 @@ mod tests {
         let names = [
             "OUTPACE_ENABLE_SEEDING",
             "OUTPACE_ENABLE_INBOUND",
+            "OUTPACE_ADOPT_INBOUND",
             "OUTPACE_ENABLE_PORT_MAPPING",
             "OUTPACE_ACE_COMPAT",
             "OUTPACE_EXPERIMENTAL_ACE_COMPAT",

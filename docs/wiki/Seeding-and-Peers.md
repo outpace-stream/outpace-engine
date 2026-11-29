@@ -114,8 +114,67 @@ requests (peers asking for the descriptor) don't need a slot.
   handshakes count against the global limit.
 - Upload to the peers **you** connected to (reciprocal seeding) isn't counted against these
   inbound limits.
+- An inbound peer that a live stream [adopts as a download source](#inbound-peers-as-download-sources)
+  leaves these limits and takes one of that stream's `OUTPACE_MAX_ACTIVE_UPSTREAMS` slots instead.
 - Stopping a stream doesn't cut peers that are already connected. They can keep reading the
   pieces they already had access to until they disconnect.
+
+## Inbound peers as download sources
+
+By default Outpace only *serves* the peers that connect to it, and downloads only from peers it
+dialled itself. With `OUTPACE_ADOPT_INBOUND=1` (off by default) a live stream can also download
+from peers that dialled in, which matters when many peers sit behind NAT and can't be dialled.
+Only TCP connections are considered; peers that connect over uTP are always served as usual.
+
+A live stream accepts an inbound peer only once it has started sending media to its viewers,
+and holds at most one adopted inbound peer at a time. While a stream is still starting, no
+inbound peer can move where it starts or confirm its start: only peers Outpace dialled can.
+
+When a peer connects for such a stream:
+
+1. Outpace reads the live window the peer advertises in its handshake, waiting up to a second.
+   This wait happens only while the stream would take a peer, so a peer that waits for
+   Outpace's handshake before sending its own gets its answer up to a second later then.
+2. If the stream has a free upstream slot (`OUTPACE_MAX_ACTIVE_UPSTREAMS`), no inbound peer yet,
+   no upstream from the same IP address, and the peer's newest piece is at or past the stream's
+   **floor**, the peer is offered to the stream. The floor is the oldest newest-piece the stream
+   still accepts from any upstream: the piece it needs next, or the live edge once it has
+   caught up.
+3. The stream applies its usual checks. If it takes the peer, the peer becomes an upstream
+   like any other. With seeding on, Outpace also tells it about each new piece and answers
+   its requests on the same connection, as for every peer it downloads from.
+
+A peer behind the floor, one the stream turns down before answering it, one whose window
+doesn't arrive in time, and every peer while no live stream for that infohash would take one,
+is served exactly as without the setting. At most one peer per stream waits to be taken at a
+time, and a stream that doesn't take a peer within a second hands it back for serving.
+
+Once the stream has answered a peer with its own handshake, the peer is an upstream from then
+on, and is not handed back for serving. When the stream drops it, or turns it down after that
+point because the live edge moved on while the handshake was being sent, the connection closes
+like that of any other upstream. An adopted inbound peer never keeps a stream going on its
+own: when it is the last upstream left, Outpace closes it and looks for peers it can dial, as it
+does when no upstream is left.
+
+After a stream drops or closes an adopted inbound peer, that IP address is not adopted again
+for two minutes. Its next connections during that time are served exactly as without the
+setting, so a peer that only came to download is not cut off on every reconnect. Outpace
+remembers up to eight such addresses at a time.
+
+The live edge Outpace follows needs two upstreams to agree once media is playing, so a single
+adopted inbound peer cannot move it on its own. Private peer mode streams never adopt inbound
+peers.
+
+The decisions are logged:
+
+```text
+[inbound] <peer>: offered to live pool (window max=1209 floor=1205)
+[inbound] <peer>: window max=1100 below pool floor 1205; serving
+[inbound] <peer>: recently dropped by a live pool; serving
+[inbound] <peer>: not adopted; serving
+[ace] <peer>: inbound peer no longer eligible after activation; closing
+[ace] <peer>: adopted inbound peer is the last upstream; closing it
+```
 
 ## Checking that peers can reach you
 

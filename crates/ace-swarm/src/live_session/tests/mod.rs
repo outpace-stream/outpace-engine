@@ -2,6 +2,7 @@ use super::*;
 use crate::scheduler::{ActivePeers, PeerAssignment};
 
 mod continuity;
+mod inbound_adoption;
 mod pool;
 mod private_logs;
 mod seeding;
