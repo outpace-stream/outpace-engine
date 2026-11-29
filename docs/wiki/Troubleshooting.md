@@ -121,10 +121,14 @@ Check the stream's `/status` while it stalls:
 - `peers` dropping, or `recovery.upstream_reconnects` and `recovery.stale_teardowns` climbing:
   the swarm is losing peers. Outpace reconnects on its own.
 - `lagging upstream ... replacing it` in the log: a full pool dropped a peer whose pieces end
-  just past what Outpace needs next while at least two other peers are well ahead. Outpace
-  then keeps that slot for a fresher peer for 15 seconds, after which any usable peer may
-  take it. It replaces at most one peer every 10 seconds, and backs off to one every few
-  minutes when no fresher peer turns up. A few of these lines are normal on busy channels.
+  just past what Outpace needs next, while another peer that is well ahead was already
+  sending pieces. Outpace then keeps that slot for a fresher peer for up to 15 seconds.
+  Peers it turns down in that time can be dialled again as soon as the wait ends, and it
+  stops waiting early after turning down 16 peers. Then any usable peer may take the slot.
+  Each wait ends with one `lagging-upstream slot reservation ended` line that says whether
+  a fresh peer took the slot and how many peers were turned down. Outpace replaces at most
+  one peer every 10 seconds, and backs off to one every few minutes when no fresher peer
+  turns up, also across pool rebuilds. A few of these lines are normal on busy channels.
   From `edge` (not yet in a numbered release).
 - `recovery.skipped_evicted_gaps` climbing: peers no longer had the pieces Outpace needed, so
   it skipped ahead. That shows up as a jump or glitch in the picture.
@@ -141,7 +145,7 @@ Matching log lines:
 [ace] re-requesting 3 piece(s) outstanding > 1.5s (from ...)
 [ace] upstream pool stale ...
 [ace] ...: lagging upstream window max=... (next needed ..., corroborated head ...); replacing it
-[ace] ...: background refill window max=... behind freshness floor ... (next needed ..., corroborated head ...); dropping
+[ace] lagging-upstream slot reservation ended: ...; declined ... candidate(s) behind the freshness floor ...
 [ace] rebuilding upstream pool: reason=PoolStale ...
 [ace] next needed piece evicted from all upstream windows; skipping ahead to ...
 [ace] cursor fell too far behind live edge ...; re-syncing forward to piece ...

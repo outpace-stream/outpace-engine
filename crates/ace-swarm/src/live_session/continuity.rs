@@ -194,6 +194,7 @@ impl Continuity {
                 request_floor: Arc::new(AtomicU64::new(start)),
                 prefetch,
                 emitted: 0,
+                refresh_backoff: Default::default(),
                 next_log: 1 << 20,
                 authenticated_logged: false,
             },

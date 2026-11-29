@@ -701,6 +701,8 @@ pub(super) struct Continuity {
     /// Pieces behind the live edge to leave as a cushion when re-syncing forward to live.
     pub(super) prefetch: u64,
     pub(super) emitted: u64,
+    /// Lagging-upstream replacement pacing, kept across pool rebuilds (#601).
+    pub(super) refresh_backoff: pool::actor::refresh::RefreshBackoff,
     next_log: u64,
     authenticated_logged: bool,
 }

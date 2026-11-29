@@ -21,25 +21,32 @@
 //!   [`Freshness::eviction_floor`] is the lowest window end that is not lagging.
 //! - A full pool replaces at most one lagging upstream per eviction interval (starting at
 //!   [`EVICTION_INTERVAL`]), only after the upstream has been active for
-//!   [`MIN_UPSTREAM_TENURE`], only while another upstream that is not lagging covers the
-//!   cursor, and only while an untried candidate exists. The evicted peer is not dialled
-//!   again for [`LAGGING_PEER_COOLDOWN`].
+//!   [`MIN_UPSTREAM_TENURE`], only while another upstream that is not lagging, has
+//!   unchoked us and has produced output covers the cursor, and only while an untried
+//!   candidate exists. Among lagging upstreams, one that chokes us goes first, then one
+//!   with nothing in flight. The evicted peer is not dialled again for
+//!   [`LAGGING_PEER_COOLDOWN`].
 //! - The freed slot is held for a fresh peer for [`SLOT_RESERVATION`]: while the pool is
 //!   one slot short, refill admits only candidates at or above
 //!   [`Freshness::admission_floor`], which is stricter than the eviction floor, so a peer
 //!   admitted there is not lagging on the next turn (hysteresis). A declined candidate is
-//!   cooled down like an evicted one.
-//! - If the reservation runs out without a fresh peer, the slot is open to any peer that
-//!   can resume, as before, and the eviction interval doubles (up to
-//!   [`MAX_EVICTION_INTERVAL`]): a swarm without fresher peers sees a handful of
-//!   replacements, not a steady churn. A fresh peer filling the slot resets the interval.
+//!   only held back until the reservation ends. The [`MAX_DECLINES_PER_RESERVATION`]th
+//!   candidate behind the floor ends the reservation early and takes the slot.
+//! - If the reservation ends without a fresh peer, the declined candidates become
+//!   dialable again, refill runs at once, the slot is open to any peer that can resume,
+//!   as before, and the eviction interval doubles (up to [`MAX_EVICTION_INTERVAL`]): a
+//!   swarm without fresher peers sees a handful of replacements, not a steady churn. A
+//!   fresh peer filling the slot resets the interval once it unchokes us; one that keeps
+//!   us choked does not. The interval and the last replacement survive a pool rebuild
+//!   ([`RefreshBackoff`], kept in [`Continuity`]).
 //!
 //! Refill never holds out for more than that one slot. A pool that lost peers for any other
 //! reason refills exactly as before, so a sparse swarm keeps every peer that can serve us.
 //!
-//! All state is a handful of scalars plus one `(peer id, admitted at)` list bounded by the
-//! active set, and the decision is one pass over the active peers at most once per request
-//! check interval, only while the pool is full.
+//! All state is a handful of scalars, one `(peer id, admitted at)` list bounded by the
+//! active set and one declined-candidate list bounded by
+//! [`MAX_DECLINES_PER_RESERVATION`]. The decision is one pass over the active peers at
+//! most once per request check interval, only while the pool is full.
 
 use super::*;
 
@@ -52,9 +59,13 @@ pub(super) const EVICTION_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) const MAX_EVICTION_INTERVAL: Duration = Duration::from_secs(320);
 /// How long a freed slot waits for a fresh peer before any peer may take it.
 pub(super) const SLOT_RESERVATION: Duration = Duration::from_secs(15);
-/// A lagging peer, evicted or declined at refill, is not dialled again for this long.
-/// Peers move along the live edge, so it may well be fresh by then.
+/// An evicted lagging peer is not dialled again for this long. Peers move along the live
+/// edge, so it may well be fresh by then.
 pub(super) const LAGGING_PEER_COOLDOWN: Duration = Duration::from_secs(30);
+/// Candidates behind the admission floor after which a reservation gives up early and
+/// the last of them takes the slot: bounds the dials one replacement can cost in a swarm
+/// without fresher peers.
+pub(super) const MAX_DECLINES_PER_RESERVATION: usize = 16;
 
 /// The lag threshold in pieces: a quarter of the live cushion (`prefetch`, derived from
 /// the startup buffer, about 30 s by default), at least 2 and at most 64 pieces.
@@ -109,6 +120,44 @@ pub(super) struct UpstreamView {
     pub(super) min_piece: u64,
     pub(super) max_piece: u64,
     pub(super) in_flight: usize,
+    /// The peer has unchoked us.
+    pub(super) unchoked: bool,
+    /// The peer has contributed to our contiguous output.
+    pub(super) produced_output: bool,
+}
+
+/// Replacement pacing that outlives one pool: a rebuilt pool keeps the interval and the
+/// time of the last replacement, so a stale-pool rebuild does not restart the backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RefreshBackoff {
+    last_eviction: Option<Instant>,
+    interval: Duration,
+}
+
+impl Default for RefreshBackoff {
+    fn default() -> Self {
+        Self {
+            last_eviction: None,
+            interval: EVICTION_INTERVAL,
+        }
+    }
+}
+
+impl RefreshBackoff {
+    fn back_off(&mut self) {
+        self.interval = self.interval.saturating_mul(2).min(MAX_EVICTION_INTERVAL);
+    }
+}
+
+/// How a reservation ended, for one summary log line.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReservationEnd {
+    /// Candidates declined for being behind the admission floor; dialable again now.
+    pub(super) declined: Vec<SocketAddrV4>,
+    /// The highest window end among them.
+    pub(super) best_declined: Option<u64>,
+    /// Whether a fresh peer took the slot.
+    pub(super) filled: bool,
 }
 
 #[derive(Debug)]
@@ -118,9 +167,15 @@ pub(in crate::live_session) struct UpstreamRefresh {
     /// decision and when a peer is admitted.
     admitted: Vec<(u64, Instant)>,
     started: Instant,
-    last_eviction: Option<Instant>,
-    interval: Duration,
+    backoff: RefreshBackoff,
     reserved_until: Option<Instant>,
+    /// Candidates the current reservation declined, at most
+    /// [`MAX_DECLINES_PER_RESERVATION`].
+    declined: Vec<SocketAddrV4>,
+    best_declined: Option<u64>,
+    /// A fresh peer that took a reserved slot but has not unchoked us yet: the interval
+    /// resets only once it does.
+    probation: Option<u64>,
     next_check: Instant,
     #[cfg(test)]
     pub(super) evictions: usize,
@@ -134,32 +189,78 @@ impl Default for UpstreamRefresh {
 
 impl UpstreamRefresh {
     pub(super) fn starting(now: Instant) -> Self {
+        Self::resuming(now, RefreshBackoff::default())
+    }
+
+    /// A new pool's state, keeping the pacing of the pool it replaces.
+    pub(in crate::live_session) fn resuming(now: Instant, backoff: RefreshBackoff) -> Self {
         Self {
             admitted: Vec::new(),
             started: now,
-            last_eviction: None,
-            interval: EVICTION_INTERVAL,
+            backoff,
             reserved_until: None,
+            declined: Vec::new(),
+            best_declined: None,
+            probation: None,
             next_check: now,
             #[cfg(test)]
             evictions: 0,
         }
     }
 
-    /// Record an admission. `fresh` says whether its window met the admission floor;
-    /// a fresh peer filling a reserved slot ends the reservation and resets the interval.
+    /// The pacing to hand to the next pool. A reservation still open counts as one that
+    /// found no fresh peer.
+    pub(super) fn backoff(&self) -> RefreshBackoff {
+        let mut backoff = self.backoff;
+        if self.reserved_until.is_some() {
+            backoff.back_off();
+        }
+        backoff
+    }
+
+    #[cfg(test)]
+    pub(super) fn interval(&self) -> Duration {
+        self.backoff.interval
+    }
+
+    fn end_reservation(&mut self, filled: bool) -> ReservationEnd {
+        self.reserved_until = None;
+        ReservationEnd {
+            declined: std::mem::take(&mut self.declined),
+            best_declined: self.best_declined.take(),
+            filled,
+        }
+    }
+
+    /// Record an admission. `fresh` says whether its window met the admission floor: a
+    /// fresh peer filling a reserved slot ends the reservation, and the interval resets
+    /// once it has unchoked us (`unchoked` now, or later through [`Self::note_unchoked`]).
     pub(super) fn note_admitted(
         &mut self,
         id: u64,
         now: Instant,
         fresh: bool,
+        unchoked: bool,
         active: impl Fn(u64) -> bool,
-    ) {
+    ) -> Option<ReservationEnd> {
         self.admitted.retain(|&(id, _)| active(id));
         self.admitted.push((id, now));
-        if fresh && self.reserved(now) {
-            self.reserved_until = None;
-            self.interval = EVICTION_INTERVAL;
+        if !(fresh && self.reserved(now)) {
+            return None;
+        }
+        self.probation = Some(id);
+        if unchoked {
+            self.note_unchoked(id);
+        }
+        Some(self.end_reservation(true))
+    }
+
+    /// A peer unchoked us. If it is the fresh peer that took a reserved slot, the
+    /// replacement worked: reset the interval.
+    pub(super) fn note_unchoked(&mut self, id: u64) {
+        if self.probation == Some(id) {
+            self.probation = None;
+            self.backoff.interval = EVICTION_INTERVAL;
         }
     }
 
@@ -173,12 +274,40 @@ impl UpstreamRefresh {
         self.reserved_until.is_some_and(|until| now < until)
     }
 
+    /// When the current reservation ends: a declined candidate is held back until then.
+    pub(super) fn reserved_until(&self) -> Option<Instant> {
+        self.reserved_until
+    }
+
     /// End a reservation that found no fresh peer, and wait longer before the next one.
-    pub(super) fn expire(&mut self, now: Instant) {
-        if self.reserved_until.is_some_and(|until| now >= until) {
-            self.reserved_until = None;
-            self.interval = self.interval.saturating_mul(2).min(MAX_EVICTION_INTERVAL);
+    pub(super) fn expire(&mut self, now: Instant) -> Option<ReservationEnd> {
+        if !self.reserved_until.is_some_and(|until| now >= until) {
+            return None;
         }
+        self.backoff.back_off();
+        Some(self.end_reservation(false))
+    }
+
+    /// A candidate behind the admission floor was declined for the reserved slot. The
+    /// [`MAX_DECLINES_PER_RESERVATION`]th ends the reservation early, as if it expired,
+    /// and the caller admits that candidate as usual.
+    pub(super) fn note_declined(
+        &mut self,
+        addr: SocketAddrV4,
+        max_piece: u64,
+    ) -> Option<ReservationEnd> {
+        if !self.holding() {
+            return None;
+        }
+        if !self.declined.contains(&addr) {
+            self.declined.push(addr);
+        }
+        self.best_declined = self.best_declined.max(Some(max_piece));
+        if self.declined.len() < MAX_DECLINES_PER_RESERVATION {
+            return None;
+        }
+        self.backoff.back_off();
+        Some(self.end_reservation(false))
     }
 
     /// Whether this turn may evaluate a replacement: the scan runs at most once per
@@ -188,8 +317,9 @@ impl UpstreamRefresh {
             return false;
         }
         self.next_check = now + check;
-        self.last_eviction
-            .is_none_or(|last| now.saturating_duration_since(last) >= self.interval)
+        self.backoff
+            .last_eviction
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.backoff.interval)
     }
 
     fn tenure_start(&self, id: u64) -> Instant {
@@ -199,9 +329,12 @@ impl UpstreamRefresh {
             .map_or(self.started, |&(_, at)| at)
     }
 
-    /// The lagging upstream to replace, if any: the one with the oldest window end (then
-    /// the fewest requests in flight, then the lowest id) among those past their minimum
-    /// tenure, and only while another upstream that is not lagging covers the cursor.
+    /// The lagging upstream to replace, if any, among those past their minimum tenure:
+    /// one that chokes us first, then one with nothing in flight, then the oldest window
+    /// end, the fewest requests in flight and the lowest id. Only while another upstream
+    /// that is not lagging, has unchoked us and has produced output covers the cursor, so
+    /// replacement never removes our only working source of the next needed piece, and a
+    /// window nobody has delivered from cannot make the others look behind.
     pub(super) fn lagging_victim(
         &mut self,
         now: Instant,
@@ -217,11 +350,21 @@ impl UpstreamRefresh {
             .filter(|peer| {
                 now.saturating_duration_since(self.tenure_start(peer.id)) >= MIN_UPSTREAM_TENURE
             })
-            .min_by_key(|peer| (peer.max_piece, peer.in_flight, peer.id))?;
+            .min_by_key(|peer| {
+                (
+                    peer.unchoked,
+                    peer.in_flight > 0,
+                    peer.max_piece,
+                    peer.in_flight,
+                    peer.id,
+                )
+            })?;
         peers
             .iter()
             .any(|peer| {
                 peer.id != victim.id
+                    && peer.unchoked
+                    && peer.produced_output
                     && peer.max_piece >= floor
                     && peer.min_piece <= freshness.next_needed
             })
@@ -229,8 +372,11 @@ impl UpstreamRefresh {
     }
 
     pub(super) fn record_eviction(&mut self, now: Instant) {
-        self.last_eviction = Some(now);
+        self.backoff.last_eviction = Some(now);
         self.reserved_until = Some(now + SLOT_RESERVATION);
+        self.declined.clear();
+        self.best_declined = None;
+        self.probation = None;
         #[cfg(test)]
         {
             self.evictions += 1;

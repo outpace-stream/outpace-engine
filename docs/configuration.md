@@ -121,7 +121,7 @@ Other environment variables parsed by the daemon include:
   lower than or equal to `OUTPACE_REQUEST_TIMEOUT_MS`.
 - `OUTPACE_MAX_ACTIVE_UPSTREAMS` - active upstream peer cap for one live follower, default `4`;
   max `256`. A full pool replaces at most one upstream lagging behind the corroborated live
-  head per 10 s (backing off to 320 s), and holds the freed slot 15 s for a fresher peer (#601).
+  head per 10 s (backing off to 320 s), and holds the freed slot up to 15 s for a fresher peer (#601).
 - `OUTPACE_MAX_PARALLEL_CONNECT` - peer connect race batch size, default `12`; max `1024`.
 - `OUTPACE_MAX_PIECE_ADVANCE` - max pieces scheduled in one forward step, default `256`;
   max `16384`.

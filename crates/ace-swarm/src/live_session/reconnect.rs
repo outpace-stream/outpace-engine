@@ -214,17 +214,31 @@ impl SessionCandidates {
         }
     }
 
-    /// Whether some candidate outside `active` and `pending` may be dialled now, so a
-    /// freed slot has somewhere to go.
+    /// End a [`Self::cool_down`] early: the peer may be dialled from `now`. A rejection
+    /// cooldown still holds.
+    pub(super) fn release_cool_down(&mut self, addr: SocketAddrV4, now: Instant) {
+        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
+            if c.retry_at > now {
+                c.retry_after(now);
+            }
+        }
+    }
+
+    /// Whether some candidate may be dialled now that the pool could take: permitted by
+    /// the peer policy, not pending, and not on the host of an `active` upstream (one
+    /// host, one pool connection), so a freed slot has somewhere to go.
     pub(super) fn has_untried(
         &self,
         now: Instant,
         active: &HashSet<SocketAddrV4>,
         pending: &HashSet<SocketAddrV4>,
     ) -> bool {
-        self.entries
-            .iter()
-            .any(|c| c.retry_at <= now && !active.contains(&c.addr) && !pending.contains(&c.addr))
+        self.entries.iter().any(|c| {
+            c.retry_at <= now
+                && !pending.contains(&c.addr)
+                && !active.iter().any(|a| a.ip() == c.addr.ip())
+                && self.policy.permits(c.addr)
+        })
     }
 
     pub(super) fn failed(&mut self, addr: SocketAddrV4, now: Instant) {
@@ -328,6 +342,28 @@ mod tests {
 
     fn addr(port: u16) -> SocketAddrV4 {
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+    }
+
+    #[test]
+    fn has_untried_skips_pending_cooling_and_active_hosts() {
+        // Candidates learned below are dialable from the moment they are learned.
+        let now = Instant::now() + Duration::from_secs(1);
+        let other = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 9), 7000);
+        let mut candidates = SessionCandidates::default();
+        candidates.learn(addr(2), CandidateKind::Pex);
+        let active = HashSet::from([addr(1)]);
+        let none = HashSet::new();
+        assert!(
+            !candidates.has_untried(now, &active, &none),
+            "a second socket on an active upstream's host"
+        );
+        candidates.learn(other, CandidateKind::Pex);
+        assert!(candidates.has_untried(now, &active, &none));
+        assert!(!candidates.has_untried(now, &active, &HashSet::from([other])));
+        candidates.cool_down(other, now + Duration::from_secs(5));
+        assert!(!candidates.has_untried(now, &active, &none));
+        candidates.release_cool_down(other, now);
+        assert!(candidates.has_untried(now, &active, &none));
     }
 
     #[test]
