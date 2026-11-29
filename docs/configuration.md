@@ -42,6 +42,11 @@ Other environment variables parsed by the daemon include:
   authentication, and `/streams` lists the IP address of every client watching each stream
   ([stream clients](native-api.md#stream-clients)), so anyone who can reach this address can
   see who is watching.
+- `OUTPACE_ALLOWED_HOSTS` - extra `Host` names the HTTP API answers, comma-separated: exact
+  names, `*.suffix` for subdomains, or `*` to switch the check off. IP literals, `localhost`,
+  single-label names and `.local`/`.lan`/`.internal`/`.home.arpa`/`.localdomain` names always
+  pass, as does `outpace broadcast --public-host`; any other DNS name gets `403` (DNS-rebinding
+  guard, #584). Set it when a reverse proxy forwards a public domain as `Host`.
 - `OUTPACE_RTMP_BIND` - RTMP ingest bind address, default `127.0.0.1:1935`.
 - `OUTPACE_BROADCAST_OPTIONS` - strict named startup profile JSON, default `{}`; at most
   64 names and 262144 UTF-8 bytes. Optional title, bitrate in bytes/second, piece length,
