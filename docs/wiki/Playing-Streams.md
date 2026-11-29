@@ -281,8 +281,8 @@ mpv "http://127.0.0.1:6878/vod/ace/cid:0123456789abcdef0123456789abcdef01234567/
   selected file, not for the whole torrent.
 - The compatibility API, `get_media_files` and live playback don't select files. They keep
   refusing a non-default index and don't report multi-file sizes.
-- Whether the original engine numbers files the same way is unverified, and so is multi-file
-  interoperability with it in general.
+- The original engine reported the same raw file indexes for synthetic torrent metadata.
+  Multi-file playback interoperability with it remains unverified.
 
 VOD HLS segments use byte-based cuts and approximate durations. They are not keyframe-aligned,
 and PCR-based media-time seeking (#128) remains conditional on a demonstrated player failure.

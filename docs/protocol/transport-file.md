@@ -222,9 +222,8 @@ or multi-file ground-truth claim is made.
 
 Outpace decodes a multi-file `info.files` list from bare exported metainfo and from the
 original disk envelope, through the same strict parser. This follows the ordinary
-BitTorrent v1 layout; no original-engine multi-file capture has been reconciled with it,
-so the schema, the file numbering and the playback behavior below are tested only against
-synthetic descriptors.
+BitTorrent v1 layout and has been tested with synthetic descriptors. The stock-engine
+comparison below covers raw metainfo metadata and session startup.
 
 - `files` is a nonempty list of at most 8,192 dictionaries, in raw order. Each has an
   integer `length` of zero or more and a `path` list of 1 to 64 components.
@@ -250,6 +249,33 @@ one torrent-sized piece store. Selecting a file adds its offset once per opened 
 covering pieces are SHA-1 verified before the file's bytes are sliced out of them, and only
 those bytes are emitted. With the disk cache, the free-space preflight counts the selected
 file's covering pieces minus those already held, once per file.
+
+### Stock-engine observations (2026-11-29)
+
+An offline run of stock Ace Stream 3.2.11 loaded generated BitTorrent v1 torrents through
+the `url=` selector, with a loopback file server in the same network-isolated container.
+The fixture mixed synthetic media, non-media files and padding. The stock engine reported
+SHA-1 of the original `info` bytes and used the zero-based position in `info.files` for
+`get_media_files` indexes, counting earlier padding and non-media entries. For the cases
+repeated with a community image of the 3.2.17 Android build, the results agreed.
+
+- The listing keeps raw file order and identifies media by final extension, ignoring case.
+  A padding entry with a media extension can appear in the stock listing. The native
+  Outpace routes refuse padding selections.
+- The default listing included `filename` and `index` per file. Full mode also returned
+  `infohash`, `type`, `mime`, `transport_type` and `size`. Filenames joined the metainfo path
+  components without the torrent root name.
+- With several media entries and no `_idx`, the stock playback endpoints returned an M3U
+  playlist sorted by filename with raw indexes in the links. An explicit MP4 index started
+  a session reporting that index. With one media entry and no index, the session reported
+  `selected_file_index: -1`.
+- `get_media_files&dump_transport_file=1` added a `transport_file_data` string in the result.
+  Standard base64 decoding recovered exactly the supplied single- and multi-file torrent
+  bytes. With the flag omitted or set to `0`, the field was absent. The tests used only
+  `url=` requests. [Ace Stream API reference](https://docs.acestream.net/developers/api-reference/#get_media_files)
+
+The offline stock sessions yielded no media bytes. Byte-range and playback interoperability,
+catalog lookups, and original-engine multi-file disk envelopes remain unverified.
 
 ## Implementation note
 `ace-wire` can: (1) compute the official descriptor-derived swarm infohash and the
