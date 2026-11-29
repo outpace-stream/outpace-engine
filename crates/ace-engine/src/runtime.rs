@@ -847,7 +847,9 @@ pub async fn build_runtime(
     crate::engine_identity::apply(&config)?;
     // Before any provider, listener or announcer opens a socket.
     ace_swarm::proxy::install(&config.proxy);
-    ace_swarm::catalog_hosts::install(&config.catalog_hosts);
+    if !config.peer_policy.is_private() {
+        ace_swarm::catalog_hosts::install(&config.catalog_hosts);
+    }
 
     // Fail fast on a misconfigured disk cache, and start from a clean slate: wipe the cache root
     // so per-infohash dirs orphaned by a hard crash (no `Drop` ran) don't survive a restart. The

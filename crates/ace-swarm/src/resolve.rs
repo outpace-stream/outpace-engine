@@ -632,12 +632,12 @@ async fn catalog_transport_bytes_from(
     let deadline = tokio::time::Instant::now() + timing.overall;
     let mut failures = Vec::with_capacity(hosts.len());
     for endpoint in hosts {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             break;
         }
-        let failure = match tokio::time::timeout(
-            timing.host.min(remaining),
+        let failure = match tokio::time::timeout_at(
+            deadline.min(now + timing.host),
             fetch_catalog_host(endpoint, parameter, value),
         )
         .await

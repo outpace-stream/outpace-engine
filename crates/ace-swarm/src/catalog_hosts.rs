@@ -183,9 +183,8 @@ fn ip_endpoint(ip: IpAddr, port: u16) -> Result<CatalogEndpoint, &'static str> {
     Ok(CatalogEndpoint::Ip(SocketAddr::new(ip, port)))
 }
 
-/// An RFC 1123 host name: dot-separated labels of letters, digits and inner hyphens, an
-/// optional trailing dot, and a final label that is not all digits (so `1.2.3` or
-/// `256.1.1.1` can't reach the system resolver as a legacy numeric address).
+/// An ASCII host name with an optional trailing dot. The final label cannot
+/// be all digits, which excludes abbreviated dotted decimal addresses such as `1.2.3`.
 fn validate_host_name(host: &str) -> Result<(), &'static str> {
     const INVALID: &str = "not a valid host name or IP address";
     if host.is_empty() {
@@ -230,13 +229,8 @@ pub fn install(hosts: &CatalogHosts) {
         }
         return;
     }
-    let shown = hosts
-        .endpoints()
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    crate::alog!("[catalog] using configured catalog hosts: {shown}");
+    let count = hosts.endpoints().len();
+    crate::alog!("[catalog] using {count} configured catalog hosts");
 }
 
 /// The endpoints lookups use now: the installed override, else the built-in hosts.
