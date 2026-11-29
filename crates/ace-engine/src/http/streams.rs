@@ -82,9 +82,10 @@ pub(super) async fn delete_stream(
     }
 }
 
-/// `GET /streams/{network}/{id}/status` — start `phase` and stats for a running session, or
-/// the recorded start attempt (`resolving`/`connecting`, or `failed` with a typed `error`) when
-/// no session answers yet or any more. 404 when neither exists.
+/// `GET /streams/{network}/{id}/status` — `phase`, output liveness (`idle_ms`, `stalled`) and
+/// stats for a running session, or the recorded attempt when no session answers yet or any
+/// more: `resolving`/`connecting`, `failed` with a typed `error`, or `ended` with a `reason`.
+/// 404 when neither exists.
 pub(super) async fn stream_status(
     State(s): State<AppState>,
     Path((network, id)): Path<(String, String)>,
@@ -100,12 +101,16 @@ pub(super) async fn stream_status(
         Some(session) => {
             let stats = session.stats().await;
             let (phase, error) = session_phase(&session, &stats);
+            let idle = session.output_idle();
             let clients = session.client_snapshot();
             Json(json!({
                 "network": network,
                 "id": native_public_stream_id(&network, &id),
                 "phase": phase.as_str(),
                 "error": error.as_ref().map(StartError::to_json),
+                "reason": (phase == StartPhase::Ended).then_some(EndReason::SourceEnded.as_str()),
+                "idle_ms": idle.map(|idle| u64::try_from(idle.as_millis()).unwrap_or(u64::MAX)),
+                "stalled": output_stalled(phase, idle),
                 "clients": clients.count,
                 "client_list": client_list_json(&clients),
                 "occupied_sessions": s.manager.admission_status().0,
@@ -129,6 +134,9 @@ pub(super) async fn stream_status(
                 "id": native_public_stream_id(&network, &id),
                 "phase": attempt.phase().as_str(),
                 "error": attempt.error().map(StartError::to_json),
+                "reason": attempt.end_reason().map(EndReason::as_str),
+                "idle_ms": null,
+                "stalled": false,
                 "clients": 0,
                 "client_list": [],
                 "peers": 0,
@@ -140,23 +148,41 @@ pub(super) async fn stream_status(
     }
 }
 
-/// Start phase of a running session: `playing` once media has left the session, `failed` when
-/// audio normalization failed before any output, `buffering` while connected peers have not
-/// produced output yet, `connecting` before any peer connects.
+/// A playing session whose source is still open but has published nothing for
+/// [`OUTPUT_STALL_AFTER`] (for example when every upstream peer is gone).
+fn output_stalled(phase: StartPhase, idle: Option<Duration>) -> bool {
+    phase == StartPhase::Playing && idle.is_some_and(|idle| idle >= OUTPUT_STALL_AFTER)
+}
+
+/// Phase of a running session: `failed` when audio normalization failed, `ended` once its
+/// source stopped producing (it leaves the manager shortly after), `playing` once media has left
+/// the session, `buffering` while connected peers have not produced output yet, `connecting`
+/// before any peer connects. A normalization failure after output started reports `playing`
+/// until the source ends.
 fn session_phase(
     session: &StreamSession,
     stats: &crate::provider::SourceStats,
 ) -> (StartPhase, Option<StartError>) {
-    if session.output_started() {
-        return (StartPhase::Playing, None);
-    }
-    if let Some(state) = session.playback_state() {
-        if let crate::audio_normalize::PlaybackPhase::Failed(reason) = state.snapshot().phase {
+    let failure = session
+        .playback_state()
+        .and_then(|state| match state.snapshot().phase {
+            crate::audio_normalize::PlaybackPhase::Failed(reason) => Some(reason),
+            _ => None,
+        });
+    let source_ended = session.source_ended();
+    if let Some(reason) = failure {
+        if source_ended || !session.output_started() {
             return (
                 StartPhase::Failed,
                 Some(StartError::from_normalization(reason)),
             );
         }
+    }
+    if source_ended {
+        return (StartPhase::Ended, None);
+    }
+    if session.output_started() {
+        return (StartPhase::Playing, None);
     }
     let phase = if stats.peers > 0 {
         StartPhase::Buffering
@@ -554,6 +580,30 @@ fn native_live_position_json(
         object.insert("buffer_complete".into(), json!(position.buffer_complete));
     }
     value
+}
+
+#[cfg(test)]
+mod liveness_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_playing_session_quiet_for_the_threshold_is_stalled() {
+        let quiet = Some(OUTPUT_STALL_AFTER);
+        assert!(output_stalled(StartPhase::Playing, quiet));
+        assert!(!output_stalled(
+            StartPhase::Playing,
+            Some(OUTPUT_STALL_AFTER - Duration::from_millis(1))
+        ));
+        assert!(!output_stalled(StartPhase::Playing, None));
+        for phase in [
+            StartPhase::Buffering,
+            StartPhase::Connecting,
+            StartPhase::Ended,
+            StartPhase::Failed,
+        ] {
+            assert!(!output_stalled(phase, quiet), "{phase:?}");
+        }
+    }
 }
 
 #[cfg(test)]

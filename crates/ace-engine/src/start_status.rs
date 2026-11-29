@@ -1,19 +1,22 @@
 //! Native stream start progress (`phase`) and stable failure codes for
 //! `GET /streams/{network}/{id}/status` and the native start routes.
 //!
-//! The record of recent start attempts is bounded in size ([`START_ATTEMPT_CAPACITY`]) and in
-//! time ([`START_ATTEMPT_TTL`] after a failure). It changes only at a few transitions per start
-//! and is pruned lazily when touched: no background task, and nothing on the media path.
+//! The record of recent start attempts, and of sessions that ended after they started, is
+//! bounded in size ([`START_ATTEMPT_CAPACITY`]) and in time ([`START_ATTEMPT_TTL`] after a
+//! failure or end). It changes only at a few transitions per session and is pruned lazily when
+//! touched: no background task, and nothing on the media path.
 
 use crate::provider::ProviderError;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-/// Most start attempts remembered at once (in progress or recently failed).
+/// Most start attempts remembered at once (in progress, recently failed, or recently ended).
 pub const START_ATTEMPT_CAPACITY: usize = 64;
-/// How long a failed attempt stays visible on the status route after it failed.
+/// How long a failed attempt or ended session stays visible on the status route.
 pub const START_ATTEMPT_TTL: Duration = Duration::from_secs(60);
+/// Time without media output after which a playing session reports `stalled`.
+pub const OUTPUT_STALL_AFTER: Duration = Duration::from_secs(10);
 
 type StreamKey = (String, String);
 
@@ -28,8 +31,11 @@ pub enum StartPhase {
     Buffering,
     /// The session has produced media output.
     Playing,
-    /// The start failed; see the accompanying [`StartError`].
+    /// The start failed, or the session failed after it started; see the accompanying
+    /// [`StartError`].
     Failed,
+    /// The session ended after it started; see the accompanying [`EndReason`].
+    Ended,
 }
 
 impl StartPhase {
@@ -40,6 +46,31 @@ impl StartPhase {
             Self::Buffering => "buffering",
             Self::Playing => "playing",
             Self::Failed => "failed",
+            Self::Ended => "ended",
+        }
+    }
+}
+
+/// Why a session that had started left the manager without failing. Serialized as the
+/// lowercase `reason` string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndReason {
+    /// Stopped by an operator (`DELETE /streams/...`) or engine shutdown.
+    Stopped,
+    /// Retired after its last client (and every other owner) left.
+    Idle,
+    /// The source stopped producing media: the upstream ended or the engine gave up on it.
+    SourceEnded,
+}
+
+impl EndReason {
+    pub const ALL: [EndReason; 3] = [Self::Stopped, Self::Idle, Self::SourceEnded];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Idle => "idle",
+            Self::SourceEnded => "source_ended",
         }
     }
 }
@@ -177,6 +208,7 @@ pub enum AttemptStatus {
     Resolving,
     Connecting,
     Failed(StartError),
+    Ended(EndReason),
 }
 
 impl AttemptStatus {
@@ -185,7 +217,19 @@ impl AttemptStatus {
             Self::Resolving => StartPhase::Resolving,
             Self::Connecting => StartPhase::Connecting,
             Self::Failed(_) => StartPhase::Failed,
+            Self::Ended(_) => StartPhase::Ended,
         }
+    }
+
+    pub fn end_reason(&self) -> Option<EndReason> {
+        match self {
+            Self::Ended(reason) => Some(*reason),
+            _ => None,
+        }
+    }
+
+    fn is_settled(&self) -> bool {
+        matches!(self, Self::Failed(_) | Self::Ended(_))
     }
 
     pub fn error(&self) -> Option<&StartError> {
@@ -200,7 +244,7 @@ struct Attempt {
     key: StreamKey,
     seq: u64,
     status: AttemptStatus,
-    failed_at: Option<Instant>,
+    settled_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -213,7 +257,7 @@ impl AttemptLog {
     fn prune(&mut self, now: Instant) {
         self.entries.retain(|attempt| {
             attempt
-                .failed_at
+                .settled_at
                 .is_none_or(|at| now.saturating_duration_since(at) < START_ATTEMPT_TTL)
         });
     }
@@ -240,32 +284,52 @@ impl StartAttempts {
     }
 
     fn begin_at(self: &Arc<Self>, key: StreamKey, now: Instant) -> StartAttempt {
-        let mut log = self.log.lock().unwrap();
-        log.prune(now);
-        log.entries.retain(|attempt| attempt.key != key);
-        if log.entries.len() >= START_ATTEMPT_CAPACITY {
-            // Evict the oldest failure first; in-progress attempts only when none is settled.
-            let victim = log
-                .entries
-                .iter()
-                .position(|attempt| attempt.failed_at.is_some())
-                .unwrap_or(0);
-            log.entries.remove(victim);
-        }
-        let seq = log.next_seq;
-        log.next_seq = log.next_seq.wrapping_add(1);
-        log.entries.push_back(Attempt {
-            key: key.clone(),
-            seq,
-            status: AttemptStatus::Resolving,
-            failed_at: None,
-        });
+        let seq = self.insert(key.clone(), AttemptStatus::Resolving, now);
         StartAttempt {
             attempts: self.clone(),
             key,
             seq,
             armed: true,
         }
+    }
+
+    /// Record that the session for `key` ended (or failed) after it started, replacing any
+    /// earlier record for it. It stays visible for [`START_ATTEMPT_TTL`], until a new start
+    /// for the same key replaces it. Only settled statuses are accepted.
+    pub fn record_end(&self, key: StreamKey, status: AttemptStatus) {
+        self.record_end_at(key, status, Instant::now());
+    }
+
+    fn record_end_at(&self, key: StreamKey, status: AttemptStatus, now: Instant) {
+        debug_assert!(status.is_settled());
+        if status.is_settled() {
+            self.insert(key, status, now);
+        }
+    }
+
+    fn insert(&self, key: StreamKey, status: AttemptStatus, now: Instant) -> u64 {
+        let mut log = self.log.lock().unwrap();
+        log.prune(now);
+        log.entries.retain(|attempt| attempt.key != key);
+        if log.entries.len() >= START_ATTEMPT_CAPACITY {
+            // Evict the oldest settled record first; in-progress attempts only when none is.
+            let victim = log
+                .entries
+                .iter()
+                .position(|attempt| attempt.settled_at.is_some())
+                .unwrap_or(0);
+            log.entries.remove(victim);
+        }
+        let seq = log.next_seq;
+        log.next_seq = log.next_seq.wrapping_add(1);
+        let settled_at = status.is_settled().then_some(now);
+        log.entries.push_back(Attempt {
+            key,
+            seq,
+            status,
+            settled_at,
+        });
+        seq
     }
 
     /// The recorded attempt for `key`, if it is in progress or failed within the TTL.
@@ -287,10 +351,10 @@ impl StartAttempts {
         if let Some(index) = log.position(key, seq) {
             let attempt = &mut log.entries[index];
             // Failure is terminal: a late progress report must not revive it or its expiry.
-            if attempt.failed_at.is_some() {
+            if attempt.settled_at.is_some() {
                 return;
             }
-            attempt.failed_at = matches!(status, AttemptStatus::Failed(_)).then_some(now);
+            attempt.settled_at = status.is_settled().then_some(now);
             attempt.status = status;
         }
     }
@@ -396,13 +460,21 @@ mod tests {
             StartPhase::Buffering,
             StartPhase::Playing,
             StartPhase::Failed,
+            StartPhase::Ended,
         ]
         .iter()
         .map(|p| p.as_str())
         .collect();
         assert_eq!(
             phases,
-            ["resolving", "connecting", "buffering", "playing", "failed"]
+            [
+                "resolving",
+                "connecting",
+                "buffering",
+                "playing",
+                "failed",
+                "ended"
+            ]
         );
         assert_eq!(
             StartError::new(StartErrorCode::NoSpace).to_json(),
@@ -539,6 +611,52 @@ mod tests {
         assert_eq!(attempts.status(&key("live-0")), None);
         drop(live);
         assert_eq!(attempts.len(), 0);
+    }
+
+    #[test]
+    fn end_reasons_have_stable_strings() {
+        let reasons: Vec<_> = EndReason::ALL.iter().map(|r| r.as_str()).collect();
+        assert_eq!(reasons, ["stopped", "idle", "source_ended"]);
+        assert_eq!(StartPhase::Ended.as_str(), "ended");
+    }
+
+    #[test]
+    fn ended_sessions_are_retained_for_the_ttl_and_replaced_by_a_new_start() {
+        let attempts = Arc::new(StartAttempts::default());
+        let start = Instant::now();
+        attempts.record_end_at(
+            key("a"),
+            AttemptStatus::Ended(EndReason::SourceEnded),
+            start,
+        );
+        let ended = attempts.status(&key("a")).unwrap();
+        assert_eq!(ended.phase(), StartPhase::Ended);
+        assert_eq!(ended.end_reason(), Some(EndReason::SourceEnded));
+        assert_eq!(ended.error(), None);
+        assert_eq!(
+            attempts.status_at(&key("a"), start + START_ATTEMPT_TTL),
+            None
+        );
+
+        attempts.record_end(key("b"), AttemptStatus::Ended(EndReason::Idle));
+        let restart = attempts.begin(key("b"));
+        assert_eq!(attempts.status(&key("b")), Some(AttemptStatus::Resolving));
+        drop(restart);
+        assert_eq!(attempts.status(&key("b")), None);
+    }
+
+    #[test]
+    fn ended_records_share_the_bound_and_are_evicted_before_in_progress_attempts() {
+        let attempts = Arc::new(StartAttempts::default());
+        let mut live = Vec::new();
+        attempts.record_end(key("ended"), AttemptStatus::Ended(EndReason::Stopped));
+        for n in 0..START_ATTEMPT_CAPACITY - 1 {
+            live.push(attempts.begin(key(&format!("live-{n}"))));
+        }
+        attempts.record_end(key("newest"), AttemptStatus::Ended(EndReason::Idle));
+        assert_eq!(attempts.len(), START_ATTEMPT_CAPACITY);
+        assert_eq!(attempts.status(&key("ended")), None);
+        assert!(attempts.status(&key("live-0")).is_some());
     }
 
     #[test]

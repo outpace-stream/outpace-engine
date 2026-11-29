@@ -5,7 +5,7 @@ use crate::provider::{SourceStats, StatsHandle, TsSource};
 use ace_swarm::types::StreamMetadata;
 use bytes::Bytes;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 use tokio::sync::{broadcast, watch, Mutex};
 
@@ -27,8 +27,10 @@ pub struct StreamSession {
     /// count and the client list can never disagree.
     clients: Arc<std::sync::Mutex<ClientRegistry>>,
     support_pins: AtomicU64,
-    /// Set once by the pump when the first media chunk leaves the session.
-    output_started: Arc<AtomicBool>,
+    /// When the pump last published a media chunk, as [`OutputClock`] ticks; zero before the
+    /// first chunk. Written by the pump only, and amortized: see [`OUTPUT_STAMP_EVERY`].
+    last_output: Arc<AtomicU64>,
+    output_clock: OutputClock,
     stats: Arc<Mutex<SourceStats>>,
     live_stats: Option<StatsHandle>,
     metadata: StreamMetadata,
@@ -77,6 +79,77 @@ pub struct ClientSnapshot {
 struct ClientRegistry {
     next_id: u64,
     entries: Vec<(u64, ClientInfo)>,
+}
+
+/// Most chunks the pump publishes back to back (its source never waiting) before it reads the
+/// clock again. Bounds how stale [`StreamSession::output_idle`] can be during a burst.
+const OUTPUT_STAMP_EVERY: u32 = 256;
+
+/// Millisecond ticks since a session was created, offset by one so that zero can mean
+/// "no output yet" in a single atomic. A `u64` of milliseconds never wraps in practice.
+///
+/// Linux and Android read `CLOCK_MONOTONIC_COARSE` (one tick resolution, a few ms, which is
+/// ample for a seconds-scale stall threshold) because the pump reads it per waited chunk;
+/// other platforms, and kernels without the coarse clock, use [`std::time::Instant`].
+#[derive(Clone, Copy)]
+struct OutputClock {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    origin_ms: u64,
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    origin: std::time::Instant,
+}
+
+impl OutputClock {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn new() -> Self {
+        Self {
+            origin_ms: coarse_monotonic_ms(),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn elapsed_ms(&self) -> u64 {
+        coarse_monotonic_ms().saturating_sub(self.origin_ms)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn now(&self) -> u64 {
+        self.elapsed_ms().min(u64::MAX - 1) + 1
+    }
+
+    fn since(&self, tick: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(self.now().saturating_sub(tick))
+    }
+}
+
+/// `CLOCK_MONOTONIC_COARSE` in milliseconds, falling back to a process-wide
+/// [`std::time::Instant`] origin when the kernel lacks the coarse clock.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn coarse_monotonic_ms() -> u64 {
+    static FALLBACK_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts) } == 0 {
+        let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+        let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+        return secs.saturating_mul(1000).saturating_add(nanos / 1_000_000);
+    }
+    let origin = FALLBACK_ORIGIN.get_or_init(std::time::Instant::now);
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn unix_now() -> u64 {
@@ -167,22 +240,39 @@ impl StreamSession {
         let weak_tx = tx.downgrade();
         let pump_tx = tx;
         let pump_stats = stats.clone();
-        let output_started = Arc::new(AtomicBool::new(false));
-        let pump_output_started = output_started.clone();
+        let output_clock = OutputClock::new();
+        let last_output = Arc::new(AtomicU64::new(0));
+        let pump_last_output = last_output.clone();
         let failed_sources = cleanup.failed_sources();
         let mut control = cleanup.spawn(move |mut cancel| async move {
             use futures::FutureExt;
             let pull_result = std::panic::AssertUnwindSafe(async {
-                // Local copy: one shared store per session, not per chunk.
-                let mut started = false;
+                // Chunks published since `last_output` was last stamped. The clock is read for
+                // the first chunk, for each chunk the source had to wait for (so a stall is
+                // measured from the last real output), every `OUTPUT_STAMP_EVERY` chunks of a
+                // burst the source returns without waiting, and at EOF.
+                let mut unstamped: u32 = 0;
+                let stamp = |unstamped: &mut u32| {
+                    pump_last_output.store(output_clock.now(), Ordering::Release);
+                    *unstamped = 0;
+                };
                 loop {
-                    let chunk = tokio::select! {
-                        biased;
-                        _ = async {
-                            if *cancel.borrow_and_update() { return; }
-                            let _ = cancel.changed().await;
-                        } => break,
-                        chunk = source.next() => chunk,
+                    let mut waited = false;
+                    let chunk = {
+                        let mut next = source.next();
+                        let next = std::future::poll_fn(|cx| {
+                            let poll = std::future::Future::poll(next.as_mut(), cx);
+                            waited |= poll.is_pending();
+                            poll
+                        });
+                        tokio::select! {
+                            biased;
+                            _ = async {
+                                if *cancel.borrow_and_update() { return; }
+                                let _ = cancel.changed().await;
+                            } => break,
+                            chunk = next => chunk,
+                        }
                     };
                     let Some(chunk) = chunk else { break };
                     if *cancel.borrow() {
@@ -204,10 +294,16 @@ impl StreamSession {
                         None => StreamEvent::Data(chunk),
                     };
                     let _ = pump_tx.send(event);
-                    if !started {
-                        started = true;
-                        pump_output_started.store(true, Ordering::Release);
+                    unstamped += 1;
+                    if waited
+                        || unstamped >= OUTPUT_STAMP_EVERY
+                        || pump_last_output.load(Ordering::Relaxed) == 0
+                    {
+                        stamp(&mut unstamped);
                     }
+                }
+                if unstamped != 0 {
+                    stamp(&mut unstamped);
                 }
             })
             .catch_unwind()
@@ -231,7 +327,8 @@ impl StreamSession {
             tx: weak_tx,
             clients: Arc::default(),
             support_pins: AtomicU64::new(0),
-            output_started,
+            last_output,
+            output_clock,
             stats,
             live_stats,
             metadata,
@@ -302,7 +399,15 @@ impl StreamSession {
 
     /// True once the session has published its first media chunk.
     pub fn output_started(&self) -> bool {
-        self.output_started.load(Ordering::Acquire)
+        self.last_output.load(Ordering::Acquire) != 0
+    }
+
+    /// Time since the session last published a media chunk; `None` before the first one.
+    pub fn output_idle(&self) -> Option<std::time::Duration> {
+        match self.last_output.load(Ordering::Acquire) {
+            0 => None,
+            tick => Some(self.output_clock.since(tick)),
+        }
     }
 
     pub fn subscriber_count(&self) -> u64 {
@@ -360,6 +465,79 @@ mod tests {
     use crate::provider::StreamProvider;
     use crate::testprovider::TestProvider;
     use ace_swarm::types::StreamMetadata;
+
+    /// Bounded synthetic benchmark of the session pump: one source, one draining subscriber.
+    /// `burst` sources return every chunk immediately; `channel` sources are fed by a producer
+    /// task over a bounded channel, as the live swarm source is.
+    /// `cargo test --release -p ace-engine session_pump_measurement -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "measurement; run in release with --ignored --nocapture"]
+    async fn session_pump_measurement() {
+        const CHUNKS: u64 = 2_000_000;
+        struct Counted {
+            left: u64,
+            chunk: Bytes,
+            feed: Option<tokio::sync::mpsc::Receiver<Bytes>>,
+        }
+        #[async_trait::async_trait]
+        impl TsSource for Counted {
+            async fn next(&mut self) -> Option<Bytes> {
+                if let Some(feed) = &mut self.feed {
+                    return feed.recv().await;
+                }
+                if self.left == 0 {
+                    return None;
+                }
+                self.left -= 1;
+                Some(self.chunk.clone())
+            }
+            fn stats(&self) -> SourceStats {
+                SourceStats::default()
+            }
+        }
+        for mode in ["burst", "channel"] {
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..5 {
+                let chunk = Bytes::from(vec![0x47u8; 188 * 7]);
+                let feed = (mode == "channel").then(|| {
+                    let (tx, rx) = tokio::sync::mpsc::channel(64);
+                    let chunk = chunk.clone();
+                    tokio::spawn(async move {
+                        for _ in 0..CHUNKS {
+                            if tx.send(chunk.clone()).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    rx
+                });
+                let source = Counted {
+                    left: CHUNKS,
+                    chunk,
+                    feed,
+                };
+                let started = std::time::Instant::now();
+                let session = StreamSession::start(Box::new(source), 4096);
+                let mut sub = session.subscribe();
+                let mut received = 0u64;
+                loop {
+                    match sub.rx.recv().await {
+                        Ok(_) => received += 1,
+                        Err(broadcast::error::RecvError::Lagged(n)) => received += n,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                let elapsed = started.elapsed();
+                assert_eq!(received, CHUNKS);
+                assert!(session.stop().await);
+                best = best.min(elapsed);
+            }
+            eprintln!(
+                "session_pump_measurement: mode={mode} {CHUNKS} chunks, best of 5 {best:?} ({:.1} ns/chunk)",
+                best.as_nanos() as f64 / CHUNKS as f64
+            );
+        }
+    }
 
     #[tokio::test]
     async fn playback_failure_survives_decorators_eof_and_confirmed_cleanup() {

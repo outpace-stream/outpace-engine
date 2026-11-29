@@ -532,6 +532,7 @@ async fn open_for_lease(
 pub(super) async fn ace_playback(
     State(s): State<AppState>,
     client: ClientAddr,
+    headers: HeaderMap,
     Path((id, token)): Path<(String, String)>,
 ) -> Response {
     let Some(network) = ace_network(&s) else {
@@ -565,7 +566,14 @@ pub(super) async fn ace_playback(
         Err(error) => {
             // Provider messages may embed identifiers or credentials. Log only the typed
             // category, and keep both logs and response bodies independent of that text.
+            let typed = StartError::from_provider(&error);
+            let json = accepts_json(&headers);
             let (status, category, reason) = match error {
+                ProviderError::CapacityExhausted if json => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "CapacityExhausted",
+                    "session capacity reached",
+                ),
                 ProviderError::CapacityExhausted => return super::streams::capacity_error(),
                 ProviderError::DirectHls(origin) => {
                     // Late resolution found an origin: this lease never owned a local source.
@@ -618,12 +626,44 @@ pub(super) async fn ace_playback(
                 "[ace-compat] playback start failed: error={category} status={}",
                 status.as_u16()
             );
+            if json {
+                return compat_start_error_json(status, category, &typed);
+            }
             if status == StatusCode::NOT_FOUND {
                 status.into_response()
             } else {
                 (status, reason).into_response()
             }
         }
+    }
+}
+
+/// Whether the client asked for a JSON error body (`Accept: application/json`). Media clients
+/// send `*/*` or nothing and keep the plain-text bodies.
+fn accepts_json(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|media| {
+            media
+                .split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+        })
+}
+
+/// A compat start failure as `{"error": {"code", "message", "category"}}`: the native stable
+/// `code` (see [`StartError`]) plus the compat `category` that is otherwise only logged.
+fn compat_start_error_json(status: StatusCode, category: &str, error: &StartError) -> Response {
+    let mut body = error.to_json();
+    body["category"] = json!(category);
+    let body = Json(json!({ "error": body }));
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        (status, [(header::RETRY_AFTER, "1")], body).into_response()
+    } else {
+        (status, body).into_response()
     }
 }
 

@@ -62,6 +62,9 @@ A status response looks like this:
   "id": "cid:0123456789abcdef0123456789abcdef01234567",
   "phase": "playing",
   "error": null,
+  "reason": null,
+  "idle_ms": 40,
+  "stalled": false,
   "clients": 1,
   "client_list": [{"address": "192.168.1.20", "since": 1763100000}],
   "peers": 4,
@@ -77,8 +80,11 @@ A status response looks like this:
 
 | Field | Meaning |
 | --- | --- |
-| `phase` | Where the start is: `resolving`, `connecting`, `buffering`, `playing` or `failed`. See below. |
+| `phase` | Where the stream is: `resolving`, `connecting`, `buffering`, `playing`, `failed` or `ended`. See below. |
 | `error` | `{"code": ..., "message": ...}` when `phase` is `failed`, otherwise `null`. |
+| `reason` | Why the stream ended (`stopped`, `idle` or `source_ended`) when `phase` is `ended`, otherwise `null`. See [After a stream ends](#after-a-stream-ends). |
+| `idle_ms` | Milliseconds since the stream last sent out media, or `null` before the first media. It is updated at least every few hundred chunks, so during a fast burst it can lag by a fraction of a second. |
+| `stalled` | `true` while `phase` is `playing` but no media has gone out for 10 seconds or more, for example because every upstream peer is gone. It turns `false` again when media resumes. |
 | `clients` | Viewers of the stream: direct MPEG-TS players and compatibility HLS leases. Native HLS (`.m3u8`) viewers don't add to it. See [Who is watching](#who-is-watching). |
 | `client_list` | One `{"address", "since"}` entry per client, oldest first, at most 64. See [Who is watching](#who-is-watching). |
 | `peers` | Connected upstream peers. |
@@ -91,15 +97,16 @@ A status response looks like this:
 
 #### Start phase
 
-`phase` tells a player or app why a stream hasn't started yet:
+`phase` tells a player or app why a stream hasn't started yet, or whether it stopped:
 
 | `phase` | Meaning |
 | --- | --- |
 | `resolving` | Resolving the id to its descriptor. |
 | `connecting` | Descriptor known; looking for and connecting to peers. |
 | `buffering` | Connected to peers; waiting for the first media. |
-| `playing` | Media is flowing out of the stream. |
-| `failed` | The start failed; `error` says why. A running stream also reports `failed` when [audio normalisation](HLS-Output#audio-normalisation) failed before any media went out. |
+| `playing` | Media has started flowing out of the stream. `playing` stays set during a stall; check `stalled` and `idle_ms`. |
+| `failed` | The start failed; `error` says why. A running stream also reports `failed` when [audio normalisation](HLS-Output#audio-normalisation) failed before any media went out, or once its source has ended after audio normalisation failed. |
+| `ended` | The stream ended after it started; `reason` says why. See [After a stream ends](#after-a-stream-ends). |
 
 The status route answers from the moment a playback URL is opened, before the stream exists.
 While it is still `resolving` or `connecting`, and for about 60 seconds after a start
@@ -118,11 +125,42 @@ While it is still `resolving` or `connecting`, and for about 60 seconds after a 
 }
 ```
 
-Outpace remembers at most 64 such start attempts. A new start of the same stream replaces the
-old record. A stopped or cancelled start leaves none.
+Outpace remembers at most 64 such start attempts and ended streams in total. A new start of the
+same stream replaces the old record. A start that is stopped or cancelled before the stream
+exists leaves none.
+
+#### After a stream ends
+
+When a stream that has started stops, its status keeps answering for about 60 seconds with
+the same short response, `"phase": "ended"` and a `reason`, before it returns `404`:
+
+```json
+{
+  "network": "ace",
+  "id": "cid:0123456789abcdef0123456789abcdef01234567",
+  "phase": "ended",
+  "error": null,
+  "reason": "source_ended",
+  "idle_ms": null,
+  "stalled": false,
+  "clients": 0,
+  "client_list": [],
+  "peers": 0
+}
+```
+
+| `reason` | Meaning |
+| --- | --- |
+| `stopped` | Stopped with `DELETE /streams/<network>/<id>`. |
+| `idle` | Torn down after its last viewer, HLS client and lease left. |
+| `source_ended` | The source stopped producing media: the upstream ended, or Outpace gave up on it. Viewers that are still connected see the end of the stream. A running stream reports `ended` with this reason from the moment its source ends until it is torn down. |
+
+If [audio normalisation](HLS-Output#audio-normalisation) had failed, the stream reports
+`"phase": "failed"` with the `error` instead. A player that sees its stream end can read
+`reason` to decide whether to reopen it (`idle`, `source_ended`) or not (`stopped`).
 
 The status route never starts a stream. It returns `404` when the stream isn't running and
-has no recent start attempt. Use it (and `/streams`) for monitoring. **Don't poll a playback
+has no recent start attempt or end record. Use it (and `/streams`) for monitoring. **Don't poll a playback
 URL as a health check**, because that starts or keeps alive a real stream.
 
 ### Who is watching
@@ -366,6 +404,17 @@ curl "http://127.0.0.1:6878/ace/getstream?content_id=0123456789abcdef0123456789a
 - Stop with `command_url?method=stop`.
 - Always check **both** the HTTP status and the JSON `error` field. Most errors come back as HTTP
   `200` with `response: null`.
+- If opening `playback_url` fails, the response is plain text (for example `502` with
+  `stream start failed`). Send `Accept: application/json` to get the cause as JSON instead, with
+  the same status code:
+
+  ```json
+  {"error": {"code": "no_peers", "message": "no peer is sharing this stream", "category": "NoPeers"}}
+  ```
+
+  `code` is one of the [native error codes](#native-error-responses). `category` is the
+  compatibility layer's own, finer name for the failure (such as `Backend`, `NoPeers`, `Network`,
+  `ResolverBusy`, `Unresolvable` or `CapacityExhausted`). A `503` keeps `Retry-After: 1`.
 - Treat the returned URLs as opaque. Don't build URLs from `infohash` or `playback_session_id`.
 - A TS `format=json` request doesn't start the stream by itself. Opening `playback_url` starts
   it, and so does the first read of `stat_url`. `status` is `prebuf` while the stream starts and
