@@ -14,6 +14,7 @@
 //! `fallback` starts direct and engages the proxy engine-wide, for the rest of the process,
 //! the first time a live start finds no peers.
 
+use crate::catalog_hosts::CatalogEndpoint;
 use crate::socks5::{self, Credentials, Socks5Error, TargetAddr};
 use ace_peer::session::PeerSession;
 use ace_tracker::codec::{
@@ -557,6 +558,44 @@ pub(crate) async fn connect_host(host: &str, port: u16) -> std::io::Result<TcpSt
     Ok(Box::pin(proxied(i, target, HANDSHAKE_TIMEOUT)).await?)
 }
 
+/// Dial a catalog endpoint for one `/gettorrent` request. A literal address is dialed as is,
+/// with no resolver work. Through the proxy a host name is resolved remotely; directly it goes
+/// through the bounded discovery resolver. The caller's per-host timeout bounds all of it.
+pub(crate) async fn connect_catalog(endpoint: &CatalogEndpoint) -> std::io::Result<TcpStream> {
+    let Some(i) = active_installed() else {
+        return match endpoint {
+            CatalogEndpoint::Ip(address) => TcpStream::connect(*address).await,
+            CatalogEndpoint::Name { .. } => {
+                connect_resolved(&crate::resolver::Resolver::global(), &endpoint.to_string()).await
+            }
+        };
+    };
+    Ok(Box::pin(proxied(i, catalog_target(endpoint), HANDSHAKE_TIMEOUT)).await?)
+}
+
+/// The SOCKS5 `CONNECT` target for a catalog endpoint: names stay names for the proxy.
+fn catalog_target(endpoint: &CatalogEndpoint) -> TargetAddr<'_> {
+    match endpoint {
+        CatalogEndpoint::Ip(address) => TargetAddr::Ip(*address),
+        CatalogEndpoint::Name { host, port } => TargetAddr::Domain(host, *port),
+    }
+}
+
+/// Resolve `host:port` with the bounded resolver and dial its addresses in order.
+async fn connect_resolved(
+    resolver: &crate::resolver::Resolver,
+    authority: &str,
+) -> std::io::Result<TcpStream> {
+    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "no catalog address");
+    for address in resolver.lookup(authority).await? {
+        match TcpStream::connect(address).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
 /// Announce to a UDP tracker through the active proxy's UDP relay, advertising port 0.
 /// Returns `None` when no proxy is active (the caller announces directly). After the proxy
 /// refuses `UDP ASSOCIATE` once, every later call returns an empty list without traffic.
@@ -692,6 +731,61 @@ mod tests {
     use ace_tracker::codec::{build_announce_response, build_connect_response};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn catalog_targets_keep_names_for_proxy_side_resolution() {
+        let hosts = crate::catalog_hosts::CatalogHosts::parse(
+            "catalog.example.net:80,192.0.2.10,[2001:db8::10]:8082",
+        )
+        .unwrap();
+        let targets: Vec<_> = hosts.endpoints().iter().map(catalog_target).collect();
+        assert_eq!(
+            targets,
+            [
+                TargetAddr::Domain("catalog.example.net", 80),
+                TargetAddr::Ip("192.0.2.10:8081".parse().unwrap()),
+                TargetAddr::Ip("[2001:db8::10]:8082".parse().unwrap()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_names_resolve_through_the_bounded_resolver_in_address_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = listener.local_addr().unwrap();
+        // A closed loopback port first: the dial falls through to the next address.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let resolver = crate::resolver::Resolver::controlled(move |host| {
+            record.lock().unwrap().push(host.to_owned());
+            Ok(vec![closed_addr, open])
+        });
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap().1 });
+        let stream = connect_resolved(&resolver, "catalog.test:8081")
+            .await
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), open);
+        accept.await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["catalog.test:8081"]);
+
+        let failing = crate::resolver::Resolver::controlled(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "nxdomain",
+            ))
+        });
+        assert!(connect_resolved(&failing, "missing.test:8081")
+            .await
+            .is_err());
+        let empty = crate::resolver::Resolver::controlled(|_| Ok(Vec::new()));
+        assert!(connect_resolved(&empty, "empty.test:8081").await.is_err());
+        for resolver in [resolver, failing, empty] {
+            resolver.finish_controlled().await;
+        }
+    }
 
     const PLACEHOLDER: [u8; 20] = [
         0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
