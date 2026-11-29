@@ -152,9 +152,14 @@ time, and a stream that doesn't take a peer within a second hands it back for se
 Once the stream has answered a peer with its own handshake, the peer is an upstream from then
 on, and is not handed back for serving. When the stream drops it, or turns it down after that
 point because the live edge moved on while the handshake was being sent, the connection closes
-like that of any other upstream. The peer can connect again and be served. An adopted inbound
-peer never keeps a stream going on its own: when it is the last upstream left, Outpace closes
-it and looks for peers it can dial, as it does when no upstream is left.
+like that of any other upstream. An adopted inbound peer never keeps a stream going on its
+own: when it is the last upstream left, Outpace closes it and looks for peers it can dial, as it
+does when no upstream is left.
+
+After a stream drops or closes an adopted inbound peer, that IP address is not adopted again
+for two minutes. Its next connections during that time are served exactly as without the
+setting, so a peer that only came to download is not cut off on every reconnect. Outpace
+remembers up to eight such addresses at a time.
 
 The live edge Outpace follows needs two upstreams to agree once media is playing, so a single
 adopted inbound peer cannot move it on its own. Private peer mode streams never adopt inbound
@@ -165,6 +170,7 @@ The decisions are logged:
 ```text
 [inbound] <peer>: offered to live pool (window max=1209 floor=1205)
 [inbound] <peer>: window max=1100 below pool floor 1205; serving
+[inbound] <peer>: recently dropped by a live pool; serving
 [inbound] <peer>: not adopted; serving
 [ace] <peer>: inbound peer no longer eligible after activation; closing
 [ace] <peer>: adopted inbound peer is the last upstream; closing it

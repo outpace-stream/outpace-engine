@@ -16,7 +16,8 @@
 //! seeder answering after our client handshake would send the peer a second, conflicting
 //! one). Each pool holds at most one queued offer and at most one adopted inbound peer, the
 //! waiting is done by the listener's existing connection task, and the pool admits an
-//! adopted peer through its normal refill path and slot limits.
+//! adopted peer through its normal refill path and slot limits. An address whose adopted
+//! connection a pool dropped or closed is not adopted again during a short, bounded cooldown.
 use super::*;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex as StdMutex;
@@ -33,6 +34,13 @@ const PEEK_BYTES: usize = 64 * 1024;
 /// for the pool's verdict once it has claimed it. The pool decides without awaiting, so the
 /// second wait is only a backstop that bounds how long the listener holds admission permits.
 const OFFER_WAIT: Duration = Duration::from_secs(1);
+/// How long an address whose adopted connection a pool dropped or closed goes straight to the
+/// seeder. Without it a peer that only downloads could reconnect and be adopted again, losing
+/// its download connection on every cycle.
+const COOLDOWN: Duration = Duration::from_secs(120);
+/// Addresses remembered for the cooldown. Each pool adopts at most one inbound peer at a time,
+/// so a few entries cover every pool; when full, the entry closest to expiry is replaced.
+const COOLDOWN_SLOTS: usize = 8;
 
 type Slot = Arc<StdMutex<Option<PeerSession<TcpStream>>>>;
 
@@ -45,6 +53,9 @@ fn take(slot: &Slot) -> Option<PeerSession<TcpStream>> {
 pub(crate) struct InboundPorts {
     enabled: AtomicBool,
     ports: StdMutex<HashMap<[u8; 20], Vec<Arc<AdoptionPort>>>>,
+    /// Addresses not to adopt again yet, with their expiry. Shared by all pools, so a pool
+    /// that ends and restarts for the same stream does not re-adopt the peer either.
+    cooldown: StdMutex<[Option<(std::net::Ipv4Addr, Instant)>; COOLDOWN_SLOTS]>,
 }
 
 /// One pool's lock-free adoption state, written by the pool and read by the listener.
@@ -97,6 +108,34 @@ impl InboundPorts {
         })
     }
 
+    /// Keep `ip` from being adopted again for `COOLDOWN` after `now`.
+    pub(super) fn cool_down(&self, ip: std::net::Ipv4Addr, now: Instant) {
+        let mut slots = self.cooldown.lock().unwrap_or_else(|e| e.into_inner());
+        let index = slots
+            .iter()
+            .position(|slot| slot.is_some_and(|(cooling, _)| cooling == ip))
+            .or_else(|| {
+                slots
+                    .iter()
+                    .position(|slot| slot.is_none_or(|(_, until)| until <= now))
+            })
+            .unwrap_or_else(|| {
+                (0..COOLDOWN_SLOTS)
+                    .min_by_key(|&i| slots[i].map(|(_, until)| until))
+                    .unwrap_or(0)
+            });
+        slots[index] = Some((ip, now + COOLDOWN));
+    }
+
+    /// `ip` is still in its cooldown at `now`.
+    pub(super) fn cooling(&self, ip: std::net::Ipv4Addr, now: Instant) -> bool {
+        self.cooldown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|slot| slot.is_some_and(|(cooling, until)| cooling == ip && until > now))
+    }
+
     /// A registered pool for `infohash` currently publishes a free slot.
     #[cfg(test)]
     pub(super) fn has_room(&self, infohash: &[u8; 20]) -> bool {
@@ -128,6 +167,11 @@ impl Registration {
         self.port.floor.store(floor, Ordering::Relaxed);
         self.port.room.store(room, Ordering::Relaxed);
     }
+
+    /// See `InboundPorts::cooling`.
+    pub(super) fn cooling(&self, ip: std::net::Ipv4Addr) -> bool {
+        self.owner.cooling(ip, Instant::now())
+    }
 }
 
 impl Drop for Registration {
@@ -151,6 +195,9 @@ pub(crate) struct PoolInbound {
     /// One per pool, so an unsolicited host can never be the second edge that the trusted
     /// head follows once output exists (#560).
     pub(super) adopted: Option<(u64, SocketAddrV4)>,
+    /// The most recently adopted peer's address, kept after it is released so pieces it
+    /// produced and still waiting for output are never recorded as warm-peer hints.
+    pub(super) last_addr: Option<SocketAddrV4>,
 }
 
 impl PoolInbound {
@@ -158,7 +205,23 @@ impl PoolInbound {
         Self {
             registration,
             adopted: None,
+            last_addr: None,
         }
+    }
+
+    /// Forget the adopted peer once the pool has dropped or closed it, and start its
+    /// address's cooldown so its next connection goes straight to the seeder.
+    pub(super) fn release(&mut self) {
+        if let (Some(registration), Some((_, addr))) = (&self.registration, self.adopted.take()) {
+            registration.owner.cool_down(*addr.ip(), Instant::now());
+        }
+    }
+}
+
+impl Drop for PoolInbound {
+    /// A pool that ends closes its adopted peer along with every other upstream.
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -253,6 +316,10 @@ async fn offer(
     let Ok(std::net::SocketAddr::V4(addr)) = session.get_ref().peer_addr() else {
         return Some(session);
     };
+    if ports.cooling(*addr.ip(), Instant::now()) {
+        crate::alog!("[inbound] {addr}: recently dropped by a live pool; serving");
+        return Some(session);
+    }
     let peeked = tokio::time::timeout(
         WINDOW_PEEK,
         session.peek_extended_handshake(PEEK_FRAMES, PEEK_BYTES),
@@ -322,6 +389,14 @@ async fn resolve(
     // Claimed: the pool gives it back at once or keeps it. Should it ever not answer, the
     // pool owns the connection and the listener stops waiting.
     tokio::time::timeout(OFFER_WAIT, verdict).await.ok()?.ok()
+}
+
+impl InboundOffer {
+    /// Take the session back as the listener does when the pool is too slow to claim it.
+    #[cfg(test)]
+    pub(super) fn reclaim(&self) -> Option<PeerSession<TcpStream>> {
+        take(&self.slot)
+    }
 }
 
 /// A queued offer for `session`, as the listener would send it, and the listener's end of its
@@ -523,6 +598,69 @@ mod tests {
         let stale = expect_offer(&mut rx);
         assert!(stale.claim().is_none(), "the listener already took it back");
         assert!(ports.port_with_room(&IH).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_cooling_address_goes_straight_to_the_seeder() {
+        let ports = ports();
+        let (tx, mut rx) = mpsc::channel(4);
+        let registration = ports.register(IH, tx, 0).unwrap();
+        registration.publish(0, true);
+        ports.cool_down(std::net::Ipv4Addr::LOCALHOST, Instant::now());
+        let (session, _peer) = inbound(100).await;
+        assert_served_intact(offer_inbound(&ports, &IH, session).await, 100).await;
+        assert!(rx.try_recv().is_err(), "never offered");
+    }
+
+    #[test]
+    fn the_cooldown_is_bounded_and_expires() {
+        let ports = InboundPorts::default();
+        let now = Instant::now();
+        let ip = |n: u8| std::net::Ipv4Addr::new(10, 0, 0, n);
+        ports.cool_down(ip(1), now);
+        assert!(ports.cooling(ip(1), now + COOLDOWN - Duration::from_millis(1)));
+        assert!(!ports.cooling(ip(1), now + COOLDOWN));
+        assert!(!ports.cooling(ip(2), now));
+        // Re-cooling an address refreshes its entry rather than taking another slot.
+        for step in 0..COOLDOWN_SLOTS as u32 {
+            ports.cool_down(ip(1), now + Duration::from_secs(step.into()));
+        }
+        assert_eq!(ports.cooldown.lock().unwrap().iter().flatten().count(), 1);
+        // Full: the entry closest to expiry gives way, and the table never grows.
+        for n in 2..=COOLDOWN_SLOTS as u8 + 1 {
+            ports.cool_down(ip(n), now + Duration::from_secs(10 + u64::from(n)));
+        }
+        let later = now + Duration::from_secs(20);
+        assert!(!ports.cooling(ip(1), later), "oldest entry replaced");
+        assert!((2..=COOLDOWN_SLOTS as u8 + 1).all(|n| ports.cooling(ip(n), later)));
+        assert_eq!(ports.cooldown.lock().unwrap().len(), COOLDOWN_SLOTS);
+        // An expired entry is reused before a live one is replaced.
+        ports.cool_down(ip(200), now + COOLDOWN + Duration::from_secs(12));
+        assert!(!ports.cooling(ip(2), now + COOLDOWN + Duration::from_secs(12)));
+        assert!(ports.cooling(ip(9), now + COOLDOWN + Duration::from_secs(12)));
+    }
+
+    #[test]
+    fn a_pool_that_ends_cools_its_adopted_peer() {
+        let ports = ports();
+        let (tx, _rx) = mpsc::channel(1);
+        let mut pool = PoolInbound::new(ports.register(IH, tx, 0));
+        let addr = SocketAddrV4::new(std::net::Ipv4Addr::new(10, 0, 0, 3), 6000);
+        pool.adopted = Some((7, addr));
+        drop(pool);
+        assert!(ports.cooling(*addr.ip(), Instant::now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_after_a_claim_is_bounded() {
+        // Claimed (slot empty), and the pool neither answers nor drops its verdict sender.
+        let (verdict, rx) = oneshot::channel::<PeerSession<TcpStream>>();
+        let started = tokio::time::Instant::now();
+        let outcome =
+            tokio::time::timeout(OFFER_WAIT * 10, resolve(Arc::new(StdMutex::new(None)), rx)).await;
+        assert!(matches!(outcome, Ok(None)), "the listener stops waiting");
+        assert!(started.elapsed() <= OFFER_WAIT * 2);
+        drop(verdict);
     }
 
     #[tokio::test]

@@ -708,6 +708,8 @@ pub(super) struct Continuity {
 pub(super) struct OutputCredit {
     producer: SocketAddrV4,
     kind: CandidateKind,
+    /// Produced by an adopted inbound peer, whose ephemeral address is never a warm-peer hint.
+    inbound: bool,
     credited: std::sync::atomic::AtomicBool,
 }
 

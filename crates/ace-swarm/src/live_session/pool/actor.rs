@@ -259,6 +259,7 @@ impl PoolActor<'_> {
                 advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece)
                     .await;
             record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
+            self.release_departed_inbound();
             self.retire_lone_inbound();
             if self.peers.is_empty() && !self.continuity.has_delivery_work() {
                 return FollowEnd::PeerLost(self.loss_count);
@@ -393,6 +394,14 @@ impl PoolActor<'_> {
             && self.peers.len() < self.live_recovery.max_active_upstreams
     }
 
+    /// Start the cooldown of an adopted inbound peer the pool dropped (stale, lost or
+    /// replaced) since the last turn.
+    fn release_departed_inbound(&mut self) {
+        if self.inbound.adopted.is_some() && self.adopted_inbound().is_none() {
+            self.inbound.release();
+        }
+    }
+
     /// An adopted inbound peer never keeps a pool going on its own: alone it is the only
     /// evidence of the live edge, which a peer that chose to dial us must not be. Close it,
     /// so the pool reconnects through discovery as it would with no peers.
@@ -409,7 +418,7 @@ impl PoolActor<'_> {
                 self.seed.peer_policy.log_endpoint(addr)
             );
         }
-        self.inbound.adopted = None;
+        self.inbound.release();
     }
 
     // Retry wakes and rejected/stale refill receipts deliberately bypass active capacity.
@@ -523,10 +532,14 @@ impl PoolActor<'_> {
     }
 
     async fn on_refill(&mut self, upstream: PoolRefill) -> WakeOutcome {
+        let offered = matches!(upstream, PoolRefill::Inbound(_));
         let Some((upstream, inbound)) =
             receive_pool_refill(upstream, &mut self.learned_pending, self.candidates)
         else {
-            self.maybe_refill(true);
+            // An offer the listener already took back used no refill opportunity of ours.
+            if !offered {
+                self.maybe_refill(true);
+            }
             return WakeOutcome::Continue;
         };
         // An inbound peer's source port is ephemeral: never learn it as a dial candidate.
@@ -535,6 +548,11 @@ impl PoolActor<'_> {
                 .learn(upstream.addr, CandidateKind::Discovered);
         } else if !self.candidates.policy().permits(upstream.addr)
             || !self.inbound_room()
+            || self
+                .inbound
+                .registration
+                .as_ref()
+                .is_some_and(|registration| registration.cooling(*upstream.addr.ip()))
             // One host, one pool connection: a second socket from a peer's address could
             // otherwise add a vote for its own claimed edge (#560).
             || self
@@ -786,6 +804,7 @@ impl PoolActor<'_> {
                 );
                 if inbound {
                     self.inbound.adopted = Some((peer_id, addr));
+                    self.inbound.last_addr = Some(addr);
                 }
                 self.peers.insert(peer_id, runtime);
                 self.peer_count
@@ -1261,7 +1280,7 @@ impl PoolActor<'_> {
                 seed: self.seed,
                 downloaded: self.downloaded,
                 tx: self.tx,
-                adopted_inbound: self.inbound.adopted.map(|(_, addr)| addr),
+                adopted_inbound: self.inbound.last_addr,
             },
             result,
         )
@@ -1297,7 +1316,7 @@ struct OutputContext<'a> {
     seed: &'a SeedConfig,
     downloaded: &'a Arc<AtomicU64>,
     tx: &'a mpsc::Sender<LiveOutput>,
-    /// An adopted inbound peer's ephemeral address, kept out of the warm-peer cache.
+    /// The latest adopted inbound peer's ephemeral address, kept out of the warm-peer cache.
     adopted_inbound: Option<SocketAddrV4>,
 }
 
@@ -1344,6 +1363,7 @@ fn finish_output_step(
                 Arc::new(OutputCredit {
                     producer,
                     kind: candidates.kind(producer),
+                    inbound: adopted_inbound == Some(producer),
                     credited: std::sync::atomic::AtomicBool::new(false),
                 })
             });
@@ -1384,7 +1404,7 @@ fn finish_output_step(
                     peer.produced_output = true;
                 }
                 if info.sig_len > 0
-                    && adopted_inbound != Some(credit.producer)
+                    && !credit.inbound
                     && ace_wire::live_auth::signature_len_from_pubkey_der(&info.source_pubkey)
                         == Some(info.sig_len)
                 {

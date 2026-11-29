@@ -316,3 +316,93 @@ async fn an_inbound_peer_declined_after_our_handshake_is_closed_not_served() {
     );
     assert!(remote.read_message().await.is_err(), "closed");
 }
+
+#[tokio::test]
+async fn a_second_connection_from_a_dialled_host_is_not_adopted() {
+    let mut f = Fixture::new(10, 10, 1);
+    let mut actor = f.actor();
+    assert!(
+        actor.inbound_room(),
+        "a slot is free and no inbound peer is adopted"
+    );
+    let (ours, _, _remote) = connection().await;
+    // The dialled peer's host, on another (ephemeral) port.
+    let same_host = SocketAddrV4::new(*HONEST.ip(), HONEST.port() + 1);
+    let verdict = offer(&mut actor, ours, same_host, 1000).await;
+    assert!(actor.activation.is_none(), "one host, one pool connection");
+    verdict.await.expect("declined before any write");
+    assert_eq!(actor.peers.len(), 1);
+}
+
+/// Adoption enabled on the fixture's registry, with the actor registered for offers.
+fn register(ports: &Arc<inbound::InboundPorts>, actor: &mut PoolActor<'_>) {
+    let (refill, _) = mpsc::channel(1);
+    actor.inbound = inbound::PoolInbound::new(ports.register([0; 20], refill, 0));
+}
+
+#[tokio::test]
+async fn a_dropped_inbound_peer_is_not_adopted_again_during_its_cooldown() {
+    let mut f = Fixture::new(10, 10, 1);
+    let ports = f.seed.registry.inbound_ports().clone();
+    ports.enable();
+    let mut actor = f.actor();
+    register(&ports, &mut actor);
+    let (ours, from, _remote) = connection().await;
+    let verdict = offer(&mut actor, ours, from, 15).await;
+    finish(&mut actor).await;
+    assert!(verdict.await.is_err());
+    let adopted = actor.adopted_inbound().expect("adopted");
+
+    // The pool drops it on its own (stale or lost), and notices on its next turn.
+    drop_peer_runtime(adopted, &mut actor.peers, actor.continuity);
+    assert!(!ports.cooling(*from.ip(), Instant::now()));
+    actor.release_departed_inbound();
+    assert!(actor.inbound.adopted.is_none());
+    assert!(ports.cooling(*from.ip(), Instant::now()));
+    assert!(actor.inbound_room(), "the slot is free again");
+
+    // The same host reconnects from a new port: the pool sends it back to the seeder.
+    let (ours, from, _remote) = connection().await;
+    let verdict = offer(&mut actor, ours, from, 15).await;
+    assert!(actor.activation.is_none());
+    verdict.await.expect("declined before any write");
+}
+
+#[tokio::test]
+async fn retiring_a_lone_inbound_peer_starts_its_cooldown() {
+    let mut f = Fixture::new(10, 10, 1);
+    let ports = f.seed.registry.inbound_ports().clone();
+    ports.enable();
+    let mut actor = f.actor();
+    register(&ports, &mut actor);
+    let (ours, from, _remote) = connection().await;
+    let verdict = offer(&mut actor, ours, from, 15).await;
+    finish(&mut actor).await;
+    assert!(verdict.await.is_err());
+    assert!(actor.adopted_inbound().is_some());
+    drop_peer_runtime(1, &mut actor.peers, actor.continuity);
+    actor.retire_lone_inbound();
+    assert!(actor.peers.is_empty());
+    assert!(ports.cooling(*from.ip(), Instant::now()));
+}
+
+#[tokio::test]
+async fn a_reclaimed_offer_triggers_no_capacity_bypassing_refill() {
+    let mut f = Fixture::new(10, 10, 1);
+    f.candidates.learn(
+        SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+        CandidateKind::Discovered,
+    );
+    let mut actor = f.actor();
+    // A full pool: only the exceptional refill would dial anyone now.
+    actor.live_recovery.max_active_upstreams = 1;
+    let (ours, from, _remote) = connection().await;
+    let (stale, _verdict) = inbound::test_offer(PeerSession::new(ours), from, window(0, 15));
+    assert!(stale.reclaim().is_some(), "the listener took it back");
+    assert!(matches!(
+        actor.on_refill(PoolRefill::Inbound(stale)).await,
+        WakeOutcome::Continue
+    ));
+    assert!(actor.learned_pending.is_empty(), "no refill dial started");
+    assert!(actor.learned_connects.is_empty());
+}
