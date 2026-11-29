@@ -85,6 +85,42 @@ pub(super) struct AceVodContent {
     /// Set when a disk cache write failed because the disk is full. The running range stops,
     /// and every later range open fails with `no_space` until the handle is dropped.
     pub(super) no_space: Arc<std::sync::atomic::AtomicBool>,
+    /// Per-file free-space preflight for a multi-file torrent; `None` for single-file content
+    /// (checked once at resolution) and for test handles that skip the disk check.
+    pub(super) file_preflight: Option<FilePreflight>,
+}
+
+/// Selected-file disk preflight state: one bit per raw `info.files` index whose check passed,
+/// so each file is checked at most once per resolved handle (as a single-file VOD is checked
+/// once per resolution). Bounded by the decoder's file-count limit.
+pub(super) struct FilePreflight {
+    passed: Box<[std::sync::atomic::AtomicU64]>,
+    cache_dir: std::path::PathBuf,
+    reserve: u64,
+}
+
+impl FilePreflight {
+    pub(super) fn new(files: usize, cache_dir: std::path::PathBuf, reserve: u64) -> Self {
+        Self {
+            passed: (0..files.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            cache_dir,
+            reserve,
+        }
+    }
+
+    fn passed(&self, index: usize) -> bool {
+        self.passed.get(index / 64).is_some_and(|word| {
+            word.load(std::sync::atomic::Ordering::Acquire) & (1 << (index % 64)) != 0
+        })
+    }
+
+    fn mark(&self, index: usize) {
+        if let Some(word) = self.passed.get(index / 64) {
+            word.fetch_or(1 << (index % 64), std::sync::atomic::Ordering::AcqRel);
+        }
+    }
 }
 
 impl AceVodContent {
@@ -250,6 +286,73 @@ impl VodContent for AceVodContent {
             remaining: emit_len,
             emit_len,
         }))
+    }
+
+    fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+        self.info.files.as_deref()
+    }
+
+    /// Check that the selected file's covering pieces, minus those the shared store already
+    /// holds, fit on the disk cache. Runs once per file per handle: one store inspection and
+    /// one free-space query, never on the piece path.
+    async fn prepare_file(&self, index: usize) -> Result<(), ProviderError> {
+        let Some(file) = self
+            .info
+            .files
+            .as_deref()
+            .and_then(|files| files.get(index))
+        else {
+            return Err(ProviderError::Backend("VOD file index out of range".into()));
+        };
+        let Some(preflight) = &self.file_preflight else {
+            return Ok(());
+        };
+        if file.length == 0 || preflight.passed(index) {
+            return Ok(());
+        }
+        let piece_length = self.info.piece_length;
+        let first_piece = file.offset / piece_length;
+        let end_piece = (file.offset + file.length - 1) / piece_length + 1;
+        let covering =
+            (end_piece * piece_length).min(self.info.total_length) - first_piece * piece_length;
+        let (budget, held) = {
+            let guard = self.store.0.lock().await;
+            if !guard.is_disk_backed() {
+                preflight.mark(index);
+                return Ok(());
+            }
+            let held = guard
+                .have_pieces()
+                .into_iter()
+                .filter(|piece| (first_piece..end_piece).contains(piece))
+                .map(|piece| self.info.piece_size(piece))
+                .sum::<u64>();
+            (guard.max_bytes(), held)
+        };
+        let dir = preflight.cache_dir.clone();
+        let available =
+            tokio::task::spawn_blocking(move || crate::disk_space::available_bytes(&dir))
+                .await
+                .ok()
+                .flatten();
+        crate::disk_space::check_fit(
+            covering,
+            budget,
+            held,
+            self.info.chunk_length,
+            available,
+            preflight.reserve,
+        )
+        .map_err(|no_space| {
+            crate::alog!(
+                "[vod] file start refused: code=no_space required={} available={}",
+                no_space.required,
+                no_space.available
+            );
+            ProviderError::NoSpace(no_space.message())
+        })?;
+        preflight.mark(index);
+        Ok(())
     }
 }
 

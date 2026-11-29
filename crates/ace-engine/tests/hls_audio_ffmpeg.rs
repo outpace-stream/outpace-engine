@@ -66,6 +66,12 @@ impl ace_engine::provider::VodContent for MemoryVod {
             self.0.slice(start as usize..=end as usize),
         ))))
     }
+    fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+        None
+    }
+    async fn prepare_file(&self, _index: usize) -> Result<(), ace_engine::provider::ProviderError> {
+        Ok(())
+    }
 }
 
 #[async_trait]

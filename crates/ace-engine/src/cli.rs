@@ -108,8 +108,9 @@ pub struct PlayArgs {
     /// Bootstrap peer to try in addition to configured discovery (repeatable).
     #[arg(long = "peer")]
     pub peers: Vec<SocketAddrV4>,
-    /// Treat the target as a single-file VOD: download it, verify each piece against the
-    /// transport's SHA-1 hashes, and write the verified bytes to stdout (instead of a live TS).
+    /// Treat the target as a VOD: download it, verify each piece against the descriptor's
+    /// SHA-1 hashes, and write the verified bytes to stdout (instead of a live TS). A
+    /// multi-file torrent needs the URI `index=N` option (zero-based raw metainfo file index).
     #[arg(long)]
     pub vod: bool,
 }
@@ -117,23 +118,36 @@ pub struct PlayArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackTarget {
     pub provider_id: String,
+    /// The URI `index` option, kept only by [`Self::parse_vod`]; `None` when absent.
+    pub file_index: Option<u32>,
 }
 
 impl PlaybackTarget {
+    /// Parse a live (or default-file) playback target. A non-default URI `index` is refused.
     pub fn parse(input: &str) -> Result<Self, String> {
+        Self::parse_with(input, false)
+    }
+
+    /// Parse a native VOD target, keeping any URI `index=N` file selector.
+    pub fn parse_vod(input: &str) -> Result<Self, String> {
+        Self::parse_with(input, true)
+    }
+
+    fn parse_with(input: &str, vod: bool) -> Result<Self, String> {
         let input = input.trim();
         if let Some(alias) = input.strip_prefix("local:") {
             return crate::local_descriptors::alias_valid(alias)
                 .then(|| Self {
                     provider_id: input.to_owned(),
+                    file_index: None,
                 })
                 .ok_or_else(|| "invalid local descriptor alias".into());
         }
         if let Some(rest) = input.strip_prefix("acestream://") {
             let rest = rest.split('#').next().unwrap_or("");
             let (id, query) = rest.split_once('?').unwrap_or((rest, ""));
-            validate_uri_options(&parse_query(query)?)?;
-            return content_id_target(id);
+            let file_index = validate_uri_options(&parse_query(query)?, vod)?;
+            return content_id_target(id).map(|target| target.with_file_index(file_index));
         }
         if input.starts_with("magnet:") {
             return magnet_target(input);
@@ -148,22 +162,26 @@ impl PlaybackTarget {
             // is percent-encoded (`%26` for `&`) survives — matching the HTTP query contract. A
             // URL with literal `&` should use the bare-`http(s)://` form above instead.
             let params = parse_query(query.split('#').next().unwrap_or(""))?;
-            validate_uri_options(&params)?;
-            if let Some(id) = params.get("content_id") {
-                return content_id_target(id);
-            }
-            if let Some(id) = params.get("infohash") {
-                return infohash_target(id);
-            }
-            if let Some(url) = params.get("url") {
-                return url_target(url);
-            }
-            if let Some(magnet) = params.get("magnet") {
-                return magnet_target(magnet);
-            }
-            return Err("acestream URL must contain content_id, infohash, url, or magnet".into());
+            let file_index = validate_uri_options(&params, vod)?;
+            let target = if let Some(id) = params.get("content_id") {
+                content_id_target(id)
+            } else if let Some(id) = params.get("infohash") {
+                infohash_target(id)
+            } else if let Some(url) = params.get("url") {
+                url_target(url)
+            } else if let Some(magnet) = params.get("magnet") {
+                magnet_target(magnet)
+            } else {
+                Err("acestream URL must contain content_id, infohash, url, or magnet".into())
+            };
+            return target.map(|target| target.with_file_index(file_index));
         }
         Err("expected an acestream://, acestream:?, magnet:, or http(s):// URL".into())
+    }
+
+    fn with_file_index(mut self, file_index: Option<u32>) -> Self {
+        self.file_index = file_index;
+        self
     }
 }
 
@@ -352,8 +370,12 @@ async fn run_play(args: PlayArgs) -> Result<(), Box<dyn std::error::Error>> {
     use crate::provider::StreamProvider;
     use tokio::io::AsyncWriteExt;
 
-    let target = PlaybackTarget::parse(&args.input)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let target = if args.vod {
+        PlaybackTarget::parse_vod(&args.input)
+    } else {
+        PlaybackTarget::parse(&args.input)
+    }
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let config = crate::runtime::config_from_env()?;
     let mut peers = crate::runtime::bootstrap_peers_from_env();
     peers.extend(args.peers);
@@ -390,16 +412,8 @@ async fn run_play(args: PlayArgs) -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("outpace play: {e}");
                 std::io::Error::other(e.to_string())
             })?;
-        let total = vod.content_length();
-        if total == 0 {
-            return Ok(());
-        }
-        let mut source = vod
-            .open_range(0, total - 1)
-            .await
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
         let mut stdout = tokio::io::stdout();
-        write_vod_output(source.as_mut(), total, &mut stdout).await?;
+        write_selected_vod(vod.into(), target.file_index, &mut stdout).await?;
         return Ok(());
     }
 
@@ -413,6 +427,30 @@ async fn run_play(args: PlayArgs) -> Result<(), Box<dyn std::error::Error>> {
         stdout.flush().await?;
     }
     Ok(())
+}
+
+/// Select the requested file (or the single file) of a resolved VOD and write exactly its
+/// verified bytes. A refused selection writes nothing.
+async fn write_selected_vod(
+    vod: std::sync::Arc<dyn crate::provider::VodContent>,
+    file_index: Option<u32>,
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> std::io::Result<()> {
+    let selected = crate::vod_select::select(vod, file_index)
+        .await
+        .map_err(|e| {
+            eprintln!("outpace play: {e}");
+            std::io::Error::other(e.to_string())
+        })?;
+    let total = selected.content_length();
+    if total == 0 {
+        return Ok(());
+    }
+    let mut source = selected
+        .open_range(0, total - 1)
+        .await
+        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+    write_vod_output(source.as_mut(), total, output).await
 }
 
 async fn write_vod_output(
@@ -453,18 +491,21 @@ fn content_id_target(id: &str) -> Result<PlaybackTarget, String> {
     let id = normalize_hex40(id)?;
     Ok(PlaybackTarget {
         provider_id: format!("cid:{id}"),
+        file_index: None,
     })
 }
 
 fn infohash_target(id: &str) -> Result<PlaybackTarget, String> {
     Ok(PlaybackTarget {
         provider_id: normalize_hex40(id)?,
+        file_index: None,
     })
 }
 
 fn url_target(url: &str) -> Result<PlaybackTarget, String> {
     Ok(PlaybackTarget {
         provider_id: crate::transport_url::encode_transport_url(url)?,
+        file_index: None,
     })
 }
 
@@ -495,9 +536,18 @@ fn parse_query(query: &str) -> Result<std::collections::BTreeMap<String, String>
     Ok(params)
 }
 
-fn validate_uri_options(params: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
-    crate::source_options::validate(params.iter().map(|(k, v)| (k.as_str(), v.as_str())), true)
-        .map_err(Into::into)
+fn validate_uri_options(
+    params: &std::collections::BTreeMap<String, String>,
+    vod: bool,
+) -> Result<Option<u32>, String> {
+    let params = params.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    if vod {
+        crate::source_options::vod_uri_file_index(params).map_err(Into::into)
+    } else {
+        crate::source_options::validate(params, true)
+            .map(|()| None)
+            .map_err(Into::into)
+    }
 }
 
 /// Percent-decode a query value (`%XX` -> byte, `+` left as-is). Invalid escapes are kept
@@ -1022,5 +1072,129 @@ mod private_broadcast_tests {
             ..Default::default()
         };
         assert!(broadcast_config(public).unwrap().enable_inbound);
+    }
+}
+
+#[cfg(test)]
+mod vod_selection_tests {
+    use super::{write_selected_vod, PlaybackTarget};
+    use crate::provider::{ProviderError, VodByteSource, VodContent};
+    use ace_swarm::types::VodFile;
+    use bytes::Bytes;
+    use std::sync::Arc;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    struct Slice(Option<Bytes>);
+
+    #[async_trait::async_trait]
+    impl VodByteSource for Slice {
+        fn content_length(&self) -> u64 {
+            self.0.as_ref().map_or(0, |b| b.len() as u64)
+        }
+        async fn next(&mut self) -> Option<Bytes> {
+            self.0.take()
+        }
+    }
+
+    struct Torrent(Option<Vec<VodFile>>);
+
+    #[async_trait::async_trait]
+    impl VodContent for Torrent {
+        fn content_length(&self) -> u64 {
+            10
+        }
+        async fn open_range(
+            &self,
+            start: u64,
+            end: u64,
+        ) -> Result<Box<dyn VodByteSource>, ProviderError> {
+            let data: Vec<u8> = (b'a'..=b'j').collect();
+            Ok(Box::new(Slice(Some(Bytes::copy_from_slice(
+                &data[start as usize..=end as usize],
+            )))))
+        }
+        fn files(&self) -> Option<&[VodFile]> {
+            self.0.as_deref()
+        }
+        async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+            Ok(())
+        }
+    }
+
+    fn multi() -> Arc<dyn VodContent> {
+        Arc::new(Torrent(Some(vec![
+            VodFile {
+                offset: 0,
+                length: 4,
+                padding: false,
+            },
+            VodFile {
+                offset: 4,
+                length: 6,
+                padding: false,
+            },
+        ])))
+    }
+
+    #[test]
+    fn vod_targets_keep_the_uri_file_index_and_live_targets_still_refuse_it() {
+        for prefix in [
+            format!("acestream://{ID}?"),
+            format!("acestream:?content_id={ID}&"),
+        ] {
+            let target = PlaybackTarget::parse_vod(&format!("{prefix}index=3")).unwrap();
+            assert_eq!(target.provider_id, format!("cid:{ID}"));
+            assert_eq!(target.file_index, Some(3));
+            assert_eq!(
+                PlaybackTarget::parse_vod(&format!("{prefix}index=0"))
+                    .unwrap()
+                    .file_index,
+                Some(0)
+            );
+            assert!(PlaybackTarget::parse(&format!("{prefix}index=3")).is_err());
+            assert_eq!(
+                PlaybackTarget::parse(&format!("{prefix}index=0"))
+                    .unwrap()
+                    .file_index,
+                None
+            );
+            for query in ["index=-1", "index=", "index=0&%69ndex=1", "_idx=1"] {
+                assert!(PlaybackTarget::parse_vod(&format!("{prefix}{query}")).is_err());
+            }
+        }
+        let url = PlaybackTarget::parse_vod(
+            "acestream:?url=https%3A%2F%2Fexample.invalid%2Fsynthetic.torrent&index=2",
+        )
+        .unwrap();
+        assert_eq!(url.file_index, Some(2));
+        assert_eq!(PlaybackTarget::parse_vod(ID).ok(), None);
+        assert_eq!(
+            PlaybackTarget::parse_vod(&format!("acestream://{ID}"))
+                .unwrap()
+                .file_index,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_file_vod_output_needs_a_selector_and_writes_only_that_file() {
+        let mut output = Vec::new();
+        assert!(write_selected_vod(multi(), None, &mut output)
+            .await
+            .is_err());
+        assert!(write_selected_vod(multi(), Some(2), &mut output)
+            .await
+            .is_err());
+        assert!(output.is_empty(), "a refused selection writes nothing");
+        write_selected_vod(multi(), Some(1), &mut output)
+            .await
+            .unwrap();
+        assert_eq!(output, b"efghij");
+        let mut single = Vec::new();
+        write_selected_vod(Arc::new(Torrent(None)), None, &mut single)
+            .await
+            .unwrap();
+        assert_eq!(single, b"abcdefghij");
     }
 }

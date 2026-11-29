@@ -249,9 +249,11 @@ stay in the repository for history.
 
 ## Deferred scope
 
-Multi-file/selected-file VOD (#79), optional broadcast discovery and metadata fields
+Original-engine multi-file VOD parity (#79), optional broadcast discovery and metadata fields
 (#269), and original-engine HLS transport origination/support parity (#272) are explicitly
-deferred. VOD remains single-file; native VOD HLS has approximate byte-based segmentation,
+deferred. Native VOD routes select one file of a multi-file torrent by raw metainfo index,
+tested only against synthetic descriptors; the compatibility API stays single-file. Native VOD
+HLS has approximate byte-based segmentation,
 and PCR/keyframe seeking (#128) remains conditional on a demonstrated player failure.
 Managed HLS relay support does not establish original-engine HLS origination parity.
 These limitations do not disable supported live playback, native HLS or the documented

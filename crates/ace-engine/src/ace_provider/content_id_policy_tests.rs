@@ -857,3 +857,54 @@ async fn production_metadata_discovery_never_announces_the_inbound_port() {
     assert_eq!(infohash, key);
     assert_eq!(first, Some(serving), "the port-0 entry must be dropped");
 }
+
+/// Three raw files over 16 KiB pieces: `a` (one piece), zero-length `b`, `c` (two pieces).
+fn multi_file_metainfo_bytes() -> Vec<u8> {
+    let mut bytes = b"d4:infod5:filesld6:lengthi16384e4:pathl1:aeed6:lengthi0e4:pathl1:beed6:lengthi16385e4:pathl1:ceee4:name9:synthetic12:piece lengthi16384e6:pieces60:".to_vec();
+    bytes.extend_from_slice(&[b'z'; 60]);
+    bytes.extend_from_slice(b"ee");
+    bytes
+}
+
+#[tokio::test]
+async fn multi_file_disk_preflight_runs_per_selected_file_not_for_the_torrent() {
+    for (cache_type, refused) in [(CacheType::Disk, true), (CacheType::Memory, false)] {
+        let cache = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../target/no-space-79-{}-{refused}",
+            std::process::id()
+        ));
+        let mut p = provider().with_bep9_content_id_fallback(true);
+        p.cache_type = cache_type;
+        p.cache_dir = cache.clone();
+        p.vod_disk_reserve = u64::MAX;
+        // Resolution itself never refuses a multi-file torrent for its aggregate size.
+        let vod = p
+            .resolve_vod_inner_with_catalog(
+                &format!("cid:{CID}"),
+                ready(Ok(multi_file_metainfo_bytes())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vod.content_length(), 32_769);
+        assert_eq!(vod.files().map(<[_]>::len), Some(3));
+        let vod: Arc<dyn VodContent> = vod.into();
+        // A zero-length file needs no space; a real one is checked over its covering pieces.
+        assert!(crate::vod_select::select(vod.clone(), Some(1))
+            .await
+            .is_ok());
+        let selected = crate::vod_select::select(vod.clone(), Some(2)).await;
+        if refused {
+            assert!(matches!(
+                selected,
+                Err(crate::vod_select::SelectError::Provider(
+                    ProviderError::NoSpace(_)
+                ))
+            ));
+        } else {
+            assert_eq!(selected.unwrap().content_length(), 16_385);
+        }
+        drop(vod);
+        drop(p);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+}

@@ -1,4 +1,4 @@
-//! Bounded decoding of the exact original-disk single-file VOD envelope.
+//! Bounded decoding of the exact original-disk VOD envelope.
 //!
 //! The recovered bytes go unchanged to the strict metainfo decoder. CBC provides no
 //! authentication: valid padding and metainfo do not prove the file's provenance.
@@ -25,7 +25,8 @@ pub fn is_disk_envelope(bytes: &[u8]) -> bool {
     bytes.starts_with(&DISK_MARKER)
 }
 
-/// Decode exactly one disk envelope containing one complete single-file metainfo.
+/// Decode exactly one disk envelope containing one complete metainfo (single-file
+/// `info.length` or multi-file `info.files`, decoded by the same strict decoder).
 ///
 /// Framing is checked before allocating a decryption buffer. PKCS#7 validates every
 /// padding byte and permits only lengths 1 through 16. Inner parser limits and
