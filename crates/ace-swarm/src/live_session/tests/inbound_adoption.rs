@@ -9,6 +9,8 @@ struct Harness {
     peer_count: Arc<AtomicU32>,
     registry: SeedRegistry,
     _source: tokio::task::JoinHandle<()>,
+    /// Make the source announce a new piece with a HAVE.
+    source_have: mpsc::UnboundedSender<u32>,
     _rx: mpsc::Receiver<LiveOutput>,
     pool: tokio::task::JoinHandle<FollowEnd>,
     listener: tokio::task::JoinHandle<()>,
@@ -58,12 +60,26 @@ async fn start() -> Harness {
     // loopback, and the pool keeps one connection per host.
     let source_addr = SocketAddrV4::new([10, 9, 9, 9].into(), 7000);
     let (source_server, _) = accept.accept().await.unwrap();
-    // The source answers every chunk request from the same piece of TS.
+    // The source answers every chunk request from the same piece of TS, and announces the
+    // pieces the test hands it.
+    let (source_have, mut haves) = mpsc::unbounded_channel::<u32>();
     let source = tokio::spawn(async move {
         let mut session = PeerSession::new(source_server);
         let piece = ts_piece();
         let chunk_len = piece.len() / CHUNKS as usize;
-        while let Ok(msg) = session.read_message().await {
+        loop {
+            let msg = tokio::select! {
+                msg = session.read_message() => match msg {
+                    Ok(msg) => msg,
+                    Err(_) => return,
+                },
+                Some(have) = haves.recv() => {
+                    if session.send(&PeerMessage::Have(have)).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            };
             if let PeerMessage::Unknown { id: 6, payload } = msg {
                 let index = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                 let chunk = u16::from_be_bytes(payload[8..10].try_into().unwrap());
@@ -150,6 +166,7 @@ async fn start() -> Harness {
         peer_count,
         registry,
         _source: source,
+        source_have,
         _rx: rx,
         pool,
         listener,
@@ -281,6 +298,53 @@ async fn a_peer_the_pool_finds_stale_goes_back_to_the_seeder_intact() {
     };
     assert_eq!(parse_peer_window(&payload).unwrap().0.max_piece, 3);
     assert_eq!(h.peer_count.load(Ordering::Relaxed), 1);
+    h.pool.abort();
+    h.listener.abort();
+}
+
+/// After #570, an adopted inbound peer is a pool peer like any other: it hears the pool's live
+/// HAVEs for pieces stored after it joined, and gets the reciprocal Unchoke on Interested.
+#[tokio::test]
+async fn an_adopted_inbound_peer_gets_live_haves_and_the_reciprocal_unchoke() {
+    let h = start().await;
+    // At the floor (7): it cannot be asked for piece 8, so the source serves it.
+    let mut adopted = dial(h.listen, 7).await;
+    assert_eq!(
+        their_distance(&mut adopted).await,
+        1,
+        "the pool's handshake"
+    );
+    assert_eq!(
+        adopted.read_message().await.unwrap(),
+        PeerMessage::Interested
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while h.peer_count.load(Ordering::Relaxed) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the inbound peer becomes an active upstream");
+
+    adopted.send(&PeerMessage::Interested).await.unwrap();
+    h.source_have.send(8).unwrap();
+    let (mut unchoked, mut have) = (false, false);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(unchoked && have) {
+            match adopted.read_message().await.unwrap() {
+                PeerMessage::Unchoke => unchoked = true,
+                // Live HAVE (id=4): [stream u32][piece u32].
+                PeerMessage::Unknown { id: 4, payload }
+                    if payload[..] == [0, 0, 0, 0, 0, 0, 0, 8] =>
+                {
+                    have = true
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the reciprocal Unchoke and the live HAVE for piece 8");
     h.pool.abort();
     h.listener.abort();
 }

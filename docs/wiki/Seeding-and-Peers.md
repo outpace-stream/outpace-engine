@@ -141,8 +141,8 @@ When a peer connects for such a stream:
    still accepts from any upstream: the piece it needs next, or the live edge once it has
    caught up.
 3. The stream applies its usual checks. If it takes the peer, the peer becomes an upstream
-   like any other, and Outpace still answers its piece requests on the same connection when
-   seeding is on.
+   like any other. With seeding on, Outpace also tells it about each new piece and answers
+   its requests on the same connection, as for every peer it downloads from.
 
 A peer behind the floor, one the stream turns down before answering it, one whose window
 doesn't arrive in time, and every peer while no live stream for that infohash would take one,
