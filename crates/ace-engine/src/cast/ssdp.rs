@@ -26,8 +26,8 @@ pub struct SearchLimits {
 /// The `M-SEARCH` request for `target` with an `MX` of `mx` seconds.
 pub fn m_search(target: &str, mx: u8) -> String {
     format!(
-        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: {mx}\r\nST: {target}\r\nUSER-AGENT: outpace/{} UPnP/1.1 DLNADOC/1.50\r\n\r\n",
-        env!("CARGO_PKG_VERSION")
+        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: {mx}\r\nST: {target}\r\nUSER-AGENT: {}\r\n\r\n",
+        ace_swarm::user_agent::outbound()
     )
 }
 

@@ -42,7 +42,10 @@ pub fn probe(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
         .set_read_timeout(Some(timeout))
         .and_then(|()| stream.set_write_timeout(Some(timeout)))
         .map_err(|e| format!("socket {addr}: {e}"))?;
-    let request = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let request = format!(
+        "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: {}\r\nConnection: close\r\n\r\n",
+        ace_swarm::user_agent::outbound()
+    );
     stream
         .write_all(request.as_bytes())
         .map_err(|e| format!("send {addr}: {e}"))?;

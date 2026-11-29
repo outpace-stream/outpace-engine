@@ -16,13 +16,12 @@
 //! a clean end after delivering data ends with an error, never a silent EOF. This is not the
 //! managed relay (`origin_hls`), which rewrites playlists for a player to fetch.
 //!
-//! Origin requests carry an Outpace User-Agent, or a browser-like one when engine
-//! camouflage (`OUTPACE_ACESTREAM_IDENTITY`) is on. Origin URLs never appear in diagnostics
+//! Origin requests carry the shared User-Agent (`ace_swarm::user_agent`), the engine value when
+//! engine camouflage (`OUTPACE_ACESTREAM_IDENTITY`) is on. Origin URLs never appear in diagnostics
 //! or responses.
 
 use crate::origin_hls::{compression, OriginError};
 use ace_media::hls_input::{Playlist, MAX_PLAYLIST_BYTES};
-use ace_swarm::engine_profile::EngineIdentity;
 use ace_swarm::http_fetch::{
     FetchError, FetchLimits, FetchPolicy, FetchUrl, ResourceClientPool, ResourceEncoding,
     ResourceResponse,
@@ -62,8 +61,6 @@ pub const START_BACK: usize = 3;
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 /// An unopened or detached JSON lease expires after this long.
 pub const LEASE_IDLE: Duration = Duration::from_secs(60);
-/// User-Agent of origin requests unless engine camouflage is on.
-pub const OUTPACE_USER_AGENT: &str = concat!("outpace/", env!("CARGO_PKG_VERSION"));
 /// A media sequence this far behind the viewer's position is treated as an origin restart.
 const MAX_SEQUENCE_LAG: u64 = 8;
 /// A playlist that stays wholly behind the viewer's position for three target durations,
@@ -77,15 +74,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TS_PACKET: usize = 188;
 const TS_SYNC: u8 = 0x47;
-
-/// The User-Agent for origin requests: Outpace's own, or under engine camouflage a
-/// browser-like one, as the engine sends to catalog servers.
-pub fn user_agent(identity: Option<&EngineIdentity>) -> String {
-    identity.map_or_else(
-        || OUTPACE_USER_AGENT.to_owned(),
-        EngineIdentity::random_catalog_user_agent,
-    )
-}
 
 /// What a lease's stat stub reports about the selector it was started for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -123,14 +111,9 @@ pub struct HlsAsTs {
 
 impl HlsAsTs {
     pub fn new(policy: FetchPolicy) -> Arc<Self> {
-        Self::with_user_agent(policy, &user_agent(ace_swarm::engine_profile::identity()))
-    }
-
-    fn with_user_agent(policy: FetchPolicy, user_agent: &str) -> Arc<Self> {
         Arc::new(Self {
             policy,
-            // Both possible values are plain printable ASCII.
-            pool: ResourceClientPool::with_user_agent(user_agent).unwrap_or_default(),
+            pool: ResourceClientPool::default(),
             viewers: Arc::new(Semaphore::new(MAX_VIEWERS)),
             leases: Mutex::new(HashMap::new()),
             idle_timeout: IDLE_TIMEOUT,
@@ -291,12 +274,21 @@ impl HlsAsTs {
     /// with an origin error is skipped, as later segments are, and the next planned one is
     /// tried; the open fails with the last error only when every planned segment (at most
     /// [`START_BACK`]) fails.
+    ///
+    /// The whole start, playlists and every segment attempt together, shares one request
+    /// timeout, so an origin that accepts connections but never answers fails the open
+    /// within that time rather than once per attempt. An attempt still waiting when the
+    /// budget runs out fails as a header timeout, the error it would have reported itself.
     async fn start(
         &self,
         url: &FetchUrl,
         cancel: watch::Receiver<bool>,
     ) -> Result<Start, OriginError> {
-        let (media_url, playlist, base) = self.resolve_media(url, cancel.clone()).await?;
+        let budget = Instant::now() + self.request_timeout;
+        let (media_url, playlist, base) =
+            tokio::time::timeout_at(budget, self.resolve_media(url, cancel.clone()))
+                .await
+                .map_err(|_| OriginError::Timeout)??;
         let mut cursor = Cursor::default();
         let mut rest = cursor.plan(&playlist, Instant::now()).segments;
         let mut first = None;
@@ -306,7 +298,10 @@ impl HlsAsTs {
             cursor.next = Some(segment.sequence.saturating_add(1));
             let uri = &playlist.references()[segment.reference_index].uri;
             let url = base.join_reference(uri, self.policy)?;
-            match self.open_segment(&url, cancel.clone()).await {
+            let opened = tokio::time::timeout_at(budget, self.open_segment(&url, cancel.clone()))
+                .await
+                .unwrap_or(Err(FetchError::HeadersTimeout.into()));
+            match opened {
                 Ok(response) => {
                     first = Some(response);
                     break;
@@ -314,6 +309,9 @@ impl HlsAsTs {
                 Err(error) if is_origin_failure(error) => {
                     crate::alog!("[hls-ts] first segment skipped: {}", error.code());
                     last_error = Some(error);
+                    if Instant::now() >= budget {
+                        break;
+                    }
                 }
                 Err(error) => return Err(error),
             }

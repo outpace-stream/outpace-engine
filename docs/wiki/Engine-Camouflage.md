@@ -32,15 +32,13 @@ so keep that volume if you want the same id after a recreate.
 
 With the profile on:
 
+- **User-Agent.** Every outbound HTTP request sends the engine's User-Agent instead of
+  `outpace/<version>`. See [User-Agent](#user-agent).
 - **Search**, when [search](Stream-Search) is also enabled, uses the engine's parameter set
-  and order, including the device id and hardware key, and the fixed engine User-Agent.
+  and order, including the device id and hardware key.
   Page 0 omits `h`. `s` and `t` are not sent.
-- **Catalog** requests use the profile's version and platform in the signed query, a fresh
-  Chrome User-Agent on each request, and the engine's header order.
-- **[HLS-as-TS](Managed-HLS-Origins#hls-as-ts-output)** origin playlist and segment requests
-  send a Chrome User-Agent of the same shape instead of `outpace/<version>`. It is picked
-  once when the daemon starts, not per request. The managed relay sends no User-Agent either
-  way.
+- **Catalog** requests use the profile's version and platform in the signed query and the
+  engine's header order.
 - **Peer handshakes** use the profile's version and platform. After Outpace knows its public
   address, they also carry the ASN and country. Until then those keys are omitted.
 - **UPnP** mapping descriptions are `AS` plus the first four hex digits of the device id,
@@ -54,6 +52,24 @@ These stay the same either way:
 - Handshakes advertise the listen port you configured, and `ts` is host uptime. See
   [Seeding and Peers](Seeding-and-Peers).
 
+## User-Agent
+
+Outpace sends one User-Agent on every outbound HTTP request: catalog lookups and
+registration, transport-file downloads, broadcast pull sources, [managed HLS
+origins](Managed-HLS-Origins) (relay and HLS-as-TS), search, the network-location lookup and
+[casting](Casting) to LAN renderers. No request type picks its own.
+
+- **Off (the default):** `outpace/<version>`, the version `get_version` reports, for example
+  `outpace/1.4.0`.
+- **On:** the official engine's fixed User-Agent for the claimed version,
+  `Mozilla/5.0 (Linux) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.50
+  Safari/537.36 AceStream/<version>`, or `OUTPACE_ACESTREAM_IDENTITY_USER_AGENT` when set.
+  The engine itself sends catalog servers a randomized Chrome User-Agent per request;
+  Outpace sends the one value there too.
+
+UPnP-IGD [port mapping](NAT-and-Port-Mapping) uses a library that sets its own headers and is
+not covered.
+
 ## Values
 
 | Variable | Default | Accepted values |
@@ -64,7 +80,7 @@ These stay the same either way:
 | `OUTPACE_ACESTREAM_IDENTITY_HARDWARE_KEY` | from this host | 40 hex digits. |
 | `OUTPACE_ACESTREAM_IDENTITY_ASN` | looked up | Integer, with or without an `AS` prefix. Not zero. |
 | `OUTPACE_ACESTREAM_IDENTITY_COUNTRY` | looked up | Two letters. |
-| `OUTPACE_ACESTREAM_IDENTITY_USER_AGENT` | the engine UA for the version | Printable ASCII, at most 256 characters. |
+| `OUTPACE_ACESTREAM_IDENTITY_USER_AGENT` | the engine UA for the version | Printable ASCII, at most 256 characters. Sent on every outbound HTTP request. |
 
 The device id is created the first time camouflage starts and stored as
 `acestream-device-id` in `OUTPACE_DATA_DIR` (mode `0600` on Unix), next to the node identity.
@@ -81,10 +97,10 @@ The handshake's ASN and country come from `OUTPACE_ACESTREAM_IDENTITY_ASN` and
 `OUTPACE_ACESTREAM_IDENTITY_COUNTRY` when both are set. Setting only one is an error.
 
 When neither is set, Outpace waits until two peers report the same public address, then makes
-one HTTPS lookup to RIPEstat (`stat.ripe.net`) for the ASN and country. Redirects are not
-followed. The fields stay omitted until that lookup succeeds. A failure is logged once as
-`[identity] network location lookup failed` and is not fatal. Success is
-`[identity] recorded network location`.
+one HTTPS lookup to RIPEstat (`stat.ripe.net`) for the ASN and country, with the shared
+camouflage User-Agent. Redirects are not followed. The fields stay omitted until that lookup
+succeeds. A failure is logged once as `[identity] network location lookup failed` and is not
+fatal. Success is `[identity] recorded network location`.
 
 ## What this does not do
 

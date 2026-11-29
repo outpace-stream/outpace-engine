@@ -201,6 +201,25 @@ async fn open_local(addr: SocketAddr) -> Result<GuardedBody, FetchError> {
 }
 
 #[tokio::test]
+async fn requests_carry_the_shared_user_agent() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let head = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        let n = socket.read(&mut request).await.unwrap();
+        let _ = socket.write_all(&response("200 OK", "", b"x")).await;
+        let _ = socket.shutdown().await;
+        String::from_utf8_lossy(&request[..n]).to_ascii_lowercase()
+    });
+    let mut body = open_local(addr).await.expect("ordinary response");
+    while body.next_chunk().await.unwrap().is_some() {}
+    let head = head.await.unwrap();
+    let expected = format!("user-agent: {}\r\n", crate::user_agent::OUTPACE);
+    assert!(head.contains(&expected), "{head}");
+}
+
+#[tokio::test]
 async fn pull206_response_and_frame_bounds() {
     for (status, expected) in [
         ("204 No Content", "unsupported_response"),

@@ -15,7 +15,6 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const STAT_HOST: &str = "stat.ripe.net";
-const LOOKUP_USER_AGENT: &str = "Python-urllib/3.10";
 const BODY_LIMIT: usize = 256 * 1024;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -125,7 +124,7 @@ async fn get_json(url: &str) -> Result<String, ()> {
     let client = pinned_client(addr)?;
     let response = client
         .get(parsed)
-        .header(reqwest::header::USER_AGENT, LOOKUP_USER_AGENT)
+        .header(reqwest::header::USER_AGENT, crate::user_agent::header())
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await

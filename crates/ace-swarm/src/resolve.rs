@@ -748,15 +748,12 @@ async fn fetch_catalog_host(
     let path = format!("{}?{}", url.path(), url.query().expect("catalog query"));
     // `host:port`, with an IPv6 literal in brackets.
     let authority = endpoint.to_string();
+    let user_agent = crate::user_agent::outbound();
     let request = match crate::engine_profile::identity() {
-        // The engine sends catalog servers a randomized Chrome User-Agent per request.
-        Some(identity) => crate::engine_profile::engine_request_head(
-            &path,
-            &authority,
-            &identity.random_catalog_user_agent(),
-        ),
+        // Camouflage keeps the engine's header order; the User-Agent is the shared one.
+        Some(_) => crate::engine_profile::engine_request_head(&path, &authority, user_agent),
         None => format!(
-            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: outpace/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {user_agent}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
         ),
     };
 

@@ -68,11 +68,11 @@ pub async fn send(request: Request<'_>) -> Result<HttpResponse, CastError> {
 
 fn build_request(request: &Request<'_>) -> Result<Vec<u8>, CastError> {
     let mut out = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: outpace/{} UPnP/1.0 DLNADOC/1.50\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: {}\r\n",
         request.method,
         request.url.path,
         request.url.addr,
-        env!("CARGO_PKG_VERSION"),
+        ace_swarm::user_agent::outbound(),
     );
     for (name, value) in request.headers {
         if name

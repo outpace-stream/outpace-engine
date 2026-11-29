@@ -193,15 +193,12 @@ async fn call(
     } else {
         format!("{host}:{port}")
     };
-    let user_agent = match engine_profile::identity() {
-        Some(identity) => identity.random_catalog_user_agent(),
-        None => "outpace/0.1".to_string(),
-    };
+    let user_agent = crate::user_agent::outbound();
     let head = match body {
         Some(body) => {
-            engine_profile::engine_post_head(&path_and_query, &host_header, &user_agent, body.len())
+            engine_profile::engine_post_head(&path_and_query, &host_header, user_agent, body.len())
         }
-        None => engine_profile::engine_request_head(&path_and_query, &host_header, &user_agent),
+        None => engine_profile::engine_request_head(&path_and_query, &host_header, user_agent),
     };
 
     let mut stream = crate::proxy::connect_host(host, port)
