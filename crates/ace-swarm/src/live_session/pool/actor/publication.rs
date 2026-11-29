@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::{CompleteAdmission, CompleteReceipt};
+use crate::store::{CompleteAdmission, CompletePut, CompleteReceipt};
 use std::{
     future::Future,
     pin::Pin,
@@ -98,7 +98,55 @@ impl PoolActor<'_> {
         start_operation(&mut self.publication, self.continuity, self.store);
     }
     pub(super) fn poll_publication(&mut self, cx: &mut Context<'_>) -> bool {
-        poll_operation(&mut self.publication, self.continuity, self.store, cx)
+        let before = self.publication.as_ref().map(PublicationOperation::piece);
+        let progressed = poll_operation(&mut self.publication, self.continuity, self.store, cx);
+        if progressed {
+            if let Some(piece) = stored_piece(before, &self.publication, self.continuity) {
+                self.announce_live_have(piece);
+            }
+        }
+        progressed
+    }
+    /// Advertise a piece that just became servable from the store to every pool peer
+    /// (#570). Without it a peer we download from only ever sees the window from our
+    /// handshake and never asks us for anything. Only when seeding is enabled, since
+    /// that is what serves their requests. A full command queue skips the HAVE for that
+    /// peer instead of aborting it: a missed HAVE costs at most an upload opportunity.
+    pub(super) fn announce_live_have(&self, piece: u64) {
+        if !self.seed.enabled {
+            return;
+        }
+        let Ok(piece) = u32::try_from(piece) else {
+            return;
+        };
+        for peer in self.peers.values() {
+            let _ = peer.commands.try_send(PeerCommand::LiveHave(piece));
+        }
+    }
+}
+/// After a publication step that made progress: the piece `before` names, if that step
+/// ended its operation with the piece in the store.
+pub(super) fn stored_piece(
+    before: Option<u64>,
+    op: &Option<PublicationOperation>,
+    c: &Continuity,
+) -> Option<u64> {
+    let piece = before.filter(|_| op.is_none())?;
+    matches!(
+        c.publication.get(&piece),
+        Some(PublicationStatus::Terminal(Ok(
+            CompletePut::Published | CompletePut::AlreadyPresent
+        )))
+    )
+    .then_some(piece)
+}
+impl PublicationOperation {
+    pub(super) fn piece(&self) -> u64 {
+        match self {
+            Self::Acquiring { piece, .. }
+            | Self::Awaiting { piece, .. }
+            | Self::Refreshing { piece, .. } => *piece,
+        }
     }
 }
 

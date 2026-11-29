@@ -30,6 +30,17 @@ pub fn live_have(piece: u32) -> PeerMessage {
     PeerMessage::Unknown { id: 4, payload }
 }
 
+/// The complete length-prefixed wire frame of [`live_have`], built on the stack. Fan-out
+/// paths announce one piece to many peers with this so no peer costs a heap allocation.
+pub fn live_have_frame(piece: u32) -> [u8; 13] {
+    let mut frame = [0u8; 13];
+    frame[..4].copy_from_slice(&9u32.to_be_bytes());
+    frame[4] = 4;
+    // frame[5..9] is the stream index, 0.
+    frame[9..].copy_from_slice(&piece.to_be_bytes());
+    frame
+}
+
 /// Build Acestream's live bitfield bootstrap (id=5):
 /// payload `[stream u32=0][first_piece u32][bit_count u32][MSB-first bits]`.
 pub fn live_bitfield(first_piece: u32, bit_count: u32) -> PeerMessage {
@@ -152,6 +163,13 @@ mod tests {
                 assert_eq!(payload, vec![0, 0, 0, 0, 0x00, 0x50, 0x67, 0xf8]);
             }
             _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn live_have_frame_matches_encoded_live_have() {
+        for piece in [0, 1, 0x005067f8, u32::MAX] {
+            assert_eq!(live_have_frame(piece).to_vec(), live_have(piece).encode());
         }
     }
 
