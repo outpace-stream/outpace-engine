@@ -454,6 +454,8 @@ async fn open_pinned(
         response: Some(response),
         client: Some(client),
         source_response: limits.source_response,
+        split_oversized: false,
+        pending: None,
         deadline: options.deadline,
         cancel,
         #[cfg(test)]
@@ -599,6 +601,10 @@ pub struct GuardedBody {
     response: Option<reqwest::Response>,
     client: Option<reqwest::Client>,
     source_response: bool,
+    /// Opt-in: hand an oversized source frame back as slices instead of failing.
+    split_oversized: bool,
+    /// The unreturned rest of a split frame.
+    pending: Option<Bytes>,
     deadline: Option<tokio::time::Instant>,
     cancel: watch::Receiver<bool>,
     #[cfg(test)]
@@ -612,9 +618,25 @@ impl fmt::Debug for GuardedBody {
 }
 
 impl GuardedBody {
+    /// Source mode normally fails a frame larger than the 256 KiB source-frame bound. After
+    /// this call such a frame is returned instead as consecutive zero-copy slices of at most
+    /// that size. Nothing is copied or buffered beyond the frame the HTTP parser already
+    /// produced, whose own buffer bound still applies. Other callers keep the failure.
+    pub fn split_oversized_frames(&mut self) {
+        self.split_oversized = true;
+    }
+
     /// Read at most one frame. Cancellation/error/EOF releases the response and client.
     /// The engine must also select cancellation around each caller-side body read.
     pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, FetchError> {
+        if let Some(rest) = self.pending.take() {
+            if *self.cancel.borrow() {
+                self.response = None;
+                self.client = None;
+                return Err(FetchError::Cancelled);
+            }
+            return Ok(Some(self.split_frame(rest)));
+        }
         let mut cancel = self.cancel.clone();
         let deadline = self.deadline;
         let result = tokio::select! {
@@ -630,7 +652,11 @@ impl GuardedBody {
         };
         let result = match result {
             Ok(Some(frame)) if self.source_response && frame.len() > MAX_SOURCE_FRAME => {
-                Err(FetchError::BodyFrameTooLarge)
+                if self.split_oversized {
+                    Ok(Some(self.split_frame(frame)))
+                } else {
+                    Err(FetchError::BodyFrameTooLarge)
+                }
             }
             result => result,
         };
@@ -643,6 +669,15 @@ impl GuardedBody {
             }
         }
         result
+    }
+
+    fn split_frame(&mut self, mut frame: Bytes) -> Bytes {
+        if frame.len() <= MAX_SOURCE_FRAME {
+            return frame;
+        }
+        let head = frame.split_to(MAX_SOURCE_FRAME);
+        self.pending = Some(frame);
+        head
     }
 
     async fn read_frame(&mut self) -> Result<Option<Bytes>, FetchError> {
@@ -757,6 +792,8 @@ pub(super) mod test_support {
             response: None,
             client: None,
             source_response: true,
+            split_oversized: false,
+            pending: None,
             deadline: None,
             cancel,
             frames: Some(frames.into()),

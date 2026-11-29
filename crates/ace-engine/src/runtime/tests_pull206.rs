@@ -695,6 +695,7 @@ async fn private_runtime_local_vod_alias_delivers_allowed_peer_bytes_over_native
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: Some(broadcasts.clone()),
     };
     let observed = timeout(Duration::from_secs(5), async {
@@ -822,6 +823,7 @@ async fn private_runtime_local_live_alias_delivers_authenticated_source_and_canc
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: Some(broadcasts.clone()),
     };
     let observed = timeout(Duration::from_secs(8), async {

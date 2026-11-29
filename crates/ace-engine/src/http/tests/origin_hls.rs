@@ -66,6 +66,7 @@ fn origin_state_for(manifest_url: &str, resolve_early: bool) -> (AppState, Arc<A
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     };
     (state, opens)
@@ -522,4 +523,284 @@ async fn managed_relay_refuses_non_global_origins_by_default() {
         }
         assert_eq!(relay.active_count(), 0);
     }
+}
+
+// Opt-in HLS-as-TS (`OUTPACE_HLS_AS_TS`). Synthetic loopback origin and TS packets only.
+
+const TS_PACKETS_PER_SEGMENT: usize = 4;
+const TS_SEGMENT_BYTES: usize = TS_PACKETS_PER_SEGMENT * 188;
+
+/// Synthetic TS packets whose payload bytes all equal `tag`.
+fn ts_segment(tag: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(TS_SEGMENT_BYTES);
+    for _ in 0..TS_PACKETS_PER_SEGMENT {
+        out.extend_from_slice(&[0x47, 0x01, 0x00, 0x10]);
+        out.extend(std::iter::repeat_n(tag, 184));
+    }
+    out
+}
+
+/// A live origin: a master whose last variant is a six-segment live window (no ENDLIST).
+async fn ts_origin() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = axum::Router::new()
+        .route(
+            "/live/master.m3u8",
+            route_get(|| async {
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\nhigh.m3u8\n"
+            }),
+        )
+        .route(
+            "/live/high.m3u8",
+            route_get(|| async {
+                let mut text = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n");
+                for sequence in 0..6 {
+                    text.push_str(&format!("#EXTINF:1.0,\nhigh/{sequence}.ts\n"));
+                }
+                text
+            }),
+        )
+        .route(
+            "/live/high/{name}",
+            route_get(|axum::extract::Path(name): axum::extract::Path<String>| async move {
+                let tag: u8 = name.trim_end_matches(".ts").parse().unwrap();
+                ([(header::CONTENT_TYPE, "video/mp2t")], ts_segment(tag))
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    (format!("http://{address}/live/master.m3u8"), server)
+}
+
+fn enable_ts(state: &mut AppState, policy: FetchPolicy) -> Arc<crate::hls_as_ts::HlsAsTs> {
+    let service = crate::hls_as_ts::HlsAsTs::new(policy);
+    state.hls_as_ts = Some(service.clone());
+    service
+}
+
+fn loopback() -> FetchPolicy {
+    // Loopback fixtures need the test-only opt-in; runtime always uses the default policy.
+    FetchPolicy {
+        allow_non_global: true,
+    }
+}
+
+/// Read at least `len` bytes of a TS body.
+async fn read_ts(body: &mut axum::body::BodyDataStream, len: usize) -> Vec<u8> {
+    use futures::StreamExt;
+    let mut out = Vec::new();
+    while out.len() < len {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("TS body stalled")
+            .expect("TS body ended early")
+            .unwrap();
+        out.extend_from_slice(&chunk);
+    }
+    out
+}
+
+/// Wait for a TS body to end, as it must once its lease is stopped.
+async fn ts_ends(body: &mut axum::body::BodyDataStream) {
+    use futures::StreamExt;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = body.next().await {
+            if chunk.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("TS body did not end");
+}
+
+fn segment_tags(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .chunks(TS_SEGMENT_BYTES)
+        .map(|segment| segment[4])
+        .collect()
+}
+
+fn assert_ts_response(response: &axum::response::Response) {
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp2t");
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+}
+
+#[tokio::test]
+async fn hls_as_ts_routes_are_absent_unless_enabled() {
+    let (state, _) = origin_state(true);
+    let token = "0".repeat(64);
+    for path in [
+        format!("/ace/hlsts/{token}"),
+        format!("/ace/hlsts/{token}/stat"),
+        format!("/ace/hlsts/{token}/cmd?method=stop"),
+    ] {
+        assert_eq!(get(&state, &path).await.status(), StatusCode::NOT_FOUND);
+    }
+    // Disabled, getstream keeps the exact handoff.
+    let path = format!("/ace/getstream?content_id={CID}");
+    assert_exact_handoff(&get(&state, &path).await, &path);
+}
+
+#[tokio::test]
+async fn hls_as_ts_direct_getstream_streams_the_last_variant_from_the_live_edge() {
+    let (origin, server) = ts_origin().await;
+    for resolve_early in [true, false] {
+        let (mut state, _) = origin_state_for(&origin, resolve_early);
+        let service = enable_ts(&mut state, loopback());
+        let response = get(&state, &format!("/ace/getstream?content_id={CID}")).await;
+        assert_ts_response(&response);
+        let mut body = response.into_body().into_data_stream();
+        let bytes = read_ts(&mut body, 3 * TS_SEGMENT_BYTES).await;
+        // Three segments back from the live edge of the last variant, in order.
+        assert_eq!(segment_tags(&bytes[..3 * TS_SEGMENT_BYTES]), [3, 4, 5]);
+        assert_eq!(service.active_viewers(), 1);
+        assert_eq!(state.ace_sessions.active_count(), 0);
+        assert!(state.manager.list().await.is_empty());
+        drop(body);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while service.active_viewers() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a client disconnect ends the viewer");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn hls_as_ts_json_lease_has_stat_and_stop() {
+    let (origin, server) = ts_origin().await;
+    let (mut state, _) = origin_state_for(&origin, true);
+    let service = enable_ts(&mut state, loopback());
+    let body = json(
+        get(
+            &state,
+            &format!("/ace/getstream?content_id={CID}&format=json"),
+        )
+        .await,
+    )
+    .await;
+    assert!(body["error"].is_null(), "{body}");
+    let response = &body["response"];
+    let token = response["playback_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        local_path(&response["playback_url"]),
+        format!("/ace/hlsts/{token}")
+    );
+    let stat = local_path(&response["stat_url"]);
+    let command = local_path(&response["command_url"]);
+    assert_eq!(stat, format!("/ace/hlsts/{token}/stat"));
+    assert_eq!(command, format!("/ace/hlsts/{token}/cmd"));
+    assert_eq!(response["content_id"], CID);
+    assert_eq!(response["metadata"]["title"], "Synthetic HLS fixture");
+    for field in ["transport", "is_direct", "managed_origin"] {
+        assert!(response.get(field).is_none(), "not a handoff: {field}");
+    }
+    assert_eq!(service.active_viewers(), 0, "minting fetches nothing");
+
+    let polled = json(get(&state, &stat).await).await;
+    assert_eq!(polled["response"]["status"], "dl", "{polled}");
+    assert_eq!(polled["response"]["downloaded"], 0);
+    assert_eq!(polled["response"]["playback_session_id"], token.as_str());
+
+    let response = get(&state, &format!("/ace/hlsts/{token}")).await;
+    assert_ts_response(&response);
+    let mut playback = response.into_body().into_data_stream();
+    read_ts(&mut playback, 3 * TS_SEGMENT_BYTES).await;
+    let polled = json(get(&state, &stat).await).await;
+    assert!(polled["response"]["downloaded"].as_u64().unwrap() >= 3 * TS_SEGMENT_BYTES as u64);
+
+    let unknown = json(get(&state, &format!("{command}?method=pause")).await).await;
+    assert!(unknown["error"].is_string());
+    let duplicate = json(get(&state, &format!("{command}?method=stop&method=stop")).await).await;
+    assert_eq!(duplicate["error"], "duplicate command parameter");
+    let stopped = json(get(&state, &format!("{command}?method=stop")).await).await;
+    assert_eq!(stopped["response"], "ok", "{stopped}");
+    ts_ends(&mut playback).await;
+    let expired = json(get(&state, &stat).await).await;
+    assert_eq!(expired["error"], "invalid or expired playback session");
+    let response = get(&state, &format!("/ace/hlsts/{token}")).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(state.ace_sessions.active_count(), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn hls_as_ts_late_resolution_keeps_the_compat_lease() {
+    let (origin, server) = ts_origin().await;
+    let (mut state, _) = origin_state_for(&origin, false);
+    enable_ts(&mut state, loopback());
+    let started = json(get(&state, &format!("/ace/getstream?id={CID}&format=json")).await).await;
+    let playback = local_path(&started["response"]["playback_url"]);
+    let stat = local_path(&started["response"]["stat_url"]);
+    let command = local_path(&started["response"]["command_url"]);
+    // The first poll starts warm; the origin is then reported playable.
+    let polled = json(get(&state, &stat).await).await;
+    assert!(polled["error"].is_null(), "{polled}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let polled = json(get(&state, &stat).await).await;
+            assert!(polled["error"].is_null(), "{polled}");
+            if polled["response"]["status"] == "dl" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("stat reports the origin as playable");
+
+    let response = get(&state, &playback).await;
+    assert_ts_response(&response);
+    let mut body = response.into_body().into_data_stream();
+    let bytes = read_ts(&mut body, 3 * TS_SEGMENT_BYTES).await;
+    assert_eq!(segment_tags(&bytes[..3 * TS_SEGMENT_BYTES]), [3, 4, 5]);
+    assert_eq!(state.ace_sessions.active_count(), 1, "the lease is kept");
+    let stopped = json(get(&state, &format!("{command}?method=stop")).await).await;
+    assert_eq!(stopped["response"], "ok", "{stopped}");
+    ts_ends(&mut body).await;
+    assert_eq!(state.ace_sessions.active_count(), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn hls_as_ts_only_changes_getstream_when_the_relay_is_also_enabled() {
+    let (origin, server) = ts_origin().await;
+    let (mut state, _) = origin_state_for(&origin, true);
+    let relay = managed(&mut state, loopback());
+    enable_ts(&mut state, loopback());
+    let response = get(&state, &format!("/ace/getstream?content_id={CID}")).await;
+    assert_ts_response(&response);
+    drop(response);
+    let response = get(&state, &format!("/ace/manifest.m3u8?content_id={CID}")).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert!(response.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .starts_with("/origin-hls/"));
+    assert_eq!(relay.active_count(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn hls_as_ts_refuses_non_global_origins_by_default() {
+    let (origin, server) = ts_origin().await;
+    let (mut state, _) = origin_state_for(&origin, true);
+    let service = enable_ts(&mut state, FetchPolicy::default());
+    for path in [
+        format!("/ace/getstream?content_id={CID}"),
+        format!("/ace/getstream?content_id={CID}&format=json"),
+    ] {
+        let response = get(&state, &path).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body, "invalid_hls_origin");
+    }
+    assert_eq!(service.active_viewers(), 0);
+    server.abort();
 }

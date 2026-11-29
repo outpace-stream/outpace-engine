@@ -52,6 +52,7 @@ fn app_state(provider: Arc<dyn StreamProvider>) -> AppState {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     }
 }

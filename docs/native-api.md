@@ -448,7 +448,7 @@ peer-to-peer sources, so Outpace never opens a session for them.
 
 **Default: direct handoff.** Live playback routes (`/streams/…`, `/ace/getstream`,
 `/ace/manifest.m3u8`, and a compat JSON lease's `playback_url`) answer `302` with the
-origin URL and `Cache-Control: no-store`. The player then talks to the origin itself.
+origin URL (for `/ace/getstream`, unless [HLS-as-TS](#hls-as-ts) is on) and `Cache-Control: no-store`. The player then talks to the origin itself.
 Compat JSON starts that resolve early return `playback_url` (the origin URL),
 `is_direct: true` and `transport: "hls"`, without stat or command URLs. The daemon makes
 no outbound request to the origin.
@@ -521,6 +521,33 @@ native timeshift; see [managed-origin TS replay](timeshift.md#managed-origin-ts-
 `GET /origin-hls/status` reports only `enabled` and `active_sessions`. Idle
 checks must look at it as well as `/streams`, because relay viewers are not stream
 sessions.
+
+### HLS-as-TS
+
+**Opt-in: `OUTPACE_HLS_AS_TS=1`.** Only `/ace/getstream` changes: for an origin
+descriptor it serves one continuous `video/mp2t` body instead of the handoff or relay.
+`/ace/manifest.m3u8`, native `/streams/…` routes and `get_media_files` are unchanged, so
+with both switches on, `getstream` serves TS and `manifest.m3u8` uses the relay. A
+direct start fetches the first playlist before answering, so an unusable origin gets
+one of the relay error codes above. A `format=json` start returns `playback_url`
+`/ace/hlsts/<token>` with `stat_url` (`/ace/hlsts/<token>/stat`) and `command_url`
+(`/ace/hlsts/<token>/cmd`); stat reports `dl` and the bytes delivered, and `method=stop`
+is the only command. A compat TS lease whose source resolves late plays the origin as TS
+and keeps its lease. These routes exist only while the switch is on.
+
+A master playlist is followed to its last variant, one level only. The media playlist
+must hold whole, unencrypted MPEG-TS segments (no `EXT-X-KEY` method other than `NONE`,
+no `EXT-X-MAP`, no byte ranges); otherwise the start answers `415`. A viewer starts
+three segments behind the live edge and fetches each new segment in order, one at a
+time, under the same fetch policy, redirect rule and 30-second deadline as the relay,
+with segments capped at 32 MiB. Bodies are forwarded on 188-byte packet boundaries; a
+non-TS body aborts the response. A viewer ends when the client leaves, its lease is
+stopped or expires, the playlist ends, or 45 seconds pass without a new segment.
+Origin body frames larger than 256 KiB, which the HTTP/1 parser can return under
+backpressure, are forwarded as zero-copy 256 KiB slices instead of failing the segment.
+Capacity: 16 viewers, 64 outstanding JSON leases, and 8 queued pieces per viewer, each
+holding at most one 417,792-byte parser buffer (about 3.2 MiB per viewer, 51 MiB in
+all). Over capacity, starts answer `503 origin_capacity`.
 
 ### Local engine aliases
 

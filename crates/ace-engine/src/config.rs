@@ -514,6 +514,9 @@ config_with_root_redaction! {
     /// Serve resolved origin HLS through a bounded local relay instead of handing the client
     /// the origin URL. Off by default. `OUTPACE_MANAGED_HLS`.
     pub managed_hls: bool,
+    /// Serve resolved origin HLS from `/ace/getstream` as one MPEG-TS body instead of
+    /// handing it off. Off by default. `OUTPACE_HLS_AS_TS`.
+    pub hls_as_ts: bool,
     /// Serve Prometheus text metrics at `GET /metrics` on the HTTP bind. Off by default.
     /// `OUTPACE_METRICS`.
     pub metrics: bool,
@@ -620,6 +623,7 @@ impl Default for Config {
             experimental_ace_compat: true,
             acestream_services: Default::default(),
             managed_hls: false,
+            hls_as_ts: false,
             enable_cast: false,
             metrics: false,
             bep9_content_id_fallback: false,
@@ -977,6 +981,7 @@ mod tests {
             "Acestream HTTP compatibility is on by default, matching the Acestream engine"
         );
         assert!(!c.managed_hls, "managed origin HLS must remain opt-in");
+        assert!(!c.hls_as_ts, "HLS-as-TS output must remain opt-in");
         assert!(!c.metrics, "the metrics endpoint must remain opt-in");
         assert!(!c.enable_cast, "casting must remain opt-in");
         assert!(

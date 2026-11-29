@@ -29,6 +29,21 @@ pub(super) async fn ace_getstream(
         }
     };
     if let Some(origin) = &selection.hls_origin {
+        // Opt-in: getstream is a TS route, so serve the origin as TS instead of handing off.
+        let ts = if mode == AceGetstreamMode::Json {
+            origin_ts_lease_json(
+                &s,
+                &headers,
+                origin,
+                &selection.public_id,
+                selection.content_id.as_deref(),
+            )
+        } else {
+            origin_ts_direct(&s, &origin.manifest_url, None, None).await
+        };
+        if let Some(response) = ts {
+            return response;
+        }
         return origin_hls_response(
             &s,
             &headers,
@@ -109,7 +124,10 @@ pub(super) async fn ace_getstream(
         }
         Err(ProviderError::DirectHls(origin)) => {
             s.ace_sessions.revoke(&playback_id, &token);
-            resolved_origin_redirect(&s, &origin.manifest_url).await
+            match origin_ts_direct(&s, &origin.manifest_url, None, None).await {
+                Some(response) => response,
+                None => resolved_origin_redirect(&s, &origin.manifest_url).await,
+            }
         }
         Err(_) => {
             s.ace_sessions.revoke(&playback_id, &token);
@@ -576,6 +594,18 @@ pub(super) async fn ace_playback(
                 ),
                 ProviderError::CapacityExhausted => return super::streams::capacity_error(),
                 ProviderError::DirectHls(origin) => {
+                    // Opt-in HLS-as-TS keeps the lease: its stat reports the origin as
+                    // playable, and its stop command or expiry ends this body.
+                    if s.hls_as_ts.is_some() {
+                        return origin_ts_direct(
+                            &s,
+                            &origin.manifest_url,
+                            Some(cancel),
+                            Some(expires_at),
+                        )
+                        .await
+                        .expect("HLS-as-TS is enabled");
+                    }
                     // Late resolution found an origin: this lease never owned a local source.
                     if !s.ace_sessions.revoke(&id, &token) {
                         return StatusCode::NOT_FOUND.into_response();

@@ -252,6 +252,27 @@ async fn pull206_response_and_frame_bounds() {
 }
 
 #[tokio::test]
+async fn oversized_source_frames_split_only_when_asked() {
+    let frame = Bytes::from((0..2 * 256 * 1024 + 5).map(|i| i as u8).collect::<Vec<_>>());
+    let small = Bytes::from_static(b"tail");
+    let mut body = test_support::body_with_frames(vec![frame.clone(), small.clone()]);
+    body.split_oversized_frames();
+    let mut pieces = Vec::new();
+    while let Some(piece) = body.next_chunk().await.unwrap() {
+        pieces.push(piece);
+    }
+    let sizes: Vec<_> = pieces.iter().map(Bytes::len).collect();
+    assert_eq!(sizes, [256 * 1024, 256 * 1024, 5, 4]);
+    // Zero-copy: every slice of the split frame points into the original allocation.
+    for piece in &pieces[..3] {
+        let offset = piece.as_ptr() as usize - frame.as_ptr() as usize;
+        assert!(offset + piece.len() <= frame.len());
+    }
+    assert_eq!(pieces[..3].concat(), frame);
+    assert_eq!(pieces[3], small);
+}
+
+#[tokio::test]
 async fn pull206_fetch_waits_cancel() {
     // Cancellation while DNS is pending drops the in-flight resolver wait.
     let dns_url = FetchUrl::parse_source("http://dns-cancel.test/source", policy(false)).unwrap();

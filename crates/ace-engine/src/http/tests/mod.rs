@@ -44,6 +44,7 @@ fn state() -> AppState {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     }
 }
@@ -160,6 +161,7 @@ fn fixture_state(skip: usize) -> AppState {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     }
 }
@@ -318,6 +320,7 @@ fn ace_hls_state(ttl: Duration, capacity: usize) -> AppState {
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     }
 }
@@ -344,6 +347,7 @@ fn stalled_hls_state_with(ttl: Duration, capacity: usize) -> AppState {
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     }
 }

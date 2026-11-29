@@ -77,6 +77,7 @@ fn audio_state(
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     };
     (state, opens)

@@ -201,6 +201,7 @@ async fn source_runtime() -> (AppState, crate::runtime::EngineRuntime) {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: Some(runtime.broadcasts.clone()),
     };
     (app, runtime)
