@@ -256,7 +256,7 @@ Other environment variables parsed by the daemon include:
   are errors.
 - `OUTPACE_ACESTREAM_IDENTITY_VERSION` - claimed engine version, default `3.2.11`. Exactly
   `X.Y.Z` with one- or two-digit parts, `X` 1-9 and `Y`/`Z` 0-99; the numeric code is
-  `X*1000000 + Y*10000 + Z*100`. Used by handshakes, search, catalog and the User-Agent.
+  `X*1000000 + Y*10000 + Z*100`. Used by handshakes, search, catalog and the default User-Agent.
 - `OUTPACE_ACESTREAM_IDENTITY_PLATFORM` - claimed platform, default `linux`; only `linux` is
   accepted.
 - `OUTPACE_ACESTREAM_IDENTITY_DEVICE_ID` - 40-hex device id (case-insensitive). When unset, a
@@ -274,9 +274,10 @@ Other environment variables parsed by the daemon include:
   (timeout, error status or unusable answer) leaves both unset and is not retried. It is not
   scheduled while a proxy is active, but a lookup already scheduled when `fallback` engages
   still goes direct.
-- `OUTPACE_ACESTREAM_IDENTITY_USER_AGENT` - User-Agent for search and AceStream web hosts,
-  default the engine's fixed User-Agent for the claimed version. 1-256 bytes of printable ASCII.
-  Catalog requests keep a per-request Chrome User-Agent.
+- `OUTPACE_ACESTREAM_IDENTITY_USER_AGENT` - the one User-Agent every outbound HTTP request
+  sends while camouflage is on, default the engine's fixed User-Agent for the claimed version.
+  1-256 bytes of printable ASCII. Without camouflage every outbound request sends
+  `outpace/<version>`.
 - `OUTPACE_ACE_PEERS` - comma-separated bootstrap peer list for the live path.
 - `OUTPACE_TRACKERS` - comma-separated `scheme://…` (typically `udp://host:port/announce`)
   tracker URLs minted into fresh broadcast descriptors for every producer path. Self-announce

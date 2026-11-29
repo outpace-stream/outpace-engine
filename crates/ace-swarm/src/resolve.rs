@@ -748,17 +748,7 @@ async fn fetch_catalog_host(
     let path = format!("{}?{}", url.path(), url.query().expect("catalog query"));
     // `host:port`, with an IPv6 literal in brackets.
     let authority = endpoint.to_string();
-    let request = match crate::engine_profile::identity() {
-        // The engine sends catalog servers a randomized Chrome User-Agent per request.
-        Some(identity) => crate::engine_profile::engine_request_head(
-            &path,
-            &authority,
-            &identity.random_catalog_user_agent(),
-        ),
-        None => format!(
-            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: outpace/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-        ),
-    };
+    let request = catalog_request_head(crate::engine_profile::identity(), &path, &authority);
 
     let mut stream = crate::proxy::connect_catalog(endpoint)
         .await
@@ -789,6 +779,22 @@ async fn fetch_catalog_host(
     // HTTP framing and status say whether the host could answer, not what it answered.
     let body = http_response_body(&response).map_err(Unavailable)?;
     catalog_response_transport(&body, request_random).map_err(Rejected)
+}
+
+/// The catalog lookup request head. It sends the shared User-Agent; camouflage also keeps
+/// the engine's header order.
+fn catalog_request_head(
+    identity: Option<&crate::engine_profile::EngineIdentity>,
+    path: &str,
+    authority: &str,
+) -> String {
+    let user_agent = crate::user_agent::for_identity(identity);
+    match identity {
+        Some(_) => crate::engine_profile::engine_request_head(path, authority, user_agent),
+        None => format!(
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {user_agent}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        ),
+    }
 }
 
 fn catalog_infohash_info(bytes: &[u8], requested: [u8; 20]) -> Result<StreamInfo, ResolveError> {
@@ -1285,6 +1291,33 @@ pub async fn transport_bytes_from_url(url: &str) -> Result<Vec<u8>, ResolveError
 mod tests {
     use super::*;
     use cbc::cipher::{block_padding::Pkcs7, BlockModeEncrypt, KeyIvInit};
+
+    #[test]
+    fn catalog_request_head_sends_the_shared_user_agent() {
+        use crate::engine_profile::{default_user_agent, EngineIdentity, Platform};
+        let plain = catalog_request_head(None, "/gettorrent?id=x", "203.0.113.1:80");
+        assert!(plain.starts_with("GET /gettorrent?id=x HTTP/1.1\r\nHost: 203.0.113.1:80\r\n"));
+        assert!(
+            plain.contains(&format!(
+                "\r\nUser-Agent: {}\r\n",
+                crate::user_agent::OUTPACE
+            )),
+            "{plain}"
+        );
+        let identity = EngineIdentity::new(
+            ("3.2.11".into(), 3_021_100),
+            Platform::Linux,
+            [0; 20],
+            [0; 20],
+            default_user_agent(Platform::Linux, "3.2.11"),
+        );
+        let camouflaged =
+            catalog_request_head(Some(&identity), "/gettorrent?id=x", "203.0.113.1:80");
+        assert!(
+            camouflaged.contains(&format!("\r\nUser-Agent: {}\r\n", identity.user_agent)),
+            "{camouflaged}"
+        );
+    }
 
     #[test]
     fn transport_non_global_env_value_parses_to_deny_unless_exactly_one() {

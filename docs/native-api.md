@@ -543,8 +543,11 @@ unencrypted MPEG-TS segments (no `EXT-X-KEY` method other than `NONE`, no `EXT-X
 no byte ranges, no segment or target duration over 20 seconds); otherwise the start
 answers `415`. A viewer starts three segments behind the live edge and fetches each new
 segment in order, one at a time, under the same fetch policy, redirect rule and
-30-second deadline as the relay, with segments capped at 32 MiB. Requests send
-`User-Agent: outpace/<version>`, or a browser-like one with `OUTPACE_ACESTREAM_IDENTITY`.
+30-second deadline as the relay, with segments capped at 32 MiB. Everything before the
+answer (playlists and up to three starting-segment attempts) shares one 30-second budget;
+a start still waiting on the origin when it runs out answers `504`. Requests send the
+shared `User-Agent: outpace/<version>`, or the engine User-Agent with
+`OUTPACE_ACESTREAM_IDENTITY`, as the relay does.
 Bodies are forwarded on 188-byte packet boundaries. The response aborts with an error
 for a non-TS segment, a playlist that becomes unsupported, a viewer that delivered no
 data, or a client still waiting to take a segment when its deadline passes. Media

@@ -68,11 +68,11 @@ pub async fn send(request: Request<'_>) -> Result<HttpResponse, CastError> {
 
 fn build_request(request: &Request<'_>) -> Result<Vec<u8>, CastError> {
     let mut out = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: outpace/{} UPnP/1.0 DLNADOC/1.50\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: {}\r\n",
         request.method,
         request.url.path,
         request.url.addr,
-        env!("CARGO_PKG_VERSION"),
+        ace_swarm::user_agent::upnp(),
     );
     for (name, value) in request.headers {
         if name
@@ -351,6 +351,28 @@ mod tests {
             true
         )
         .is_err());
+    }
+
+    #[test]
+    fn request_sends_the_upnp_user_agent() {
+        let url = LanUrl::parse("http://192.168.1.4:80/ctl").unwrap();
+        let request = Request {
+            method: "POST",
+            url: &url,
+            headers: &[("SOAPACTION", "\"x\"")],
+            body: b"",
+            max_body: 16,
+            timeout: Duration::from_secs(1),
+        };
+        let head = String::from_utf8(build_request(&request).unwrap()).unwrap();
+        assert!(head.starts_with("POST /ctl HTTP/1.1\r\n"), "{head}");
+        assert!(
+            head.contains(&format!(
+                "\r\nUser-Agent: outpace/{} UPnP/1.1 DLNADOC/1.50\r\n",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{head}"
+        );
     }
 
     #[test]

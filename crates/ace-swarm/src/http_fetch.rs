@@ -433,13 +433,8 @@ async fn open_pinned(
     if let Some(range) = options.range.as_deref() {
         request = request.header(reqwest::header::RANGE, range);
     }
-    if let Some(agent) = options
-        .pool
-        .as_ref()
-        .and_then(|pool| pool.user_agent.as_ref())
-    {
-        request = request.header(reqwest::header::USER_AGENT, agent.clone());
-    }
+    // Every request carries the one shared User-Agent.
+    request = request.header(reqwest::header::USER_AGENT, crate::user_agent::header());
     let response = tokio::select! {
         biased;
         _ = cancelled(&mut cancel) => return Err(FetchError::Cancelled),
