@@ -528,21 +528,30 @@ sessions.
 descriptor it serves one continuous `video/mp2t` body instead of the handoff or relay.
 `/ace/manifest.m3u8`, native `/streams/…` routes and `get_media_files` are unchanged, so
 with both switches on, `getstream` serves TS and `manifest.m3u8` uses the relay. A
-direct start fetches the first playlist before answering, so an unusable origin gets
-one of the relay error codes above. A `format=json` start returns `playback_url`
+direct start fetches the first playlist and opens the first segment before answering,
+so an unusable origin, including one that refuses its segments, gets one of the relay
+error codes above (with `X-Outpace-Upstream-Status` for an origin HTTP error). A `format=json` start returns `playback_url`
 `/ace/hlsts/<token>` with `stat_url` (`/ace/hlsts/<token>/stat`) and `command_url`
 (`/ace/hlsts/<token>/cmd`); stat reports `dl` and the bytes delivered, and `method=stop`
 is the only command. A compat TS lease whose source resolves late plays the origin as TS
 and keeps its lease. These routes exist only while the switch is on.
 
-A master playlist is followed to its last variant, one level only. The media playlist
-must hold whole, unencrypted MPEG-TS segments (no `EXT-X-KEY` method other than `NONE`,
-no `EXT-X-MAP`, no byte ranges); otherwise the start answers `415`. A viewer starts
-three segments behind the live edge and fetches each new segment in order, one at a
-time, under the same fetch policy, redirect rule and 30-second deadline as the relay,
-with segments capped at 32 MiB. Bodies are forwarded on 188-byte packet boundaries; a
-non-TS body aborts the response. A viewer ends when the client leaves, its lease is
-stopped or expires, the playlist ends, or 45 seconds pass without a new segment.
+A master playlist is followed one level only, to its highest-`BANDWIDTH` variant (the
+later one on a tie) among those whose `AUDIO` group is not a separate rendition with its
+own URI; a master with no such variant answers `415`. The media playlist must hold whole,
+unencrypted MPEG-TS segments (no `EXT-X-KEY` method other than `NONE`, no `EXT-X-MAP`,
+no byte ranges, no segment or target duration over 20 seconds); otherwise the start
+answers `415`. A viewer starts three segments behind the live edge and fetches each new
+segment in order, one at a time, under the same fetch policy, redirect rule and
+30-second deadline as the relay, with segments capped at 32 MiB. Requests send
+`User-Agent: outpace/<version>`, or a browser-like one with `OUTPACE_ACESTREAM_IDENTITY`.
+Bodies are forwarded on 188-byte packet boundaries. The response aborts with an error
+for a non-TS segment, a playlist that becomes unsupported, a viewer that delivered no
+data, or a client still waiting to take a segment when its deadline passes. Media
+sequence restarts, including a lower discontinuity sequence, rejoin the live edge. A
+viewer ends when the client leaves, its lease is stopped or expires, the playlist ends,
+or 45 seconds pass without a new segment. At most 256 JSON leases are kept; a full table
+replaces the least recently used lease that has no viewer.
 Origin body frames larger than 256 KiB, which the HTTP/1 parser can return under
 backpressure, are forwarded as zero-copy 256 KiB slices instead of failing the segment.
 Capacity: 16 viewers, 64 outstanding JSON leases, and 8 queued pieces per viewer, each

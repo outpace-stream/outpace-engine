@@ -813,7 +813,7 @@ pub(super) async fn ace_stat(
         return Json(sourceless_stat(
             status,
             downloaded,
-            &public_id,
+            public_id,
             &token,
             &StreamMetadata::default(),
         ));

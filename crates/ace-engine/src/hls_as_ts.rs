@@ -2,7 +2,8 @@
 //!
 //! Some clients of the AceStream HTTP API only accept MPEG-TS from `/ace/getstream`. For a
 //! descriptor that names a live HTTP(S) HLS origin, this module follows the origin's media
-//! playlist (the last variant of a master playlist) and forwards its unencrypted MPEG-TS
+//! playlist (for a master, the highest-bandwidth variant that carries its own audio) and
+//! forwards its unencrypted MPEG-TS
 //! segments, in order, as one continuous body.
 //!
 //! Each viewer owns exactly one bounded task. It joins the live edge a few segments back,

@@ -10,12 +10,13 @@ use std::sync::atomic::AtomicUsize;
 use tokio::net::TcpListener;
 
 type Handler = dyn Fn(&str) -> Response + Send + Sync;
+type Agents = Arc<Mutex<Vec<String>>>;
 
 struct Fixture {
     address: std::net::SocketAddr,
     abort: tokio::task::AbortHandle,
     calls: Arc<Mutex<Vec<String>>>,
-    agents: Arc<Mutex<Vec<String>>>,
+    agents: Agents,
 }
 
 impl Fixture {
@@ -30,7 +31,7 @@ impl Fixture {
         });
         let app = Router::new()
             .fallback(any(
-                |State((handler, agents)): State<(Arc<Handler>, Arc<Mutex<Vec<String>>>)>,
+                |State((handler, agents)): State<(Arc<Handler>, Agents)>,
                  request: Request<Body>| async move {
                     let agent = request
                         .headers()
@@ -784,13 +785,13 @@ async fn a_client_slower_than_real_time_ends_with_an_error() {
         _ => ts(served.to_vec()),
     })
     .await;
-    let service = HlsAsTs::with_timeouts(test_policy(), IDLE_TIMEOUT, Duration::from_millis(500));
+    let service = HlsAsTs::with_timeouts(test_policy(), IDLE_TIMEOUT, Duration::from_secs(2));
     let stream = service
         .open(&fixture.url("/live/index.m3u8"), closed(), None, None)
         .await
         .unwrap();
     // The client reads nothing until well past the segment's request deadline.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
     wait_idle(&service).await;
     let error = collect(stream).await.unwrap_err();
     assert_eq!(error.to_string(), "client_too_slow");

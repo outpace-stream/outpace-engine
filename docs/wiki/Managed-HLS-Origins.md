@@ -126,8 +126,10 @@ and off, nothing changes.
   `OUTPACE_HLS_AS_TS` and `OUTPACE_MANAGED_HLS` set, `getstream` serves TS and
   `manifest.m3u8` uses the relay.
 - **Direct `getstream`** answers `200 video/mp2t` with the TS body. Outpace fetches the first
-  playlist before answering, so an unusable origin gets an error status (see
-  [Errors](#errors)) instead of an empty body.
+  playlist and opens the first segment before answering, so an unusable origin gets an error
+  status (see [Errors](#errors)) instead of an empty body. An origin that serves the playlist
+  but refuses its segments, for example with `403`, gets `502` with
+  [`X-Outpace-Upstream-Status`](#x-outpace-upstream-status) set to the origin's status.
 - **Compat `format=json`** returns a local `playback_url`, `/ace/hlsts/<token>`, with a
   `stat_url` (`/ace/hlsts/<token>/stat`) and a `command_url` (`/ace/hlsts/<token>/cmd`) in the
   usual compat envelope. Stat reports `status: "dl"` and the bytes delivered so far, and keeps
@@ -141,32 +143,49 @@ and off, nothing changes.
 
 How the body is made:
 
-- A master playlist is followed to its **last** variant, one level only. The media playlist
-  must be plain MPEG-TS segments: encryption (`EXT-X-KEY` AES-128 or SAMPLE-AES), fMP4
-  (`EXT-X-MAP`) and byte-range segments are refused with `415 unsupported_origin_playlist`.
+- A master playlist is followed one level only, to the variant with the highest `BANDWIDTH`
+  (the later one on a tie). Variants whose `AUDIO` group is a separate rendition with its own
+  URI are skipped, since their segments may carry no audio; a master with only such variants
+  is refused with `415 unsupported_origin_playlist`.
+- The media playlist must be plain MPEG-TS segments. Encryption (`EXT-X-KEY` AES-128 or
+  SAMPLE-AES), fMP4 (`EXT-X-MAP`), byte-range segments, and a segment or target duration
+  over **20 seconds** are refused with `415 unsupported_origin_playlist`. The duration limit
+  exists because each segment must arrive within the 30-second request deadline while the
+  client reads it in real time.
 - A viewer starts **three segments back** from the live edge and then fetches each new
   segment in order, one at a time. The playlist is reloaded after its target duration, or half
-  of it when nothing new appeared. A viewer that falls out of the window skips ahead, and an
-  origin that restarts its media sequence is rejoined at the live edge.
-- Segment bodies are forwarded as received, cut on 188-byte packet boundaries. A body that is
-  not MPEG-TS ends the response with an error, so it is not mistaken for a clean end. An
-  origin error on one segment skips that segment.
+  of it when nothing new appeared. A viewer that falls out of the window skips ahead.
+- An origin restart is rejoined at the live edge. Outpace treats it as a restart when the
+  media sequence falls more than 8 behind the viewer, when the discontinuity sequence goes
+  down, or when the whole playlist stays behind the viewer for three target durations (2 to 20
+  seconds), or at once if that playlist has ended. `EXT-X-DISCONTINUITY` tags are otherwise
+  passed through as plain segment boundaries, which TS demuxers handle.
+- Segment bodies are forwarded as received, cut on 188-byte packet boundaries. An origin
+  error on one segment skips that segment, and a segment cut off mid-transfer ends on a
+  packet boundary and is never fetched again.
 - A viewer ends when the client disconnects, the lease is stopped or expires, the playlist
   ends (`EXT-X-ENDLIST`, so a finished playlist plays only its last three segments), or no new
   segment arrives for **45 seconds**.
+- The body ends with an error, not a clean end, when a segment is not MPEG-TS, the playlist
+  becomes unsupported, no data could be delivered at all, or the client reads slower than
+  real time (it is still waiting to take a segment when that segment's 30-second deadline
+  passes).
 
 Every request follows the [security posture](#security-posture) below, including redirects
 (at most three, each re-checked). A segment response may be up to 32 MiB.
 
+Origin requests send `User-Agent: outpace/<version>`, or a browser-like Chrome User-Agent
+when [engine camouflage](Engine-Camouflage) is on. The managed relay sends no User-Agent.
+
 | Limit | Value |
 | --- | --- |
 | Concurrent viewers | 16, each with one task and at most one origin request at a time |
-| Outstanding JSON leases | 64 |
-| Queued data per viewer | 8 pieces of at most 256 KiB, each holding at most one 408 KiB HTTP read buffer: about 3.2 MiB per viewer and 51 MiB in all |
+| Outstanding JSON leases | 256. When full, a new lease replaces the least recently used one that has no viewer |
+| Data held per viewer | About 10 pieces of at most 256 KiB (8 queued, one waiting for queue space, one being written to the client), each holding at most one 408 KiB HTTP read buffer: about 4 MiB per viewer. A playlist reload adds up to 1 MiB, or 2 MiB when gzip-compressed. About 96 MiB at most across 16 viewers |
 | Idle end | 45 seconds without a new segment |
 | Unopened lease expiry | 60 seconds without a stat poll or viewer |
 
-When the limits are reached, new viewers and leases get `503 origin_capacity`. HLS-as-TS
+When the viewer limit is reached, new viewers get `503 origin_capacity`. HLS-as-TS
 viewers are not stream sessions or relay viewers, so they don't appear in `/streams` or
 `/origin-hls/status`.
 

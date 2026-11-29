@@ -644,7 +644,7 @@ async fn hls_as_ts_routes_are_absent_unless_enabled() {
 }
 
 #[tokio::test]
-async fn hls_as_ts_direct_getstream_streams_the_last_variant_from_the_live_edge() {
+async fn hls_as_ts_direct_getstream_streams_the_best_variant_from_the_live_edge() {
     let (origin, server) = ts_origin().await;
     for resolve_early in [true, false] {
         let (mut state, _) = origin_state_for(&origin, resolve_early);
