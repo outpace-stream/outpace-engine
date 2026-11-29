@@ -45,4 +45,5 @@ pub mod seed;
 pub mod socks5;
 pub mod store;
 pub mod types;
+pub mod user_agent;
 pub mod vod;

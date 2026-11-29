@@ -14,8 +14,6 @@ pub(super) const IDLE_LIFETIME: Duration = Duration::from_secs(15);
 #[derive(Clone, Default)]
 pub struct ResourceClientPool {
     inner: Arc<Mutex<HashMap<Key, Entry>>>,
-    /// Sent on every request through this pool; none by default.
-    pub(super) user_agent: Option<reqwest::header::HeaderValue>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -40,17 +38,6 @@ struct Entry {
 }
 
 impl ResourceClientPool {
-    /// A pool whose requests carry `user_agent`. Rejects a value that is not a valid
-    /// header value.
-    pub fn with_user_agent(user_agent: &str) -> Result<Self, FetchError> {
-        let user_agent = reqwest::header::HeaderValue::from_str(user_agent)
-            .map_err(|_| FetchError::InvalidSourceConfig)?;
-        Ok(Self {
-            user_agent: Some(user_agent),
-            ..Self::default()
-        })
-    }
-
     pub(super) fn client(
         &self,
         url: &FetchUrl,

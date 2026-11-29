@@ -784,6 +784,115 @@ async fn a_failed_first_segment_is_skipped_before_answering() {
     wait_idle(&service).await;
 }
 
+/// A raw origin: the media playlist plans segments 2 to 4; paths in `refused` get a 503,
+/// and every other segment request is accepted and never answered. With `playlist_hangs`
+/// the playlist request is never answered either.
+#[cfg(target_os = "linux")]
+async fn hanging_origin(
+    refused: &'static [&'static str],
+    playlist_hangs: bool,
+) -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                let (status, body) = if path == "/live/index.m3u8" && !playlist_hangs {
+                    ("200 OK", media(1, 4, true))
+                } else if refused.contains(&path.as_str()) {
+                    ("503 Service Unavailable", String::new())
+                } else {
+                    // Accepted, never answered.
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/vnd.apple.mpegurl\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    address
+}
+
+// Loopback readiness is synchronous on Linux, so the paused clock only advances once the
+// origin really stops answering. Elsewhere it could jump past a pending loopback connect.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn the_whole_start_shares_one_request_timeout() {
+    // Segment 2 is refused at once, or hangs too; 3 and 4 hang. Each hanging attempt used
+    // to wait out its own 30 s (60 s and 90 s here). Now the open fails once the one
+    // budget runs out, as the header timeout of the attempt still waiting.
+    for refused in [&["/live/seg/2.ts"][..], &[][..]] {
+        let address = hanging_origin(refused, false).await;
+        let service = service();
+        let started = Instant::now();
+        let error = service
+            .open(
+                &format!("http://{address}/live/index.m3u8"),
+                closed(),
+                None,
+                None,
+            )
+            .await
+            .err()
+            .expect("no planned segment answers");
+        let elapsed = started.elapsed();
+        assert_eq!(error.code(), "headers_timeout");
+        assert_eq!(error.status(), 504);
+        assert!(
+            elapsed >= REQUEST_TIMEOUT && elapsed < REQUEST_TIMEOUT + Duration::from_secs(1),
+            "{elapsed:?}"
+        );
+        assert_eq!(service.active_viewers(), 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_hanging_playlist_fails_the_start_within_the_budget() {
+    let address = hanging_origin(&[], true).await;
+    let service = service();
+    let started = Instant::now();
+    let error = service
+        .open(
+            &format!("http://{address}/live/index.m3u8"),
+            closed(),
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("the playlist never answers");
+    let elapsed = started.elapsed();
+    // The playlist's own header timeout and the start budget end together; either way the
+    // open reports a header timeout.
+    assert_eq!(error.code(), "headers_timeout");
+    assert_eq!(error.status(), 504);
+    assert!(
+        elapsed >= REQUEST_TIMEOUT && elapsed < REQUEST_TIMEOUT + Duration::from_secs(1),
+        "{elapsed:?}"
+    );
+    assert_eq!(service.active_viewers(), 0);
+}
+
 #[tokio::test]
 async fn a_frozen_stale_playlist_does_not_resend_delivered_segments() {
     // Segments 3 to 5 are delivered, then reloads serve an older cached copy (2 to 4) for
@@ -934,45 +1043,26 @@ async fn origin_restarts_rejoin_the_live_edge() {
 }
 
 #[tokio::test]
-async fn origin_requests_carry_the_outpace_or_camouflage_user_agent() {
-    use ace_swarm::engine_profile::{EngineIdentity, Platform};
-    assert_eq!(user_agent(None), OUTPACE_USER_AGENT);
-    assert!(OUTPACE_USER_AGENT.starts_with("outpace/"));
-    let identity = EngineIdentity::new(
-        ("3.2.11".into(), 3021100),
-        Platform::Linux,
-        [1; 20],
-        [2; 20],
-        "unused".into(),
-    );
-    let camouflaged = user_agent(Some(&identity));
-    assert!(camouflaged.starts_with("Mozilla/5.0 ("), "{camouflaged}");
-    assert!(!camouflaged.to_ascii_lowercase().contains("outpace"));
-
-    for (agent, service) in [
-        (OUTPACE_USER_AGENT.to_owned(), service()),
-        (
-            camouflaged.clone(),
-            HlsAsTs::with_user_agent(test_policy(), &camouflaged),
-        ),
-    ] {
-        let fixture = Fixture::new(|path| match path {
-            "/master.m3u8" => {
-                playlist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlive/index.m3u8\n".into())
-            }
-            "/live/index.m3u8" => playlist(media(1, 1, true)),
-            _ => segment_response(path).unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()),
-        })
-        .await;
-        let stream = service
-            .open(&fixture.url("/master.m3u8"), closed(), None, None)
-            .await
-            .unwrap();
-        assert_eq!(collect(stream).await.unwrap(), segment(1, 4));
-        let agents = fixture.agents.lock().unwrap().clone();
-        assert_eq!(agents.len(), 3, "master, media playlist and segment");
-        assert!(agents.iter().all(|seen| *seen == agent), "{agents:?}");
-    }
+async fn origin_requests_carry_the_shared_user_agent() {
+    // No identity is installed in tests, so this is `outpace/<version>`. The camouflaged
+    // value is covered by `ace_swarm::user_agent`.
+    let agent = ace_swarm::user_agent::OUTPACE;
+    let fixture = Fixture::new(|path| match path {
+        "/master.m3u8" => {
+            playlist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlive/index.m3u8\n".into())
+        }
+        "/live/index.m3u8" => playlist(media(1, 1, true)),
+        _ => segment_response(path).unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()),
+    })
+    .await;
+    let stream = service()
+        .open(&fixture.url("/master.m3u8"), closed(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(collect(stream).await.unwrap(), segment(1, 4));
+    let agents = fixture.agents.lock().unwrap().clone();
+    assert_eq!(agents.len(), 3, "master, media playlist and segment");
+    assert!(agents.iter().all(|seen| seen == agent), "{agents:?}");
 }
 
 #[tokio::test]
