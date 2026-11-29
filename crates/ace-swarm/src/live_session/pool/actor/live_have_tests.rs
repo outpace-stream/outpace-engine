@@ -287,7 +287,13 @@ async fn the_run_loop_announces_a_piece_stored_on_disk() {
     let store = Arc::new(tokio::sync::Mutex::new(
         PieceStore::new_disk(4, 2, 4096, dir.path().join("cache")).unwrap(),
     ));
-    assert_eq!(run_loop_haves(&store, false).await, vec![0], "exactly once");
+    let (haves, announces) = run_loop_haves(&store, false).await;
+    assert_eq!(haves, vec![0]);
+    assert_eq!(
+        announces.len(),
+        1,
+        "exactly one path announced: {announces:?}"
+    );
     assert!(store.lock().await.has_piece(0));
 }
 
@@ -297,14 +303,21 @@ async fn the_run_loop_announces_a_piece_stored_on_disk() {
 #[tokio::test]
 async fn the_select_wake_announces_a_piece_published_while_the_loop_is_parked() {
     let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(4, 2, 4096)));
-    assert_eq!(run_loop_haves(&store, true).await, vec![0], "exactly once");
+    let (haves, announces) = run_loop_haves(&store, true).await;
+    assert_eq!(haves, vec![0]);
+    assert_eq!(announces, vec![super::reciprocal::AnnouncePath::Select]);
     assert!(store.lock().await.has_piece(0));
 }
 
 /// Runs the pool with one peer delivering piece 0 and returns every live HAVE that peer
-/// is sent, pumping a while after the first so a duplicate would show. With `hold`, the
-/// store lock is held until the loop has gone idle.
-async fn run_loop_haves(store: &Arc<tokio::sync::Mutex<PieceStore>>, hold: bool) -> Vec<u32> {
+/// is sent, pumping a while after the first so a duplicate would show, and every call of
+/// the run loop's announcement paths. A second path firing for the same piece is deduped
+/// before it sends, so only the second list shows it. With `hold`, the store lock is held
+/// until the loop has gone idle.
+async fn run_loop_haves(
+    store: &Arc<tokio::sync::Mutex<PieceStore>>,
+    hold: bool,
+) -> (Vec<u32>, Vec<super::reciprocal::AnnouncePath>) {
     let info = StreamInfo {
         protection: None,
         infohash: [0; 20],
@@ -349,7 +362,7 @@ async fn run_loop_haves(store: &Arc<tokio::sync::Mutex<PieceStore>>, hold: bool)
             distance_from_source: 1,
         },
     );
-    let actor = PoolActor {
+    let mut actor = PoolActor {
         output_reservation: None,
         activation: None,
         reciprocal: Default::default(),
@@ -402,6 +415,8 @@ async fn run_loop_haves(store: &Arc<tokio::sync::Mutex<PieceStore>>, hold: bool)
             .await
             .unwrap();
     }
+    let announces = Arc::new(std::sync::Mutex::new(Vec::new()));
+    actor.reciprocal.announces = Some(Arc::clone(&announces));
     let held = if hold {
         Some(Arc::clone(store).lock_owned().await)
     } else {
@@ -460,5 +475,6 @@ async fn run_loop_haves(store: &Arc<tokio::sync::Mutex<PieceStore>>, hold: bool)
     }
     output.close();
     drop(run);
-    haves
+    let announces = announces.lock().unwrap().clone();
+    (haves, announces)
 }

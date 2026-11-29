@@ -1530,6 +1530,62 @@ async fn another_verified_producer_suppresses_stale_source_refresh() {
     assert!(workers_reaped);
 }
 
+/// #570: a producer that requests from us shares its command queue between our
+/// reciprocal replies and our own requests. A backlog of replies it has not drained yet
+/// stops at a quarter of the queue, so request admission still has slots to request the
+/// live head from it.
+#[tokio::test]
+async fn a_producer_with_a_reply_backlog_still_receives_requests() {
+    let policy = default_live_recovery();
+    let addr = "127.0.0.1:8656".parse().unwrap();
+    let (commands, mut receiver) = mpsc::channel(64);
+    let mut peers = BTreeMap::from([(
+        1,
+        PeerRuntime {
+            addr,
+            min_piece: 1,
+            max_piece: 64,
+            unchoked_peer: false,
+            produced_output: false,
+            seen_ids: HashSet::new(),
+            commands: commands.clone(),
+            worker: tokio::spawn(std::future::pending::<()>()),
+        },
+    )]);
+    let (mut continuity, _) = Continuity::fresh(&info(), 1, 64, 64, policy);
+    continuity.head = 64;
+    continuity.register_active_peer(1, addr, live_pos(1, 64));
+    continuity.set_peer_unchoked(1, true);
+    // The producer asked for more chunks than its whole queue holds.
+    let mut queued = 0;
+    let mut dropped = 0;
+    for _ in 0..64 {
+        match send_peer_reply(1, PeerMessage::KeepAlive, &mut peers, &mut continuity).await {
+            PeerSend::Queued => queued += 1,
+            PeerSend::Dropped => dropped += 1,
+            other => panic!("unexpected reply disposition {other:?}"),
+        }
+    }
+    let request_losses = advance_pool_requests(&mut peers, &mut continuity, 1).await;
+    let mut replies = 0;
+    let mut requests = Vec::new();
+    while let Ok(command) = receiver.try_recv() {
+        match command {
+            PeerCommand::Send(PeerMessage::KeepAlive) => replies += 1,
+            PeerCommand::RequestPiece { piece, .. } => requests.push(piece),
+            other => panic!("unexpected command {other:?}"),
+        }
+    }
+    let alive = !peers[&1].worker.is_finished();
+    shutdown_peer_runtimes(&mut peers).await;
+
+    assert_eq!((queued, dropped), (16, 48), "replies stop at a quarter");
+    assert_eq!(replies, 16);
+    assert!(request_losses.is_empty() && alive, "the producer is kept");
+    assert_eq!(requests.first(), Some(&1), "the head is still requested");
+    assert_eq!(requests.len(), 48, "requests keep the other three quarters");
+}
+
 #[tokio::test]
 async fn a_full_send_queue_drops_the_message_and_keeps_the_peer() {
     let policy = default_live_recovery();

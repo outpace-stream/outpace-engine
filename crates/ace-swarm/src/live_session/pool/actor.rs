@@ -410,6 +410,9 @@ impl PoolActor<'_> {
             PoolWake::Stats | PoolWake::WorkerCleanup => WakeOutcome::Continue,
             PoolWake::Publication(stored) => {
                 if let Some(piece) = stored {
+                    #[cfg(test)]
+                    self.reciprocal
+                        .record_announce(reciprocal::AnnouncePath::Select);
                     self.announce_live_have(piece);
                 }
                 self.start_publication();

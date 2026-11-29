@@ -102,6 +102,9 @@ impl PoolActor<'_> {
         let progressed = poll_operation(&mut self.publication, self.continuity, self.store, cx);
         if progressed {
             if let Some(piece) = stored_piece(before, &self.publication, self.continuity) {
+                #[cfg(test)]
+                self.reciprocal
+                    .record_announce(super::reciprocal::AnnouncePath::Inline);
                 self.announce_live_have(piece);
             }
         }

@@ -510,9 +510,26 @@ pub(in crate::live_session::pool) struct Reciprocal {
     trace: Option<TurnTrace>,
     #[cfg(test)]
     pub(super) turn: u64,
+    /// Every call of the run loop's two announcement paths, whether or not it sent.
+    #[cfg(test)]
+    pub(super) announces: Option<std::sync::Arc<std::sync::Mutex<Vec<AnnouncePath>>>>,
+}
+/// Which run-loop publication poll announced a stored piece.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AnnouncePath {
+    /// `poll_publication`, polled inline at the top of a loop turn.
+    Inline,
+    /// The `select!` publication wake.
+    Select,
 }
 #[cfg(test)]
 impl Reciprocal {
+    pub(super) fn record_announce(&self, path: AnnouncePath) {
+        if let Some(announces) = &self.announces {
+            announces.lock().unwrap().push(path);
+        }
+    }
     pub(super) fn observe(&self, event: u8) {
         if let Some(trace) = &self.trace {
             let mut trace = trace.lock().unwrap();
@@ -533,8 +550,15 @@ impl PoolActor<'_> {
         if self.reciprocal.job.is_some() {
             return;
         }
-        let Some((id, request)) = self.reciprocal.queues.pop() else {
-            return;
+        // A peer whose queue already holds its share of replies would only have this
+        // one dropped at finish, so skip it before reading the store.
+        let (id, request) = loop {
+            let Some((id, request)) = self.reciprocal.queues.pop() else {
+                return;
+            };
+            if self.peers.get(&id).is_some_and(has_reply_room) {
+                break (id, request);
+            }
         };
         #[cfg(test)]
         self.reciprocal.observe(0);
@@ -574,9 +598,10 @@ impl PoolActor<'_> {
             return;
         }
         if let Some(reply) = reply {
-            // A full queue drops this reply uncounted. A closed worker's loss is
-            // accounted by its terminal event, not here.
-            if send_peer_command(id, reply.message, &mut self.peers, self.continuity).await
+            // A full queue, or one already holding its share of replies, drops this
+            // reply uncounted. A closed worker's loss is accounted by its terminal
+            // event, not here.
+            if send_peer_reply(id, reply.message, &mut self.peers, self.continuity).await
                 == PeerSend::Queued
             {
                 self.uploaded
