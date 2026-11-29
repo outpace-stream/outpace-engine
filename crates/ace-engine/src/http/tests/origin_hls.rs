@@ -759,10 +759,38 @@ async fn hls_as_ts_late_resolution_keeps_the_compat_lease() {
     let bytes = read_ts(&mut body, 3 * TS_SEGMENT_BYTES).await;
     assert_eq!(segment_tags(&bytes[..3 * TS_SEGMENT_BYTES]), [3, 4, 5]);
     assert_eq!(state.ace_sessions.active_count(), 1, "the lease is kept");
+    let polled = json(get(&state, &stat).await).await;
+    assert_eq!(polled["response"]["status"], "dl", "{polled}");
+    assert!(
+        polled["response"]["downloaded"].as_u64().unwrap() >= 3 * TS_SEGMENT_BYTES as u64,
+        "the lease's stat counts the bytes sent: {polled}"
+    );
     let stopped = json(get(&state, &format!("{command}?method=stop")).await).await;
     assert_eq!(stopped["response"], "ok", "{stopped}");
     ts_ends(&mut body).await;
     assert_eq!(state.ace_sessions.active_count(), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn hls_as_ts_refused_segments_are_a_relay_error_not_an_empty_200() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = axum::Router::new()
+        .route(
+            "/live/index.m3u8",
+            route_get(|| async {
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\na.ts\n#EXTINF:1.0,\nb.ts\n"
+            }),
+        )
+        .fallback(|| async { StatusCode::FORBIDDEN });
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let (mut state, _) = origin_state_for(&format!("http://{address}/live/index.m3u8"), true);
+    let service = enable_ts(&mut state, loopback());
+    let response = get(&state, &format!("/ace/getstream?id={CID}")).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response.headers()["x-outpace-upstream-status"], "403");
+    assert_eq!(service.active_viewers(), 0);
     server.abort();
 }
 

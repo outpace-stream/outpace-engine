@@ -8,24 +8,32 @@
 //! Each viewer owns exactly one bounded task. It joins the live edge a few segments back,
 //! fetches one segment at a time through the guarded resource fetcher (public destinations
 //! only, every redirect re-admitted and DNS-pinned), and forwards the origin's body frames
-//! zero-copy into a small bounded queue. The task ends when the client leaves, the lease is
-//! stopped, the playlist ends, or no new segment arrives within [`IDLE_TIMEOUT`]. This is
-//! not the managed relay (`origin_hls`), which rewrites playlists for a player to fetch.
+//! zero-copy into a small bounded queue. The first playlist and the first segment's response
+//! headers are fetched before the client gets an answer, so an unusable origin is an HTTP
+//! error. The task ends when the client leaves, the lease is stopped, the playlist ends, or
+//! no new segment arrives within [`IDLE_TIMEOUT`]; a body that ends for any reason other than
+//! a clean end after delivering data ends with an error, never a silent EOF. This is not the
+//! managed relay (`origin_hls`), which rewrites playlists for a player to fetch.
 //!
-//! Origin URLs never appear in diagnostics or responses.
+//! Origin requests carry an Outpace User-Agent, or a browser-like one when engine
+//! camouflage (`OUTPACE_ACESTREAM_IDENTITY`) is on. Origin URLs never appear in diagnostics
+//! or responses.
 
 use crate::origin_hls::{compression, OriginError};
 use ace_media::hls_input::{Playlist, MAX_PLAYLIST_BYTES};
+use ace_swarm::engine_profile::EngineIdentity;
 use ace_swarm::http_fetch::{
     FetchError, FetchLimits, FetchPolicy, FetchUrl, ResourceClientPool, ResourceEncoding,
+    ResourceResponse,
 };
 use ace_swarm::types::StreamMetadata;
 use bytes::{Bytes, BytesMut};
 use futures::Stream;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
@@ -34,22 +42,33 @@ mod tests;
 
 /// Concurrent viewers, each with one task and at most one origin request in flight.
 pub const MAX_VIEWERS: usize = 16;
-/// Outstanding JSON leases (`/ace/hlsts/{token}`), opened or not.
-pub const MAX_LEASES: usize = 64;
+/// Outstanding JSON leases (`/ace/hlsts/{token}`). When full, minting evicts the least
+/// recently used lease that has no viewer, so minting cannot be locked out.
+pub const MAX_LEASES: usize = 256;
 /// Origin body pieces queued per viewer. A piece is at most 256 KiB, a zero-copy slice of
-/// one HTTP parser frame (at most 417,792 bytes). One viewer therefore keeps at most 8
-/// such frames alive, about 3.2 MiB, and all viewers about 51 MiB.
+/// one HTTP parser frame (at most 417,792 bytes). With the piece waiting for queue space and
+/// the one the HTTP server is writing, one viewer keeps about 10 such frames alive (about
+/// 4 MiB), plus during a reload up to 1 MiB of playlist and 1 MiB of decoded gzip.
 pub const QUEUE_FRAMES: usize = 8;
 /// Largest single segment response accepted.
 pub const MAX_SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
+/// Longest segment (and target duration) accepted. A segment is fetched within the
+/// request deadline while a real-time client drains it, so longer segments are refused.
+pub const MAX_SEGMENT_DURATION: Duration = Duration::from_secs(20);
 /// How many segments behind the live edge a viewer starts.
 pub const START_BACK: usize = 3;
 /// A viewer ends when no new segment has been delivered for this long.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 /// An unopened or detached JSON lease expires after this long.
 pub const LEASE_IDLE: Duration = Duration::from_secs(60);
+/// User-Agent of origin requests unless engine camouflage is on.
+pub const OUTPACE_USER_AGENT: &str = concat!("outpace/", env!("CARGO_PKG_VERSION"));
 /// A media sequence this far behind the viewer's position is treated as an origin restart.
 const MAX_SEQUENCE_LAG: u64 = 8;
+/// A playlist that stays wholly behind the viewer's position for three target durations,
+/// within these bounds, is treated as a restart too.
+const BEHIND_MIN: Duration = Duration::from_secs(2);
+const BEHIND_MAX: Duration = Duration::from_secs(20);
 const DEFAULT_TARGET: Duration = Duration::from_secs(6);
 const MIN_RELOAD: Duration = Duration::from_millis(500);
 const MAX_RELOAD: Duration = Duration::from_secs(10);
@@ -57,6 +76,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TS_PACKET: usize = 188;
 const TS_SYNC: u8 = 0x47;
+
+/// The User-Agent for origin requests: Outpace's own, or under engine camouflage a
+/// browser-like one, as the engine sends to catalog servers.
+pub fn user_agent(identity: Option<&EngineIdentity>) -> String {
+    identity.map_or_else(
+        || OUTPACE_USER_AGENT.to_owned(),
+        EngineIdentity::random_catalog_user_agent,
+    )
+}
 
 /// What a lease's stat stub reports about the selector it was started for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -89,23 +117,32 @@ pub struct HlsAsTs {
     viewers: Arc<Semaphore>,
     leases: Mutex<HashMap<String, Lease>>,
     idle_timeout: Duration,
+    request_timeout: Duration,
 }
 
 impl HlsAsTs {
     pub fn new(policy: FetchPolicy) -> Arc<Self> {
+        Self::with_user_agent(policy, &user_agent(ace_swarm::engine_profile::identity()))
+    }
+
+    fn with_user_agent(policy: FetchPolicy, user_agent: &str) -> Arc<Self> {
         Arc::new(Self {
             policy,
-            pool: ResourceClientPool::default(),
+            // Both possible values are plain printable ASCII.
+            pool: ResourceClientPool::with_user_agent(user_agent).unwrap_or_default(),
             viewers: Arc::new(Semaphore::new(MAX_VIEWERS)),
             leases: Mutex::new(HashMap::new()),
             idle_timeout: IDLE_TIMEOUT,
+            request_timeout: REQUEST_TIMEOUT,
         })
     }
 
     #[cfg(test)]
-    fn with_idle_timeout(policy: FetchPolicy, idle_timeout: Duration) -> Arc<Self> {
+    fn with_timeouts(policy: FetchPolicy, idle: Duration, request: Duration) -> Arc<Self> {
         let mut service = Self::new(policy);
-        Arc::get_mut(&mut service).unwrap().idle_timeout = idle_timeout;
+        let inner = Arc::get_mut(&mut service).unwrap();
+        inner.idle_timeout = idle;
+        inner.request_timeout = request;
         service
     }
 
@@ -122,7 +159,13 @@ impl HlsAsTs {
         let mut leases = self.leases.lock().unwrap();
         purge(&mut leases, now);
         if leases.len() >= MAX_LEASES {
-            return Err(OriginError::Busy);
+            let unused = leases
+                .iter()
+                .filter(|(_, lease)| lease.viewers == 0)
+                .min_by_key(|(_, lease)| lease.idle_until)
+                .map(|(token, _)| token.clone())
+                .ok_or(OriginError::Busy)?;
+            leases.remove(&unused);
         }
         let token = crate::origin_hls::random_token();
         let (cancel, _) = watch::channel(false);
@@ -189,16 +232,18 @@ impl HlsAsTs {
     }
 
     /// Open a viewer for an origin URL directly (direct `/ace/getstream`, or a compat lease
-    /// that resolved late). `cancel` and `deadline` bound the viewer from outside.
+    /// that resolved late). `cancel` and `deadline` bound the viewer from outside, and
+    /// `downloaded`, when given, counts the bytes sent.
     pub async fn open(
         self: &Arc<Self>,
         raw_url: &str,
         cancel: watch::Receiver<bool>,
         deadline: Option<Instant>,
+        downloaded: Option<Arc<AtomicU64>>,
     ) -> Result<TsStream, OriginError> {
         let url =
             FetchUrl::parse_source(raw_url, self.policy).map_err(|_| OriginError::InvalidSource)?;
-        self.open_url(url, cancel, deadline, None).await
+        self.open_url(url, cancel, deadline, downloaded).await
     }
 
     async fn open_url(
@@ -214,29 +259,64 @@ impl HlsAsTs {
             .try_acquire_owned()
             .map_err(|_| OriginError::Busy)?;
         let mut stop = cancel.clone();
-        // The first playlist is resolved before answering, so an unusable origin is an
-        // HTTP error instead of an empty 200 body.
-        let (media_url, playlist, base) = tokio::select! {
+        let start = tokio::select! {
             biased;
             _ = stopped(&mut stop, deadline) => return Err(OriginError::Cancelled),
-            resolved = self.resolve_media(&url, cancel.clone()) => resolved?,
+            start = self.start(&url, cancel.clone()) => start?,
         };
         let (tx, rx) = mpsc::channel(QUEUE_FRAMES);
+        let failure = Arc::new(OnceLock::new());
         let viewer = Viewer {
             service: self.clone(),
-            media_url,
+            media_url: start.media_url.clone(),
             cancel,
             deadline,
             tx,
             downloaded,
+            delivered: false,
             _permit: permit,
         };
-        tokio::spawn(viewer.run(playlist, base));
-        Ok(TsStream { rx, attach: None })
+        tokio::spawn(viewer.run(start, failure.clone()));
+        Ok(TsStream {
+            rx,
+            failure,
+            done: false,
+            attach: None,
+        })
     }
 
-    /// Fetch the origin playlist and, for a master, its last variant. Only one level of
-    /// indirection is followed.
+    /// Resolve the media playlist and open the first segment's response, so a refused or
+    /// broken origin is an HTTP error instead of an empty 200 body.
+    async fn start(
+        &self,
+        url: &FetchUrl,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Start, OriginError> {
+        let (media_url, playlist, base) = self.resolve_media(url, cancel.clone()).await?;
+        let mut cursor = Cursor::default();
+        let mut rest = cursor.plan(&playlist, Instant::now()).segments;
+        let first = match rest.next() {
+            Some(index) => {
+                let segment = &playlist.segments()[index];
+                cursor.next = Some(segment.sequence.saturating_add(1));
+                let uri = &playlist.references()[segment.reference_index].uri;
+                let url = base.join_reference(uri, self.policy)?;
+                Some(self.open_segment(&url, cancel).await?)
+            }
+            None => None,
+        };
+        Ok(Start {
+            media_url,
+            playlist,
+            base,
+            cursor,
+            rest,
+            first,
+        })
+    }
+
+    /// Fetch the origin playlist and, for a master, its best self-contained variant. Only
+    /// one level of indirection is followed.
     async fn resolve_media(
         &self,
         url: &FetchUrl,
@@ -247,8 +327,7 @@ impl HlsAsTs {
             (url.clone(), playlist, base)
         } else {
             let variant = playlist
-                .variants()
-                .next_back()
+                .best_self_contained_variant()
                 .ok_or(OriginError::UnsupportedPlaylist)?;
             let media_url = base.join_reference(&variant.uri, self.policy)?;
             let (playlist, base) = self.fetch_playlist(&media_url, cancel).await?;
@@ -265,7 +344,7 @@ impl HlsAsTs {
     ) -> Result<(Playlist, FetchUrl), OriginError> {
         let mut response = self
             .pool
-            .open_playlist_resource(url, self.policy, limits(), cancel.clone())
+            .open_playlist_resource(url, self.policy, self.limits(), cancel.clone())
             .await?;
         if response.status != 200 {
             return Err(OriginError::InvalidPlaylist);
@@ -299,20 +378,51 @@ impl HlsAsTs {
         let playlist = Playlist::parse(&bytes, REQUEST_TIMEOUT)?;
         Ok((playlist, response.final_url))
     }
-}
 
-fn limits() -> FetchLimits {
-    FetchLimits {
-        connect_timeout: CONNECT_TIMEOUT,
-        headers_timeout: REQUEST_TIMEOUT,
-        source_response: true,
+    /// Open one segment's response. Only a 200 is accepted.
+    async fn open_segment(
+        &self,
+        url: &FetchUrl,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<ResourceResponse, OriginError> {
+        let response = self
+            .pool
+            .open_resource(url, self.policy, self.limits(), None, cancel)
+            .await?;
+        if response.status != 200 {
+            return Err(FetchError::UnsupportedResponse.into());
+        }
+        if response
+            .content_length
+            .is_some_and(|len| len > MAX_SEGMENT_BYTES)
+        {
+            return Err(OriginError::TooLarge);
+        }
+        Ok(response)
+    }
+
+    fn limits(&self) -> FetchLimits {
+        FetchLimits {
+            connect_timeout: CONNECT_TIMEOUT,
+            headers_timeout: self.request_timeout,
+            source_response: true,
+        }
     }
 }
 
 /// A media playlist whose segments can be joined into one TS body. `EXT-X-KEY` with any
 /// method other than `NONE` (AES-128, SAMPLE-AES) is already refused by the parser.
 fn check_joinable(playlist: &Playlist) -> Result<(), OriginError> {
-    if playlist.media_timeline().is_none() || !playlist.has_whole_segments() {
+    if playlist.media_timeline().is_none()
+        || !playlist.has_whole_segments()
+        || playlist
+            .target_duration()
+            .is_some_and(|target| target > MAX_SEGMENT_DURATION)
+        || playlist
+            .segments()
+            .iter()
+            .any(|segment| segment.duration > MAX_SEGMENT_DURATION)
+    {
         return Err(OriginError::UnsupportedPlaylist);
     }
     Ok(())
@@ -364,17 +474,24 @@ impl Drop for LeaseAttach {
 
 /// One viewer's TS body. Dropping it ends the viewer's task.
 pub struct TsStream {
-    rx: mpsc::Receiver<Result<Bytes, &'static str>>,
+    rx: mpsc::Receiver<Bytes>,
+    /// Set by the viewer before it closes the queue when the body must end with an error.
+    failure: Arc<OnceLock<&'static str>>,
+    done: bool,
     attach: Option<LeaseAttach>,
 }
 
 impl TsStream {
     pub fn into_stream(self) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
         futures::stream::unfold(self, |mut stream| async move {
-            match stream.rx.recv().await? {
-                Ok(bytes) => Some((Ok(bytes), stream)),
-                Err(code) => {
-                    stream.rx.close();
+            if stream.done {
+                return None;
+            }
+            match stream.rx.recv().await {
+                Some(bytes) => Some((Ok(bytes), stream)),
+                None => {
+                    stream.done = true;
+                    let code = *stream.failure.get()?;
                     Some((Err(std::io::Error::other(code)), stream))
                 }
             }
@@ -382,15 +499,35 @@ impl TsStream {
     }
 }
 
+/// The first playlist and segment, resolved before the client is answered.
+struct Start {
+    media_url: FetchUrl,
+    playlist: Playlist,
+    base: FetchUrl,
+    cursor: Cursor,
+    /// The rest of the first plan, after `first`.
+    rest: std::ops::Range<usize>,
+    first: Option<ResourceResponse>,
+}
+
 /// Why a viewer stopped handling a segment.
 #[derive(Debug)]
 enum SegmentError {
     /// The client left, the lease was stopped, or the deadline passed.
     Stopped,
-    /// The body is not MPEG-TS (or lost packet sync); nothing more can be joined.
-    NotTs,
+    /// The viewer cannot continue; the body ends with this code.
+    Fatal(&'static str),
     /// A transient origin failure. The segment is skipped.
     Origin(OriginError),
+}
+
+/// How a viewer ended.
+enum End {
+    /// The playlist ended or the origin went idle.
+    Finished,
+    /// The client left, the lease was stopped, or the deadline passed.
+    Stopped,
+    Failed(&'static str),
 }
 
 struct Viewer {
@@ -398,28 +535,53 @@ struct Viewer {
     media_url: FetchUrl,
     cancel: watch::Receiver<bool>,
     deadline: Option<Instant>,
-    tx: mpsc::Sender<Result<Bytes, &'static str>>,
+    tx: mpsc::Sender<Bytes>,
     downloaded: Option<Arc<AtomicU64>>,
+    delivered: bool,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Viewer {
-    async fn run(self, mut playlist: Playlist, mut base: FetchUrl) {
-        let mut cursor = Cursor::default();
+    async fn run(mut self, start: Start, failure: Arc<OnceLock<&'static str>>) {
+        let code = match self.follow(start).await {
+            End::Failed(code) => Some(code),
+            End::Finished if !self.delivered => {
+                crate::alog!("[hls-ts] no origin segment could be delivered; ending viewer");
+                Some("origin_no_segments")
+            }
+            End::Finished | End::Stopped => None,
+        };
+        if let Some(code) = code {
+            let _ = failure.set(code);
+        }
+        // Dropping `self` closes the queue; the client reads what is queued, then the code.
+    }
+
+    async fn follow(&mut self, start: Start) -> End {
+        let Start {
+            mut playlist,
+            mut base,
+            mut cursor,
+            rest,
+            mut first,
+            ..
+        } = start;
         let mut aligner = TsAligner::default();
         let mut last_progress = Instant::now();
+        let mut segments = rest;
         loop {
             let mut progressed = false;
-            let plan = cursor.plan(&playlist);
-            if plan.reset {
-                crate::alog!("[hls-ts] origin media sequence restarted; rejoining the live edge");
-            } else if plan.skipped > 0 {
-                crate::alog!(
-                    "[hls-ts] fell behind the origin playlist; skipped {} segment(s)",
-                    plan.skipped
-                );
+            if let Some(response) = first.take() {
+                match self.deliver(response, &mut aligner).await {
+                    Ok(()) => progressed = true,
+                    Err(error) => {
+                        if let Some(end) = segment_end(error) {
+                            return end;
+                        }
+                    }
+                }
             }
-            for index in plan.segments {
+            for index in segments {
                 let segment = &playlist.segments()[index];
                 let reference = &playlist.references()[segment.reference_index];
                 cursor.next = Some(segment.sequence.saturating_add(1));
@@ -432,26 +594,22 @@ impl Viewer {
                 };
                 match self.segment(&url, &mut aligner).await {
                     Ok(()) => progressed = true,
-                    Err(SegmentError::Stopped) => return,
-                    Err(SegmentError::NotTs) => {
-                        crate::alog!("[hls-ts] origin segment is not MPEG-TS; ending viewer");
-                        self.fail("unsupported_origin_segment").await;
-                        return;
-                    }
-                    Err(SegmentError::Origin(error)) => {
-                        crate::alog!("[hls-ts] segment skipped: {}", error.code());
+                    Err(error) => {
+                        if let Some(end) = segment_end(error) {
+                            return end;
+                        }
                     }
                 }
             }
             if playlist.ended() {
-                return;
+                return End::Finished;
             }
             let now = Instant::now();
             if progressed {
                 last_progress = now;
             } else if now.duration_since(last_progress) >= self.service.idle_timeout {
                 crate::alog!("[hls-ts] no new origin segments; ending viewer");
-                return;
+                return End::Finished;
             }
             let target = playlist.target_duration().unwrap_or(DEFAULT_TARGET);
             // RFC 8216 6.3.4: reload after the target duration, or half of it when the
@@ -460,15 +618,20 @@ impl Viewer {
             let mut stop = self.cancel.clone();
             tokio::select! {
                 biased;
-                _ = stopped(&mut stop, self.deadline) => return,
-                _ = self.tx.closed() => return,
+                _ = stopped(&mut stop, self.deadline) => return End::Stopped,
+                _ = self.tx.closed() => return End::Stopped,
                 _ = tokio::time::sleep(wait) => {}
             }
+            // Boxed: keeps the reload state out of this task's own future.
+            let reload = Box::pin(
+                self.service
+                    .fetch_playlist(&self.media_url, self.cancel.clone()),
+            );
             let reload = tokio::select! {
                 biased;
-                _ = stopped(&mut stop, self.deadline) => return,
-                _ = self.tx.closed() => return,
-                reload = self.service.fetch_playlist(&self.media_url, self.cancel.clone()) => reload,
+                _ = stopped(&mut stop, self.deadline) => return End::Stopped,
+                _ = self.tx.closed() => return End::Stopped,
+                reload = reload => reload,
             };
             match reload.and_then(|(next, next_base)| {
                 check_joinable(&next)?;
@@ -480,44 +643,54 @@ impl Viewer {
                 }
                 Err(OriginError::UnsupportedPlaylist) => {
                     crate::alog!("[hls-ts] origin playlist became unsupported; ending viewer");
-                    self.fail("unsupported_origin_playlist").await;
-                    return;
+                    return End::Failed("unsupported_origin_playlist");
                 }
                 // Transient: keep the previous playlist, which yields nothing new, and let
                 // the idle bound end the viewer if the origin does not recover.
                 Err(error) => crate::alog!("[hls-ts] playlist reload failed: {}", error.code()),
             }
+            let plan = cursor.plan(&playlist, Instant::now());
+            if plan.reset {
+                crate::alog!("[hls-ts] origin media sequence restarted; rejoining the live edge");
+            } else if plan.skipped > 0 {
+                crate::alog!(
+                    "[hls-ts] fell behind the origin playlist; skipped {} segment(s)",
+                    plan.skipped
+                );
+            }
+            segments = plan.segments;
         }
     }
 
     /// Fetch one segment and forward its body as whole TS packets.
-    async fn segment(&self, url: &FetchUrl, aligner: &mut TsAligner) -> Result<(), SegmentError> {
+    async fn segment(
+        &mut self,
+        url: &FetchUrl,
+        aligner: &mut TsAligner,
+    ) -> Result<(), SegmentError> {
         let mut stop = self.cancel.clone();
-        let opened = tokio::select! {
+        // Boxed: keeps the request state out of this task's own future.
+        let opened = Box::pin(self.service.open_segment(url, self.cancel.clone()));
+        let response = tokio::select! {
             biased;
             _ = stopped(&mut stop, self.deadline) => return Err(SegmentError::Stopped),
             _ = self.tx.closed() => return Err(SegmentError::Stopped),
-            opened = self.service.pool.open_resource(
-                url,
-                self.service.policy,
-                limits(),
-                None,
-                self.cancel.clone(),
-            ) => opened,
+            opened = opened => opened.map_err(SegmentError::Origin)?,
         };
-        let mut response = opened.map_err(|error| SegmentError::Origin(error.into()))?;
-        if response.status != 200 {
-            return Err(SegmentError::Origin(FetchError::UnsupportedResponse.into()));
-        }
+        self.deliver(response, aligner).await
+    }
+
+    /// Forward an opened segment's body as whole TS packets.
+    async fn deliver(
+        &mut self,
+        mut response: ResourceResponse,
+        aligner: &mut TsAligner,
+    ) -> Result<(), SegmentError> {
+        let mut stop = self.cancel.clone();
         // A backpressured read can return one parser buffer (up to about 408 KiB) at once.
         // Slicing it keeps the segment instead of skipping it, and copies nothing.
         response.body.split_oversized_frames();
-        if response
-            .content_length
-            .is_some_and(|len| len > MAX_SEGMENT_BYTES)
-        {
-            return Err(SegmentError::Origin(OriginError::TooLarge));
-        }
+        let segment_deadline = response.deadline;
         aligner.begin_segment();
         let mut total = 0_u64;
         loop {
@@ -530,17 +703,20 @@ impl Viewer {
             let chunk = match chunk {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
-                // Packets already forwarded stay forwarded; a truncated segment ends on a
-                // packet boundary, which demuxers tolerate.
+                // Packets already forwarded stay forwarded and the segment is never fetched
+                // again; a truncated segment ends on a packet boundary, which demuxers
+                // tolerate.
                 Err(error) => return Err(SegmentError::Origin(error.into())),
             };
             total += chunk.len() as u64;
             if total > MAX_SEGMENT_BYTES {
                 return Err(SegmentError::Origin(OriginError::TooLarge));
             }
-            let (joined, body) = aligner.push(chunk).map_err(|NotTs| SegmentError::NotTs)?;
+            let (joined, body) = aligner
+                .push(chunk)
+                .map_err(|NotTs| SegmentError::Fatal("unsupported_origin_segment"))?;
             for piece in [joined, body].into_iter().flatten() {
-                self.forward(piece, &mut stop).await?;
+                self.forward(piece, &mut stop, segment_deadline).await?;
             }
         }
         let dropped = aligner.finish_segment();
@@ -550,27 +726,30 @@ impl Viewer {
         Ok(())
     }
 
-    /// Abort the client's body with a fixed code, so it does not look like a clean end.
-    async fn fail(&self, code: &'static str) {
-        let mut stop = self.cancel.clone();
-        tokio::select! {
-            biased;
-            _ = stopped(&mut stop, self.deadline) => {}
-            _ = self.tx.send(Err(code)) => {}
-        }
-    }
-
+    /// Queue one piece for the client. Waiting for queue space past the segment's request
+    /// deadline means the client reads slower than real time: the viewer ends rather than
+    /// cut every later segment short.
     async fn forward(
-        &self,
+        &mut self,
         piece: Bytes,
         stop: &mut watch::Receiver<bool>,
+        segment_deadline: Instant,
     ) -> Result<(), SegmentError> {
         let len = piece.len() as u64;
-        tokio::select! {
-            biased;
-            _ = stopped(stop, self.deadline) => return Err(SegmentError::Stopped),
-            sent = self.tx.send(Ok(piece)) => sent.map_err(|_| SegmentError::Stopped)?,
+        match self.tx.try_send(piece) {
+            Ok(()) => {}
+            Err(TrySendError::Closed(_)) => return Err(SegmentError::Stopped),
+            Err(TrySendError::Full(piece)) => tokio::select! {
+                biased;
+                _ = stopped(stop, self.deadline) => return Err(SegmentError::Stopped),
+                sent = self.tx.send(piece) => sent.map_err(|_| SegmentError::Stopped)?,
+                _ = tokio::time::sleep_until(segment_deadline) => {
+                    crate::alog!("[hls-ts] client reads slower than real time; ending viewer");
+                    return Err(SegmentError::Fatal("client_too_slow"));
+                }
+            },
         }
+        self.delivered = true;
         if let Some(downloaded) = &self.downloaded {
             downloaded.fetch_add(len, Ordering::Relaxed);
         }
@@ -578,10 +757,30 @@ impl Viewer {
     }
 }
 
+/// How a segment error ends the viewer, if it does. Origin failures skip the segment.
+fn segment_end(error: SegmentError) -> Option<End> {
+    match error {
+        SegmentError::Stopped => Some(End::Stopped),
+        SegmentError::Fatal(code) => {
+            if code == "unsupported_origin_segment" {
+                crate::alog!("[hls-ts] origin segment is not MPEG-TS; ending viewer");
+            }
+            Some(End::Failed(code))
+        }
+        SegmentError::Origin(error) => {
+            crate::alog!("[hls-ts] segment skipped: {}", error.code());
+            None
+        }
+    }
+}
+
 /// Which segments of a playlist to fetch next, by media sequence number.
 #[derive(Default)]
 struct Cursor {
     next: Option<u64>,
+    discontinuity: Option<u64>,
+    /// Since when every reload has ended before `next`.
+    behind_since: Option<Instant>,
 }
 
 struct Plan {
@@ -590,50 +789,58 @@ struct Plan {
     reset: bool,
 }
 
+impl Plan {
+    fn new(segments: std::ops::Range<usize>, skipped: u64, reset: bool) -> Self {
+        Self {
+            segments,
+            skipped,
+            reset,
+        }
+    }
+}
+
 impl Cursor {
-    fn plan(&self, playlist: &Playlist) -> Plan {
+    fn plan(&mut self, playlist: &Playlist, now: Instant) -> Plan {
         let segments = playlist.segments();
         let live_edge = segments.len().saturating_sub(START_BACK)..segments.len();
+        // A lower discontinuity sequence can only come from a restarted origin; a higher one
+        // is normal as discontinuities slide out of the window.
+        let discontinuity = playlist.discontinuity_sequence();
+        let restarted = matches!(
+            (self.discontinuity, discontinuity),
+            (Some(seen), Some(current)) if current < seen
+        );
+        self.discontinuity = discontinuity;
         let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
-            return Plan {
-                segments: 0..0,
-                skipped: 0,
-                reset: false,
-            };
+            return Plan::new(0..0, 0, false);
         };
         let Some(next) = self.next else {
-            return Plan {
-                segments: live_edge,
-                skipped: 0,
-                reset: false,
-            };
+            return Plan::new(live_edge, 0, false);
         };
-        if last
-            .sequence
-            .saturating_add(1)
-            .saturating_add(MAX_SEQUENCE_LAG)
-            < next
-        {
-            return Plan {
-                segments: live_edge,
-                skipped: 0,
-                reset: true,
-            };
+        let end = last.sequence.saturating_add(1);
+        let reset = restarted
+            || end.saturating_add(MAX_SEQUENCE_LAG) < next
+            || (end < next && {
+                // Wholly behind: a stale reload, or a restart to a nearby sequence.
+                let since = *self.behind_since.get_or_insert(now);
+                let target = playlist.target_duration().unwrap_or(DEFAULT_TARGET);
+                playlist.ended()
+                    || now.duration_since(since) >= (target * 3).clamp(BEHIND_MIN, BEHIND_MAX)
+            });
+        if reset {
+            self.behind_since = None;
+            return Plan::new(live_edge, 0, true);
         }
+        if end < next {
+            return Plan::new(segments.len()..segments.len(), 0, false);
+        }
+        self.behind_since = None;
         if first.sequence > next {
-            return Plan {
-                segments: 0..segments.len(),
-                skipped: first.sequence - next,
-                reset: false,
-            };
+            return Plan::new(0..segments.len(), first.sequence - next, false);
         }
         // Sequence numbers are consecutive within one playlist.
         let start = segments.partition_point(|segment| segment.sequence < next);
-        Plan {
-            segments: start..segments.len(),
-            skipped: 0,
-            reset: false,
-        }
+        Plan::new(start..segments.len(), 0, false)
     }
 }
 

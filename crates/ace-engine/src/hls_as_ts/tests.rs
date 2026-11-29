@@ -15,23 +15,33 @@ struct Fixture {
     address: std::net::SocketAddr,
     abort: tokio::task::AbortHandle,
     calls: Arc<Mutex<Vec<String>>>,
+    agents: Arc<Mutex<Vec<String>>>,
 }
 
 impl Fixture {
     async fn new(handler: impl Fn(&str) -> Response + Send + Sync + 'static) -> Self {
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let agents = Arc::new(Mutex::new(Vec::new()));
         let captured = calls.clone();
+        let captured_agents = agents.clone();
         let handler: Arc<Handler> = Arc::new(move |path| {
             captured.lock().unwrap().push(path.to_owned());
             handler(path)
         });
         let app = Router::new()
             .fallback(any(
-                |State(handler): State<Arc<Handler>>, request: Request<Body>| async move {
+                |State((handler, agents)): State<(Arc<Handler>, Arc<Mutex<Vec<String>>>)>,
+                 request: Request<Body>| async move {
+                    let agent = request
+                        .headers()
+                        .get("user-agent")
+                        .map(|value| value.to_str().unwrap().to_owned())
+                        .unwrap_or_default();
+                    agents.lock().unwrap().push(agent);
                     handler(&request.uri().to_string())
                 },
             ))
-            .with_state(handler);
+            .with_state((handler, captured_agents));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -41,6 +51,7 @@ impl Fixture {
             address,
             abort: server.abort_handle(),
             calls,
+            agents,
         }
     }
     fn url(&self, path: &str) -> String {
@@ -70,6 +81,12 @@ fn test_policy() -> FetchPolicy {
 
 fn service() -> Arc<HlsAsTs> {
     HlsAsTs::new(test_policy())
+}
+
+impl HlsAsTs {
+    fn with_idle_timeout(policy: FetchPolicy, idle: Duration) -> Arc<Self> {
+        Self::with_timeouts(policy, idle, REQUEST_TIMEOUT)
+    }
 }
 
 /// `packets` synthetic TS packets whose payload bytes all equal `tag`.
@@ -230,35 +247,49 @@ fn parsed(text: &str) -> Playlist {
 
 #[test]
 fn cursor_joins_the_live_edge_and_follows_sequences() {
+    let now = Instant::now();
     let mut cursor = Cursor::default();
-    let plan = cursor.plan(&parsed(&media(10, 6, false)));
+    let plan = cursor.plan(&parsed(&media(10, 6, false)), now);
     assert_eq!(plan.segments, 3..6, "starts START_BACK segments back");
     cursor.next = Some(16);
-    let plan = cursor.plan(&parsed(&media(12, 6, false)));
+    let plan = cursor.plan(&parsed(&media(12, 6, false)), now);
     assert_eq!((plan.segments, plan.skipped, plan.reset), (4..6, 0, false));
     // A stale reload yields nothing new.
-    assert_eq!(cursor.plan(&parsed(&media(11, 5, false))).segments, 5..5);
+    assert_eq!(
+        cursor.plan(&parsed(&media(11, 5, false)), now).segments,
+        5..5
+    );
     // Fell behind the window: continue from its first segment.
-    let plan = cursor.plan(&parsed(&media(20, 4, false)));
+    let plan = cursor.plan(&parsed(&media(20, 4, false)), now);
     assert_eq!((plan.segments, plan.skipped), (0..4, 4));
     // Sequence restarted far behind: rejoin the live edge.
     cursor.next = Some(1000);
-    let plan = cursor.plan(&parsed(&media(0, 5, false)));
+    let plan = cursor.plan(&parsed(&media(0, 5, false)), now);
     assert_eq!((plan.segments, plan.reset), (2..5, true));
+    // A small restart leaves the window wholly behind: wait out a stale reload for three
+    // target durations (clamped to BEHIND_MIN), then rejoin.
+    cursor.next = Some(6);
+    let restarted = parsed(&media(0, 3, false));
+    let plan = cursor.plan(&restarted, now);
+    assert_eq!((plan.segments, plan.reset), (3..3, false));
+    let plan = cursor.plan(&restarted, now + Duration::from_secs(2));
+    assert_eq!((plan.segments, plan.reset), (3..3, false));
+    let plan = cursor.plan(&restarted, now + Duration::from_secs(3));
+    assert_eq!((plan.segments, plan.reset), (0..3, true));
     // An empty window plans nothing.
     assert!(cursor
-        .plan(&parsed("#EXTM3U\n#EXT-X-TARGETDURATION:1\n"))
+        .plan(&parsed("#EXTM3U\n#EXT-X-TARGETDURATION:1\n"), now)
         .segments
         .is_empty());
 }
 
 #[tokio::test]
-async fn follows_the_last_variant_from_the_live_edge_in_order() {
+async fn follows_the_highest_bandwidth_variant_from_the_live_edge_in_order() {
     let reloads = Arc::new(AtomicUsize::new(0));
     let seen = reloads.clone();
     let fixture = Fixture::new(move |path| match path {
         "/master.m3u8" => playlist(
-            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\n/live/index.m3u8\n"
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2\n/live/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow/index.m3u8\n"
                 .into(),
         ),
         "/live/index.m3u8" => {
@@ -273,7 +304,7 @@ async fn follows_the_last_variant_from_the_live_edge_in_order() {
     .await;
     let service = service();
     let stream = service
-        .open(&fixture.url("/master.m3u8"), closed(), None)
+        .open(&fixture.url("/master.m3u8"), closed(), None, None)
         .await
         .unwrap();
     let body = collect(stream).await.unwrap();
@@ -305,7 +336,7 @@ async fn redirects_are_followed_for_playlists_and_segments() {
     })
     .await;
     let stream = service()
-        .open(&fixture.url("/start.m3u8"), closed(), None)
+        .open(&fixture.url("/start.m3u8"), closed(), None, None)
         .await
         .unwrap();
     // Relative segment references resolve against the final (redirected) playlist URL.
@@ -327,6 +358,13 @@ async fn encrypted_fmp4_and_nested_masters_are_refused_before_answering() {
         "/fmp4.m3u8" => playlist(
             "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\na.m4s\n".into(),
         ),
+        "/long.m3u8" => playlist(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:30\n#EXTINF:30,\na.ts\n".into(),
+        ),
+        "/long-segment.m3u8" => playlist("#EXTM3U\n#EXTINF:25.5,\na.ts\n".into()),
+        "/external-audio.m3u8" => playlist(
+            "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"x\",URI=\"a.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"\nmedia.m3u8\n".into(),
+        ),
         "/range.m3u8" => playlist("#EXTM3U\n#EXTINF:1,\n#EXT-X-BYTERANGE:376@0\na.ts\n".into()),
         "/nested.m3u8" => playlist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmaster2.m3u8\n".into()),
         "/master2.m3u8" => playlist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmedia.m3u8\n".into()),
@@ -343,11 +381,14 @@ async fn encrypted_fmp4_and_nested_masters_are_refused_before_answering() {
         "/session-key.m3u8",
         "/fmp4.m3u8",
         "/range.m3u8",
+        "/long.m3u8",
+        "/long-segment.m3u8",
+        "/external-audio.m3u8",
         "/nested.m3u8",
         "/renditions-only.m3u8",
     ] {
         let error = service
-            .open(&fixture.url(path), closed(), None)
+            .open(&fixture.url(path), closed(), None, None)
             .await
             .err()
             .unwrap_or_else(|| panic!("{path} accepted"));
@@ -372,7 +413,7 @@ async fn non_ts_segments_abort_the_body() {
     })
     .await;
     let stream = service()
-        .open(&fixture.url("/live.m3u8"), closed(), None)
+        .open(&fixture.url("/live.m3u8"), closed(), None, None)
         .await
         .unwrap();
     let error = collect(stream).await.unwrap_err();
@@ -389,14 +430,14 @@ async fn origin_errors_and_policy_are_reported_before_streaming() {
     .await;
     let service = service();
     let forbidden = service
-        .open(&fixture.url("/gone.m3u8"), closed(), None)
+        .open(&fixture.url("/gone.m3u8"), closed(), None, None)
         .await
         .err()
         .unwrap();
     assert_eq!(forbidden.upstream_status(), Some(403));
     assert_eq!(
         service
-            .open(&fixture.url("/junk.m3u8"), closed(), None)
+            .open(&fixture.url("/junk.m3u8"), closed(), None, None)
             .await
             .err(),
         Some(OriginError::InvalidPlaylist)
@@ -405,7 +446,7 @@ async fn origin_errors_and_policy_are_reported_before_streaming() {
     let public_only = HlsAsTs::new(FetchPolicy::default());
     assert_eq!(
         public_only
-            .open(&fixture.url("/gone.m3u8"), closed(), None)
+            .open(&fixture.url("/gone.m3u8"), closed(), None, None)
             .await
             .err(),
         Some(OriginError::InvalidSource)
@@ -430,7 +471,7 @@ async fn idle_origins_end_the_viewer_cleanly() {
     let fixture = Fixture::new(live_fixture_handler).await;
     let service = HlsAsTs::with_idle_timeout(test_policy(), Duration::from_millis(200));
     let stream = service
-        .open(&fixture.url("/live/index.m3u8"), closed(), None)
+        .open(&fixture.url("/live/index.m3u8"), closed(), None, None)
         .await
         .unwrap();
     let body = tokio::time::timeout(Duration::from_secs(10), collect(stream))
@@ -451,7 +492,7 @@ async fn client_disconnect_and_cancel_end_the_task() {
     let fixture = Fixture::new(live_fixture_handler).await;
     let service = service();
     let stream = service
-        .open(&fixture.url("/live/index.m3u8"), closed(), None)
+        .open(&fixture.url("/live/index.m3u8"), closed(), None, None)
         .await
         .unwrap();
     assert_eq!(service.active_viewers(), 1);
@@ -460,7 +501,7 @@ async fn client_disconnect_and_cancel_end_the_task() {
 
     let (cancel, receiver) = watch::channel(false);
     let stream = service
-        .open(&fixture.url("/live/index.m3u8"), receiver, None)
+        .open(&fixture.url("/live/index.m3u8"), receiver, None, None)
         .await
         .unwrap();
     cancel.send_replace(true);
@@ -472,7 +513,7 @@ async fn client_disconnect_and_cancel_end_the_task() {
 
     let past = Instant::now() + Duration::from_millis(50);
     let stream = service
-        .open(&fixture.url("/live/index.m3u8"), closed(), Some(past))
+        .open(&fixture.url("/live/index.m3u8"), closed(), Some(past), None)
         .await;
     if let Ok(stream) = stream {
         tokio::time::timeout(Duration::from_secs(5), collect(stream))
@@ -490,27 +531,38 @@ async fn viewer_and_lease_caps_are_enforced() {
     let url = fixture.url("/live/index.m3u8");
     let mut viewers = Vec::new();
     for _ in 0..MAX_VIEWERS {
-        viewers.push(service.open(&url, closed(), None).await.unwrap());
+        viewers.push(service.open(&url, closed(), None, None).await.unwrap());
     }
     assert_eq!(
-        service.open(&url, closed(), None).await.err(),
+        service.open(&url, closed(), None, None).await.err(),
         Some(OriginError::Busy)
     );
     viewers.pop();
     wait_until(|| service.active_viewers() < MAX_VIEWERS).await;
-    viewers.push(service.open(&url, closed(), None).await.unwrap());
+    viewers.push(service.open(&url, closed(), None, None).await.unwrap());
     drop(viewers);
     wait_idle(&service).await;
 
+    // A full lease table evicts the least recently used lease without a viewer, so
+    // minting cannot be locked out, and never evicts a lease that is being watched.
     let tokens: Vec<_> = (0..MAX_LEASES)
         .map(|_| service.mint(&url, LeaseInfo::default()).unwrap())
         .collect();
-    assert_eq!(
-        service.mint(&url, LeaseInfo::default()),
-        Err(OriginError::Busy)
+    let watched = service.open_lease(&tokens[0]).await.unwrap();
+    let extra = service.mint(&url, LeaseInfo::default()).unwrap();
+    assert!(
+        service.status(&tokens[0]).is_some(),
+        "a watched lease stays"
     );
-    assert!(service.stop(&tokens[0]));
-    assert!(service.mint(&url, LeaseInfo::default()).is_ok());
+    let evicted = tokens[1..]
+        .iter()
+        .filter(|token| service.status(token).is_none())
+        .count();
+    assert_eq!(evicted, 1, "exactly one unwatched lease went");
+    assert!(service.status(&extra).is_some());
+    assert_eq!(service.leases.lock().unwrap().len(), MAX_LEASES);
+    drop(watched);
+    wait_idle(&service).await;
 }
 
 async fn wait_until(mut condition: impl FnMut() -> bool) {
@@ -606,13 +658,14 @@ async fn hls_as_ts_segment_measurement() {
     let url = FetchUrl::parse_source(&fixture.url("/live/index.m3u8"), test_policy()).unwrap();
     let (media_url, playlist, base) = service.resolve_media(&url, closed()).await.unwrap();
     let (tx, mut rx) = mpsc::channel(QUEUE_FRAMES);
-    let viewer = Viewer {
+    let mut viewer = Viewer {
         service: service.clone(),
         media_url,
         cancel: closed(),
         deadline: None,
         tx,
         downloaded: None,
+        delivered: false,
         _permit: service.viewers.clone().try_acquire_owned().unwrap(),
     };
     let started = std::time::Instant::now();
@@ -628,7 +681,6 @@ async fn hls_as_ts_segment_measurement() {
     });
     let (mut bytes, mut pieces, mut largest) = (0_u64, 0_u64, 0_usize);
     while let Some(piece) = rx.recv().await {
-        let piece = piece.unwrap();
         bytes += piece.len() as u64;
         pieces += 1;
         largest = largest.max(piece.len());
@@ -670,4 +722,225 @@ async fn hls_as_ts_segment_measurement() {
         total / (1 << 20) as f64 / elapsed.as_secs_f64(),
         100.0 * copied as f64 / total,
     );
+}
+
+fn with_discontinuity(sequence: u64, text: String) -> String {
+    text.replacen(
+        "#EXTM3U\n",
+        &format!("#EXTM3U\n#EXT-X-DISCONTINUITY-SEQUENCE:{sequence}\n"),
+        1,
+    )
+}
+
+fn tags(tags: &[u8]) -> Vec<u8> {
+    tags.iter().flat_map(|&tag| segment(tag, 4)).collect()
+}
+
+#[tokio::test]
+async fn segments_refused_after_a_good_playlist_are_an_http_error() {
+    let fixture = Fixture::new(|path| match path {
+        "/live/index.m3u8" => playlist(media(1, 4, false)),
+        _ => StatusCode::FORBIDDEN.into_response(),
+    })
+    .await;
+    let service = service();
+    let error = service
+        .open(&fixture.url("/live/index.m3u8"), closed(), None, None)
+        .await
+        .err()
+        .expect("refused segments are not a 200");
+    assert_eq!(error.upstream_status(), Some(403));
+    assert_eq!(error.status(), 502);
+    assert_eq!(
+        fixture.count("/live/seg/2.ts"),
+        1,
+        "the first planned segment"
+    );
+    assert_eq!(service.active_viewers(), 0);
+}
+
+#[tokio::test]
+async fn a_body_that_delivers_nothing_ends_with_an_error() {
+    let fixture = Fixture::new(|path| match path {
+        "/live/index.m3u8" => playlist(media(1, 1, true)),
+        _ => ts(Vec::new()),
+    })
+    .await;
+    let stream = service()
+        .open(&fixture.url("/live/index.m3u8"), closed(), None, None)
+        .await
+        .unwrap();
+    let error = collect(stream).await.unwrap_err();
+    assert_eq!(error.to_string(), "origin_no_segments");
+}
+
+#[tokio::test]
+async fn a_client_slower_than_real_time_ends_with_an_error() {
+    // 8 MiB in one segment: far more pieces than the queue holds.
+    let body = Bytes::from(segment(5, 8 * 1024 * 1024 / TS_PACKET));
+    let served = body.clone();
+    let fixture = Fixture::new(move |path| match path {
+        "/live/index.m3u8" => playlist(media(1, 1, true)),
+        _ => ts(served.to_vec()),
+    })
+    .await;
+    let service = HlsAsTs::with_timeouts(test_policy(), IDLE_TIMEOUT, Duration::from_millis(500));
+    let stream = service
+        .open(&fixture.url("/live/index.m3u8"), closed(), None, None)
+        .await
+        .unwrap();
+    // The client reads nothing until well past the segment's request deadline.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    wait_idle(&service).await;
+    let error = collect(stream).await.unwrap_err();
+    assert_eq!(error.to_string(), "client_too_slow");
+    assert_eq!(fixture.count("/live/seg/1.ts"), 1);
+}
+
+#[tokio::test]
+async fn a_segment_cut_mid_fetch_ends_on_a_packet_boundary_and_is_never_resent() {
+    let fixture = Fixture::new(|path| match path {
+        "/live/index.m3u8" => playlist(media(1, 3, true)),
+        "/live/seg/2.ts" => {
+            // Two and a half packets, then the connection fails.
+            let partial = Bytes::from(segment(2, 3)[..2 * TS_PACKET + 94].to_vec());
+            let body = futures::stream::unfold(Some(partial), |state| async move {
+                match state {
+                    Some(partial) => Some((Ok::<_, std::io::Error>(partial), None)),
+                    None => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Some((Err(std::io::Error::other("cut")), None))
+                    }
+                }
+            });
+            ([("content-type", "video/mp2t")], Body::from_stream(body)).into_response()
+        }
+        _ => segment_response(path).unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()),
+    })
+    .await;
+    let service = service();
+    let stream = service
+        .open(&fixture.url("/live/index.m3u8"), closed(), None, None)
+        .await
+        .unwrap();
+    let body = collect(stream).await.unwrap();
+    let mut expected = segment(1, 4);
+    expected.extend_from_slice(&segment(2, 2));
+    expected.extend_from_slice(&segment(3, 4));
+    assert_eq!(body.len() % TS_PACKET, 0);
+    assert_eq!(body, expected);
+    assert_eq!(
+        fixture.count("/live/seg/2.ts"),
+        1,
+        "a cut segment is not fetched again"
+    );
+    wait_idle(&service).await;
+}
+
+#[tokio::test]
+async fn origin_restarts_rejoin_the_live_edge() {
+    // A restart to a nearby, lower media sequence on an ended playlist, and a lower
+    // discontinuity sequence on a live one.
+    for (first, second, expected) in [
+        (
+            media(3, 3, false),
+            media(0, 3, true),
+            tags(&[3, 4, 5, 0, 1, 2]),
+        ),
+        (
+            with_discontinuity(4, media(3, 3, false)),
+            with_discontinuity(0, media(4, 3, true)),
+            tags(&[3, 4, 5, 4, 5, 6]),
+        ),
+    ] {
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let fixture = Fixture::new(move |path| match path {
+            "/live/index.m3u8" => {
+                if reloads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    playlist(first.clone())
+                } else {
+                    playlist(second.clone())
+                }
+            }
+            _ => segment_response(path).unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()),
+        })
+        .await;
+        let stream = service()
+            .open(&fixture.url("/live/index.m3u8"), closed(), None, None)
+            .await
+            .unwrap();
+        let body = tokio::time::timeout(Duration::from_secs(10), collect(stream))
+            .await
+            .expect("restart rejoined")
+            .unwrap();
+        assert_eq!(body, expected);
+    }
+}
+
+#[tokio::test]
+async fn origin_requests_carry_the_outpace_or_camouflage_user_agent() {
+    use ace_swarm::engine_profile::{EngineIdentity, Platform};
+    assert_eq!(user_agent(None), OUTPACE_USER_AGENT);
+    assert!(OUTPACE_USER_AGENT.starts_with("outpace/"));
+    let identity = EngineIdentity::new(
+        ("3.2.11".into(), 3021100),
+        Platform::Linux,
+        [1; 20],
+        [2; 20],
+        "unused".into(),
+    );
+    let camouflaged = user_agent(Some(&identity));
+    assert!(camouflaged.starts_with("Mozilla/5.0 ("), "{camouflaged}");
+    assert!(!camouflaged.to_ascii_lowercase().contains("outpace"));
+
+    for (agent, service) in [
+        (OUTPACE_USER_AGENT.to_owned(), service()),
+        (
+            camouflaged.clone(),
+            HlsAsTs::with_user_agent(test_policy(), &camouflaged),
+        ),
+    ] {
+        let fixture = Fixture::new(|path| match path {
+            "/master.m3u8" => {
+                playlist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlive/index.m3u8\n".into())
+            }
+            "/live/index.m3u8" => playlist(media(1, 1, true)),
+            _ => segment_response(path).unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()),
+        })
+        .await;
+        let stream = service
+            .open(&fixture.url("/master.m3u8"), closed(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(collect(stream).await.unwrap(), segment(1, 4));
+        let agents = fixture.agents.lock().unwrap().clone();
+        assert_eq!(agents.len(), 3, "master, media playlist and segment");
+        assert!(agents.iter().all(|seen| *seen == agent), "{agents:?}");
+    }
+}
+
+#[tokio::test]
+async fn gzip_playlists_are_decoded() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(media(1, 2, true).as_bytes()).unwrap();
+    let encoded = encoder.finish().unwrap();
+    let fixture = Fixture::new(move |path| match path {
+        "/live/index.m3u8" => (
+            [
+                ("content-type", "application/vnd.apple.mpegurl"),
+                ("content-encoding", "gzip"),
+            ],
+            encoded.clone(),
+        )
+            .into_response(),
+        _ => segment_response(path).unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()),
+    })
+    .await;
+    let stream = service()
+        .open(&fixture.url("/live/index.m3u8"), closed(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(collect(stream).await.unwrap(), tags(&[1, 2]));
 }

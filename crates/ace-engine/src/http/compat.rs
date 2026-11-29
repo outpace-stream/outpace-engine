@@ -39,7 +39,7 @@ pub(super) async fn ace_getstream(
                 selection.content_id.as_deref(),
             )
         } else {
-            origin_ts_direct(&s, &origin.manifest_url, None, None).await
+            origin_ts_direct(&s, &origin.manifest_url, None).await
         };
         if let Some(response) = ts {
             return response;
@@ -67,20 +67,14 @@ pub(super) async fn ace_getstream(
     let public_id = selection.public_id;
     let metadata = selection.metadata;
     if mode == AceGetstreamMode::Json {
-        return Json(json!({
-            "response": {
-                "infohash": public_id,
-                "playback_url": format!("{base}/ace/r/{playback_id}/{token}"),
-                "stat_url": format!("{base}/ace/stat/{playback_id}/{token}"),
-                "command_url": format!("{base}/ace/cmd/{playback_id}/{token}"),
-                "playback_session_id": token,
-                "client_session_id": -1,
-                "is_live": 1,
-                "is_encrypted": 0,
-                "metadata": stream_metadata_json(&metadata)
-            },
-            "error": null
-        }))
+        return Json(ts_lease_json(
+            &public_id,
+            &format!("{base}/ace/r/{playback_id}/{token}"),
+            &format!("{base}/ace/stat/{playback_id}/{token}"),
+            &format!("{base}/ace/cmd/{playback_id}/{token}"),
+            &token,
+            &metadata,
+        ))
         .into_response();
     }
 
@@ -124,7 +118,7 @@ pub(super) async fn ace_getstream(
         }
         Err(ProviderError::DirectHls(origin)) => {
             s.ace_sessions.revoke(&playback_id, &token);
-            match origin_ts_direct(&s, &origin.manifest_url, None, None).await {
+            match origin_ts_direct(&s, &origin.manifest_url, None).await {
                 Some(response) => response,
                 None => resolved_origin_redirect(&s, &origin.manifest_url).await,
             }
@@ -597,11 +591,13 @@ pub(super) async fn ace_playback(
                     // Opt-in HLS-as-TS keeps the lease: its stat reports the origin as
                     // playable, and its stop command or expiry ends this body.
                     if s.hls_as_ts.is_some() {
+                        let Some(downloaded) = s.ace_sessions.serve_origin(&id, &token) else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
                         return origin_ts_direct(
                             &s,
                             &origin.manifest_url,
-                            Some(cancel),
-                            Some(expires_at),
+                            Some((cancel, expires_at, downloaded)),
                         )
                         .await
                         .expect("HLS-as-TS is enabled");
@@ -718,6 +714,58 @@ pub(super) fn live_position_json(
     }
 }
 
+/// JSON getstream for a TS lease: its playback, stat and command URLs.
+pub(super) fn ts_lease_json(
+    public_id: &str,
+    playback_url: &str,
+    stat_url: &str,
+    command_url: &str,
+    token: &str,
+    metadata: &StreamMetadata,
+) -> serde_json::Value {
+    json!({
+        "response": {
+            "infohash": public_id,
+            "playback_url": playback_url,
+            "stat_url": stat_url,
+            "command_url": command_url,
+            "playback_session_id": token,
+            "client_session_id": -1,
+            "is_live": 1,
+            "is_encrypted": 0,
+            "metadata": stream_metadata_json(metadata)
+        },
+        "error": null
+    })
+}
+
+/// The stat envelope of a lease with no local swarm session: one still starting, or an
+/// HLS origin that is redirected to or served as TS.
+pub(super) fn sourceless_stat(
+    status: &str,
+    downloaded: u64,
+    public_id: &str,
+    token: &str,
+    metadata: &StreamMetadata,
+) -> serde_json::Value {
+    json!({
+        "response": {
+            "status": status,
+            "speed_down": 0, "speed_up": 0, "livepos": null,
+            "peers": 0,
+            "downloaded": downloaded,
+            "uploaded": 0,
+            "infohash": public_id,
+            "is_live": 1,
+            "is_encrypted": 0,
+            "playback_session_id": token,
+            "client_session_id": -1,
+            "metadata": stream_metadata_json(metadata)
+        },
+        "error": null
+    })
+}
+
 pub(super) async fn ace_stat(
     State(s): State<AppState>,
     Path((id, token)): Path<(String, String)>,
@@ -728,6 +776,7 @@ pub(super) async fn ace_stat(
     let Some((session_key, warm)) = s.ace_sessions.poll_for_stat(&id, &token) else {
         return Json(json!({ "response": null, "error": "invalid or expired playback session" }));
     };
+    let mut downloaded = 0;
     let (status, failed) = match warm {
         WarmPoll::Begin {
             epoch,
@@ -747,8 +796,12 @@ pub(super) async fn ace_stat(
             ("prebuf", None)
         }
         WarmPoll::Starting => ("prebuf", None),
-        // The source is an HLS origin: playback_url redirects to it, so a client can open it.
-        WarmPoll::Origin => ("dl", None),
+        // The source is an HLS origin: playback_url redirects to it (or HLS-as-TS serves
+        // it), so a client can open it.
+        WarmPoll::Origin { downloaded: sent } => {
+            downloaded = sent;
+            ("dl", None)
+        }
         WarmPoll::Failed(error) => ("idle", Some(error)),
         WarmPoll::Settled => ("idle", None),
     };
@@ -757,22 +810,13 @@ pub(super) async fn ace_stat(
         if let Some(error) = failed {
             return Json(json!({ "response": null, "error": error.message }));
         }
-        return Json(json!({
-            "response": {
-                "status": status,
-                "speed_down": 0, "speed_up": 0, "livepos": null,
-                "peers": 0,
-                "downloaded": 0,
-                "uploaded": 0,
-                "infohash": public_id,
-                "is_live": 1,
-                "is_encrypted": 0,
-                "playback_session_id": token,
-                "client_session_id": -1,
-                "metadata": stream_metadata_json(&StreamMetadata::default())
-            },
-            "error": null
-        }));
+        return Json(sourceless_stat(
+            status,
+            downloaded,
+            &public_id,
+            &token,
+            &StreamMetadata::default(),
+        ));
     };
 
     let stats = session.stats().await;

@@ -433,6 +433,13 @@ async fn open_pinned(
     if let Some(range) = options.range.as_deref() {
         request = request.header(reqwest::header::RANGE, range);
     }
+    if let Some(agent) = options
+        .pool
+        .as_ref()
+        .and_then(|pool| pool.user_agent.as_ref())
+    {
+        request = request.header(reqwest::header::USER_AGENT, agent.clone());
+    }
     let response = tokio::select! {
         biased;
         _ = cancelled(&mut cancel) => return Err(FetchError::Cancelled),
@@ -630,10 +637,20 @@ impl GuardedBody {
     /// The engine must also select cancellation around each caller-side body read.
     pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, FetchError> {
         if let Some(rest) = self.pending.take() {
-            if *self.cancel.borrow() {
+            let stop = if *self.cancel.borrow() {
+                Some(FetchError::Cancelled)
+            } else if self
+                .deadline
+                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+            {
+                Some(FetchError::BodyTimeout)
+            } else {
+                None
+            };
+            if let Some(error) = stop {
                 self.response = None;
                 self.client = None;
-                return Err(FetchError::Cancelled);
+                return Err(error);
             }
             return Ok(Some(self.split_frame(rest)));
         }

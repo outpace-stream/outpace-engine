@@ -273,6 +273,17 @@ async fn oversized_source_frames_split_only_when_asked() {
 }
 
 #[tokio::test]
+async fn split_remainders_respect_the_body_deadline() {
+    let frame = Bytes::from(vec![0x47; 2 * 256 * 1024]);
+    let mut body = test_support::body_with_frames(vec![frame]);
+    body.split_oversized_frames();
+    assert_eq!(body.next_chunk().await.unwrap().unwrap().len(), 256 * 1024);
+    // The deadline passes while the caller holds the first slice.
+    body.deadline = Some(tokio::time::Instant::now());
+    assert_code(body.next_chunk().await, "body_timeout");
+}
+
+#[tokio::test]
 async fn pull206_fetch_waits_cancel() {
     // Cancellation while DNS is pending drops the in-flight resolver wait.
     let dns_url = FetchUrl::parse_source("http://dns-cancel.test/source", policy(false)).unwrap();
