@@ -153,6 +153,20 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     if let Ok(bind) = std::env::var("OUTPACE_BIND") {
         config.bind = bind.parse()?;
     }
+    match std::env::var("OUTPACE_ALLOWED_HOSTS") {
+        Ok(raw) => {
+            config.allowed_hosts = crate::http::host_guard::AllowedHosts::parse(&raw)
+                .map_err(|error| format!("OUTPACE_ALLOWED_HOSTS {error}"))?;
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("OUTPACE_ALLOWED_HOSTS must be valid UTF-8".into());
+        }
+    }
+    if let Ok(raw) = std::env::var("OUTPACE_HOST_CHECK") {
+        config.host_check = crate::http::host_guard::HostCheck::parse(&raw)
+            .ok_or("OUTPACE_HOST_CHECK must be default or strict")?;
+    }
     if let Ok(bind) = std::env::var("OUTPACE_RTMP_BIND") {
         config.rtmp_bind = bind.parse()?;
     }
@@ -1394,6 +1408,7 @@ async fn serve_http_inner(
         if config.metrics {
             app = crate::metrics::instrument(app, manager, &networks);
         }
+        app = crate::http::host_guard::layer(app, config.allowed_hosts.clone(), config.host_check);
         if let Some(ready) = ready {
             ready();
         }
@@ -2016,6 +2031,41 @@ mod tests {
         for invalid in ["", "yes", " 1"] {
             std::env::set_var(name, invalid);
             assert!(config_from_env().unwrap_err().to_string().contains(name));
+        }
+    }
+
+    #[test]
+    fn allowed_hosts_env_parses_lists_and_rejects_malformed_entries() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let name = "OUTPACE_ALLOWED_HOSTS";
+        let _restore = EnvRestore::clear(&[name, "OUTPACE_HOST_CHECK", "OUTPACE_PRIVATE_PEERS"]);
+        let config = config_from_env().unwrap();
+        assert_eq!(config.allowed_hosts, Default::default());
+        assert_eq!(
+            config.host_check,
+            crate::http::host_guard::HostCheck::Default
+        );
+        std::env::set_var(name, " outpace.example.com, ,*.tail.example ");
+        std::env::set_var("OUTPACE_HOST_CHECK", "strict");
+        let config = config_from_env().unwrap();
+        assert_eq!(
+            Vec::<String>::from(config.allowed_hosts),
+            ["outpace.example.com", "*.tail.example"]
+        );
+        assert_eq!(
+            config.host_check,
+            crate::http::host_guard::HostCheck::Strict
+        );
+        std::env::set_var("OUTPACE_HOST_CHECK", "secret");
+        let error = config_from_env().unwrap_err().to_string();
+        assert!(error.starts_with("OUTPACE_HOST_CHECK"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+        std::env::remove_var("OUTPACE_HOST_CHECK");
+        for invalid in ["outpace.example.com:443", "http://secret.example"] {
+            std::env::set_var(name, invalid);
+            let error = config_from_env().unwrap_err().to_string();
+            assert!(error.starts_with(name), "{error}");
+            assert!(!error.contains("secret"), "{error}");
         }
     }
 
@@ -3256,6 +3306,9 @@ mod support_topology_tests;
 #[cfg(test)]
 mod tests_srt;
 
+#[cfg(test)]
+#[path = "runtime/tests_host_guard.rs"]
+mod tests_host_guard;
 #[cfg(test)]
 #[path = "runtime/tests_shutdown_drain.rs"]
 mod tests_shutdown_drain;

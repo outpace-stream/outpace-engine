@@ -22,6 +22,13 @@ So:
   broadcast name.
 - Only the peer port (TCP 8621) is meant to be public.
 
+The API also refuses requests whose `Host` header is a public DNS name it wasn't told about, so
+a web page can't reach it through DNS rebinding. IP addresses, `localhost`, single-label names
+and local-only names such as `nas.local` work by default (`OUTPACE_HOST_CHECK=strict` limits
+this to IP addresses and `localhost`). If clients or a proxy use a public name, add it to
+`OUTPACE_ALLOWED_HOSTS`; see
+[Allowed host names](Configuration#allowed-host-names).
+
 ## Docker Compose
 
 The repository ships a production
@@ -50,6 +57,9 @@ What the defaults give you:
 - The peer port published on `0.0.0.0:8621/tcp`. Keep this mapping fixed at 8621:8621.
 - A full participant (inbound and seeding on), port mapping off, memory cache, compatibility
   API on (set `OUTPACE_ACE_COMPAT=0` in `.env` to turn it off).
+- Other containers can use the service name, as in `http://outpace:6878`. If clients use a
+  public name for the host, set `OUTPACE_ALLOWED_HOSTS` in `.env`; see
+  [Allowed host names](Configuration#allowed-host-names).
 
 After changing `.env`, run `docker compose up -d --wait`. `docker compose restart` doesn't apply
 environment changes.
@@ -277,12 +287,17 @@ A proxy is the usual way to add TLS and authentication. Things to get right:
   response never ends.
 - **Native routes** use root-relative URLs (`/streams/...`). Serve Outpace at the root of its own
   host name, not under a sub-path.
+- **Allow the public name.** If the proxy forwards the client's `Host` (Caddy and Traefik do by
+  default, nginx does with `proxy_set_header Host $host`), add that name to
+  `OUTPACE_ALLOWED_HOSTS`. Without it every request gets `403 Forbidden`. See
+  [Allowed host names](Configuration#allowed-host-names).
 - **The compatibility API** builds absolute `http://<Host>/...` URLs from the request's `Host`
   header. It ignores `X-Forwarded-Proto` and `X-Forwarded-Prefix`, and it never returns
   `https://`. Clients that follow returned URLs through a TLS-only proxy will fail unless the
   proxy also serves plain HTTP on that host, or rewrites the response bodies.
 
-An nginx example with basic authentication:
+An nginx example with basic authentication. It forwards `Host`, so run Outpace with
+`OUTPACE_ALLOWED_HOSTS=outpace.example.com`:
 
 ```nginx
 server {
@@ -319,7 +334,8 @@ In short:
 
 - The guest needs `nesting=1,keyctl=1` for Docker and the TUN device for WARP. Give it a static
   LAN address that no other guest uses, including stopped ones.
-- The provided Compose file uses host networking, so WARP applies to the daemon directly.
+- The provided Compose file uses host networking, so WARP applies to the daemon directly. It
+  forwards `OUTPACE_ALLOWED_HOSTS` from `.env` if clients use a public name for the guest.
 - An `outpace-deploy` systemd timer polls the registry once a minute and redeploys when the
   `edge` image changes.
 
