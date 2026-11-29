@@ -30,7 +30,9 @@ Other environment variables parsed by the daemon include:
   without echoing the value. Lookups keep the 4-second per-host and 16-second overall limits,
   signing and reply validation, and proxy-side name resolution. Read by the daemon and
   standalone `play`; private mode never contacts the catalog. Search and broadcast catalog
-  registration ignore it.
+  registration ignore it. The first custom list installed at startup applies to the whole
+  process. Restart Outpace to change or remove it. Later runtime instances in the same
+  process share the installed list, including instances created with the default config.
 - `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` - how many live content ids keep their last good
   catalog descriptor under `<OUTPACE_DATA_DIR>/descriptors`, default `64`, `0` disables, at
   most `512`. A saved descriptor is used only when the catalog is unreachable or every host
