@@ -271,7 +271,9 @@ mpv "http://127.0.0.1:6878/vod/ace/cid:0123456789abcdef0123456789abcdef01234567/
 - Lengths, `206` ranges and `416` are relative to the selected file. Its HLS playlist carries
   the same `?index=<n>` into every segment URL.
 - Only the pieces covering the requested bytes are downloaded and verified. A piece shared by
-  two neighbouring files is downloaded once and reused from the cache.
+  two neighbouring files is downloaded once and reused from the cache. A range that needs to
+  download pieces can delay later requests for other files in the same torrent.
+- [Private Peer Mode](Private-Peer-Mode) accepts single-file VOD descriptors for local aliases.
 - A single-file VOD keeps working without `index`; `index=0` names its only file.
 - Padding entries and indexes past the end are refused. A zero-length file answers like any
   empty VOD: an empty `200` and a playlist with no segments.

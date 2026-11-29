@@ -488,9 +488,9 @@ impl AceProvider {
         self.remember_infohash_failure(hex20(id).expect("synthetic infohash"));
     }
 
-    /// Resolve `id` to a single-file VOD, returning a handle that knows its total length and can
-    /// open verified byte ranges. Errors if the id is live, multi-file, or carries no VOD
-    /// descriptor (a bare infohash has no piece hashes). Peer discovery and the actual download
+    /// Resolve `id` to a torrent handle for opening verified byte ranges. Multi-file VOD
+    /// requires file selection at the playback boundary. A live id or one without a VOD
+    /// descriptor (such as a bare infohash) returns an error. Peer discovery and downloading
     /// are deferred to [`AceVodContent::open_range`], so a seek fetches only its covering pieces.
     pub(super) async fn resolve_vod_inner(
         &self,

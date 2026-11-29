@@ -1088,6 +1088,7 @@ async fn vod_selected_file_serving_measurement() {
     const START: u64 = 1024 * 1024 + 12_345;
     const LENGTH: u64 = 62 * 1024 * 1024;
     let (content, mut info) = make_vod_content(PIECE, CHUNK, TOTAL);
+    let single_file_info = info.clone();
     info.files = Some(Arc::from([
         VodFile {
             offset: 0,
@@ -1107,18 +1108,20 @@ async fn vod_selected_file_serving_measurement() {
     ]));
     let addr = spawn_counting_vod_seeder(content.clone(), info.clone(), Default::default()).await;
     let registry = SeedRegistry::new();
-    let store = registry.lease_store(info.infohash, || PieceStore::new(PIECE, CHUNK, 2 * TOTAL));
-    let torrent = admitted(AceVodContent {
+    let make_handle = |info: VodInfo| AceVodContent {
         peer_policy: Default::default(),
+        store: registry.lease_store(info.infohash, || PieceStore::new(PIECE, CHUNK, 2 * TOTAL)),
         info,
         bootstrap_peers: vec![addr],
         announce_peer_port: tokio::sync::watch::channel(None).1,
-        store,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
         range_lock: Arc::new(tokio::sync::Mutex::new(())),
         no_space: Default::default(),
         file_preflight: None,
-    });
+    };
+    // The single-file control reads the same torrent-wide ranges from the same warm cache.
+    let single_file = admitted(make_handle(single_file_info));
+    let torrent = admitted(make_handle(info));
     let file = crate::vod_select::select(torrent, Some(1)).await.unwrap();
     let expected = &content[START as usize..(START + LENGTH) as usize];
     let mib = LENGTH as f64 / (1024.0 * 1024.0);
@@ -1128,6 +1131,7 @@ async fn vod_selected_file_serving_measurement() {
     assert!(cold == expected);
     let mut warm = Vec::new();
     let mut segments = Vec::new();
+    let mut single_file_segments = Vec::new();
     for _ in 0..3 {
         let started = std::time::Instant::now();
         let bytes = read_all(file.open_range(0, LENGTH - 1).await.unwrap()).await;
@@ -1143,14 +1147,28 @@ async fn vod_selected_file_serving_measurement() {
         }
         segments.push(started.elapsed().as_secs_f64());
         assert_eq!(total, LENGTH);
+
+        let started = std::time::Instant::now();
+        let mut total = 0u64;
+        for offset in (0..LENGTH).step_by(SEGMENT as usize) {
+            let start = START + offset;
+            let end = (start + SEGMENT).min(START + LENGTH) - 1;
+            total += read_all(single_file.open_range(start, end).await.unwrap())
+                .await
+                .len() as u64;
+        }
+        single_file_segments.push(started.elapsed().as_secs_f64());
+        assert_eq!(total, LENGTH);
     }
     warm.sort_by(f64::total_cmp);
     segments.sort_by(f64::total_cmp);
+    single_file_segments.sort_by(f64::total_cmp);
     println!(
         "vod_selected_file_serving_measurement: cold {:.1} MiB/s, warm whole-file median {:.1} \
-         MiB/s, warm 1 MiB segments median {:.1} MiB/s",
+         MiB/s, warm 1 MiB segments median {:.1} MiB/s, same offsets without selection {:.1} MiB/s",
         mib / cold_secs,
         mib / warm[1],
-        mib / segments[1]
+        mib / segments[1],
+        mib / single_file_segments[1]
     );
 }

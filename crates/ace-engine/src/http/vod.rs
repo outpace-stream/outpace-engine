@@ -13,7 +13,7 @@ pub(super) async fn vod_stream(
     headers: HeaderMap,
 ) -> Response {
     let vod = match resolve_selected_vod(&s, &network, &id, query.as_deref()).await {
-        Ok(v) => v,
+        Ok((vod, _)) => vod,
         Err(resp) => return *resp,
     };
     let total = vod.content_length();
@@ -155,7 +155,7 @@ fn vod_partial_response(
         .into_response()
 }
 
-/// Resolve `id` on `network` to a single-file VOD via the manager's shared cache, or the HTTP
+/// Resolve `id` on `network` to a VOD torrent via the manager's shared cache, or the HTTP
 /// error response to return: `404` for an unknown network, `422` for protection
 /// policy refusal, `507` when the download would not fit in the disk cache, `502` for other
 /// resolution failures.
@@ -190,7 +190,7 @@ pub(super) async fn resolve_vod(
     )))
 }
 
-/// Resolve `id` and select the file named by the raw query's `index`, or the HTTP error
+/// Resolve `id` and return the selected file and parsed `index`, or the HTTP error
 /// response to return. A malformed selector is refused before resolution; a missing,
 /// out-of-range or padding selector after it (only the descriptor knows its file list).
 pub(super) async fn resolve_selected_vod(
@@ -198,12 +198,12 @@ pub(super) async fn resolve_selected_vod(
     network: &str,
     id: &str,
     query: Option<&str>,
-) -> Result<crate::vod_select::SelectedVod, Box<Response>> {
+) -> Result<(crate::vod_select::SelectedVod, Option<u32>), Box<Response>> {
     let index =
         crate::vod_select::index_from_query(query).map_err(|e| Box::new(selection_error(e)))?;
     let torrent = resolve_vod(s, network, id).await?;
     match crate::vod_select::select(torrent, index).await {
-        Ok(selected) => Ok(selected),
+        Ok(selected) => Ok((selected, index)),
         Err(crate::vod_select::SelectError::Selection(error)) => {
             Err(Box::new(selection_error(error)))
         }
@@ -270,12 +270,8 @@ pub(super) async fn vod_manifest(
     Path((network, id)): Path<(String, String)>,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let selector = match crate::vod_select::index_from_query(query.as_deref()) {
-        Ok(selector) => selector,
-        Err(error) => return selection_error(error),
-    };
-    let vod = match resolve_selected_vod(&s, &network, &id, query.as_deref()).await {
-        Ok(v) => v,
+    let (vod, selector) = match resolve_selected_vod(&s, &network, &id, query.as_deref()).await {
+        Ok(selection) => selection,
         Err(resp) => return *resp,
     };
     let layout = crate::hls::VodHlsLayout::new(vod.content_length(), s.manager.hls_config());
@@ -298,7 +294,7 @@ pub(super) async fn vod_hls_segment(
         return StatusCode::NOT_FOUND.into_response();
     };
     let vod = match resolve_selected_vod(&s, &network, &id, query.as_deref()).await {
-        Ok(v) => v,
+        Ok((vod, _)) => vod,
         Err(resp) => return *resp,
     };
     let layout = crate::hls::VodHlsLayout::new(vod.content_length(), s.manager.hls_config());
