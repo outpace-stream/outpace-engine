@@ -192,6 +192,12 @@ Other environment variables parsed by the daemon include:
   default; the exposed surface is the peer port, as with Acestream. Set
   `OUTPACE_ENABLE_INBOUND=0` for a pure-leecher deployment (no inbound listener, no seeder
   self-announce).
+- `OUTPACE_ADOPT_INBOUND` (default: off) - strict boolean. With inbound serving on, a live
+  stream that is already sending media can also download from one inbound TCP peer whose
+  `mi.max_piece` is at or past the stream's floor, while it has a free upstream slot. Peers it
+  does not take are served by the seeder unchanged. An address whose adopted connection a
+  stream dropped is served by the seeder for two minutes before it can be adopted again. See
+  the wiki's Seeding-and-Peers page.
 - `OUTPACE_ENABLE_PORT_MAPPING` - best-effort UPnP/NAT-PMP mapping for the inbound TCP peer
   listener, default off. Use only when the process owns the host/LAN-facing network address;
   normal bridge-mode containers should use a manual router-to-Docker-host TCP forward.

@@ -202,11 +202,24 @@ pub struct SeedRegistry {
     /// holding `stores`; racing callers wait for and reuse the exact published store instead of
     /// constructing a disposable disk-backed candidate.
     creating: CreatingStores,
+    /// Live pools that take inbound peers as upstreams (#589); inert unless enabled.
+    inbound_ports: Arc<crate::live_session::inbound::InboundPorts>,
 }
 
 impl SeedRegistry {
     pub fn new() -> Self {
         SeedRegistry::default()
+    }
+
+    /// Offer inbound peers to the live pool following their infohash, when their live window
+    /// can feed it (`OUTPACE_ADOPT_INBOUND`, #589). Peers that are not adopted are served as
+    /// before. Takes effect for pools started afterwards.
+    pub fn enable_inbound_adoption(&self) {
+        self.inbound_ports.enable();
+    }
+
+    pub(crate) fn inbound_ports(&self) -> &Arc<crate::live_session::inbound::InboundPorts> {
+        &self.inbound_ports
     }
 
     /// Register (or replace) the store for `infohash`.
@@ -817,7 +830,43 @@ async fn listener_shutdown(shutdown: &mut Option<tokio::sync::watch::Receiver<bo
     }
 }
 
-async fn handle_inbound<S: AsyncRead + AsyncWrite + Unpin>(
+/// An inbound peer offered to a live pool: resolves to the session to serve with the seeder,
+/// or `None` once a pool owns it.
+type LivePoolOffer<S> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<PeerSession<S>>> + Send>>;
+
+/// Start offering a TCP inbound peer to a live pool (see `live_session::inbound`), taking it
+/// out of `slot`. `None` leaves the session in place: adoption is off, or another transport.
+/// Adoption is TCP only: pool upstreams are `PeerSession<TcpStream>`, so a uTP session (or
+/// any other stream type) is never offered and the seeder always serves it.
+/// Boxed, so an inbound connection's future grows by one pointer, not by the offer's state.
+fn offer_to_live_pool<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    slot: &mut Option<PeerSession<S>>,
+    infohash: &[u8; 20],
+    registry: &SeedRegistry,
+) -> Option<LivePoolOffer<S>> {
+    use std::any::Any;
+    if !registry.inbound_ports().enabled() {
+        return None;
+    }
+    let tcp = (slot as &mut dyn Any)
+        .downcast_mut::<Option<PeerSession<tokio::net::TcpStream>>>()?
+        .take()?;
+    let ports = registry.inbound_ports().clone();
+    let infohash = *infohash;
+    Some(Box::pin(async move {
+        let mut back = crate::live_session::inbound::offer_inbound(&ports, &infohash, tcp).await;
+        let mut served: Option<PeerSession<S>> = None;
+        if let Some(served) = (&mut served as &mut dyn Any)
+            .downcast_mut::<Option<PeerSession<tokio::net::TcpStream>>>()
+        {
+            *served = back.take();
+        }
+        served
+    }))
+}
+
+async fn handle_inbound<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     registry: SeedRegistry,
     our_peer_id: [u8; 20],
@@ -826,17 +875,37 @@ async fn handle_inbound<S: AsyncRead + AsyncWrite + Unpin>(
     peer_ip: [u8; 4],
     admission: &InboundAdmission,
 ) -> ace_peer::Result<()> {
-    let mut session = PeerSession::new(stream);
+    // One session slot for the whole connection: an offer to a live pool takes the session
+    // out and puts back the one to serve, so the connection future holds a single session.
+    let mut session = Some(PeerSession::new(stream));
     let mut admitted = None;
-    session
-        .accept_handshake(our_peer_id, |key| {
-            admitted = registry.admit_inbound(key, admission);
-            admitted.is_some()
-        })
-        .await?;
-    let snapshot = admitted.ok_or(ace_peer::PeerError::InfohashMismatch)?;
+    let (snapshot, offer) = {
+        let handshake = session
+            .as_mut()
+            .expect("created above")
+            .accept_handshake(our_peer_id, |key| {
+                admitted = registry.admit_inbound(key, admission);
+                admitted.is_some()
+            })
+            .await?;
+        let snapshot = admitted.ok_or(ace_peer::PeerError::InfohashMismatch)?;
+        (
+            snapshot,
+            offer_to_live_pool(&mut session, &handshake.infohash, &registry),
+        )
+    };
+    // The admission permits stay held while a pool considers the peer (bounded by the offer
+    // waits), and are released once the pool starts activating it: from then on the peer
+    // occupies the pool's single activation and then one of its upstream slots instead.
+    if let Some(offer) = offer {
+        match offer.await {
+            Some(back) => session = Some(back),
+            None => return Ok(()),
+        }
+    }
+    let session = session.as_mut().expect("served session");
     let result = SeederSession::serve(
-        &mut session,
+        session,
         snapshot.store.clone(),
         snapshot.metadata.clone(),
         piece_header,

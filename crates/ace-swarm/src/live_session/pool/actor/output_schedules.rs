@@ -282,6 +282,7 @@ async fn schedule(piece_length: usize, pieces: usize, full: bool, close: bool) {
         peers,
         learned_pending: HashSet::new(),
         learned_connects: tokio::task::JoinSet::new(),
+        inbound: Default::default(),
         pex_tx,
         refill_rx,
         event_rx,
@@ -528,6 +529,7 @@ async fn actor_capture_fence_freeze_and_retained_operation_recreation() {
         peers,
         learned_pending: HashSet::new(),
         learned_connects: tokio::task::JoinSet::new(),
+        inbound: Default::default(),
         pex_tx,
         refill_rx,
         event_rx,
@@ -811,6 +813,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
         peers,
         learned_pending: HashSet::new(),
         learned_connects: tokio::task::JoinSet::new(),
+        inbound: Default::default(),
         pex_tx,
         refill_rx,
         event_rx,
@@ -1019,6 +1022,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
             addr: candidate,
             peer_id: 4,
             replacement: None,
+            inbound: false,
             write: Box::pin(async move {
                 wait.await.unwrap();
                 Ok(activation::Prepared {

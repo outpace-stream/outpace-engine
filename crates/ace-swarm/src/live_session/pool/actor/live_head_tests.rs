@@ -99,6 +99,7 @@ async fn bogus_have(peer_count: u16, honest_max: u64, claim: u32) -> Outcome {
         peers,
         learned_pending: HashSet::new(),
         learned_connects: tokio::task::JoinSet::new(),
+        inbound: Default::default(),
         pex_tx,
         refill_rx,
         event_rx,

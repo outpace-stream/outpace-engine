@@ -115,6 +115,7 @@ async fn activation_obsolete_completion_preserves_current_peers_and_counters() {
             peers: BTreeMap::from([(1, peer1), (2, peer2)]),
             learned_pending: HashSet::new(),
             learned_connects: tokio::task::JoinSet::new(),
+            inbound: Default::default(),
             pex_tx,
             refill_rx,
             event_rx,
@@ -175,6 +176,7 @@ async fn activation_obsolete_completion_preserves_current_peers_and_counters() {
             addr,
             peer_id: 3,
             replacement: target,
+            inbound: false,
             write: activation::prepare_with_policy(
                 activation::Start {
                     cursor: 0,
@@ -523,6 +525,7 @@ async fn full_worker_budget_keeps_healthy_control_and_cancellation_responsive() 
             addr,
             peer_id: 2,
             replacement: None,
+            inbound: false,
             write,
         }),
         reciprocal: Default::default(),
@@ -537,6 +540,7 @@ async fn full_worker_budget_keeps_healthy_control_and_cancellation_responsive() 
         peers: BTreeMap::from([(1, healthy)]),
         learned_pending: HashSet::new(),
         learned_connects: tokio::task::JoinSet::new(),
+        inbound: Default::default(),
         pex_tx,
         refill_rx,
         event_rx,

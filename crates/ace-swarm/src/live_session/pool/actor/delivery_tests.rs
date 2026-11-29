@@ -89,6 +89,7 @@ async fn step(f: &mut Fixture, tx: &mpsc::Sender<LiveOutput>) {
             seed: &f.seed,
             downloaded: &f.downloaded,
             tx,
+            adopted_inbound: None,
         },
         permit,
     );

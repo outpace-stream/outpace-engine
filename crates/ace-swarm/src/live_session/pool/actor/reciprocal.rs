@@ -78,6 +78,7 @@ mod tests {
             peers: BTreeMap::from([(1, peer1), (2, peer2)]),
             learned_pending: HashSet::new(),
             learned_connects: tokio::task::JoinSet::new(),
+            inbound: Default::default(),
             pex_tx,
             refill_rx,
             event_rx,
