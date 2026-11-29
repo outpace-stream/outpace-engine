@@ -609,3 +609,35 @@ async fn a_session_retired_after_normalization_failed_reports_failed() {
     assert_eq!(body["error"]["code"], "internal", "{body}");
     assert!(body["reason"].is_null(), "{body}");
 }
+
+#[tokio::test]
+async fn engine_shutdown_leaves_a_stopped_record_for_status_readers() {
+    let provider = Arc::new(EndingProvider {
+        end: Arc::new(Notify::new()),
+    });
+    let state = app_state(provider);
+    let app = router(state.clone());
+    state.manager.get_or_start("end", "shut").await.unwrap();
+    wait_for_phase(&app, "shut", "playing").await;
+    // A status read racing shutdown either sees the session or its end record, never 404.
+    let reader = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let mut seen = Vec::new();
+            for _ in 0..200 {
+                let (status, body) = status_of(&app, "shut").await;
+                seen.push((status, body["phase"].clone()));
+                tokio::task::yield_now().await;
+            }
+            seen
+        }
+    });
+    assert!(state.manager.shutdown().await);
+    for (status, phase) in reader.await.unwrap() {
+        assert_eq!(status, StatusCode::OK, "{phase}");
+    }
+    let (status, body) = status_of(&app, "shut").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["phase"], "ended", "{body}");
+    assert_eq!(body["reason"], "stopped", "{body}");
+}

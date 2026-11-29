@@ -1787,13 +1787,14 @@ impl StreamManager {
             }
             controls.extend(entries.drain().map(|(_, entry)| entry.control));
             controls.extend(self.retire_hls_variants(self.hls_variants.take_all()));
-            sessions.extend(
-                self.sessions
-                    .lock()
-                    .await
-                    .drain()
-                    .map(|(_, session)| session),
-            );
+            {
+                // Record each end under the map lock, as the other retirement paths do.
+                let mut map = self.sessions.lock().await;
+                for (key, session) in map.drain() {
+                    self.record_session_end(&key, &session, EndReason::Stopped);
+                    sessions.push(session);
+                }
+            }
             for session in &sessions {
                 session.cancel();
             }

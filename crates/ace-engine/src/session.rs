@@ -250,8 +250,10 @@ impl StreamSession {
             let pull_result = std::panic::AssertUnwindSafe(async {
                 // Chunks published since `last_output` was last stamped. The clock is read for
                 // the first chunk, when the source first has to wait after publishing (so a
-                // stall or EOF is measured from the last real output), and every
-                // `OUTPUT_STAMP_EVERY` chunks of a burst the source returns without waiting.
+                // stall or EOF is measured from the last real output), every
+                // `OUTPUT_STAMP_EVERY` chunks of a burst the source returns without waiting,
+                // and when the loop ends with chunks still unstamped. That last stamp never
+                // covers a wait: a wait flushes first, so the chunks were published just now.
                 let mut unstamped: u32 = 0;
                 let stamp = |unstamped: &mut u32| {
                     pump_last_output.store(output_clock.now(), Ordering::Release);
@@ -302,6 +304,9 @@ impl StreamSession {
                     {
                         stamp(&mut unstamped);
                     }
+                }
+                if unstamped != 0 {
+                    stamp(&mut unstamped);
                 }
             })
             .catch_unwind()
@@ -464,46 +469,50 @@ mod tests {
     use crate::testprovider::TestProvider;
     use ace_swarm::types::StreamMetadata;
 
-    #[tokio::test]
-    async fn output_idle_counts_from_the_last_chunk_not_from_eof() {
-        struct OneThenEnd {
-            sent: bool,
-            end: Arc<tokio::sync::Notify>,
-        }
-        #[async_trait::async_trait]
-        impl TsSource for OneThenEnd {
-            async fn next(&mut self) -> Option<Bytes> {
-                if !self.sent {
-                    self.sent = true;
-                    return Some(Bytes::from_static(&[0x47; 188]));
+    /// Plays a script: `Chunk` returns media immediately, `Wait` blocks until the test releases
+    /// it, and the script's end is EOF.
+    #[derive(Clone, Copy)]
+    enum Step {
+        Chunk,
+        Wait,
+    }
+
+    struct Scripted {
+        steps: std::collections::VecDeque<Step>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl TsSource for Scripted {
+        async fn next(&mut self) -> Option<Bytes> {
+            loop {
+                match self.steps.pop_front()? {
+                    Step::Chunk => return Some(Bytes::from_static(&[0x47; 188])),
+                    Step::Wait => self.release.notified().await,
                 }
-                self.end.notified().await;
-                None
-            }
-            fn stats(&self) -> SourceStats {
-                SourceStats::default()
             }
         }
-        let end = Arc::new(tokio::sync::Notify::new());
+        fn stats(&self) -> SourceStats {
+            SourceStats::default()
+        }
+    }
+
+    /// Runs `steps`, releasing each `Wait` after `pause`, and returns `output_idle` at EOF.
+    async fn idle_at_eof(steps: &[Step], pause: std::time::Duration) -> std::time::Duration {
+        let release = Arc::new(tokio::sync::Notify::new());
         let session = StreamSession::start(
-            Box::new(OneThenEnd {
-                sent: false,
-                end: end.clone(),
+            Box::new(Scripted {
+                steps: steps.iter().copied().collect(),
+                release: release.clone(),
             }),
-            16,
+            64,
         );
         assert_eq!(session.output_idle(), None);
-        let mut rx = session.raw_receiver();
-        assert!(rx.recv().await.is_ok());
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !session.output_started() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        end.notify_one();
+        let waits = steps.iter().filter(|s| matches!(s, Step::Wait)).count();
+        for _ in 0..waits {
+            tokio::time::sleep(pause).await;
+            release.notify_one();
+        }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !session.source_ended() {
                 tokio::task::yield_now().await;
@@ -511,12 +520,25 @@ mod tests {
         })
         .await
         .unwrap();
-        let idle = session.output_idle().unwrap();
-        assert!(
-            idle >= std::time::Duration::from_millis(250),
-            "EOF must not count as output: {idle:?}"
-        );
+        let idle = session.output_idle().expect("media was published");
         assert!(session.stop().await);
+        idle
+    }
+
+    #[tokio::test]
+    async fn output_idle_counts_from_the_last_chunk_not_from_eof() {
+        use Step::{Chunk, Wait};
+        let pause = std::time::Duration::from_millis(300);
+        let at_least = std::time::Duration::from_millis(250);
+        // A partial burst, then a long wait for EOF: idle counts from the burst.
+        let idle = idle_at_eof(&[Chunk, Chunk, Chunk, Wait], pause).await;
+        assert!(idle >= at_least, "partial burst then wait: {idle:?}");
+        // A chunk after a long wait, then EOF at once: idle counts from that chunk.
+        let idle = idle_at_eof(&[Chunk, Wait, Chunk], pause).await;
+        assert!(idle < at_least, "delayed chunk then EOF: {idle:?}");
+        // A burst after a wait, then a wait for EOF.
+        let idle = idle_at_eof(&[Chunk, Wait, Chunk, Chunk, Wait], pause).await;
+        assert!(idle >= at_least, "second burst then wait: {idle:?}");
     }
 
     /// Bounded synthetic benchmark of the session pump: one source, one draining subscriber.
