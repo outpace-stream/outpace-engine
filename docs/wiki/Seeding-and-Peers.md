@@ -26,7 +26,9 @@ file reads both from `.env`.
 With seeding on, Outpace tells the peers you download a live stream from about each new piece
 once it is verified and stored, the same way the original engine does. Those peers then
 request pieces from you on the same connection, so you upload to them as well as download.
-With `OUTPACE_ENABLE_SEEDING=0` no announcements are sent and nothing is uploaded.
+This upload has no bandwidth cap and is not limited by `OUTPACE_MAX_UNCHOKED`, so on a busy
+stream it can reach hundreds of kB/s. `OUTPACE_ENABLE_SEEDING=0` disables it: no
+announcements are sent and nothing is uploaded.
 
 Why stay a full participant:
 

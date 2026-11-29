@@ -24,20 +24,39 @@ pub(super) fn update_runtime_window(
     }
 }
 
-/// Return the address on failed admission, not an already-accounted peer loss.
-/// Keep its generation current until queued events reach terminal handling.
+/// How [`send_peer_command`] disposed of a message.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PeerSend {
+    /// Queued for the peer worker to write.
+    Queued,
+    /// The command queue was full, so the message was dropped and the peer kept. Only
+    /// best-effort replies go through here (reciprocal chunks, Unchoke), and a peer that
+    /// really stops reading is lost by the worker's own write timeout.
+    Dropped,
+    /// The worker is gone and has been aborted. This is a marker, not an accounted
+    /// loss: the generation stays current until its closed-peer event reaches terminal
+    /// handling, which records the loss exactly once.
+    Lost(SocketAddrV4),
+    /// No such peer.
+    Absent,
+}
+
 pub(super) async fn send_peer_command(
     peer_id: u64,
     msg: PeerMessage,
     peers: &mut BTreeMap<u64, PeerRuntime>,
     _continuity: &mut Continuity,
-) -> Option<SocketAddrV4> {
-    let peer = peers.get(&peer_id)?;
-    if peer.commands.try_send(PeerCommand::Send(msg)).is_err() {
-        peer.worker.abort();
-        Some(peer.addr)
-    } else {
-        None
+) -> PeerSend {
+    let Some(peer) = peers.get(&peer_id) else {
+        return PeerSend::Absent;
+    };
+    match peer.commands.try_send(PeerCommand::Send(msg)) {
+        Ok(()) => PeerSend::Queued,
+        Err(mpsc::error::TrySendError::Full(_)) => PeerSend::Dropped,
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            peer.worker.abort();
+            PeerSend::Lost(peer.addr)
+        }
     }
 }
 

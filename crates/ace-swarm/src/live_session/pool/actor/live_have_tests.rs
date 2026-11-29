@@ -25,15 +25,15 @@ struct Outcome {
     stored: bool,
     /// Whether the peer whose command queue was full is still running.
     full_peer_alive: bool,
+    /// Media bytes counted as uploaded after a reciprocal reply to peers 2 and 3.
+    uploaded: u64,
 }
 
 /// Peer 1 delivers piece 0, peer 2 is idle, and peer 3's command queue is full.
-async fn deliver_piece(seeding: bool) -> Outcome {
+/// Then each piece in `later` is announced directly, as a later publication would, and a
+/// reciprocal reply finishes for peer 2 (5 media bytes) and for the full peer 3 (7).
+async fn deliver_piece(seeding: bool, later: &[u64]) -> Outcome {
     let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(4, 2, 4096)));
-    deliver_piece_into(seeding, store).await
-}
-
-async fn deliver_piece_into(seeding: bool, store: Arc<tokio::sync::Mutex<PieceStore>>) -> Outcome {
     let info = StreamInfo {
         protection: None,
         infohash: [0; 20],
@@ -145,6 +145,16 @@ async fn deliver_piece_into(seeding: bool, store: Arc<tokio::sync::Mutex<PieceSt
         })
         .await;
     }
+    for &piece in later {
+        actor.announce_live_have(piece);
+    }
+    for (id, media_bytes) in [(2, 5), (3, 7)] {
+        let reply = crate::seed::protocol::PreparedReply {
+            message: PeerMessage::KeepAlive,
+            media_bytes,
+        };
+        actor.finish_reciprocal(id, Some(reply)).await;
+    }
     tokio::task::yield_now().await;
     let full_peer_alive = !actor.peers[&3].worker.is_finished();
     let mut haves = BTreeMap::new();
@@ -163,12 +173,13 @@ async fn deliver_piece_into(seeding: bool, store: Arc<tokio::sync::Mutex<PieceSt
         haves,
         stored,
         full_peer_alive,
+        uploaded: uploaded.load(Ordering::Relaxed),
     }
 }
 
 #[tokio::test]
 async fn a_stored_piece_is_announced_to_every_pool_peer_without_aborting_a_full_one() {
-    let outcome = deliver_piece(true).await;
+    let outcome = deliver_piece(true, &[]).await;
     assert!(outcome.stored);
     assert_eq!(outcome.haves[&1], vec![0], "the producer hears it too");
     assert_eq!(outcome.haves[&2], vec![0]);
@@ -179,11 +190,34 @@ async fn a_stored_piece_is_announced_to_every_pool_peer_without_aborting_a_full_
     );
 }
 
+/// Announcing makes pool peers request from us, so a reciprocal reply can now meet a
+/// download peer's full command queue. The reply is dropped and not counted as uploaded,
+/// and the peer keeps downloading for us.
+#[tokio::test]
+async fn a_reciprocal_reply_into_a_full_queue_is_dropped_and_keeps_the_peer() {
+    let outcome = deliver_piece(true, &[]).await;
+    assert!(
+        outcome.full_peer_alive,
+        "a full queue must not abort the peer"
+    );
+    assert_eq!(
+        outcome.uploaded, 5,
+        "only the queued reply counts as uploaded"
+    );
+}
+
 #[tokio::test]
 async fn without_seeding_the_pool_announces_nothing() {
-    let outcome = deliver_piece(false).await;
+    let outcome = deliver_piece(false, &[3]).await;
     assert!(outcome.stored);
     assert!(outcome.haves.values().all(Vec::is_empty));
+}
+
+#[tokio::test]
+async fn announcements_only_advance_the_head() {
+    let outcome = deliver_piece(true, &[0, 3, 2, 3, 5]).await;
+    assert_eq!(outcome.haves[&1], vec![0, 3, 5]);
+    assert_eq!(outcome.haves[&2], vec![0, 3, 5]);
 }
 
 /// Bounded synthetic benchmark of the #570 fan-out: one stored piece announced to a full
@@ -250,6 +284,27 @@ fn live_have_fanout_measurement() {
 #[tokio::test]
 async fn the_run_loop_announces_a_piece_stored_on_disk() {
     let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(tokio::sync::Mutex::new(
+        PieceStore::new_disk(4, 2, 4096, dir.path().join("cache")).unwrap(),
+    ));
+    assert_eq!(run_loop_haves(&store, false).await, vec![0], "exactly once");
+    assert!(store.lock().await.has_piece(0));
+}
+
+/// The store lock is held while `run()` takes the piece, so its inline publication poll
+/// stays pending and the loop parks in `select!`. Releasing the lock then wakes only the
+/// `select!` publication branch, which must announce the piece itself.
+#[tokio::test]
+async fn the_select_wake_announces_a_piece_published_while_the_loop_is_parked() {
+    let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(4, 2, 4096)));
+    assert_eq!(run_loop_haves(&store, true).await, vec![0], "exactly once");
+    assert!(store.lock().await.has_piece(0));
+}
+
+/// Runs the pool with one peer delivering piece 0 and returns every live HAVE that peer
+/// is sent, pumping a while after the first so a duplicate would show. With `hold`, the
+/// store lock is held until the loop has gone idle.
+async fn run_loop_haves(store: &Arc<tokio::sync::Mutex<PieceStore>>, hold: bool) -> Vec<u32> {
     let info = StreamInfo {
         protection: None,
         infohash: [0; 20],
@@ -272,9 +327,6 @@ async fn the_run_loop_announces_a_piece_stored_on_disk() {
         live_recovery: policy,
         warm_peers: WarmPeerCache::memory(),
     };
-    let store = Arc::new(tokio::sync::Mutex::new(
-        PieceStore::new_disk(4, 2, 4096, dir.path().join("cache")).unwrap(),
-    ));
     let (tx, mut output) = mpsc::channel(8);
     let downloaded = Arc::new(AtomicU64::new(0));
     let uploaded = Arc::new(AtomicU64::new(0));
@@ -326,7 +378,7 @@ async fn the_run_loop_announces_a_piece_stored_on_disk() {
         uploaded: &uploaded,
         peers_served: &served,
         seed: &seed,
-        store: &store,
+        store,
         candidates: &mut candidates,
         peer_count: &count,
         reachability: None,
@@ -350,8 +402,31 @@ async fn the_run_loop_announces_a_piece_stored_on_disk() {
             .await
             .unwrap();
     }
+    let held = if hold {
+        Some(Arc::clone(store).lock_owned().await)
+    } else {
+        None
+    };
     let mut run = Box::pin(actor.run());
-    let announced = tokio::time::timeout(Duration::from_secs(5), async {
+    let mut haves = Vec::new();
+    if let Some(held) = held {
+        for _ in 0..256 {
+            tokio::select! {
+                biased;
+                _ = &mut run => panic!("the pool ended while the store was held"),
+                _ = tokio::task::yield_now() => {}
+            }
+            while output.try_recv().is_ok() {}
+        }
+        while let Ok(command) = commands.try_recv() {
+            if let PeerCommand::LiveHave(piece) = command {
+                haves.push(piece);
+            }
+        }
+        assert!(haves.is_empty(), "nothing is announced before it is stored");
+        drop(held);
+    }
+    let first = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             tokio::select! {
                 _ = &mut run => break None,
@@ -367,8 +442,23 @@ async fn the_run_loop_announces_a_piece_stored_on_disk() {
     .await
     .ok()
     .flatten();
+    haves.extend(first);
+    if first.is_some() {
+        for _ in 0..256 {
+            tokio::select! {
+                biased;
+                _ = &mut run => break,
+                _ = tokio::task::yield_now() => {}
+            }
+            while output.try_recv().is_ok() {}
+            while let Ok(command) = commands.try_recv() {
+                if let PeerCommand::LiveHave(piece) = command {
+                    haves.push(piece);
+                }
+            }
+        }
+    }
     output.close();
     drop(run);
-    assert_eq!(announced, Some(0));
-    assert!(store.lock().await.has_piece(0));
+    haves
 }

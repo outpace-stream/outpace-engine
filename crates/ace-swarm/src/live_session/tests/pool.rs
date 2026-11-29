@@ -1293,7 +1293,7 @@ async fn queued_worker_message_remains_current_before_terminal_loss_is_drained()
     drop(server);
 
     assert!(initial_losses.is_empty());
-    assert_eq!(closed_send_marker, Some(addr));
+    assert_eq!(closed_send_marker, PeerSend::Lost(addr));
     assert!(runtime_retained_after_send && event_queue_after_send == 2);
     assert!(
         no_send_loss_accounted,
@@ -1531,7 +1531,7 @@ async fn another_verified_producer_suppresses_stale_source_refresh() {
 }
 
 #[tokio::test]
-async fn a_send_full_marker_defers_loss_until_terminal_event() {
+async fn a_full_send_queue_drops_the_message_and_keeps_the_peer() {
     let policy = default_live_recovery();
     let a_addr = "127.0.0.1:8654".parse().unwrap();
     let b_addr = "127.0.0.1:8655".parse().unwrap();
@@ -1608,6 +1608,13 @@ async fn a_send_full_marker_defers_loss_until_terminal_event() {
         && a_queued_requests
             .iter()
             .all(|command| matches!(command, PeerCommand::RequestPiece { .. }));
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    let a_alive_after_full = !a_worker_abort.is_finished();
+    // A worker that really stops reading ends on its session write timeout; abort it here
+    // to show its loss is still accounted once, by the terminal event.
+    a_worker_abort.abort();
 
     let worker_finished = tokio::time::timeout(Duration::from_secs(1), async {
         while !a_worker_abort.is_finished() {
@@ -1682,13 +1689,14 @@ async fn a_send_full_marker_defers_loss_until_terminal_event() {
     assert_eq!(b_owned_after_requests, 1);
     assert!(a_timers_before_send.iter().all(Option::is_some));
     assert_eq!(b_timer_before_send, b_timer_after_send);
-    assert_eq!(a_failure, Some(a_addr));
+    assert_eq!(a_failure, PeerSend::Dropped);
     assert_eq!(
         repeated_failure,
-        Some(a_addr),
-        "failure markers do not account loss"
+        PeerSend::Dropped,
+        "a full queue drops the message, not the peer"
     );
-    assert_eq!(b_send, None);
+    assert_eq!(b_send, PeerSend::Queued);
+    assert!(a_alive_after_full, "a full queue must not abort the peer");
     assert!(a_retained_after_failure && b_retained_after_failure);
     assert!(
         loss_not_accounted_at_admission,
@@ -1696,7 +1704,7 @@ async fn a_send_full_marker_defers_loss_until_terminal_event() {
     );
     assert!(
         a_queue_preserved && a_queue_only_requests,
-        "failed Send does not purge the request queue"
+        "a dropped Send does not purge the request queue"
     );
     assert_eq!(b_owned_after_send, 1);
     assert!(matches!(
@@ -1831,20 +1839,20 @@ async fn a_send_closed_marker_defers_loss_until_terminal_event() {
         .is_ok();
 
     assert!(worker_closed);
-    assert_eq!(first_failure, Some(a_addr));
+    assert_eq!(first_failure, PeerSend::Lost(a_addr));
     assert_eq!(
         repeated_failure,
-        Some(a_addr),
+        PeerSend::Lost(a_addr),
         "repeated failures are markers, not loss receipts"
     );
-    assert_eq!(healthy_send, None);
+    assert_eq!(healthy_send, PeerSend::Queued);
     assert!(retained_before_terminal && no_loss_at_admission);
     assert!(matches!(
         b_commands_seen.as_slice(),
         [PeerCommand::Send(PeerMessage::Have(2))]
     ));
     assert!(terminal_current && !pool_empty && !peers.contains_key(&1));
-    assert_eq!(absent_peer_noop, None);
+    assert_eq!(absent_peer_noop, PeerSend::Absent);
     assert!(!duplicate_current && pending_after_terminal.is_none());
     assert!(accounted_once);
     assert!(workers_reaped && b_receiver_closed);
@@ -1934,9 +1942,8 @@ async fn saturated_send_enqueue_does_not_stall_other_peer_commands() {
     }
     let mut filled_without_loss = true;
     for piece in 2..=65 {
-        if send_peer_command(1, PeerMessage::Have(piece), &mut peers, &mut continuity)
-            .await
-            .is_some()
+        if send_peer_command(1, PeerMessage::Have(piece), &mut peers, &mut continuity).await
+            != PeerSend::Queued
         {
             filled_without_loss = false;
             break;
@@ -2004,6 +2011,10 @@ async fn saturated_send_enqueue_does_not_stall_other_peer_commands() {
     for _ in 0..16 {
         tokio::task::yield_now().await;
     }
+    let a_alive_after_drop = !a_worker_abort.is_finished();
+    // A's session write timeout would end it; abort it here so its loss goes through
+    // terminal handling while B's event queue is still full.
+    a_worker_abort.abort();
     let still_full_events = event_rx.len() == event_capacity;
 
     let a_finished = tokio::time::timeout(Duration::from_secs(1), async {
@@ -2092,7 +2103,7 @@ async fn saturated_send_enqueue_does_not_stall_other_peer_commands() {
     .await
     .is_ok_and(|result| result.is_ok());
 
-    assert_eq!(first_send, None);
+    assert_eq!(first_send, PeerSend::Queued);
     assert!(write_pending_seen);
     assert!(filled_without_loss);
     assert_eq!(queue_capacity, 0, "A's real 64-command queue must be full");
@@ -2123,8 +2134,12 @@ async fn saturated_send_enqueue_does_not_stall_other_peer_commands() {
         event_rx.len()
     );
     let (overloaded_peer, healthy_peer) = actor_result.unwrap();
-    assert_eq!(overloaded_peer, Some(a_addr));
-    assert_eq!(healthy_peer, None);
+    assert_eq!(overloaded_peer, PeerSend::Dropped);
+    assert!(
+        a_alive_after_drop,
+        "a full queue drops the Send, not the peer"
+    );
+    assert_eq!(healthy_peer, PeerSend::Queued);
     assert!(b_written_bytes.load(Ordering::Relaxed) > 0);
 }
 
@@ -2211,9 +2226,8 @@ async fn saturated_send_enqueue_completes_when_the_peer_resumes_reading() {
     }
     let mut filled_without_loss = true;
     for piece in 2..=65 {
-        if send_peer_command(1, PeerMessage::Have(piece), &mut peers, &mut continuity)
-            .await
-            .is_some()
+        if send_peer_command(1, PeerMessage::Have(piece), &mut peers, &mut continuity).await
+            != PeerSend::Queued
         {
             filled_without_loss = false;
             break;
@@ -2309,7 +2323,7 @@ async fn saturated_send_enqueue_completes_when_the_peer_resumes_reading() {
     .await
     .is_ok_and(|result| result.is_ok());
 
-    assert_eq!(first_send, None);
+    assert_eq!(first_send, PeerSend::Queued);
     assert!(write_pending_seen);
     assert!(filled_without_loss);
     assert_eq!(queue_capacity, 0);
@@ -2319,10 +2333,15 @@ async fn saturated_send_enqueue_completes_when_the_peer_resumes_reading() {
     let (overloaded_peer, healthy_peer) =
         result.expect("draining peer should release its queued writes before the one-second bound");
     assert_eq!(
-        overloaded_peer, None,
+        overloaded_peer,
+        PeerSend::Queued,
         "healthy peer A must not be marked lost"
     );
-    assert_eq!(healthy_peer, None, "healthy peer B must not be marked lost");
+    assert_eq!(
+        healthy_peer,
+        PeerSend::Queued,
+        "healthy peer B must not be marked lost"
+    );
     assert!(
         b_wrote,
         "peer B should send its command after A's queue drains"

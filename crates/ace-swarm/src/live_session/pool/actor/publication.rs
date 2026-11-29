@@ -112,13 +112,24 @@ impl PoolActor<'_> {
     /// handshake and never asks us for anything. Only when seeding is enabled, since
     /// that is what serves their requests. A full command queue skips the HAVE for that
     /// peer instead of aborting it: a missed HAVE costs at most an upload opportunity.
-    pub(super) fn announce_live_have(&self, piece: u64) {
+    /// Like the seeder and the official engine, a live HAVE only ever advances our
+    /// advertised head, so a piece at or below the last one announced is not repeated.
+    pub(super) fn announce_live_have(&mut self, piece: u64) {
         if !self.seed.enabled {
             return;
         }
+        // Live HAVE carries a u32 piece; a stream past that index cannot be announced.
         let Ok(piece) = u32::try_from(piece) else {
             return;
         };
+        if self
+            .reciprocal
+            .announced_max
+            .is_some_and(|max| piece <= max)
+        {
+            return;
+        }
+        self.reciprocal.announced_max = Some(piece);
         for peer in self.peers.values() {
             let _ = peer.commands.try_send(PeerCommand::LiveHave(piece));
         }
@@ -314,5 +325,30 @@ mod tests {
                 .unwrap(),
             crate::store::CompletePut::Published
         );
+    }
+    #[test]
+    fn only_a_finished_operation_with_the_piece_in_the_store_is_announced() {
+        use crate::store::CompletePut::*;
+        let mut c = continuity();
+        for (status, announced) in [
+            (PublicationStatus::Terminal(Ok(Published)), Some(0)),
+            (PublicationStatus::Terminal(Ok(AlreadyPresent)), Some(0)),
+            (PublicationStatus::Terminal(Ok(NotRetained)), None),
+            (PublicationStatus::Terminal(Err(())), None),
+            (PublicationStatus::Needed, None),
+        ] {
+            c.publication.insert(0, status);
+            assert_eq!(stored_piece(Some(0), &None, &c), announced);
+        }
+        assert_eq!(stored_piece(None, &None, &c), None, "no operation ran");
+    }
+    #[tokio::test]
+    async fn an_operation_still_in_progress_is_not_announced() {
+        let store = Arc::new(Mutex::new(PieceStore::new(4, 2, 8)));
+        let mut c = continuity();
+        c.publication
+            .insert(0, PublicationStatus::Terminal(Ok(CompletePut::Published)));
+        let op = acquire(&store);
+        assert_eq!(stored_piece(Some(0), &op, &c), None);
     }
 }

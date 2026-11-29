@@ -798,14 +798,21 @@ impl PoolActor<'_> {
                 } else {
                     false
                 };
-                if should_unchoke {
-                    let _ = send_peer_command(
+                // A full queue drops the Unchoke; forget it so their next Interested
+                // retries. A closed worker's loss is accounted by its terminal event.
+                if should_unchoke
+                    && send_peer_command(
                         peer_id,
                         PeerMessage::Unchoke,
                         &mut self.peers,
                         self.continuity,
                     )
-                    .await;
+                    .await
+                        == PeerSend::Dropped
+                {
+                    if let Some(peer) = self.peers.get_mut(&peer_id) {
+                        peer.unchoked_peer = false;
+                    }
                 }
             }
             PeerMessage::Unknown { id: 6, payload } if self.seed.enabled => {

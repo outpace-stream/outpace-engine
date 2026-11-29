@@ -504,6 +504,8 @@ type TurnTrace = std::sync::Arc<std::sync::Mutex<Vec<(u64, u8)>>>;
 pub(in crate::live_session::pool) struct Reciprocal {
     queues: Queues,
     pub(super) job: Option<Job>,
+    /// Highest piece announced to pool peers as a live HAVE (#570).
+    pub(super) announced_max: Option<u32>,
     #[cfg(test)]
     trace: Option<TurnTrace>,
     #[cfg(test)]
@@ -572,9 +574,10 @@ impl PoolActor<'_> {
             return;
         }
         if let Some(reply) = reply {
-            if send_peer_command(id, reply.message, &mut self.peers, self.continuity)
-                .await
-                .is_none()
+            // A full queue drops this reply uncounted. A closed worker's loss is
+            // accounted by its terminal event, not here.
+            if send_peer_command(id, reply.message, &mut self.peers, self.continuity).await
+                == PeerSend::Queued
             {
                 self.uploaded
                     .fetch_add(reply.media_bytes as u64, Ordering::Relaxed);
