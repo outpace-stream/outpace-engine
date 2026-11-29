@@ -1054,7 +1054,8 @@ impl PoolActor<'_> {
                     .note_chunk(piece, lc.chunk, self.chunks_per_piece);
             } else if self.continuity.reasm.completed_live_piece(piece).is_some() {
                 self.continuity.received_chunks.remove(&piece);
-                self.continuity.complete_scheduled(piece);
+                // `completed_live_piece` is Some only for a piece the reassembler holds.
+                self.continuity.complete_scheduled(piece, true);
                 self.continuity.active_peers.complete_everywhere(piece);
                 self.continuity.requested_at.remove(&piece);
             }
