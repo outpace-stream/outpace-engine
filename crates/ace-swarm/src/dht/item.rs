@@ -15,8 +15,8 @@
 //! never stores items for other nodes. Lookups reuse the `get_peers` walk and its bounds:
 //! at most [`super::MAX_ACTIVE`] queries in flight, [`super::MAX_QUERIES`] lookup queries
 //! plus one recovery round per walk, a 64-node frontier, and the caller's time budget. A
-//! `get` additionally stops after [`GET_ENOUGH_REPLIES`] verified items (or the first
-//! immutable one), and a `put` writes to at most [`PUT_FANOUT`] nodes and waits at most
+//! `get` additionally stops after [`GET_ENOUGH_REPLIES`] verified items at the highest
+//! `seq` seen (or the first immutable one), and a `put` writes to at most [`PUT_FANOUT`] nodes and waits at most
 //! [`PUT_ACK_WAIT`] after the walk for their answers. No background task is started.
 
 use super::{
@@ -36,8 +36,8 @@ use tokio::net::UdpSocket;
 pub const MAX_VALUE_LEN: usize = 1000;
 /// BEP-44's limit on a mutable item's `salt`.
 pub const MAX_SALT_LEN: usize = 64;
-/// A `get` for a mutable item stops once this many nodes returned a verified item: enough
-/// to see past one stale node, without walking the whole neighbourhood every time.
+/// A `get` for a mutable item stops once this many nodes returned a verified item at the
+/// highest `seq` seen: enough to see past a few stale nodes, without walking the whole neighbourhood every time.
 pub const GET_ENOUGH_REPLIES: usize = 4;
 /// How many of the closest token-holding nodes a `put` writes to (the BEP-5 bucket size).
 pub const PUT_FANOUT: usize = 8;
@@ -410,6 +410,32 @@ pub struct MutableGet {
     /// Verified replies with the same `seq` as the kept item but a different value. A newer
     /// item resets it, so it only counts conflicts at the returned item's `seq`.
     pub conflicts: usize,
+    /// Verified replies at the kept item's `seq` (the same value or a conflicting one). A
+    /// newer item resets it, so stale replies never end the walk on their own.
+    pub at_best: usize,
+}
+
+impl MutableGet {
+    /// Take one verified reply into account. Returns `true` once [`GET_ENOUGH_REPLIES`]
+    /// replies are at the highest `seq` seen, so a few nodes serving an older item cannot
+    /// stop the walk before a newer one is found.
+    fn note(&mut self, item: MutableItem) -> bool {
+        self.verified += 1;
+        match self.item.as_ref().map(|held| item.replaces(held)) {
+            None | Some(Replacement::Newer) => {
+                self.item = Some(item);
+                self.conflicts = 0;
+                self.at_best = 1;
+            }
+            Some(Replacement::Conflict) => {
+                self.conflicts += 1;
+                self.at_best += 1;
+            }
+            Some(Replacement::Same) => self.at_best += 1,
+            Some(Replacement::Older) => {}
+        }
+        self.at_best >= GET_ENOUGH_REPLIES
+    }
 }
 
 /// The outcome of a `put`.
@@ -490,6 +516,13 @@ async fn bind() -> Option<UdpSocket> {
 /// Find the newest mutable item for `key` and `salt` in the DHT, within `budget`. With
 /// `newer_than`, only an item with a higher `seq` is returned (the caller's sequence
 /// memory); nodes are asked to omit older ones.
+///
+/// The walk stops early once [`GET_ENOUGH_REPLIES`] nodes answered at the highest `seq`
+/// seen. If most of the first nodes to answer lag behind, an older item can still be
+/// returned; callers that must not go backwards pass `newer_than`, which ignores older
+/// items entirely. With `newer_than` and nothing newer in the DHT, no reply counts as
+/// progress (nodes send only an unsigned `seq`), so the walk runs until it converges or
+/// exhausts its query cap or `budget`: size the budget and polling interval for that.
 pub async fn dht_get_mutable(
     key: &[u8; 32],
     salt: &[u8],
@@ -531,17 +564,8 @@ async fn get_mutable_on(
             // Verified but not newer than what the caller holds: ignored, not counted.
             return WalkStep::default();
         }
-        out.verified += 1;
-        match out.item.as_ref().map(|held| item.replaces(held)) {
-            None | Some(Replacement::Newer) => {
-                out.item = Some(item);
-                out.conflicts = 0;
-            }
-            Some(Replacement::Conflict) => out.conflicts += 1,
-            Some(Replacement::Same | Replacement::Older) => {}
-        }
         WalkStep {
-            stop: out.verified >= GET_ENOUGH_REPLIES,
+            stop: out.note(item),
             accepted: true,
         }
     })

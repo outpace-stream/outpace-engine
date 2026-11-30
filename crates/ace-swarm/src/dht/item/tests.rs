@@ -818,6 +818,32 @@ async fn conflicts_only_count_at_the_returned_sequence_number() {
     assert_eq!(got.conflicts, 0);
 }
 
+#[test]
+fn stale_replies_do_not_end_a_get() {
+    let stale = MutableItem::sign(&SEED, SALT, 1, &value(1)).unwrap();
+    let fresh = MutableItem::sign(&SEED, SALT, 2, &value(2)).unwrap();
+    let rival = MutableItem::sign(&SEED, SALT, 2, &value(3)).unwrap();
+    let mut got = MutableGet::default();
+    // Three stale replies, then a newer item: the count restarts at the newer `seq`.
+    for _ in 0..3 {
+        assert!(!got.note(stale.clone()));
+    }
+    assert!(!got.note(fresh.clone()));
+    assert_eq!(got.at_best, 1);
+    // More stale replies never count.
+    for _ in 0..4 {
+        assert!(!got.note(stale.clone()));
+    }
+    // Replies at the newer `seq`, conflicting or not, do.
+    assert!(!got.note(rival.clone()));
+    assert!(!got.note(fresh.clone()));
+    assert!(got.note(fresh.clone()));
+    assert_eq!(got.item.map(|i| i.seq), Some(2));
+    assert_eq!(got.verified, 11);
+    assert_eq!(got.conflicts, 1);
+    assert_eq!(got.at_best, 4);
+}
+
 #[tokio::test]
 async fn get_rejects_forged_foreign_and_oversized_items() {
     let swarm = Swarm::new(4).await;
