@@ -16,7 +16,7 @@ Crates live under `crates/`: `ace-wire` for peer-wire codecs, `ace-tracker` for 
 
 Local disk space is a limited resource. Do not leave a full Rust build cache in every worktree: repeated Outpace builds have accumulated hundreds of GiB and caused `No space left on device` failures.
 
-- Before a substantial local build, check available space on the build filesystem (`df -h`) and the size of the selected build cache (`du -sh "$CARGO_TARGET_DIR"` when it exists). If less than 30 GiB is available, recover disposable build space before starting; check again before a large cross-compilation or release matrix. Treat a cache above 40 GiB as a cleanup trigger, not a reason to create another cache.
+- Before a substantial local build, check available space on the build filesystem (`df -h`) and the size of the build cache you will use, defaulting to the shared one below (`du -sh "${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/outpace/cargo-target}"` when it exists). If less than 30 GiB is available, recover disposable build space before starting; check again before a large cross-compilation or release matrix. Treat a cache above 40 GiB as a cleanup trigger, not a reason to create another cache.
 - For ordinary local development, reuse one cache across Outpace worktrees. Set this in the shell running Cargo (including validation commands), rather than committing an absolute machine-specific path:
 
   ```sh
