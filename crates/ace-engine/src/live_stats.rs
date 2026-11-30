@@ -147,6 +147,7 @@ impl ace_swarm::live_session::LiveObserver for LiveMetrics {
                 pos: position.pos,
                 delivered: position.delivered,
                 last: position.last,
+                head: position.head,
                 live_first: position.live_first,
                 live_last: position.live_last,
                 buffer_pieces: position.buffer_pieces,
@@ -274,6 +275,7 @@ mod tests {
             pos: Some(19),
             delivered: Some(17),
             last: Some(23),
+            head: Some(27),
             live_first: Some(29),
             live_last: Some(31),
             buffer_pieces: 37,
@@ -308,6 +310,7 @@ mod tests {
         assert_eq!(snapshot.buffer_ms, 41);
         let position = snapshot.livepos.unwrap();
         assert!(position.buffer_complete);
+        assert_eq!(position.head, Some(27));
         assert_eq!(
             (
                 position.pos,
@@ -333,7 +336,10 @@ mod tests {
         );
         let position = snapshot.livepos.unwrap();
         assert!(!position.buffer_complete);
-        assert_eq!((position.pos, position.last), (Some(19), Some(23)));
+        assert_eq!(
+            (position.pos, position.last, position.head),
+            (Some(19), Some(23), Some(27))
+        );
         assert_eq!(
             (
                 position.live_first,

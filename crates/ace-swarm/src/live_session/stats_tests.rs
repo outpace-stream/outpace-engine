@@ -635,3 +635,45 @@ async fn private_policy_denies_live_socket_before_handshake() {
             .is_err()
     );
 }
+
+#[test]
+fn published_position_carries_cursor_trusted_head_and_request_head() {
+    let info = StreamInfo {
+        protection: None,
+        infohash: [0; 20],
+        piece_length: 4,
+        chunk_length: 4,
+        sig_len: 0,
+        source_pubkey: vec![],
+        trackers: vec![],
+        metadata: StreamMetadata::default(),
+    };
+    let (mut c, _) = Continuity::fresh(&info, 10, 10, 0, LiveRecoveryConfig::default());
+    let metrics = TestObserver::new(
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+    );
+    let observer = metrics.clone() as Arc<dyn LiveObserver>;
+    // After output starts, a single uncorroborated claim widens requests only.
+    c.emitted = 1;
+    c.head = 20;
+    c.note_candidate_claim(30);
+    publish_live_stats(&c, Some(&observer), &info);
+    let position = metrics.snapshot().livepos.unwrap();
+    assert_eq!(position.pos, Some(c.reasm.next_needed()));
+    assert_eq!(position.head, Some(c.trusted_head()));
+    assert_eq!(position.last, Some(c.request_head()));
+    assert_eq!((position.head, position.last), (Some(20), Some(30)));
+    // Invalidation republishes the same lag fields.
+    c.observer = Some(observer);
+    c.head = 21;
+    c.invalidate_stats();
+    let position = metrics.snapshot().livepos.unwrap();
+    assert_eq!(
+        (position.pos, position.head, position.last),
+        (Some(10), Some(21), Some(30))
+    );
+}

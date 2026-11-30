@@ -1199,6 +1199,7 @@ fn measured_state(position: bool) -> AppState {
             pos: Some(5),
             delivered: Some(5),
             last: Some(9),
+            head: Some(8),
             live_first: Some(2),
             live_last: Some(9),
             buffer_pieces: 1,
@@ -1238,7 +1239,15 @@ async fn measured_stats_schema_reports_units_positions_and_null_timestamps() {
     assert!(pos.get("buffer_complete").is_none());
     let mut expected_native = pos.clone();
     expected_native["buffer_complete"] = serde_json::json!(true);
+    expected_native["head"] = serde_json::json!(8);
     assert_eq!(native["livepos"], expected_native);
+    assert!(pos.get("head").is_none());
+    assert_eq!(native["lag"]["head"], 8);
+    assert_eq!(native["lag"]["request_head"], 9);
+    assert_eq!(native["lag"]["cursor"], 5);
+    assert_eq!(native["lag"]["head_pieces"], 3);
+    assert_eq!(native["lag"]["request_pieces"], 4);
+    assert!(json["response"].get("lag").is_none());
     assert_eq!(native["recovery"]["upstream_reconnects"], 2);
     assert_eq!(native["recovery"]["stale_teardowns"], 3);
     assert_eq!(native["recovery"]["skipped_evicted_gaps"], 4);
@@ -1257,6 +1266,7 @@ async fn native_stats_serializes_missing_recovery_as_null() {
     let response = stream_status(State(st), Path(("fix".into(), "stats".into()))).await;
     let native: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
     assert_eq!(native.get("recovery"), Some(&serde_json::Value::Null));
+    assert_eq!(native.get("lag"), Some(&serde_json::Value::Null));
 }
 
 #[tokio::test]

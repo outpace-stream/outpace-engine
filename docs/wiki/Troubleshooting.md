@@ -130,6 +130,10 @@ Check the stream's `/status` while it stalls:
   down. Outpace replaces at most one peer every 10 seconds, and backs off to one every few
   minutes when no fresher peer turns up, also across pool rebuilds. A few of these lines are normal on busy channels.
   From `edge` (not yet in a numbered release).
+- `lag.head_pieces` climbing steadily: Outpace is falling further behind the live edge,
+  usually because its peers are themselves behind. A small, steady value is normal. When it
+  keeps growing, the buffer drains and playback stalls. From `edge` (not yet in a numbered
+  release).
 - `recovery.skipped_evicted_gaps` climbing: peers no longer had the pieces Outpace needed, so
   it skipped ahead. That shows up as a jump or glitch in the picture.
 - `bitrate` far below `metadata.bitrate`: not enough upload capacity in the swarm.

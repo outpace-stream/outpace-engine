@@ -43,7 +43,10 @@ pub struct LivePositionStats {
     pub pos: Option<u64>,
     /// Next piece whose media has not been fully handed to the source channel.
     pub delivered: Option<u64>,
+    /// Pool request head: the highest piece any request may target.
     pub last: Option<u64>,
+    /// Trusted (corroborated) live head.
+    pub head: Option<u64>,
     pub live_first: Option<u64>,
     pub live_last: Option<u64>,
     pub buffer_pieces: u64,
