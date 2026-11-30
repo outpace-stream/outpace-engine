@@ -1,0 +1,457 @@
+//! AceStream's resolution sources behind [`ace_resolve::Source`] (#612): the signed
+//! `/gettorrent` catalog for content ids and infohashes, the saved catalog descriptors
+//! ([`DescriptorFallback`]), and the opt-in raw-hash BEP-9 metadata peers. The chain decides
+//! when each runs; these types only say what one lookup does, exactly as the resolver did
+//! inline before.
+
+use super::*;
+use ace_resolve::chain::{Saved, SavedCopies};
+use ace_resolve::{Name, Namespace, Outcome, Source, SourceId, Trust};
+
+/// Why a content-id source gave no answer.
+pub(super) enum ContentIdMiss {
+    /// The catalog's error: a rejection, or an outage.
+    Catalog(Arc<ResolveError>),
+    /// No metadata peer answered.
+    NoPeer,
+    /// A saved descriptor that cannot be served.
+    Saved(ResolveError),
+}
+
+/// A content-id answer: the resolver's next step, or a definitive refusal.
+pub(super) type ContentIdAnswer = Result<ContentIdStep, ProviderStartFailure>;
+
+/// The content-id sources, as one statically dispatched type for the chain.
+pub(super) enum ContentIdSource<'a, F> {
+    Catalog(ContentIdCatalog<'a, F>),
+    Peers(ContentIdPeers<'a>),
+}
+
+/// The signed catalog lookup of one content id.
+pub(super) struct ContentIdCatalog<'a, F> {
+    pub(super) provider: &'a AceProvider,
+    pub(super) content_id: &'a str,
+    pub(super) key: [u8; 20],
+    pub(super) catalog: F,
+}
+
+/// The opt-in raw-hash BEP-9 lookup of one content id.
+pub(super) struct ContentIdPeers<'a> {
+    pub(super) provider: &'a AceProvider,
+    pub(super) content_id: &'a str,
+    pub(super) key: [u8; 20],
+    /// Whether the catalog was asked first (it is not in private peer mode).
+    pub(super) after_catalog: bool,
+}
+
+impl<F> Source for ContentIdSource<'_, F>
+where
+    F: std::future::Future<Output = Result<StreamInfo, ResolveError>> + Send + 'static,
+{
+    type Answer = ContentIdAnswer;
+    type Error = ContentIdMiss;
+
+    fn id(&self) -> SourceId {
+        match self {
+            Self::Catalog(_) => SourceId::CATALOG,
+            Self::Peers(_) => SourceId::PEER,
+        }
+    }
+
+    fn serves(&self, namespace: Namespace) -> bool {
+        namespace == Namespace::AceStream
+    }
+
+    /// The catalog vouches for content ids; peers only by the user's opt-in, which is the
+    /// only way this source is built.
+    fn trust(&self, _namespace: Namespace) -> Trust {
+        Trust::Trusted
+    }
+
+    fn resolve(
+        self,
+        _name: &Name,
+    ) -> impl std::future::Future<Output = Outcome<ContentIdAnswer, ContentIdMiss>> + Send {
+        use futures::future::Either;
+        match self {
+            Self::Catalog(catalog) => Either::Left(catalog.lookup()),
+            Self::Peers(peers) => Either::Right(peers.lookup()),
+        }
+    }
+
+    fn retry(
+        self,
+        _name: &Name,
+    ) -> impl std::future::Future<Output = Option<ContentIdAnswer>> + Send {
+        let retry = match self {
+            Self::Catalog(catalog) => Some((
+                catalog.provider,
+                retry_catalog(
+                    catalog.provider.descriptor_fallback.clone(),
+                    catalog.key,
+                    catalog.catalog,
+                ),
+            )),
+            Self::Peers(_) => None,
+        };
+        async move {
+            let (provider, fresh) = retry?;
+            let info = fresh.await.ok()?;
+            crate::alog!("[ace] resolved content id via catalog");
+            provider.infohash_index.put(info.clone());
+            Some(Ok(ContentIdStep::Resolved(ResolvedContentId::Catalog(
+                info,
+            ))))
+        }
+    }
+}
+
+impl<F> ContentIdCatalog<'_, F>
+where
+    F: std::future::Future<Output = Result<StreamInfo, ResolveError>> + Send + 'static,
+{
+    async fn lookup(self) -> Outcome<ContentIdAnswer, ContentIdMiss> {
+        let Self {
+            provider,
+            content_id,
+            key,
+            catalog,
+        } = self;
+        // The lookup reports to the outage memory from inside the shared fetch, which runs
+        // once per real lookup: a start that joins an earlier start's lookup must not report
+        // that lookup's failure under its own, later epoch.
+        let fallback = provider.descriptor_fallback.clone();
+        let catalog = async move {
+            let epoch = fallback.outage_epoch();
+            let result = catalog.await;
+            match &result {
+                Err(error) if error.is_catalog_outage() => fallback.note_catalog_outage(epoch),
+                _ => fallback.note_catalog_answer(),
+            }
+            result
+        };
+        let catalog_error = match provider
+            .resolve_cache
+            .resolve_with(content_id, catalog)
+            .await
+        {
+            Ok(info) => {
+                if let Err(error) = info.ensure_playable() {
+                    // A protected catalog answer supersedes the stored descriptor.
+                    provider.descriptor_fallback.forget(key);
+                    return Outcome::Found(Err(ProviderStartFailure::from(error)));
+                }
+                crate::alog!("[ace] resolved content id via catalog");
+                provider.infohash_index.put(info.clone());
+                // A fresh result always replaces the stored one: live infohashes rotate.
+                provider.descriptor_fallback.record(key, &info);
+                return Outcome::Found(Ok(ContentIdStep::Resolved(ResolvedContentId::Catalog(
+                    info,
+                ))));
+            }
+            Err(CatalogLookupError::Capacity) => {
+                return Outcome::Found(Err(ProviderStartFailure::new(
+                    StartFailureKind::Capacity,
+                    ProviderError::ResolverBusy(
+                        "content-id catalog resolution capacity exceeded".into(),
+                    ),
+                )));
+            }
+            Err(CatalogLookupError::Catalog(error)) => error,
+        };
+        if supersedes_saved_descriptor(&catalog_error) {
+            provider.descriptor_fallback.forget(key);
+        }
+        let definitive = match catalog_error.as_ref() {
+            // A classified HLS descriptor is not a catalog outage: it must not be
+            // reinterpreted as raw-hash peer data, and its signed URL is never cached.
+            // A strict loopback stock-engine URL is a typed reference to another selector,
+            // never an origin to hand off or fetch (#569).
+            ResolveError::HlsOrigin(origin) => match engine_alias::classify(&origin.manifest_url) {
+                engine_alias::Classification::Origin => {
+                    Err(ResolveError::HlsOrigin(origin.clone()).into())
+                }
+                engine_alias::Classification::Alias(target) => {
+                    crate::alog!(
+                        "[ace] catalog entry is a local engine alias; resolving its {} target",
+                        target.kind()
+                    );
+                    Ok(ContentIdStep::Alias(target))
+                }
+                engine_alias::Classification::Refused(reason) => {
+                    crate::alog!("[ace] local engine alias refused: reason={reason}");
+                    Err(alias_refusal(ALIAS_UNSUPPORTED))
+                }
+            },
+            ResolveError::Hls(reason) => Err(ResolveError::Hls(reason).into()),
+            ResolveError::ProtectedContent => Err(ProviderError::ProtectedContent.into()),
+            ResolveError::InvalidProtection => Err(ProviderError::InvalidProtection.into()),
+            ResolveError::Transport(reason) => Err(ProviderStartFailure::new(
+                StartFailureKind::Resolution(catalog_error.failure_kind()),
+                ProviderError::Backend(format!("invalid descriptor metadata: {reason}")),
+            )),
+            // Stale-if-error: only an unreachable catalog (or one whose every host gave an
+            // unusable reply), never a rejected or not-found reply.
+            _ if catalog_error.is_catalog_outage() => {
+                return Outcome::Unavailable(ContentIdMiss::Catalog(catalog_error))
+            }
+            _ => {
+                return Outcome::NotFound {
+                    ttl: None,
+                    reason: ContentIdMiss::Catalog(catalog_error),
+                }
+            }
+        };
+        Outcome::Found(definitive)
+    }
+}
+
+impl ContentIdPeers<'_> {
+    async fn lookup(self) -> Outcome<ContentIdAnswer, ContentIdMiss> {
+        let Self {
+            provider,
+            content_id,
+            key,
+            after_catalog,
+        } = self;
+        if after_catalog {
+            crate::alog!(
+                "[ace] catalog resolution failed; trying opted-in raw-hash BEP-9 fallback"
+            );
+        }
+        crate::alog!("[ace] raw-hash content-id fallback: looking up metadata peers");
+        let lookup = provider.metadata_transport_via_peers(key).await;
+        let Some(bytes) = lookup.outcome else {
+            crate::alog!(
+                "[ace] raw-hash content-id fallback: no metadata peer responded ({} dialed)",
+                lookup.dialed
+            );
+            return Outcome::Unavailable(ContentIdMiss::NoPeer);
+        };
+        // Verified bytes decide protection and playability: no other peer can serve different
+        // bytes for this key, so these errors end resolution.
+        let info = match stream_info_from_transport(&bytes) {
+            Ok(info) => info,
+            Err(error @ (ResolveError::ProtectedContent | ResolveError::InvalidProtection)) => {
+                return Outcome::Found(Err(ProviderStartFailure::from(error)))
+            }
+            // Verified but undecodable: the descriptor itself is bad, not the discovery.
+            Err(error) => {
+                return Outcome::Found(Err(ProviderStartFailure::new(
+                    StartFailureKind::Resolution(error.failure_kind()),
+                    ProviderError::Backend(format!("invalid descriptor metadata: {error:?}")),
+                )))
+            }
+        };
+        if let Err(error) = info.ensure_playable() {
+            return Outcome::Found(Err(ProviderStartFailure::from(error)));
+        }
+        crate::alog!(
+            "[ace] resolved raw-hash content id via metadata peer ({} dialed)",
+            lookup.dialed
+        );
+        // A raw transport hash is not catalog authentication: keep the descriptor out of the
+        // infohash index (#164).
+        provider.peer_resolve_cache.put(content_id, info.clone());
+        Outcome::Found(Ok(ContentIdStep::Resolved(ResolvedContentId::Provider(
+            info,
+        ))))
+    }
+}
+
+/// The saved catalog descriptors, served only after the catalog fails. A saved descriptor is
+/// provider-resolved, never a catalog alias: the infohash index stays fresh-only.
+pub(super) struct SavedDescriptors<'a> {
+    pub(super) fallback: &'a DescriptorFallback,
+    pub(super) key: [u8; 20],
+}
+
+impl SavedCopies for SavedDescriptors<'_> {
+    type Answer = ContentIdAnswer;
+    type Error = ContentIdMiss;
+
+    fn lookup(
+        &self,
+        _name: &Name,
+    ) -> impl std::future::Future<Output = Result<Option<Saved<ContentIdAnswer>>, ContentIdMiss>> + Send
+    {
+        let (fallback, key) = (self.fallback, self.key);
+        async move {
+            let Some((info, age)) = fallback.lookup(key).await else {
+                return Ok(None);
+            };
+            info.ensure_playable().map_err(ContentIdMiss::Saved)?;
+            Ok(Some(Saved {
+                answer: Ok(ContentIdStep::Resolved(ResolvedContentId::Provider(info))),
+                age,
+            }))
+        }
+    }
+}
+
+/// Why the infohash catalog source gave no answer.
+pub(super) enum InfohashMiss {
+    Catalog(ResolveError),
+    /// The catalog's descriptor derives another infohash.
+    Mismatch,
+}
+
+/// An infohash answer: a descriptor still to be checked against the name, or a definitive
+/// step (an alias to follow, or a refusal).
+pub(super) enum InfohashAnswer {
+    Descriptor(StreamInfo),
+    Step(Result<InfohashStep, ProviderStartFailure>),
+}
+
+/// The signed catalog lookup of a bare infohash.
+pub(super) struct InfohashCatalog<'a, F> {
+    pub(super) provider: &'a AceProvider,
+    pub(super) requested: [u8; 20],
+    pub(super) catalog: F,
+}
+
+impl<F> Source for InfohashCatalog<'_, F>
+where
+    F: std::future::Future<Output = Result<StreamInfo, ResolveError>> + Send,
+{
+    type Answer = InfohashAnswer;
+    type Error = InfohashMiss;
+
+    fn id(&self) -> SourceId {
+        SourceId::CATALOG
+    }
+
+    fn serves(&self, namespace: Namespace) -> bool {
+        namespace == Namespace::Btih
+    }
+
+    fn trust(&self, _namespace: Namespace) -> Trust {
+        Trust::Trusted
+    }
+
+    async fn resolve(self, _name: &Name) -> Outcome<InfohashAnswer, InfohashMiss> {
+        let step = match self.catalog.await {
+            Ok(info) => return Outcome::Found(InfohashAnswer::Descriptor(info)),
+            Err(error @ (ResolveError::ProtectedContent | ResolveError::InvalidProtection)) => {
+                Err(ProviderStartFailure::from(error))
+            }
+            // An authenticated HLS descriptor is neither a swarm nor a failure: it has no
+            // swarm infohash to bind, so nothing is indexed, cached or cooled down, and the
+            // signed URL is handed off per playback exactly as for a content id.
+            Err(ResolveError::HlsOrigin(origin)) => {
+                match engine_alias::classify(&origin.manifest_url) {
+                    engine_alias::Classification::Origin => {
+                        Err(ResolveError::HlsOrigin(origin).into())
+                    }
+                    engine_alias::Classification::Alias(target) => {
+                        crate::alog!(
+                                "[ace] catalog infohash entry is a local engine alias; resolving its {} target",
+                                target.kind()
+                            );
+                        Ok(InfohashStep::Alias(target))
+                    }
+                    engine_alias::Classification::Refused(reason) => {
+                        crate::alog!("[ace] local engine alias refused: reason={reason}");
+                        self.provider.remember_infohash_failure(self.requested);
+                        Err(alias_refusal(ALIAS_UNSUPPORTED))
+                    }
+                }
+            }
+            Err(error) if error.is_catalog_outage() => {
+                return Outcome::Unavailable(InfohashMiss::Catalog(error))
+            }
+            Err(error) => {
+                return Outcome::NotFound {
+                    ttl: None,
+                    reason: InfohashMiss::Catalog(error),
+                }
+            }
+        };
+        Outcome::Found(InfohashAnswer::Step(step))
+    }
+}
+
+/// The `btih:` check of a catalog descriptor: it must derive the requested infohash.
+pub(super) fn check_infohash(name: &Name, answer: &InfohashAnswer) -> Result<(), InfohashMiss> {
+    match answer {
+        InfohashAnswer::Descriptor(info) => {
+            ace_resolve::record::check_btih(name, Some(info.infohash))
+                .map_err(|_| InfohashMiss::Mismatch)
+        }
+        InfohashAnswer::Step(_) => Ok(()),
+    }
+}
+
+/// Why a VOD content-id source gave no answer.
+pub(super) enum VodMiss {
+    Catalog(ResolveError),
+    Peers(ProviderError),
+}
+
+/// The VOD content-id sources: transport bytes from the catalog or from metadata peers.
+pub(super) enum VodSource<'a, F> {
+    Catalog(F),
+    Peers {
+        provider: &'a AceProvider,
+        key: [u8; 20],
+        after_catalog: bool,
+    },
+}
+
+impl<F> Source for VodSource<'_, F>
+where
+    F: std::future::Future<Output = Result<Vec<u8>, ResolveError>> + Send,
+{
+    type Answer = Result<Vec<u8>, ProviderError>;
+    type Error = VodMiss;
+
+    fn id(&self) -> SourceId {
+        match self {
+            Self::Catalog(_) => SourceId::CATALOG,
+            Self::Peers { .. } => SourceId::PEER,
+        }
+    }
+
+    fn serves(&self, namespace: Namespace) -> bool {
+        namespace == Namespace::AceStream
+    }
+
+    fn trust(&self, _namespace: Namespace) -> Trust {
+        Trust::Trusted
+    }
+
+    async fn resolve(self, _name: &Name) -> Outcome<Self::Answer, VodMiss> {
+        match self {
+            Self::Catalog(catalog) => match catalog.await {
+                Ok(bytes) => Outcome::Found(Ok(bytes)),
+                Err(
+                    error @ (ResolveError::ProtectedContent
+                    | ResolveError::InvalidProtection
+                    | ResolveError::Transport(_)),
+                ) => Outcome::Found(Err(ProviderError::from(error))),
+                Err(error) if error.is_catalog_outage() => {
+                    Outcome::Unavailable(VodMiss::Catalog(error))
+                }
+                Err(error) => Outcome::NotFound {
+                    ttl: None,
+                    reason: VodMiss::Catalog(error),
+                },
+            },
+            Self::Peers {
+                provider,
+                key,
+                after_catalog,
+            } => {
+                if after_catalog {
+                    crate::alog!(
+                            "[ace] VOD catalog resolution failed; trying opted-in raw-hash BEP-9 fallback"
+                        );
+                }
+                match provider.vod_transport_via_peers(key).await {
+                    Ok(bytes) => Outcome::Found(Ok(bytes)),
+                    Err(error) => Outcome::Unavailable(VodMiss::Peers(error)),
+                }
+            }
+        }
+    }
+}

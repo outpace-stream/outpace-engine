@@ -11,7 +11,6 @@
 
 use crate::start_failure::{ProviderStartFailure, StartFailureKind};
 mod announce;
-mod catalog_outage;
 mod catalog_resolution;
 #[cfg(test)]
 mod content_id_policy_tests;
@@ -398,20 +397,25 @@ impl AceProvider {
     fn resolve_for_open<'a>(
         &'a self,
         id: &'a str,
-    ) -> impl std::future::Future<Output = Result<StreamInfo, ProviderStartFailure>> + Send + 'a
-    {
-        self.resolve_live_info_classified(id)
+    ) -> impl std::future::Future<
+        Output = Result<(StreamInfo, crate::provider::ResolutionProvenance), ProviderStartFailure>,
+    > + Send
+           + 'a {
+        self.resolve_live_traced(id)
     }
 
     /// Tests may scope scripted catalogs around an open's live resolution.
     #[cfg(test)]
-    async fn resolve_for_open(&self, id: &str) -> Result<StreamInfo, ProviderStartFailure> {
+    async fn resolve_for_open(
+        &self,
+        id: &str,
+    ) -> Result<(StreamInfo, crate::provider::ResolutionProvenance), ProviderStartFailure> {
         let Some((content_ids, infohashes)) = self.test_catalogs.clone() else {
-            return Box::pin(self.resolve_live_info_classified(id)).await;
+            return Box::pin(self.resolve_live_traced(id)).await;
         };
         Box::pin(CATALOG_FETCH.scope(
             content_ids,
-            INFOHASH_CATALOG_FETCH.scope(infohashes, self.resolve_live_info_classified(id)),
+            INFOHASH_CATALOG_FETCH.scope(infohashes, self.resolve_live_traced(id)),
         ))
         .await
     }
@@ -784,12 +788,13 @@ impl StreamProvider for AceProvider {
         // descriptor fails closed here, before any discovery (#164).
         let opening = Instant::now();
         crate::alog!("[ace] discovery stage=open-request");
-        let info = self.resolve_for_open(id).await?;
+        let (info, resolution) = self.resolve_for_open(id).await?;
         info.ensure_playable().map_err(ProviderStartFailure::from)?;
         crate::alog!(
             "[ace] discovery stage=resolved resolve_ms={}",
             opening.elapsed().as_millis()
         );
+        resolution::log_provenance(&resolution);
         progress.resolved();
 
         // Only a direct start under `OUTPACE_PROXY_MODE=fallback` can be retried, so only
@@ -809,7 +814,10 @@ impl StreamProvider for AceProvider {
             }
             other => other,
         };
-        opened.map_err(|error| ProviderStartFailure::new(StartFailureKind::Discovery, error))
+        let mut source = opened
+            .map_err(|error| ProviderStartFailure::new(StartFailureKind::Discovery, error))?;
+        source.set_resolution(resolution);
+        Ok(source)
     }
 }
 

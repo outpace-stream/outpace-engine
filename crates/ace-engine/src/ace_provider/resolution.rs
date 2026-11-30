@@ -1,7 +1,60 @@
-use super::catalog_outage::{Remembered, RETRY_BUDGET};
 use super::descriptor_fallback::DescriptorFallback;
 use super::engine_alias::{self, AliasTarget};
 use super::*;
+use crate::provider::ResolutionProvenance;
+use ace_resolve::chain::{Ended, Failed, Stale};
+#[cfg(test)]
+use ace_resolve::down::RETRY_BUDGET;
+use ace_resolve::{Answered, Chain, Entry, Freshness, Name, Namespace, Provenance, Resolution};
+use ace_resolve::{SourceId, Start};
+use sources::{
+    check_infohash, ContentIdCatalog, ContentIdMiss, ContentIdPeers, ContentIdSource,
+    InfohashAnswer, InfohashCatalog, InfohashMiss, SavedDescriptors, VodMiss, VodSource,
+};
+
+mod sources;
+
+/// This daemon's own broadcasts: self-minted transports.
+const BROADCAST: SourceId = SourceId("broadcast");
+/// Operator-installed `local:` descriptors.
+const LOCAL: SourceId = SourceId("local");
+/// A caller-supplied transport URL.
+const TRANSPORT_URL: SourceId = SourceId("transport-url");
+
+/// A resolution result and where it came from.
+type Traced<T> = (T, ResolutionProvenance);
+
+fn traced(provenance: Provenance) -> ResolutionProvenance {
+    ResolutionProvenance {
+        source: provenance.source.as_str(),
+        namespace: Some(provenance.namespace.token()),
+        saved_age_secs: match provenance.freshness {
+            Freshness::Fresh => None,
+            Freshness::Saved { age } => Some(age.as_secs()),
+        },
+    }
+}
+
+/// An answer from a local store or cache: always fresh.
+fn local(source: SourceId, namespace: Option<Namespace>) -> ResolutionProvenance {
+    ResolutionProvenance {
+        source: source.as_str(),
+        namespace: namespace.map(Namespace::token),
+        saved_age_secs: None,
+    }
+}
+
+/// Log which source answered a live or VOD resolution.
+pub(super) fn log_provenance(resolution: &ResolutionProvenance) {
+    crate::alog!(
+        "[resolve] descriptor from source={} namespace={} saved_age_s={}",
+        resolution.source,
+        resolution.namespace.unwrap_or("none"),
+        resolution
+            .saved_age_secs
+            .map_or_else(|| "none".to_owned(), |age| age.to_string())
+    );
+}
 
 /// One content-id resolution step: a resolved descriptor, or a catalog local engine alias
 /// still to be followed (#569).
@@ -164,6 +217,20 @@ impl AceProvider {
         catalog: impl std::future::Future<Output = Result<StreamInfo, ResolveError>> + Send + 'static,
     ) -> impl std::future::Future<Output = Result<ResolvedContentId, ProviderStartFailure>> + Send + 'a
     {
+        use futures::FutureExt;
+        self.resolve_content_id_traced(content_id, catalog)
+            .map(|resolved| resolved.map(|(resolved, _)| resolved))
+    }
+
+    /// [`Self::resolve_content_id_prepared_with_catalog_classified`], with the provenance of
+    /// the descriptor.
+    fn resolve_content_id_traced<'a>(
+        &'a self,
+        content_id: &'a str,
+        catalog: impl std::future::Future<Output = Result<StreamInfo, ResolveError>> + Send + 'static,
+    ) -> impl std::future::Future<Output = Result<Traced<ResolvedContentId>, ProviderStartFailure>>
+           + Send
+           + 'a {
         // A combinator, not an `async fn`: the state is either the step or the follow-up,
         // so content-id futures keep the size they had before aliases (an `async fn` would
         // also keep `catalog`, or the step twice, in its own frame).
@@ -171,9 +238,9 @@ impl AceProvider {
         self.resolve_content_id_step(content_id, catalog)
             .then(move |step| async move {
                 match step? {
-                    ContentIdStep::Resolved(resolved) => Ok(resolved),
+                    (ContentIdStep::Resolved(resolved), provenance) => Ok((resolved, provenance)),
                     // Boxed: only an alias pays for the second resolver frame.
-                    ContentIdStep::Alias(target) => {
+                    (ContentIdStep::Alias(target), _) => {
                         Box::pin(self.follow_engine_alias(content_id, target)).await
                     }
                 }
@@ -187,7 +254,7 @@ impl AceProvider {
         &self,
         requested: &str,
         target: AliasTarget,
-    ) -> Result<ResolvedContentId, ProviderStartFailure> {
+    ) -> Result<Traced<ResolvedContentId>, ProviderStartFailure> {
         if hex20(requested).is_ok_and(|requested| requested == *target.bytes()) {
             crate::alog!("[ace] local engine alias refused: reason=self_reference");
             return Err(alias_refusal(ALIAS_SELF));
@@ -199,8 +266,10 @@ impl AceProvider {
                 .await
                 .map_err(alias_target_failure)?
             {
-                InfohashStep::Resolved(info) => Ok(ResolvedContentId::Catalog(info)),
-                InfohashStep::Alias(_) => {
+                (InfohashStep::Resolved(info), provenance) => {
+                    Ok((ResolvedContentId::Catalog(info), provenance))
+                }
+                (InfohashStep::Alias(_), _) => {
                     crate::alog!("[ace] local engine alias refused: reason=chained");
                     Err(alias_refusal(ALIAS_CHAINED))
                 }
@@ -208,8 +277,8 @@ impl AceProvider {
             AliasTarget::ContentId(_) => {
                 let catalog = catalog_lookup(target_hex.clone());
                 match self.resolve_content_id_step(&target_hex, catalog).await? {
-                    ContentIdStep::Resolved(resolved) => Ok(resolved),
-                    ContentIdStep::Alias(_) => {
+                    (ContentIdStep::Resolved(resolved), provenance) => Ok((resolved, provenance)),
+                    (ContentIdStep::Alias(_), _) => {
                         crate::alog!("[ace] local engine alias refused: reason=chained");
                         Err(alias_refusal(ALIAS_CHAINED))
                     }
@@ -222,7 +291,7 @@ impl AceProvider {
         &self,
         content_id: &str,
         catalog: impl std::future::Future<Output = Result<StreamInfo, ResolveError>> + Send + 'static,
-    ) -> Result<ContentIdStep, ProviderStartFailure> {
+    ) -> Result<Traced<ContentIdStep>, ProviderStartFailure> {
         if let Some(info) = self
             .resolve_cache
             .get(content_id)
@@ -231,7 +300,10 @@ impl AceProvider {
             info.ensure_playable().map_err(ProviderStartFailure::from)?;
             // Re-record: the bounded infohash index may have evicted it since (#164).
             self.infohash_index.put(info.clone());
-            return Ok(ContentIdStep::Resolved(ResolvedContentId::Catalog(info)));
+            return Ok((
+                ContentIdStep::Resolved(ResolvedContentId::Catalog(info)),
+                local(SourceId::CATALOG, Some(Namespace::AceStream)),
+            ));
         }
         let key = hex20(content_id).map_err(|_| {
             ProviderStartFailure::new(
@@ -244,208 +316,77 @@ impl AceProvider {
         if let Some(bytes) = self.seed_registry.broadcast_transport_for_content_id(&key) {
             let info = stream_info_from_transport(&bytes).map_err(ProviderStartFailure::from)?;
             info.ensure_playable().map_err(ProviderStartFailure::from)?;
-            return Ok(ContentIdStep::Resolved(ResolvedContentId::Provider(info)));
+            return Ok((
+                ContentIdStep::Resolved(ResolvedContentId::Provider(info)),
+                local(BROADCAST, Some(Namespace::AceStream)),
+            ));
         }
         if self.bep9_content_id_fallback {
             if let Some(info) = self.peer_resolve_cache.get(content_id) {
                 info.ensure_playable().map_err(ProviderStartFailure::from)?;
-                return Ok(ContentIdStep::Resolved(ResolvedContentId::Provider(info)));
+                return Ok((
+                    ContentIdStep::Resolved(ResolvedContentId::Provider(info)),
+                    local(SourceId::PEER, Some(Namespace::AceStream)),
+                ));
             }
         }
 
-        if self.peer_policy.is_private() {
-            if !self.bep9_content_id_fallback {
-                return Err(ProviderStartFailure::new(
-                    StartFailureKind::Resolution(
-                        ace_swarm::resolve::ResolveFailureKind::SafetyRefusal,
-                    ),
-                    ProviderError::Unresolvable("catalog_disabled_in_private_mode".into()),
-                ));
-            }
-        } else {
-            // The catalog was just found down for some id: start from the saved descriptor
-            // rather than wait through every catalog host again (#611). Once per backoff
-            // window a start retries the catalog and waits briefly for it, so a recovered
-            // catalog serves it fresh data. An id with nothing saved asks the catalog below.
-            // The saved copy is read before a retry is claimed: a start cancelled while
-            // reading it must not hold the claim.
-            if self.descriptor_fallback.catalog_outage_remembered() {
-                if let Some((saved, age)) = self.saved_descriptor(key).await? {
-                    // `No` here means the outage was forgotten meanwhile: ask the catalog in
-                    // the foreground below.
-                    let claim = self.descriptor_fallback.catalog_outage();
-                    if claim != Remembered::No {
-                        if claim == Remembered::RetryDue {
-                            let retry =
-                                retry_catalog(self.descriptor_fallback.clone(), key, catalog);
-                            if let Ok(Ok(info)) = tokio::time::timeout(RETRY_BUDGET, retry).await {
-                                crate::alog!("[ace] resolved content id via catalog");
-                                self.infohash_index.put(info.clone());
-                                return Ok(ContentIdStep::Resolved(ResolvedContentId::Catalog(
-                                    info,
-                                )));
-                            }
-                        }
-                        log_saved_descriptor(age);
-                        return Ok(ContentIdStep::Resolved(ResolvedContentId::Provider(saved)));
-                    }
-                }
-                // Nothing saved: the foreground lookup below reports to the outage memory.
-            }
-            // The lookup reports to the outage memory from inside the shared fetch, which runs
-            // once per real lookup: a start that joins an earlier start's lookup must not
-            // report that lookup's failure under its own, later epoch.
-            let fallback = self.descriptor_fallback.clone();
-            let catalog = async move {
-                let epoch = fallback.outage_epoch();
-                let result = catalog.await;
-                match &result {
-                    Err(error) if error.is_catalog_outage() => fallback.note_catalog_outage(epoch),
-                    _ => fallback.note_catalog_answer(),
-                }
-                result
-            };
-            let catalog_result = self.resolve_cache.resolve_with(content_id, catalog).await;
-            let catalog_error = match catalog_result {
-                Ok(info) => {
-                    if let Err(error) = info.ensure_playable() {
-                        // A protected catalog answer supersedes the stored descriptor.
-                        self.descriptor_fallback.forget(key);
-                        return Err(ProviderStartFailure::from(error));
-                    }
-                    crate::alog!("[ace] resolved content id via catalog");
-                    self.infohash_index.put(info.clone());
-                    // A fresh result always replaces the stored one: live infohashes rotate.
-                    self.descriptor_fallback.record(key, &info);
-                    return Ok(ContentIdStep::Resolved(ResolvedContentId::Catalog(info)));
-                }
-                Err(CatalogLookupError::Capacity) => {
-                    return Err(ProviderStartFailure::new(
-                        StartFailureKind::Capacity,
-                        ProviderError::ResolverBusy(
-                            "content-id catalog resolution capacity exceeded".into(),
-                        ),
-                    ));
-                }
-                Err(CatalogLookupError::Catalog(error)) => error,
-            };
-            if supersedes_saved_descriptor(&catalog_error) {
-                self.descriptor_fallback.forget(key);
-            }
-            match catalog_error.as_ref() {
-                // A classified HLS descriptor is not a catalog outage: it must not be
-                // reinterpreted as raw-hash peer data, and its signed URL is never cached.
-                // A strict loopback stock-engine URL is a typed reference to another selector,
-                // never an origin to hand off or fetch (#569).
-                ResolveError::HlsOrigin(origin) => {
-                    return match engine_alias::classify(&origin.manifest_url) {
-                        engine_alias::Classification::Origin => {
-                            Err(ResolveError::HlsOrigin(origin.clone()).into())
-                        }
-                        engine_alias::Classification::Alias(target) => {
-                            crate::alog!(
-                                "[ace] catalog entry is a local engine alias; resolving its {} target",
-                                target.kind()
-                            );
-                            Ok(ContentIdStep::Alias(target))
-                        }
-                        engine_alias::Classification::Refused(reason) => {
-                            crate::alog!("[ace] local engine alias refused: reason={reason}");
-                            Err(alias_refusal(ALIAS_UNSUPPORTED))
-                        }
-                    };
-                }
-                ResolveError::Hls(reason) => return Err(ResolveError::Hls(reason).into()),
-                ResolveError::ProtectedContent => {
-                    return Err(ProviderError::ProtectedContent.into())
-                }
-                ResolveError::InvalidProtection => {
-                    return Err(ProviderError::InvalidProtection.into())
-                }
-                ResolveError::Transport(reason) => {
-                    return Err(ProviderStartFailure::new(
-                        StartFailureKind::Resolution(catalog_error.failure_kind()),
-                        ProviderError::Backend(format!("invalid descriptor metadata: {reason}")),
-                    ));
-                }
-                _ => {}
-            }
-            // Stale-if-error: only an unreachable catalog (or one whose every host gave an
-            // unusable reply), never a rejected or not-found reply. It comes before the opted-in
-            // BEP-9 fallback: the stored copy is a catalog-authenticated descriptor.
-            if catalog_error.is_catalog_outage() {
-                if let Some(info) = self.stored_descriptor(key).await? {
-                    return Ok(ContentIdStep::Resolved(ResolvedContentId::Provider(info)));
-                }
-            }
-            if !self.bep9_content_id_fallback {
-                return Err(ProviderStartFailure::new(
-                    StartFailureKind::Resolution(catalog_error.failure_kind()),
-                    disabled_content_id_fallback(&catalog_error),
-                ));
-            }
-            crate::alog!(
-                "[ace] catalog resolution failed; trying opted-in raw-hash BEP-9 fallback"
-            );
+        let private = self.peer_policy.is_private();
+        if private && !self.bep9_content_id_fallback {
+            return Err(ProviderStartFailure::new(
+                StartFailureKind::Resolution(ace_swarm::resolve::ResolveFailureKind::SafetyRefusal),
+                ProviderError::Unresolvable("catalog_disabled_in_private_mode".into()),
+            ));
         }
-
-        crate::alog!("[ace] raw-hash content-id fallback: looking up metadata peers");
-        let lookup = self.metadata_transport_via_peers(key).await;
-        let Some(bytes) = lookup.outcome else {
-            crate::alog!(
-                "[ace] raw-hash content-id fallback: no metadata peer responded ({} dialed)",
-                lookup.dialed
-            );
-            return Err(no_metadata_peer());
+        // The signed catalog first (never in private mode), then, only with explicit opt-in,
+        // raw-hash BEP-9 peers. The catalog's saved descriptors answer only after it was
+        // unavailable, before peers are tried: they are catalog-authenticated. While the
+        // catalog is remembered down, an id with a saved descriptor starts from it, and once
+        // per backoff window a start retries the catalog within its budget (#611).
+        let name = Name::AceStream(key);
+        let catalog = (!private).then(|| {
+            Entry::new(
+                ContentIdSource::Catalog(ContentIdCatalog {
+                    provider: self,
+                    content_id,
+                    key,
+                    catalog,
+                }),
+                Start::Now,
+            )
+        });
+        let peers = self.bep9_content_id_fallback.then(|| {
+            Entry::new(
+                ContentIdSource::Peers(ContentIdPeers {
+                    provider: self,
+                    content_id,
+                    key,
+                    after_catalog: !private,
+                }),
+                Start::OnFailure,
+            )
+        });
+        let saved = SavedDescriptors {
+            fallback: &self.descriptor_fallback,
+            key,
         };
-        // Verified bytes decide protection and playability: no other peer can serve different
-        // bytes for this key, so these errors end resolution.
-        let info = match stream_info_from_transport(&bytes) {
-            Ok(info) => info,
-            Err(error @ (ResolveError::ProtectedContent | ResolveError::InvalidProtection)) => {
-                return Err(ProviderStartFailure::from(error))
+        let resolution = Chain::new(&name, [catalog, peers])
+            .with_saved(Stale {
+                entry: 0,
+                copies: &saved,
+                down: self.descriptor_fallback.down_memory(),
+            })
+            .resolve(|_, _| Ok(()))
+            .await;
+        match resolution {
+            Resolution::Found(Answered { answer, provenance }) => {
+                if let Freshness::Saved { age } = provenance.freshness {
+                    log_saved_descriptor(age);
+                }
+                answer.map(|step| (step, traced(provenance)))
             }
-            // Verified but undecodable: the descriptor itself is bad, not the discovery.
-            Err(error) => {
-                return Err(ProviderStartFailure::new(
-                    StartFailureKind::Resolution(error.failure_kind()),
-                    ProviderError::Backend(format!("invalid descriptor metadata: {error:?}")),
-                ))
-            }
-        };
-        info.ensure_playable().map_err(ProviderStartFailure::from)?;
-        crate::alog!(
-            "[ace] resolved raw-hash content id via metadata peer ({} dialed)",
-            lookup.dialed
-        );
-        // A raw transport hash is not catalog authentication: keep the descriptor out of the
-        // infohash index (#164).
-        self.peer_resolve_cache.put(content_id, info.clone());
-        Ok(ContentIdStep::Resolved(ResolvedContentId::Provider(info)))
-    }
-
-    /// The stored last-known-good descriptor for a content id whose catalog is unreachable.
-    /// It is provider-resolved, never a catalog alias: the infohash index stays fresh-only.
-    async fn stored_descriptor(
-        &self,
-        key: [u8; 20],
-    ) -> Result<Option<StreamInfo>, ProviderStartFailure> {
-        Ok(self.saved_descriptor(key).await?.map(|(info, age)| {
-            log_saved_descriptor(age);
-            info
-        }))
-    }
-
-    /// The playable stored descriptor for `key` and its age, without logging its use.
-    async fn saved_descriptor(
-        &self,
-        key: [u8; 20],
-    ) -> Result<Option<(StreamInfo, Duration)>, ProviderStartFailure> {
-        let Some((info, age)) = self.descriptor_fallback.lookup(key).await else {
-            return Ok(None);
-        };
-        info.ensure_playable().map_err(ProviderStartFailure::from)?;
-        Ok(Some((info, age)))
+            Resolution::Failed(failed) => Err(content_id_failure(failed)),
+        }
     }
 
     /// Resolve a live `id` to a verified [`StreamInfo`]: the single resolver behind every live
@@ -468,13 +409,24 @@ impl AceProvider {
             .map_err(|failure| failure.error)
     }
 
+    #[cfg(test)]
     pub(super) async fn resolve_live_info_classified(
         &self,
         id: &str,
     ) -> Result<StreamInfo, ProviderStartFailure> {
+        self.resolve_live_traced(id).await.map(|(info, _)| info)
+    }
+
+    /// [`Self::resolve_live_info_classified`], with the provenance of the descriptor.
+    pub(super) async fn resolve_live_traced(
+        &self,
+        id: &str,
+    ) -> Result<Traced<StreamInfo>, ProviderStartFailure> {
         if id.starts_with("local:") {
             return match self.local_descriptors.get(id) {
-                Some(crate::local_descriptors::LocalDescriptor::Live(info)) => Ok(info.clone()),
+                Some(crate::local_descriptors::LocalDescriptor::Live(info)) => {
+                    Ok((info.clone(), local(LOCAL, None)))
+                }
                 Some(_) => Err(ProviderError::Unresolvable(
                     "local_descriptor_is_not_live".into(),
                 )),
@@ -494,12 +446,9 @@ impl AceProvider {
 
         if let Some(content_id) = id.strip_prefix("cid:") {
             return self
-                .resolve_content_id_prepared_with_catalog_classified(
-                    content_id,
-                    catalog_lookup(content_id.to_owned()),
-                )
+                .resolve_content_id_traced(content_id, catalog_lookup(content_id.to_owned()))
                 .await
-                .map(ResolvedContentId::into_info);
+                .map(|(resolved, provenance)| (resolved.into_info(), provenance));
         }
         if let Some(url) = crate::transport_url::decode_transport_url(id) {
             if self.peer_policy.is_private() {
@@ -513,11 +462,15 @@ impl AceProvider {
                 ));
             }
             if let Some(info) = self.peer_resolve_cache.get(id) {
-                return Ok(info);
+                return Ok((info, local(TRANSPORT_URL, None)));
             }
             // Not recorded in the index: a transport URL is caller-supplied, and the index is
             // shared state whose trackers the infohash does not bind (#164).
-            return stream_info_from_transport_url(&url).await.map_err(|error| {
+            return match stream_info_from_transport_url(&url).await {
+                Ok(info) => Ok((info, local(TRANSPORT_URL, None))),
+                Err(error) => Err(error),
+            }
+            .map_err(|error| {
                 let kind = StartFailureKind::Resolution(error.failure_kind());
                 let legacy = match error {
                     ResolveError::ProtectedContent
@@ -531,7 +484,7 @@ impl AceProvider {
         }
         if is_bare_hex40(id) {
             return self
-                .resolve_infohash_with_catalog_classified(id, catalog_infohash_info(id))
+                .resolve_infohash_traced(id, catalog_infohash_info(id))
                 .await;
         }
         Err(ProviderStartFailure::new(
@@ -550,7 +503,12 @@ impl AceProvider {
     /// shared index serves a descriptor resolved through the signed catalog. BEP-9 and
     /// transport-url descriptors are never in the index: neither binds the descriptor's
     /// trackers to the infohash (#164).
+    #[cfg(test)]
     pub(super) fn verified_info_for_infohash(&self, id: &str) -> Result<StreamInfo, ProviderError> {
+        self.verified_infohash_traced(id).map(|(info, _)| info)
+    }
+
+    fn verified_infohash_traced(&self, id: &str) -> Result<Traced<StreamInfo>, ProviderError> {
         let infohash = hex20(id).map_err(|_| ProviderError::Backend("bad infohash".into()))?;
         // Decoding recomputes the infohash from the minted bytes.
         if let Some(transport) = self
@@ -559,16 +517,17 @@ impl AceProvider {
         {
             if let Ok(info) = stream_info_from_transport(&transport) {
                 if info.infohash == infohash {
-                    return Ok(info);
+                    return Ok((info, local(BROADCAST, Some(Namespace::Btih))));
                 }
             }
         }
+        // The index holds only catalog-authenticated descriptors.
         if let Some(info) = self
             .infohash_index
             .get(&infohash)
             .filter(|_| !self.peer_policy.is_private())
         {
-            return Ok(info);
+            return Ok((info, local(SourceId::CATALOG, Some(Namespace::Btih))));
         }
         Err(ProviderError::Unresolvable(unresolved_infohash_message(id)))
     }
@@ -589,11 +548,25 @@ impl AceProvider {
     /// content id's, and one naming the broadcaster's own local engine is followed one hop
     /// ([`engine_alias`]). The catalog is only asked when the index cannot answer, so ordinary
     /// swarms pay no extra lookup (#569).
+    #[cfg(test)]
     pub(super) fn resolve_infohash_with_catalog_classified<'a>(
         &'a self,
         id: &'a str,
         catalog: impl std::future::Future<Output = Result<StreamInfo, ResolveError>> + Send + 'a,
     ) -> impl std::future::Future<Output = Result<StreamInfo, ProviderStartFailure>> + Send + 'a
+    {
+        use futures::FutureExt;
+        self.resolve_infohash_traced(id, catalog)
+            .map(|resolved| resolved.map(|(info, _)| info))
+    }
+
+    /// [`Self::resolve_infohash_with_catalog_classified`], with the provenance of the
+    /// descriptor.
+    fn resolve_infohash_traced<'a>(
+        &'a self,
+        id: &'a str,
+        catalog: impl std::future::Future<Output = Result<StreamInfo, ResolveError>> + Send + 'a,
+    ) -> impl std::future::Future<Output = Result<Traced<StreamInfo>, ProviderStartFailure>> + Send + 'a
     {
         // A combinator for the same reason as the content-id resolver: only an alias pays for
         // the boxed second resolver frame.
@@ -601,18 +574,20 @@ impl AceProvider {
         self.resolve_infohash_step(id, catalog)
             .then(move |step| async move {
                 match step? {
-                    InfohashStep::Resolved(info) => Ok(info),
+                    (InfohashStep::Resolved(info), provenance) => Ok((info, provenance)),
                     // A refused or failed alias cools the requested infohash down like any
                     // failed lookup, so a chained or self-referencing entry is not re-asked on
                     // every start.
-                    InfohashStep::Alias(target) => Box::pin(self.follow_engine_alias(id, target))
-                        .await
-                        .map(ResolvedContentId::into_info)
-                        .inspect_err(|_| {
-                            if let Ok(requested) = hex20(id) {
-                                self.remember_infohash_failure(requested);
-                            }
-                        }),
+                    (InfohashStep::Alias(target), _) => {
+                        Box::pin(self.follow_engine_alias(id, target))
+                            .await
+                            .map(|(resolved, provenance)| (resolved.into_info(), provenance))
+                            .inspect_err(|_| {
+                                if let Ok(requested) = hex20(id) {
+                                    self.remember_infohash_failure(requested);
+                                }
+                            })
+                    }
                 }
             })
     }
@@ -620,8 +595,8 @@ impl AceProvider {
     async fn resolve_infohash_step(
         &self,
         id: &str,
-        catalog: impl std::future::Future<Output = Result<StreamInfo, ResolveError>>,
-    ) -> Result<InfohashStep, ProviderStartFailure> {
+        catalog: impl std::future::Future<Output = Result<StreamInfo, ResolveError>> + Send,
+    ) -> Result<Traced<InfohashStep>, ProviderStartFailure> {
         let requested = hex20(id).map_err(|_| {
             ProviderStartFailure::new(
                 StartFailureKind::Resolution(
@@ -630,8 +605,8 @@ impl AceProvider {
                 ProviderError::Backend("bad infohash".into()),
             )
         })?;
-        if let Ok(info) = self.verified_info_for_infohash(id) {
-            return Ok(InfohashStep::Resolved(info));
+        if let Ok((info, provenance)) = self.verified_infohash_traced(id) {
+            return Ok((InfohashStep::Resolved(info), provenance));
         }
         if self.peer_policy.is_private() {
             return Err(ProviderStartFailure::new(
@@ -654,67 +629,67 @@ impl AceProvider {
                 )),
             ));
         }
-        let info = match catalog.await {
-            Ok(info) => info,
-            Err(error @ (ResolveError::ProtectedContent | ResolveError::InvalidProtection)) => {
-                return Err(ProviderStartFailure::from(error))
+        // The catalog's descriptor must derive the requested infohash: the `btih:` check.
+        let name = Name::Btih(requested);
+        let source = InfohashCatalog {
+            provider: self,
+            requested,
+            catalog,
+        };
+        let resolution = Chain::new(&name, [Some(Entry::new(source, Start::Now))])
+            .resolve(check_infohash)
+            .await;
+        let failure = match resolution {
+            Resolution::Found(Answered {
+                answer: InfohashAnswer::Descriptor(info),
+                provenance,
+            }) => {
+                self.infohash_index.put(info.clone());
+                crate::alog!("[ace] resolved infohash via authenticated catalog");
+                return Ok((InfohashStep::Resolved(info), traced(provenance)));
             }
-            // An authenticated HLS descriptor is neither a swarm nor a failure: it has no
-            // swarm infohash to bind, so nothing is indexed, cached or cooled down, and the
-            // signed URL is handed off per playback exactly as for a content id.
-            Err(ResolveError::HlsOrigin(origin)) => {
-                return match engine_alias::classify(&origin.manifest_url) {
-                    engine_alias::Classification::Origin => {
-                        Err(ResolveError::HlsOrigin(origin).into())
-                    }
-                    engine_alias::Classification::Alias(target) => {
-                        crate::alog!(
-                            "[ace] catalog infohash entry is a local engine alias; resolving its {} target",
-                            target.kind()
-                        );
-                        Ok(InfohashStep::Alias(target))
-                    }
-                    engine_alias::Classification::Refused(reason) => {
-                        crate::alog!("[ace] local engine alias refused: reason={reason}");
-                        self.remember_infohash_failure(requested);
-                        Err(alias_refusal(ALIAS_UNSUPPORTED))
-                    }
-                };
-            }
-            Err(error) => {
-                self.remember_infohash_failure(requested);
-                let kind = error.failure_kind();
-                let reason = format!(
-                    "{} Catalog lookup failed: {error:?}",
-                    unresolved_infohash_message(id)
-                );
-                // An unreachable catalog keeps the `Unresolvable` statuses and message, but
-                // native clients see `network` rather than a refusal of the id.
-                let error = if kind == ace_swarm::resolve::ResolveFailureKind::Network {
-                    ProviderError::UnresolvableNetwork(reason)
-                } else {
-                    ProviderError::Unresolvable(reason)
-                };
+            Resolution::Found(Answered {
+                answer: InfohashAnswer::Step(step),
+                provenance,
+            }) => return step.map(|step| (step, traced(provenance))),
+            Resolution::Failed(Failed { ended: [ended], .. }) => ended,
+        };
+        self.remember_infohash_failure(requested);
+        let error = match failure {
+            Ended::Rejected(InfohashMiss::Mismatch) => {
                 return Err(ProviderStartFailure::new(
-                    StartFailureKind::Resolution(kind),
-                    error,
+                    StartFailureKind::Resolution(
+                        ace_swarm::resolve::ResolveFailureKind::RejectedMetadata,
+                    ),
+                    ProviderError::Unresolvable(
+                        "catalog descriptor does not match the requested infohash".into(),
+                    ),
                 ));
             }
+            Ended::NotFound {
+                reason: InfohashMiss::Catalog(error),
+                ..
+            }
+            | Ended::Unavailable(Some(InfohashMiss::Catalog(error))) => error,
+            // The catalog always answers, fails or is rejected: nothing else ends this chain.
+            _ => ResolveError::CatalogNetwork("catalog lookup ended without an answer"),
         };
-        if info.infohash != requested {
-            self.remember_infohash_failure(requested);
-            return Err(ProviderStartFailure::new(
-                StartFailureKind::Resolution(
-                    ace_swarm::resolve::ResolveFailureKind::RejectedMetadata,
-                ),
-                ProviderError::Unresolvable(
-                    "catalog descriptor does not match the requested infohash".into(),
-                ),
-            ));
-        }
-        self.infohash_index.put(info.clone());
-        crate::alog!("[ace] resolved infohash via authenticated catalog");
-        Ok(InfohashStep::Resolved(info))
+        let kind = error.failure_kind();
+        let reason = format!(
+            "{} Catalog lookup failed: {error:?}",
+            unresolved_infohash_message(id)
+        );
+        // An unreachable catalog keeps the `Unresolvable` statuses and message, but
+        // native clients see `network` rather than a refusal of the id.
+        let error = if kind == ace_swarm::resolve::ResolveFailureKind::Network {
+            ProviderError::UnresolvableNetwork(reason)
+        } else {
+            ProviderError::Unresolvable(reason)
+        };
+        Err(ProviderStartFailure::new(
+            StartFailureKind::Resolution(kind),
+            error,
+        ))
     }
 
     pub(super) fn remember_infohash_failure(&self, requested: [u8; 20]) {
@@ -749,7 +724,7 @@ impl AceProvider {
     pub(super) async fn resolve_vod_inner_with_catalog(
         &self,
         id: &str,
-        catalog: impl std::future::Future<Output = Result<Vec<u8>, ResolveError>>,
+        catalog: impl std::future::Future<Output = Result<Vec<u8>, ResolveError>> + Send,
     ) -> Result<Box<dyn VodContent>, ProviderError> {
         let info = self.resolve_vod_info_with_catalog(id, catalog).await?;
         info.ensure_playable().map_err(ProviderError::from)?;
@@ -843,7 +818,7 @@ impl AceProvider {
     pub(super) async fn resolve_vod_info_with_catalog(
         &self,
         id: &str,
-        catalog: impl std::future::Future<Output = Result<Vec<u8>, ResolveError>>,
+        catalog: impl std::future::Future<Output = Result<Vec<u8>, ResolveError>> + Send,
     ) -> Result<VodInfo, ProviderError> {
         if id.starts_with("local:") {
             return match self.local_descriptors.get(id) {
@@ -884,35 +859,57 @@ impl AceProvider {
     async fn content_id_transport_with_catalog(
         &self,
         key: [u8; 20],
-        catalog: impl std::future::Future<Output = Result<Vec<u8>, ResolveError>>,
+        catalog: impl std::future::Future<Output = Result<Vec<u8>, ResolveError>> + Send,
     ) -> Result<Vec<u8>, ProviderError> {
         if let Some(bytes) = self.seed_registry.broadcast_transport_for_content_id(&key) {
+            log_provenance(&local(BROADCAST, Some(Namespace::AceStream)));
             return Ok(bytes.as_ref().clone());
         }
-        if self.peer_policy.is_private() {
-            if !self.bep9_content_id_fallback {
-                return Err(ProviderError::Unresolvable(
-                    "catalog_disabled_in_private_mode".into(),
-                ));
-            }
-            return self.vod_transport_via_peers(key).await;
+        let private = self.peer_policy.is_private();
+        if private && !self.bep9_content_id_fallback {
+            return Err(ProviderError::Unresolvable(
+                "catalog_disabled_in_private_mode".into(),
+            ));
         }
-        match catalog.await {
-            Ok(bytes) => Ok(bytes),
-            Err(
-                error @ (ResolveError::ProtectedContent
-                | ResolveError::InvalidProtection
-                | ResolveError::Transport(_)),
-            ) => Err(ProviderError::from(error)),
-            Err(error) if !self.bep9_content_id_fallback => {
-                Err(disabled_content_id_fallback(&error))
+        // The catalog (never in private mode), then opted-in raw-hash BEP-9 peers.
+        let name = Name::AceStream(key);
+        let catalog = (!private).then(|| Entry::new(VodSource::Catalog(catalog), Start::Now));
+        let peers = self.bep9_content_id_fallback.then(|| {
+            Entry::new(
+                VodSource::Peers {
+                    provider: self,
+                    key,
+                    after_catalog: !private,
+                },
+                Start::OnFailure,
+            )
+        });
+        match Chain::new(&name, [catalog, peers])
+            .resolve(|_, _| Ok(()))
+            .await
+        {
+            Resolution::Found(Answered { answer, provenance }) => {
+                log_provenance(&traced(provenance));
+                answer
             }
-            Err(_) => {
-                crate::alog!(
-                    "[ace] VOD catalog resolution failed; trying opted-in raw-hash BEP-9 fallback"
-                );
-                self.vod_transport_via_peers(key).await
-            }
+            Resolution::Failed(Failed {
+                ended: [catalog, peers],
+                ..
+            }) => Err(match (catalog, peers) {
+                (_, Ended::Unavailable(Some(VodMiss::Peers(error)))) => error,
+                (
+                    Ended::NotFound {
+                        reason: VodMiss::Catalog(error),
+                        ..
+                    }
+                    | Ended::Unavailable(Some(VodMiss::Catalog(error))),
+                    _,
+                ) => disabled_content_id_fallback(&error),
+                // Each source above always answers or fails with its own reason.
+                _ => ProviderError::Network(
+                    "vod content-id resolution ended without an answer".into(),
+                ),
+            }),
         }
     }
 
@@ -933,6 +930,35 @@ impl AceProvider {
                 ))
             }
         }
+    }
+}
+
+/// The start failure for a content-id lookup that found no answer.
+fn content_id_failure(failed: Failed<ContentIdMiss, 2>) -> ProviderStartFailure {
+    if let Some(miss) = failed.saved_error {
+        return match miss {
+            ContentIdMiss::Saved(error) => ProviderStartFailure::from(error),
+            ContentIdMiss::Catalog(_) | ContentIdMiss::NoPeer => no_metadata_peer(),
+        };
+    }
+    let [catalog, peers] = failed.ended;
+    // Opted-in peers run last: their failure is the start's.
+    if peers.ran() {
+        return no_metadata_peer();
+    }
+    match catalog {
+        Ended::NotFound {
+            reason: ContentIdMiss::Catalog(error),
+            ..
+        }
+        | Ended::Unavailable(Some(ContentIdMiss::Catalog(error))) => ProviderStartFailure::new(
+            StartFailureKind::Resolution(error.failure_kind()),
+            disabled_content_id_fallback(&error),
+        ),
+        // A catalog remembered down is skipped only when a saved descriptor answers instead.
+        _ => ProviderStartFailure::from(ResolveError::CatalogNetwork(
+            "content-id catalog lookup ended without an answer",
+        )),
     }
 }
 
@@ -1576,5 +1602,90 @@ mod catalog_outage_tests {
         let resolved = resolve(&provider, Ok(info(8))).await.unwrap();
         assert!(matches!(resolved, ResolvedContentId::Catalog(fresh) if fresh == info(8)));
         finish(provider, dir).await;
+    }
+}
+
+/// Provenance of each answer (#612). Runs on every platform: descriptors are seeded through
+/// the provider.
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+    use crate::ace_provider::descriptor_fallback::tests::{info, temp_dir};
+
+    const ID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn catalog(namespace: &'static str, saved_age_secs: Option<u64>) -> ResolutionProvenance {
+        ResolutionProvenance {
+            source: "catalog",
+            namespace: Some(namespace),
+            saved_age_secs,
+        }
+    }
+
+    #[tokio::test]
+    async fn content_id_answers_record_the_catalog_fresh_cached_or_saved() {
+        let dir = temp_dir();
+        let provider = AceProvider::new(Arc::new(Identity::generate()), 0)
+            .with_descriptor_fallback(dir.clone(), 8);
+        let (_, fresh) = provider
+            .resolve_content_id_traced(ID, async { Ok(info(7)) })
+            .await
+            .unwrap();
+        assert_eq!(fresh, catalog("acestream", None));
+        let (_, cached) = provider
+            .resolve_content_id_traced(ID, async { panic!("served from the catalog cache") })
+            .await
+            .unwrap();
+        assert_eq!(cached, catalog("acestream", None));
+
+        let other = infohash_hex(&[2; 20]);
+        provider
+            .descriptor_fallback
+            .record(hex20(&other).unwrap(), &info(8));
+        let (resolved, saved) = provider
+            .resolve_content_id_traced(&other, async {
+                Err(ResolveError::CatalogNetwork("synthetic catalog timeout"))
+            })
+            .await
+            .unwrap();
+        assert!(matches!(resolved, ResolvedContentId::Provider(_)));
+        assert_eq!(saved.source, "catalog");
+        assert!(saved.saved_age_secs.is_some(), "a saved copy says so");
+        provider.descriptor_fallback.settled().await;
+        drop(provider);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn infohash_answers_record_the_catalog_and_then_the_index() {
+        let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
+        let descriptor = info(7);
+        let id = infohash_hex(&descriptor.infohash);
+        let answer = descriptor.clone();
+        let (_, fresh) = provider
+            .resolve_infohash_traced(&id, async move { Ok(answer) })
+            .await
+            .unwrap();
+        assert_eq!(fresh, catalog("btih", None));
+        let (_, indexed) = provider
+            .resolve_infohash_traced(&id, async { panic!("served from the index") })
+            .await
+            .unwrap();
+        assert_eq!(indexed, catalog("btih", None));
+    }
+
+    #[tokio::test]
+    async fn unknown_or_invalid_live_ids_fail_before_any_source() {
+        let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
+        assert!(provider.resolve_live_traced("local:unknown").await.is_err());
+        let failure = provider
+            .resolve_live_traced("not-a-selector")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            failure.kind,
+            StartFailureKind::Resolution(ace_swarm::resolve::ResolveFailureKind::InvalidSelector)
+        );
     }
 }

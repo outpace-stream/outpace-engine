@@ -76,7 +76,8 @@ A status response looks like this:
                "skipped_evicted_gaps": 0, "signature_rejects": 0, "active_upstreams": 4},
   "lag": {"head": 1206, "request_head": 1208, "cursor": 1203,
           "head_pieces": 3, "request_pieces": 5, "head_ms": 4500},
-  "metadata": {"title": "My Channel", "bitrate": 2450000, "categories": ["other"]}
+  "metadata": {"title": "My Channel", "bitrate": 2450000, "categories": ["other"]},
+  "resolution": {"source": "catalog", "namespace": "acestream", "saved_age_s": null}
 }
 ```
 
@@ -96,6 +97,7 @@ A status response looks like this:
 | `recovery` | Counters for reconnects, pool rebuilds, skipped gaps and rejected pieces. Rising numbers mean a struggling swarm. |
 | `lag` | How far behind the live edge the stream is, for live streams. `head_pieces` counts pieces between what Outpace needs next (`cursor`) and the live edge its peers agree on (`head`; before playback starts a single peer's claim can set it); `request_pieces` does the same for the furthest piece it may ask for (`request_head`). `head_ms` turns `head_pieces` into an estimated duration, or is `null` until one can be measured. `lag` is `null` until the stream has a live position. From `edge` (not yet in a numbered release). |
 | `metadata` | Title, advertised bitrate (bits/s) and categories from the descriptor, or `null`, `null` and `[]`. |
+| `resolution` | Where the stream's descriptor came from. `source` is `catalog` (the AceStream catalog, or descriptors it gave earlier), `peer` (the opt-in [raw-hash peer fallback](Configuration#discovery-trackers-and-resolution)), `broadcast` (your own broadcast), `local` (a `local:` descriptor) or `transport-url`. `namespace` is `acestream` for a content id, `btih` for an infohash, or `null`. `saved_age_s` is set when the catalog was unreachable and Outpace used the descriptor it saved for this id that many seconds ago; otherwise `null`. While the stream is starting, `resolution` is absent. From `edge` (not yet in a numbered release). |
 | `normalization` | Audio-conversion state when [live audio normalisation](HLS-Output#audio-normalisation) is on, otherwise `null`. |
 
 #### Start phase
