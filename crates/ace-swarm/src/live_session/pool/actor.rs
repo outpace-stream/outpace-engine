@@ -8,6 +8,8 @@ mod drain_tests;
 #[cfg(test)]
 mod inbound_tests;
 #[cfg(test)]
+mod ineligible_tests;
+#[cfg(test)]
 mod live_have_tests;
 #[cfg(test)]
 mod live_head_tests;
@@ -1361,9 +1363,11 @@ impl PoolActor<'_> {
             if outcome.contributed && !outcome.completed {
                 self.continuity
                     .note_chunk(piece, lc.chunk, self.chunks_per_piece);
-            } else if self.continuity.reasm.completed_live_piece(piece).is_some() {
+            } else if self.continuity.reasm.ready_piece(piece).is_some() {
+                // Every held piece completes in the scheduler, including one that is not
+                // eligible for publication (#602): publication rejects that one on its own,
+                // and a held piece must never be downloaded again.
                 self.continuity.received_chunks.remove(&piece);
-                // `completed_live_piece` is Some only for a piece the reassembler holds.
                 self.continuity.complete_scheduled(piece, true);
                 self.continuity.active_peers.complete_everywhere(piece);
                 self.continuity.requested_at.remove(&piece);
