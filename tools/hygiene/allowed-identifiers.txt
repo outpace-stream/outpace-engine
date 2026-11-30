@@ -59,3 +59,10 @@ dedeceffc1902ac983948baa1fc8423fb0ba8c4c  engine checktorrent signature, synthet
 428c4ef147d86acbdcc1950c152190a31b023c49  synthetic spec transport btih (resolver spec vector)
 87c82ff192d0bc8f82be57a91ad4765562cbd6fb  synthetic spec transport SHA-1 peer locator (resolver spec vector)
 23c824b3a4531d0f2fe8910063fa37ab741a93b1  BEP 44 DHT target of a synthetic key: name (resolver spec vector)
+
+# --- BEP 44 published test vectors (crates/ace-swarm/src/dht/item/tests.rs) ---
+# The DHT targets from BEP 44's own "Test vectors" section ("Hello World!" items);
+# no AceStream content is involved.
+4a533d47ec9c7d95b1ad75f576cffc641853b750  BEP 44 test vector: mutable item target, no salt
+411eba73b6f087ca51a3795d9c8c938d365e32c1  BEP 44 test vector: mutable item target, salt "foobar"
+e5f96f6f38320f0f33959cb4d3d656452117aadb  BEP 44 test vector: immutable item target

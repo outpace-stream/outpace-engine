@@ -93,6 +93,7 @@ dependencies = [
  "bytes",
  "cbc",
  "crab_nat",
+ "ed25519-dalek",
  "flate2",
  "hex",
  "httpdate",
