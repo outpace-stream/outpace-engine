@@ -76,13 +76,8 @@ const LIMIT: usize = 256 * 1024;
 fn hostile_bodies_decode_within_a_small_multiple_of_their_size() {
     let set = KEY_DEMO.trim_end();
     let members = &set[1..set.len() - 1];
-    let name = Name::parse(
-        &serde_json::from_str::<serde_json::Value>(set).unwrap()["name"]
-            .as_str()
-            .unwrap()
-            .to_owned(),
-    )
-    .unwrap();
+    let value: serde_json::Value = serde_json::from_str(set).unwrap();
+    let name = Name::parse(value["name"].as_str().unwrap()).unwrap();
     let mut report = Vec::new();
 
     // An unknown member holding a long array of numbers.
