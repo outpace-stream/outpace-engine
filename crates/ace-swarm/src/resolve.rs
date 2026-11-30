@@ -60,9 +60,13 @@ const OUR_UT_METADATA_ID: i64 = 2;
 /// How many messages to read while waiting for the peer's extended handshake.
 const HANDSHAKE_READ_BUDGET: usize = 32;
 const CATALOG_HOST_TIMEOUT: Duration = Duration::from_secs(4);
-/// One lookup's overall budget: the four built-in hosts at their per-host timeout. A longer
-/// configured list gives later hosts only what remains.
+/// One lookup's overall budget. Hosts start [`CATALOG_HOST_STAGGER`] apart, so even eight
+/// silent hosts finish well within it; it only binds when configured hosts resolve slowly.
 const CATALOG_LOOKUP_DEADLINE: Duration = Duration::from_secs(16);
+/// How long a lookup waits on the hosts already asked before it also asks the next one.
+/// Healthy catalog hosts answer in 0.2 to 0.6 s, so a reachable first host is almost never
+/// asked twice, while each silently blocked host delays the next by at most this.
+const CATALOG_HOST_STAGGER: Duration = Duration::from_millis(750);
 pub(crate) const CATALOG_RESPONSE_LIMIT: usize = 1024 * 1024;
 pub(crate) const CATALOG_SIGNING_SECRET: &[u8] =
     b"H!+:H1NnvvX\\x0bS'(;0/A\\nR{${\\n/3%1\\x0b*[r0o>QzNGKkXT@v\\x0b3DN;gx_66L2 {`F0,\\tKm>XoG~iY(\\x0bu]6E}\\t~07&H;9qE1d?d-A7S(";
@@ -581,22 +585,23 @@ async fn catalog_transport_bytes_query(
     catalog_transport_bytes_from(
         crate::catalog_hosts::current(),
         CatalogTiming::PRODUCTION,
-        parameter,
-        value,
+        |endpoint| fetch_catalog_host(endpoint, parameter, value),
     )
     .await
 }
 
-/// Per-host and overall time limits for one catalog lookup.
+/// Per-host, stagger and overall time limits for one catalog lookup.
 #[derive(Clone, Copy)]
 struct CatalogTiming {
     host: Duration,
+    stagger: Duration,
     overall: Duration,
 }
 
 impl CatalogTiming {
     const PRODUCTION: Self = Self {
         host: CATALOG_HOST_TIMEOUT,
+        stagger: CATALOG_HOST_STAGGER,
         overall: CATALOG_LOOKUP_DEADLINE,
     };
 }
@@ -646,33 +651,19 @@ fn catalog_lookup_error(failures: Vec<CatalogHostFailure>) -> ResolveError {
         .unwrap_or(ResolveError::CatalogNetwork("catalog request failed"))
 }
 
-async fn catalog_transport_bytes_from(
-    hosts: &[CatalogEndpoint],
+async fn catalog_transport_bytes_from<'h, F, Fut>(
+    hosts: &'h [CatalogEndpoint],
     timing: CatalogTiming,
-    parameter: &str,
-    value: &str,
-) -> Result<Vec<u8>, ResolveError> {
-    let deadline = tokio::time::Instant::now() + timing.overall;
-    let mut failures = Vec::with_capacity(hosts.len());
-    for endpoint in hosts {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let failure = match tokio::time::timeout_at(
-            deadline.min(now + timing.host),
-            fetch_catalog_host(endpoint, parameter, value),
-        )
-        .await
-        {
-            Ok(Ok(transport)) => return Ok(transport),
-            Ok(Err(failure)) => failure,
-            Err(_) => {
-                CatalogHostFailure::Unavailable(ResolveError::CatalogNetwork("catalog timeout"))
-            }
-        };
-        failures.push(failure);
-    }
+    fetch: F,
+) -> Result<Vec<u8>, ResolveError>
+where
+    F: Fn(&'h CatalogEndpoint) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, CatalogHostFailure>>,
+{
+    let failures = match catalog_host_attempts(hosts, timing, fetch).await {
+        Ok(transport) => return Ok(transport),
+        Err(failures) => failures,
+    };
     // One line per failed lookup names each host's cause. Hosts are the built-in constants or
     // validated operator configuration and causes are static strings; the requested id is
     // never logged. Hosts past the overall deadline are named as skipped.
@@ -688,6 +679,96 @@ async fn catalog_transport_bytes_from(
     }
     crate::alog!("[catalog] lookup failed on every host: {summary}");
     Err(catalog_lookup_error(failures))
+}
+
+/// Ask the catalog hosts in order, starting each [`CatalogTiming::stagger`] after the one
+/// before it, or at once when an earlier attempt fails. Earlier attempts keep running, so at
+/// most one attempt per host is in flight. The first transport wins and drops the rest;
+/// otherwise the failures of the hosts asked, in host order. A host still in flight at the
+/// overall deadline counts as timed out; hosts never asked are left out.
+async fn catalog_host_attempts<'h, F, Fut>(
+    hosts: &'h [CatalogEndpoint],
+    timing: CatalogTiming,
+    fetch: F,
+) -> Result<Vec<u8>, Vec<CatalogHostFailure>>
+where
+    F: Fn(&'h CatalogEndpoint) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, CatalogHostFailure>>,
+{
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::Poll;
+    type Attempt<Fut> = Pin<Box<tokio::time::Timeout<Fut>>>;
+
+    let started = tokio::time::Instant::now();
+    let deadline = started + timing.overall;
+    // Indexed like `hosts`: the attempt in flight, then its failure once it ends.
+    let mut attempts: Vec<Option<Attempt<Fut>>> = Vec::with_capacity(hosts.len());
+    let mut failures: Vec<Option<CatalogHostFailure>> = Vec::with_capacity(hosts.len());
+    let mut in_flight = 0usize;
+    // When the next host may start without waiting for an attempt to end.
+    let mut next_start = started;
+    let stagger = tokio::time::sleep_until(started);
+    tokio::pin!(stagger);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let next = attempts.len();
+        if next < hosts.len() && (in_flight == 0 || now >= next_start) {
+            attempts.push(Some(Box::pin(tokio::time::timeout_at(
+                deadline.min(now + timing.host),
+                fetch(&hosts[next]),
+            ))));
+            failures.push(None);
+            in_flight += 1;
+            next_start = now + timing.stagger;
+            if next + 1 < hosts.len() {
+                stagger.as_mut().reset(next_start);
+            }
+            continue;
+        }
+        if in_flight == 0 {
+            break;
+        }
+        let more = next < hosts.len();
+        let ended = std::future::poll_fn(|cx| {
+            for (index, slot) in attempts.iter_mut().enumerate() {
+                if let Some(attempt) = slot {
+                    if let Poll::Ready(result) = attempt.as_mut().poll(cx) {
+                        *slot = None;
+                        return Poll::Ready(Some((index, result)));
+                    }
+                }
+            }
+            if more && stagger.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            Poll::Pending
+        })
+        .await;
+        let Some((index, result)) = ended else {
+            continue;
+        };
+        in_flight -= 1;
+        failures[index] = Some(match result {
+            Ok(Ok(transport)) => return Ok(transport),
+            Ok(Err(failure)) => failure,
+            Err(_elapsed) => catalog_timeout(),
+        });
+        // A failed host frees its turn: ask the next one now rather than after the stagger.
+        next_start = tokio::time::Instant::now();
+    }
+    // Hosts still in flight at the deadline timed out.
+    Err(failures
+        .into_iter()
+        .map(|failure| failure.unwrap_or_else(catalog_timeout))
+        .collect())
+}
+
+fn catalog_timeout() -> CatalogHostFailure {
+    CatalogHostFailure::Unavailable(ResolveError::CatalogNetwork("catalog timeout"))
 }
 
 #[cfg(test)]
@@ -2669,8 +2750,19 @@ mod failure_cause_tests {
     pub(super) fn timing(host_ms: u64) -> CatalogTiming {
         CatalogTiming {
             host: Duration::from_millis(host_ms),
+            stagger: CATALOG_HOST_STAGGER,
             overall: Duration::from_secs(60),
         }
+    }
+
+    async fn lookup(
+        hosts: &[CatalogEndpoint],
+        timing: CatalogTiming,
+    ) -> Result<Vec<u8>, ResolveError> {
+        catalog_transport_bytes_from(hosts, timing, |endpoint| {
+            fetch_catalog_host(endpoint, "pid", ID)
+        })
+        .await
     }
 
     #[tokio::test]
@@ -2681,9 +2773,7 @@ mod failure_cause_tests {
         let (silent_b, b) = local_catalog(None).await;
         let (status, c) = local_catalog(Some(NOT_FOUND)).await;
         let hosts = [local(silent_a), local(silent_b), local(status)];
-        let error = catalog_transport_bytes_from(&hosts, timing(150), "pid", ID)
-            .await
-            .unwrap_err();
+        let error = lookup(&hosts, timing(150)).await.unwrap_err();
         assert_eq!(format!("{error:?}"), "Catalog(\"catalog timeout\")");
         assert_eq!(error.failure_kind(), ResolveFailureKind::Network);
         for task in [a, b, c] {
@@ -2697,9 +2787,7 @@ mod failure_cause_tests {
         let (rejecting, b) = local_catalog(Some(BAD_XML)).await;
         let (status, c) = local_catalog(Some(NOT_FOUND)).await;
         let hosts = [local(silent), local(rejecting), local(status)];
-        let error = catalog_transport_bytes_from(&hosts, timing(150), "pid", ID)
-            .await
-            .unwrap_err();
+        let error = lookup(&hosts, timing(150)).await.unwrap_err();
         assert_eq!(format!("{error:?}"), "Catalog(\"bad catalog xml\")");
         assert_eq!(error.failure_kind(), ResolveFailureKind::RejectedMetadata);
         for task in [a, b, c] {
@@ -2756,9 +2844,7 @@ mod failure_cause_tests {
             local(rejecting),
             CatalogEndpoint::Ip(valid),
         ];
-        let transport = catalog_transport_bytes_from(&hosts, timing(1000), "pid", ID)
-            .await
-            .unwrap();
+        let transport = lookup(&hosts, timing(1000)).await.unwrap();
         assert_eq!(transport, b"abc");
         let request = valid_task.await.unwrap();
         assert!(
@@ -2775,9 +2861,7 @@ mod failure_cause_tests {
             return;
         };
         let hosts = [CatalogEndpoint::Ip(address)];
-        let transport = catalog_transport_bytes_from(&hosts, timing(1000), "pid", ID)
-            .await
-            .unwrap();
+        let transport = lookup(&hosts, timing(1000)).await.unwrap();
         assert_eq!(transport, b"abc");
         let request = task.await.unwrap();
         let expected = format!("\r\nHost: [::1]:{}\r\n", address.port());
@@ -2798,12 +2882,11 @@ mod failure_cause_tests {
         ];
         let timing = CatalogTiming {
             host: Duration::from_millis(150),
+            stagger: CATALOG_HOST_STAGGER,
             overall: Duration::from_millis(200),
         };
         let started = tokio::time::Instant::now();
-        let error = catalog_transport_bytes_from(&hosts, timing, "pid", ID)
-            .await
-            .unwrap_err();
+        let error = lookup(&hosts, timing).await.unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(format!("{error:?}"), "Catalog(\"catalog timeout\")");
         assert_eq!(error.failure_kind(), ResolveFailureKind::Network);
@@ -2903,6 +2986,212 @@ mod failure_cause_tests {
         assert_eq!(
             ResolveError::InvalidProtection.failure_kind(),
             ResolveFailureKind::InvalidProtection
+        );
+    }
+}
+
+/// The staggered schedule against in-process fake hosts, on paused time.
+#[cfg(test)]
+mod stagger_tests {
+    use super::failure_cause_tests::local;
+    use super::*;
+    use std::cell::RefCell;
+    use tokio::time::Instant;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[derive(Clone, Copy)]
+    enum Fake {
+        /// Never answers, like a host whose packets are dropped.
+        Silent,
+        /// A signed transport after this many milliseconds.
+        Valid(u64),
+        /// A refused or reset connection after this many milliseconds.
+        Unavailable(u64),
+        /// A reply that fails validation after this many milliseconds.
+        Rejected(u64),
+    }
+
+    async fn fake(behaviour: Fake) -> Result<Vec<u8>, CatalogHostFailure> {
+        let after = |ms| tokio::time::sleep(Duration::from_millis(ms));
+        match behaviour {
+            Fake::Silent => std::future::pending().await,
+            Fake::Valid(ms) => {
+                after(ms).await;
+                Ok(b"abc".to_vec())
+            }
+            Fake::Unavailable(ms) => {
+                after(ms).await;
+                Err(CatalogHostFailure::Unavailable(
+                    ResolveError::CatalogNetwork("catalog connect failed"),
+                ))
+            }
+            Fake::Rejected(ms) => {
+                after(ms).await;
+                Err(CatalogHostFailure::Rejected(ResolveError::Catalog(
+                    "bad catalog xml",
+                )))
+            }
+        }
+    }
+
+    struct Run {
+        result: Result<Vec<u8>, Vec<CatalogHostFailure>>,
+        elapsed: Duration,
+        /// When each asked host started, in the order asked.
+        starts: Vec<Duration>,
+    }
+
+    async fn lookup(behaviour: &[Fake], timing: CatalogTiming) -> Run {
+        let hosts: Vec<_> = (1..=behaviour.len() as u16).map(local).collect();
+        let begin = Instant::now();
+        let starts = RefCell::new(Vec::new());
+        let result = catalog_host_attempts(&hosts, timing, |endpoint| {
+            let CatalogEndpoint::Ip(address) = endpoint else {
+                unreachable!()
+            };
+            starts.borrow_mut().push(begin.elapsed());
+            fake(behaviour[usize::from(address.port()) - 1])
+        })
+        .await;
+        Run {
+            result,
+            elapsed: begin.elapsed(),
+            starts: starts.into_inner(),
+        }
+    }
+
+    fn failed(run: Run) -> Vec<CatalogHostFailure> {
+        run.result.expect_err("every host failed")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_host_delays_a_working_later_host_by_at_most_the_stagger() {
+        let run = lookup(&[Fake::Silent, Fake::Valid(30)], CatalogTiming::PRODUCTION).await;
+        assert_eq!(run.result.unwrap(), b"abc");
+        assert_eq!(run.elapsed, CATALOG_HOST_STAGGER + 30 * MS);
+
+        // An operator host listed after four blocked hosts is reached, well inside the
+        // deadline that used to skip it.
+        let blocked = [Fake::Silent; 4];
+        let run = lookup(
+            &[&blocked[..], &[Fake::Valid(30)]].concat(),
+            CatalogTiming::PRODUCTION,
+        )
+        .await;
+        assert_eq!(run.result.unwrap(), b"abc");
+        assert_eq!(run.elapsed, 4 * CATALOG_HOST_STAGGER + 30 * MS);
+        let expected: Vec<_> = (0..5).map(|i| i * CATALOG_HOST_STAGGER).collect();
+        assert_eq!(run.starts, expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_host_starts_the_next_without_waiting_for_the_stagger() {
+        let run = lookup(
+            &[Fake::Unavailable(5), Fake::Unavailable(5), Fake::Valid(30)],
+            CatalogTiming::PRODUCTION,
+        )
+        .await;
+        assert_eq!(run.result.unwrap(), b"abc");
+        assert_eq!(run.starts, [Duration::ZERO, 5 * MS, 10 * MS]);
+        assert_eq!(run.elapsed, 40 * MS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_valid_reply_wins_and_earlier_attempts_keep_running() {
+        // The first host is slow but not dead: the hedge answers first, and the first host's
+        // reply is not waited for.
+        let run = lookup(
+            &[Fake::Valid(2000), Fake::Valid(100)],
+            CatalogTiming::PRODUCTION,
+        )
+        .await;
+        assert_eq!(run.result.unwrap(), b"abc");
+        assert_eq!(run.elapsed, CATALOG_HOST_STAGGER + 100 * MS);
+        // An earlier attempt that is still running answers after a later host fails.
+        let run = lookup(
+            &[Fake::Valid(1000), Fake::Unavailable(10)],
+            CatalogTiming::PRODUCTION,
+        )
+        .await;
+        assert_eq!(run.result.unwrap(), b"abc");
+        assert_eq!(run.elapsed, 1000 * MS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_hosts_all_start_and_time_out_without_the_deadline() {
+        let run = lookup(&[Fake::Silent; 8], CatalogTiming::PRODUCTION).await;
+        // Six hosts start on the stagger; the first two timeouts (4 and 4.75 s) start the
+        // last two at once, and the last of them times out at 8.75 s.
+        let expected = [0, 1, 2, 3, 4, 5].map(|i| i * CATALOG_HOST_STAGGER);
+        assert_eq!(run.starts[..6], expected);
+        assert_eq!(
+            run.starts[6..],
+            [
+                CATALOG_HOST_TIMEOUT,
+                CATALOG_HOST_TIMEOUT + CATALOG_HOST_STAGGER
+            ]
+        );
+        assert_eq!(run.elapsed, 8750 * MS);
+        assert!(run.elapsed < CATALOG_LOOKUP_DEADLINE);
+        let failures = failed(run);
+        assert_eq!(failures.len(), 8, "every host is asked once");
+        let error = catalog_lookup_error(failures);
+        assert_eq!(format!("{error:?}"), "Catalog(\"catalog timeout\")");
+        assert!(error.is_catalog_outage());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_bounds_a_lookup_and_counts_hosts_in_flight() {
+        let timing = CatalogTiming {
+            host: Duration::from_secs(10),
+            stagger: CATALOG_HOST_STAGGER,
+            overall: Duration::from_secs(2),
+        };
+        let run = lookup(&[Fake::Silent; 8], timing).await;
+        assert_eq!(run.elapsed, timing.overall);
+        // Three hosts started before the deadline (0, 0.75 and 1.5 s): all three are reported
+        // as timed out, and the other five as never asked.
+        assert_eq!(run.starts.len(), 3);
+        let failures = failed(run);
+        assert_eq!(failures.len(), 3);
+        assert_eq!(
+            format!("{:?}", catalog_lookup_error(failures)),
+            "Catalog(\"catalog timeout\")"
+        );
+
+        // A host that would answer after the deadline does not extend it.
+        let run = lookup(&[Fake::Silent, Fake::Valid(5000)], timing).await;
+        assert_eq!(run.elapsed, timing.overall);
+        assert_eq!(failed(run).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn staggering_keeps_the_failure_classification() {
+        // #526: a rejected reply wins over network failures and unusable replies, whatever
+        // order the attempts end in.
+        let status = || Fake::Unavailable(1);
+        for hosts in [
+            vec![Fake::Silent, Fake::Rejected(10), status()],
+            vec![Fake::Rejected(3000), Fake::Silent, status()],
+            vec![status(), Fake::Silent, Fake::Rejected(10)],
+        ] {
+            let error =
+                catalog_lookup_error(failed(lookup(&hosts, CatalogTiming::PRODUCTION).await));
+            assert_eq!(format!("{error:?}"), "Catalog(\"bad catalog xml\")");
+            assert_eq!(error.failure_kind(), ResolveFailureKind::RejectedMetadata);
+            assert!(!error.is_catalog_outage());
+        }
+        // #575: a rejection is about one host's reply; a later valid reply still wins.
+        let run = lookup(
+            &[Fake::Rejected(10), Fake::Silent, Fake::Valid(100)],
+            CatalogTiming::PRODUCTION,
+        )
+        .await;
+        assert_eq!(run.result.unwrap(), b"abc");
+        assert_eq!(
+            run.starts,
+            [Duration::ZERO, 10 * MS, 10 * MS + CATALOG_HOST_STAGGER]
         );
     }
 }

@@ -333,9 +333,24 @@ catalog isn't.
   reply that rejects the id, including "not found", never falls back.
 - A fresh catalog answer always wins and replaces the saved copy, because live infohashes
   change.
-- The first start that falls back still waits for every catalog host to fail, which takes up
-  to about 16 seconds. Starts of the same id in the next 30 seconds then use the saved copy
-  without waiting for the catalog again.
+- The first start that falls back still waits for every catalog host to fail. Hosts that
+  refuse connections fail at once; hosts that drop packets take about 6 seconds with the
+  built-in list (see [Catalog hosts](#catalog-hosts)).
+- (edge) After that, Outpace remembers the outage for **every** content id, not only the one
+  that failed. A start whose id has a saved copy uses it at once, without asking the catalog.
+  An id with no saved copy still asks the catalog and waits for its answer, so the outage
+  never fails a start that the catalog could have resolved.
+- While the outage is remembered, the catalog is retried 30 seconds after the outage, then
+  every minute while it stays down. A retry is made only when a start uses a saved copy, so
+  an idle daemon sends nothing. The start that triggers the retry waits for it for up to 1
+  second: if the catalog has recovered, that start gets the fresh descriptor, and otherwise
+  it uses its saved copy while the retry finishes in the background. A fresh answer also
+  replaces the saved copy for later starts.
+- So after the catalog recovers, starts of other ids with a saved copy may keep using that
+  copy, without asking the catalog, for up to about a minute (until the next retry). While
+  the catalog stays down, the start that triggers each retry takes up to 1 second longer.
+- Any catalog answer, including a rejection, ends the outage. An outage that no lookup has
+  confirmed for 10 minutes is forgotten, and the next start asks the catalog first again.
 - Descriptors older than 30 days are dropped. When the store is full, the oldest descriptor
   is dropped first.
 - Only live swarm descriptors are kept. HLS origin links are signed for each playback and
@@ -353,7 +368,8 @@ catalog isn't.
   fallback works only until the daemon restarts.
 
 The log shows `[resolve] catalog unreachable; using the last-known-good descriptor stored
-<N>m ago` each time a saved descriptor is used.
+<N>m ago` each time a saved descriptor is used. `[resolve] catalog unavailable on every host`
+marks the start of a remembered outage, and `[resolve] catalog reachable again` its end.
 
 ### Catalog hosts
 
@@ -372,15 +388,32 @@ OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
 - Spaces around entries are ignored. An empty value, an empty entry, a malformed name or
   address, a port outside `1` to `65535`, or more than 8 entries fails startup. The error
   names the entry number and the rule it broke, not the value.
-- The list replaces the built-in hosts rather than adding to them.
-- Every endpoint must serve the AceStream catalog protocol. A lookup tries the next host
-  after a connection failure, timeout or rejected catalog reply. The first reply that passes
-  the signature, nonce and checksum checks supplies the descriptor. Outpace then decodes it
-  and, for an infohash lookup, checks that it matches the requested infohash. A mismatch fails
-  the lookup.
-- Each host gets at most 4 seconds and the whole lookup at most 16 seconds, so later hosts
-  may be skipped. The `[catalog] lookup failed on every host:` log line gives the reason
-  for each failed attempt and the number of hosts skipped.
+- The list **replaces** the built-in hosts rather than adding to them. To try your own host
+  first and keep the built-in hosts as backups, list yours first and then the built-in ones:
+
+  ```dotenv
+  OUTPACE_CATALOG_HOSTS=catalog.example.net:80,5.252.161.191,77.120.105.88,64.227.119.64,163.172.187.185
+  ```
+
+- Every endpoint must serve the AceStream catalog protocol. The first reply that passes the
+  signature, nonce and checksum checks supplies the descriptor. Outpace then decodes it and,
+  for an infohash lookup, checks that it matches the requested infohash. A mismatch fails the
+  lookup.
+- (edge) A lookup asks the hosts in order without waiting for each one to give up. It asks
+  the first host, then the next one 0.75 seconds later if no answer has arrived, and so on,
+  keeping the earlier requests open. A host that refuses the connection or rejects the reply
+  lets the next one start at once. A healthy host answers in well under a second, so a
+  reachable first host is normally the only one asked. A blocked host delays the next one by
+  at most 0.75 seconds: the fifth host in a list starts at most 3 seconds after the first.
+- Each host gets at most 4 seconds and the whole lookup at most 16 seconds. When every
+  built-in host drops packets, the lookup gives up after about 6 seconds. Up to 8 hosts
+  are asked at once, one request each. The `[catalog] lookup failed on every host:` log line
+  gives the reason for each host asked, including those still waiting at the deadline, and
+  the number of hosts never asked.
+- Through [`OUTPACE_PROXY`](#outbound-proxy), or any other path where a healthy host takes
+  longer than 0.75 seconds to answer, a lookup may also ask the second or third host before
+  the first one answers. The first valid answer is used, and there is still at most one
+  request per listed host.
 - The system resolver resolves names, or the proxy resolves them while
   [`OUTPACE_PROXY`](#outbound-proxy) is in use. Resolved addresses share the host's timeout,
   so a slow connection attempt may use the time available to subsequent addresses.

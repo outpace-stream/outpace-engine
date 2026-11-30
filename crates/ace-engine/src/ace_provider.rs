@@ -11,6 +11,7 @@
 
 use crate::start_failure::{ProviderStartFailure, StartFailureKind};
 mod announce;
+mod catalog_outage;
 mod catalog_resolution;
 #[cfg(test)]
 mod content_id_policy_tests;

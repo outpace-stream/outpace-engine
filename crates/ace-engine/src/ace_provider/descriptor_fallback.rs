@@ -14,10 +14,11 @@
 //! file on any malformed row, and restored rows are validated again exactly as on record. File
 //! names are constants: no path is derived from request input. Loading is lazy, so startup does
 //! no extra I/O, and every disk step runs on a blocking thread.
+use super::catalog_outage::{CatalogOutage, Epoch, Remembered};
 use ace_swarm::private_dir::{resolve_ancestors, FailureKey, PrivateDir};
 use ace_swarm::types::{StreamInfo, StreamMetadata};
 use ace_wire::protection::Protection;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,10 +46,6 @@ const REOPEN_BACKOFF: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(60)
 };
-/// After a fallback, the same id skips the catalog for this long. Without it, a compat start
-/// (prepare, then open) would wait through every catalog host's timeout twice.
-const OUTAGE_TTL: Duration = Duration::from_secs(30);
-const MAX_OUTAGES: usize = 128;
 const MAX_LIST_ITEMS: usize = 32;
 const MAX_ITEM_BYTES: usize = 512;
 const MAX_TITLE_BYTES: usize = 256;
@@ -113,7 +110,9 @@ struct Inner {
     capacity: usize,
     state: Mutex<State>,
     io: Mutex<Io>,
-    outages: Mutex<VecDeque<([u8; 20], Instant)>>,
+    /// Whether the catalog is down for every id (#611). Only a store has something to serve
+    /// instead, so a disabled store remembers nothing.
+    outage: CatalogOutage,
     tasks: Arc<Tasks>,
 }
 
@@ -140,7 +139,7 @@ impl DescriptorFallback {
             capacity: capacity.min(MAX_ENTRIES),
             state: Mutex::default(),
             io: Mutex::new(Io::Unopened),
-            outages: Mutex::default(),
+            outage: CatalogOutage::default(),
             tasks: Arc::default(),
         })))
     }
@@ -154,7 +153,6 @@ impl DescriptorFallback {
     /// be restored exactly (not public, invalid geometry, oversized) are not stored.
     pub(crate) fn record(&self, key: [u8; 20], info: &StreamInfo) {
         let Some(inner) = &self.0 else { return };
-        inner.outages.lock().unwrap().retain(|(id, _)| *id != key);
         let time = now();
         let stored = Stored {
             at: time,
@@ -195,7 +193,6 @@ impl DescriptorFallback {
     /// Drop a stored descriptor after a definitive catalog answer. Runs in the background.
     pub(crate) fn forget(&self, key: [u8; 20]) {
         let Some(inner) = &self.0 else { return };
-        inner.outages.lock().unwrap().retain(|(id, _)| *id != key);
         let (changed, retry) = {
             let mut state = inner.state.lock().unwrap();
             let removed = state.entries.remove(&key).is_some();
@@ -260,29 +257,72 @@ impl DescriptorFallback {
         (age <= MAX_AGE_SECS).then(|| (stored.info.clone(), Duration::from_secs(age)))
     }
 
-    /// Mark `key` as just served from the store, after a catalog network failure.
-    pub(crate) fn note_outage(&self, key: [u8; 20]) {
-        let Some(inner) = &self.0 else { return };
-        let mut outages = inner.outages.lock().unwrap();
-        outages.retain(|(id, at)| *id != key && at.elapsed() < OUTAGE_TTL);
-        if outages.len() >= MAX_OUTAGES {
-            outages.pop_front();
+    /// Whether an outage is remembered, without claiming a retry. Cheap: no store access.
+    pub(crate) fn catalog_outage_remembered(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|inner| inner.outage.is_remembered())
+    }
+
+    /// Whether the catalog is remembered as down; see [`CatalogOutage::remembered`].
+    pub(crate) fn catalog_outage(&self) -> Remembered {
+        self.0
+            .as_ref()
+            .map_or(Remembered::No, |inner| inner.outage.remembered())
+    }
+
+    /// Taken when a catalog lookup starts, for [`Self::note_catalog_outage`].
+    pub(crate) fn outage_epoch(&self) -> Option<Epoch> {
+        self.0.as_ref().map(|inner| inner.outage.epoch())
+    }
+
+    /// A lookup that started at `epoch` found every catalog host unavailable.
+    pub(crate) fn note_catalog_outage(&self, epoch: Option<Epoch>) {
+        let (Some(inner), Some(epoch)) = (&self.0, epoch) else {
+            return;
+        };
+        if inner.outage.note(epoch) {
+            crate::alog!(
+                "[resolve] catalog unavailable on every host; ids with a saved descriptor \
+                 start from it while the catalog is retried"
+            );
         }
-        outages.push_back((key, Instant::now()));
     }
 
-    /// Whether `key` fell back within the last [`OUTAGE_TTL`].
-    pub(crate) fn recent_outage(&self, key: &[u8; 20]) -> bool {
-        let Some(inner) = &self.0 else { return false };
-        inner
-            .outages
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(id, at)| id == key && at.elapsed() < OUTAGE_TTL)
+    /// The catalog answered a lookup, whatever the answer.
+    pub(crate) fn note_catalog_answer(&self) {
+        let Some(inner) = &self.0 else { return };
+        if inner.outage.clear() {
+            crate::alog!("[resolve] catalog reachable again");
+        }
     }
 
-    /// Wait until no load, write or eviction task is running.
+    /// Run `task` on the runtime as one of the store's tasks, so [`Self::settled`] waits for
+    /// it.
+    pub(crate) fn spawn_task(&self, task: futures::future::BoxFuture<'static, ()>) {
+        let Some(inner) = &self.0 else { return };
+        /// Ends the task's registration even if the runtime drops it unfinished.
+        struct Registered(Arc<Tasks>);
+        impl Drop for Registered {
+            fn drop(&mut self) {
+                self.0.finish();
+            }
+        }
+        inner.tasks.active.fetch_add(1, Ordering::SeqCst);
+        let registered = Registered(Arc::clone(&inner.tasks));
+        let task: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
+            let _registered = registered;
+            task.await;
+        });
+        tokio::spawn(task);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outage_for_test(&self) -> &CatalogOutage {
+        &self.0.as_ref().expect("enabled store").outage
+    }
+
+    /// Wait until no load, write, eviction or catalog retry task is running.
     #[cfg(test)]
     pub(crate) async fn settled(&self) {
         let Some(inner) = &self.0 else { return };
