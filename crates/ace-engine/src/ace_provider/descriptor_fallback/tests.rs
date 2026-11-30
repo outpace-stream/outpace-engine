@@ -173,8 +173,8 @@ fn disabled_store_is_inert() {
     ] {
         assert!(!store.is_enabled());
         store.record(KEY, &info(7));
-        store.note_outage(KEY);
-        assert!(!store.recent_outage(&KEY));
+        store.note_catalog_outage();
+        assert_eq!(store.catalog_outage(), Remembered::No);
         assert_eq!(store.len_for_test(), 0);
     }
     assert!(!dir.exists(), "a disabled store touches no disk");
@@ -315,14 +315,18 @@ async fn corrupt_or_unsafe_files_are_ignored_and_corrupt_ones_replaced() {
 }
 
 #[tokio::test]
-async fn outage_marker_is_per_id_and_cleared_by_a_fresh_result() {
+async fn catalog_outage_is_shared_by_every_id_and_cleared_by_an_answer() {
     let dir = temp_dir();
     let store = DescriptorFallback::new(&dir, 8);
-    store.note_outage(KEY);
-    assert!(store.recent_outage(&KEY));
-    assert!(!store.recent_outage(&[2; 20]));
+    assert_eq!(store.catalog_outage(), Remembered::No);
+    store.note_catalog_outage();
+    // Not tied to an id: a clone (another start) sees it too.
+    assert_eq!(store.clone().catalog_outage(), Remembered::Outage);
+    // Recording a descriptor is not itself a catalog answer.
     store.record(KEY, &info(7));
-    assert!(!store.recent_outage(&KEY));
+    assert_eq!(store.catalog_outage(), Remembered::Outage);
+    store.note_catalog_answer();
+    assert_eq!(store.catalog_outage(), Remembered::No);
     store.settled().await;
     drop(store);
     let _ = std::fs::remove_dir_all(dir);

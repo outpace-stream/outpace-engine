@@ -14,10 +14,11 @@
 //! file on any malformed row, and restored rows are validated again exactly as on record. File
 //! names are constants: no path is derived from request input. Loading is lazy, so startup does
 //! no extra I/O, and every disk step runs on a blocking thread.
+use super::catalog_outage::{CatalogOutage, Remembered};
 use ace_swarm::private_dir::{resolve_ancestors, FailureKey, PrivateDir};
 use ace_swarm::types::{StreamInfo, StreamMetadata};
 use ace_wire::protection::Protection;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,10 +46,6 @@ const REOPEN_BACKOFF: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(60)
 };
-/// After a fallback, the same id skips the catalog for this long. Without it, a compat start
-/// (prepare, then open) would wait through every catalog host's timeout twice.
-const OUTAGE_TTL: Duration = Duration::from_secs(30);
-const MAX_OUTAGES: usize = 128;
 const MAX_LIST_ITEMS: usize = 32;
 const MAX_ITEM_BYTES: usize = 512;
 const MAX_TITLE_BYTES: usize = 256;
@@ -113,7 +110,9 @@ struct Inner {
     capacity: usize,
     state: Mutex<State>,
     io: Mutex<Io>,
-    outages: Mutex<VecDeque<([u8; 20], Instant)>>,
+    /// Whether the catalog is down for every id (#611). Only a store has something to serve
+    /// instead, so a disabled store remembers nothing.
+    outage: CatalogOutage,
     tasks: Arc<Tasks>,
 }
 
@@ -140,7 +139,7 @@ impl DescriptorFallback {
             capacity: capacity.min(MAX_ENTRIES),
             state: Mutex::default(),
             io: Mutex::new(Io::Unopened),
-            outages: Mutex::default(),
+            outage: CatalogOutage::default(),
             tasks: Arc::default(),
         })))
     }
@@ -154,7 +153,6 @@ impl DescriptorFallback {
     /// be restored exactly (not public, invalid geometry, oversized) are not stored.
     pub(crate) fn record(&self, key: [u8; 20], info: &StreamInfo) {
         let Some(inner) = &self.0 else { return };
-        inner.outages.lock().unwrap().retain(|(id, _)| *id != key);
         let time = now();
         let stored = Stored {
             at: time,
@@ -195,7 +193,6 @@ impl DescriptorFallback {
     /// Drop a stored descriptor after a definitive catalog answer. Runs in the background.
     pub(crate) fn forget(&self, key: [u8; 20]) {
         let Some(inner) = &self.0 else { return };
-        inner.outages.lock().unwrap().retain(|(id, _)| *id != key);
         let (changed, retry) = {
             let mut state = inner.state.lock().unwrap();
             let removed = state.entries.remove(&key).is_some();
@@ -260,26 +257,35 @@ impl DescriptorFallback {
         (age <= MAX_AGE_SECS).then(|| (stored.info.clone(), Duration::from_secs(age)))
     }
 
-    /// Mark `key` as just served from the store, after a catalog network failure.
-    pub(crate) fn note_outage(&self, key: [u8; 20]) {
-        let Some(inner) = &self.0 else { return };
-        let mut outages = inner.outages.lock().unwrap();
-        outages.retain(|(id, at)| *id != key && at.elapsed() < OUTAGE_TTL);
-        if outages.len() >= MAX_OUTAGES {
-            outages.pop_front();
-        }
-        outages.push_back((key, Instant::now()));
+    /// Whether the catalog is remembered as down; see [`CatalogOutage::remembered`].
+    pub(crate) fn catalog_outage(&self) -> Remembered {
+        self.0
+            .as_ref()
+            .map_or(Remembered::No, |inner| inner.outage.remembered())
     }
 
-    /// Whether `key` fell back within the last [`OUTAGE_TTL`].
-    pub(crate) fn recent_outage(&self, key: &[u8; 20]) -> bool {
-        let Some(inner) = &self.0 else { return false };
-        inner
-            .outages
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(id, at)| id == key && at.elapsed() < OUTAGE_TTL)
+    /// A lookup found every catalog host unavailable.
+    pub(crate) fn note_catalog_outage(&self) {
+        let Some(inner) = &self.0 else { return };
+        if inner.outage.note() {
+            crate::alog!(
+                "[resolve] catalog unreachable on every host; ids with a saved descriptor \
+                 start from it while the catalog is retried in the background"
+            );
+        }
+    }
+
+    /// The catalog answered a lookup, whatever the answer.
+    pub(crate) fn note_catalog_answer(&self) {
+        let Some(inner) = &self.0 else { return };
+        if inner.outage.clear() {
+            crate::alog!("[resolve] catalog reachable again");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outage_for_test(&self) -> &CatalogOutage {
+        &self.0.as_ref().expect("enabled store").outage
     }
 
     /// Wait until no load, write or eviction task is running.
