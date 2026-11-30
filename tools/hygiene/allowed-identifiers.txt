@@ -53,7 +53,9 @@ dedeceffc1902ac983948baa1fc8423fb0ba8c4c  engine checktorrent signature, synthet
 9e6723acd51b0cab316bd870799c1e81c71b609f  engine puttorrent signature, synthetic-live-512k, nonce 2458234888495302710
 
 # --- Open resolver protocol v1 vectors (docs/protocol/open-resolver-v1.md §11) ---
-# Derived from the synthetic transport in tests/vectors/catalog/response.xml and
-# from a synthetic ed25519 key (seed 01 x 32); no real stream is involved.
-3fcaa32b32a75d1b1524bdd5bb9120a0f48e534f  synthetic catalog-fixture transport btih (resolver spec vector)
+# Derived from a synthetic live transport generated for the spec (name `Synthetic`,
+# a generated 1024-bit RSA key, tracker under example.invalid) and from a synthetic
+# ed25519 key (seed 01 x 32); no real stream is involved.
+428c4ef147d86acbdcc1950c152190a31b023c49  synthetic spec transport btih (resolver spec vector)
+87c82ff192d0bc8f82be57a91ad4765562cbd6fb  synthetic spec transport SHA-1 peer locator (resolver spec vector)
 23c824b3a4531d0f2fe8910063fa37ab741a93b1  BEP 44 DHT target of a synthetic key: name (resolver spec vector)

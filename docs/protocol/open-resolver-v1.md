@@ -83,8 +83,9 @@ ALPHA-LC   = %x61-7A
 HEXDIG-LC  = DIGIT / %x61-66
 ```
 
-A name is ASCII, at most **256 bytes**, and contains no whitespace, control characters
-or percent signs. Each namespace further restricts its body. Names are not URIs:
+The grammar applies to the **normalised** name ([§2.2](#22-normalisation)): a client or
+resolver normalises its input first, then checks it against the grammar. A name is ASCII,
+at most **256 bytes**, and contains no whitespace, control characters or percent signs. Each namespace further restricts its body. Names are not URIs:
 a client that receives an `acestream://<id>` link or a magnet URI converts it to a
 name before resolving.
 
@@ -108,14 +109,15 @@ with its own normalised name and rejects an answer for any other name.
 | namespace | trust level | an answer is checked by | accepted from |
 |---|---|---|---|
 | `sha256:` | self-checking | SHA-256 of the payload | any source |
-| `btih:` | self-checking | swarm identity derived from the payload | any source |
+| `btih:` | self-checking | swarm identity derived from a live payload | any source |
 | `key:` | self-certifying | the name owner's ed25519 signature, sequence number and expiry, then SHA-256 of the payload | any source |
-| `acestream:` | vouched | nothing in the record binds the name; the answer is as trustworthy as the source that vouches for it | only sources the user configured as trusted for `acestream:` |
+| `acestream:` | vouched | nothing in the record binds the name; the answer is as trustworthy as whoever vouches for it | a source the user trusts for `acestream:`, or any source when the answer carries an attestation by a key the user trusts ([§7.2](#72-source-chain)) |
 
 Self-checking and self-certifying answers can come from untrusted relays, bundles of
 unknown origin, or the DHT. The client's own checks make them safe. A vouched answer
 is never made safe by a check: it is only as good as the resolver, attestation key or
-bundle signer the user chose ([§7.2](#72-source-chain)).
+bundle signer the user chose. [§7.2](#72-source-chain) defines the two ways a user can
+trust a voucher: trusting a source, or trusting an attestation key.
 
 ### 2.4 Content-hash namespaces
 
@@ -133,18 +135,28 @@ bundle signer the user chose ([§7.2](#72-source-chain)).
 
 - Body: exactly 40 lowercase hex digits, a BitTorrent v1 infohash of the swarm the
   payload describes.
-- Check: the payload's media type must define a `btih` derivation. The client derives
-  the infohash from the payload and compares it with the body. A media type with no
-  derivation cannot answer a `btih:` name.
-- Limits of the binding: the derivation covers only what the swarm identity covers.
-  For `application/x-acestream-transport` that is the selected descriptor fields
-  (name, auth method, source public key, geometry, bitrate and the optional selector
-  fields), not the trackers or other metadata. Two payloads can share an infohash
-  and differ in their trackers. Clients treat such unbound fields as hints and apply
-  their normal tracker and network policy to them.
-- SHA-1 is not collision resistant. A party able to craft colliding descriptors can
-  publish two descriptors under one infohash. It cannot alter stream data: the source
-  public key is inside the selector, and stream data is checked against it.
+- Check: the payload's media type must define a `btih` derivation for that payload.
+  The client derives the infohash from the payload and compares it with the body. A
+  payload with no derivation cannot answer a `btih:` name.
+- **Only where the identity covers the integrity anchor.** A media type defines `btih`
+  only for payloads whose swarm identity covers everything stream data is checked
+  against. For `application/x-acestream-transport` that holds for **live** payloads
+  only: the live selector covers the source public key, and every piece is checked
+  against that key. It does not hold for wrapped VOD: the legacy VOD selector covers
+  name, auth method, public key, geometry and bitrate, but not `pieces`, `length` or
+  `premium`, so a source could keep a genuine infohash and substitute its own piece
+  hashes. **A VOD payload never answers a `btih:` name.** VOD stays reachable through
+  `sha256:`, `key:` and `acestream:` names.
+- Limits of the binding: even for live payloads, the identity does not cover trackers
+  or other metadata outside the selector. Two payloads can share an infohash and differ
+  in their trackers. Clients treat such unbound fields as hints and apply their normal
+  tracker and network policy to them.
+- SHA-1 is not collision resistant. For a descriptor an honest publisher made, finding
+  a second descriptor with the same infohash needs a second preimage, which is not
+  feasible. A party that crafts **both** colliding descriptors (a chosen-prefix
+  collision) can make one infohash refer to either of them, and so choose which source
+  key the stream is checked against. It cannot forge data under a key it does not hold.
+  Clients that need a stronger binding use `sha256:` or `key:` names.
 
 #### Adding a content-hash namespace
 
@@ -200,14 +212,16 @@ acestream-name = "acestream:" 40HEXDIG-LC
   ([transport file](transport-file.md#content_id--server-assigned),
   [note 75](notes/75-public-content-id-lifecycle.md)). No check can prove that a
   payload belongs to an `acestream:` name. The namespace is therefore **vouched for**:
-  an answer is trusted exactly as much as its source.
+  an answer is trusted exactly as much as its voucher, either a source the user trusts
+  or an attestation key the user trusts ([§7.2](#72-source-chain)).
 - The payload must be `application/x-acestream-transport` and must pass that type's
   acceptance rules, including the source public key requirement
   ([§4.2](#42-applicationx-acestream-transport)). The resolver chooses which stream a
   client joins; it cannot weaken how that stream's data is checked.
 - An answer's chain holds zero to four attestations ([§3.5](#35-resolver-attestation)).
-  They let an answer stay vouched for when it travels through relays or bundles that
-  the client does not trust.
+  When the client trusts one of the attestation keys, the answer stays vouched for even
+  when it travels through relays or bundles that the client does not trust. An
+  attestation by a key the client does not trust adds nothing.
 - Some publishers, including Outpace broadcasts, choose content ids equal to SHA-1 of
   the wrapped transport bytes. A client MAY note that such an answer is
   hash-consistent. It MUST NOT treat that as a general rule or require it, because
@@ -327,8 +341,8 @@ the BEP 44 limit. A typical value is about 120 bytes.
 |---|---|---|---|
 | `h` | 32-byte string | yes | SHA-256 of the target payload. The pointer refers to content `sha256:<hex(h)>`. |
 | `t` | string, 1–64 bytes | yes | The target's media type. It must equal the content record's `media_type`. |
-| `x` | integer | yes | Expiry, in Unix seconds. |
-| `b` | 20-byte string | no | A BEP 9 metadata locator: SHA-1 of the payload bytes, for fetching the payload from peers. |
+| `x` | integer | yes | Expiry, in Unix seconds, at most 30 days ahead ([§7.1](#71-checking-an-answer)). |
+| `b` | 20-byte string | no | A peer locator: SHA-1 of the payload bytes. Defined only for media types with a peer retrieval convention; for `application/x-acestream-transport` it is the key of the non-standard AceStream-compatible convention in [§4.2](#42-applicationx-acestream-transport). |
 | `i` | 20-byte string | no | A swarm hint: the payload's `btih` infohash, so a client can start peer discovery early. |
 
 Single-letter keys keep the value small. Unknown keys are ignored but remain signed.
@@ -356,10 +370,14 @@ example when a broadcast restarts with a new descriptor and infohash. The name s
 the same. The rules for ordering and expiry are in [§7.1](#71-checking-an-answer).
 
 **In the DHT.** A pointer is stored as a BEP 44 mutable item with `k` = public key,
-`salt` = label, `seq`, `v` and `sig` as above. The DHT holds the pointer only: the
-payload is fetched by its hash from a resolver (`GET /v1/resolve/sha256:<hex>`), a
-bundle, or peers over BEP 9 using the `b` locator. BEP 44 items expire from DHT nodes
-after about two hours, so publishers re-put them while the name is in use.
+`salt` = label, `seq`, `v` and `sig` as above. The DHT holds the pointer only. The
+payload is fetched by its hash from a resolver (`GET /v1/resolve/sha256:<hex>`) or a
+bundle. For media types that define a peer retrieval convention, it can also come from
+peers using the `b` locator; that retrieval is optional and specific to the payload type.
+Standard BEP 9 transfers a torrent's info dictionary, not arbitrary payloads, so standard
+BEP 9 peers cannot serve a payload. A generic peer protocol for payloads is future work.
+BEP 44 items expire from DHT nodes after about two hours, so publishers re-put them
+while the name is in use.
 
 ### 3.5 Resolver attestation
 
@@ -385,7 +403,7 @@ relays or bundles.
 | `h` | 32-byte string | yes | SHA-256 of the payload. |
 | `t` | string | yes | The payload's media type. |
 | `i` | integer | yes | Issue time, in Unix seconds. |
-| `x` | integer | yes | Expiry, in Unix seconds. `i < x <= i + 2,592,000` (30 days). |
+| `x` | integer | yes | Expiry, in Unix seconds. `i < x <= i + 2,592,000` (30 days). Attestations for live mappings SHOULD use at most 24 hours, which limits replay ([§10](#10-security-considerations)). |
 | `o` | string | no | The origin the attester claims for the mapping ([§7.3](#73-provenance)), for example `catalog`. Informational only. |
 
 **Signing input:**
@@ -400,8 +418,9 @@ still use separate keys for attestations and for any `key:` names they own.
 
 A resolver that attests answers lists its keys in `GET /v1/info`
 ([§5.6](#56-get-v1info)). A key from `/v1/info` is only as trustworthy as the
-connection that delivered it. A client that wants attestations to carry trust through
-untrusted relays pins the key in its own configuration.
+connection that delivered it, and a client never trusts a key just because it was
+listed there. For attestations to carry trust through untrusted relays and bundles, the
+user configures the key as a trusted attester ([§7.2](#72-source-chain)).
 
 ### 3.6 Record sets and chains
 
@@ -431,8 +450,8 @@ so there is no multi-hop resolution and no possibility of loops. A later revisio
 define name-to-name pointers. It would bound their depth to at most 4, and it would
 need a new namespace or a new protocol version, because v1 clients reject such chains.
 
-`provenance` is described in [§7.3](#73-provenance). It is not signed, and it never
-raises trust.
+`provenance` is optional and described in [§7.3](#73-provenance). Its `origin` defaults
+to `unknown` and its `hops` to `0`. It is not signed, and it never raises trust.
 
 ## 4. Payload media types
 
@@ -450,11 +469,12 @@ rules. An unknown or unsupported media type makes the answer unusable from that 
 4. acceptance rules, including the **end-to-end integrity anchor**: what stream data
    is checked against, independent of the resolver. A format without such an anchor
    cannot be registered;
-5. synthetic test vectors.
+5. optionally, a peer retrieval convention, stated as standard or not;
+6. synthetic test vectors.
 
 | media type | status | integrity anchor | derivations |
 |---|---|---|---|
-| `application/x-acestream-transport` | registered (v1) | live: per-piece source signatures under the descriptor's public key; VOD: SHA-1 piece hashes | `sha256`, `btih` |
+| `application/x-acestream-transport` | registered (v1) | live: per-piece RSA source signatures under the descriptor's public key; VOD: SHA-1 piece hashes | `sha256`; `btih` for live payloads only |
 
 New open descriptor formats, for example a future Outpace descriptor that is neither
 encrypted nor AceStream-specific, are registered by revising this document with a new
@@ -465,43 +485,85 @@ privately. Clients treat those as unknown unless explicitly configured.
 ### 4.2 `application/x-acestream-transport`
 
 **Payload bytes.** The complete wrapped transport file, exactly as the AceStream
-catalog's `torrent` field carries it after base64 decoding: the 18-byte
-`AceStreamTransport` magic, the 2-byte version, then the AES-128-CBC body. It is not the
-decrypted descriptor. The format is in [transport file](transport-file.md). The AES
-layer uses a fixed public key and IV; it is obfuscation, not confidentiality.
+catalog's `torrent` field carries it after base64 decoding. It is not the decrypted
+descriptor. The format is in [transport file](transport-file.md):
+
+1. the 18-byte ASCII magic `AceStreamTransport`;
+2. the 2-byte version, which must be `00 02`;
+3. a body of one or more 16-byte blocks: AES-128-CBC under the fixed protocol key and
+   IV, with PKCS#7 padding (every padding byte checked). The AES layer uses a fixed
+   public key; it is obfuscation, not confidentiality;
+4. the plaintext is exactly one bencoded dictionary with no trailing bytes: the
+   **descriptor**.
 
 **Maximum size.** 1 MiB, which matches Outpace's existing catalog and transport-URL
 limits.
 
+**Classification.** The descriptor is classified before any other rule:
+
+| condition | result |
+|---|---|
+| `type` is the byte string `hls` | **rejected**. An HLS origin descriptor carries a `manifest_url` and no piece geometry. It has no integrity anchor, and accepting it would redirect players to an arbitrary URL. |
+| a `files` key is present (any value) | **rejected**: multi-file descriptors are not supported. |
+| no `pieces` key | **live** |
+| `pieces` is a non-empty byte string whose length is a multiple of 20 | **VOD** |
+| `pieces` is anything else | **invalid** |
+
+**Acceptance rules.** A payload is accepted only if all the rules for its class hold.
+
+For every descriptor:
+
+1. **Protection.** `premium` absent, or the integer `0`, means public. The integer `1`
+   means protected, and the payload is rejected (premium content is out of scope). Any
+   other value is invalid.
+2. **Geometry.** `piece_length` and `chunk_length` are present positive integers.
+   `chunk_length` is exactly 16,384 (the AceStream wire constant). `piece_length` is a
+   multiple of it and at most 8 MiB (8,388,608).
+
+For a **live** descriptor, it must carry a **source public key that can verify pieces**:
+
+3. `authmethod` is the byte string `RSA`.
+4. `pubkey` is at most 2048 bytes and is a DER-encoded (not BER) X.509
+   `SubjectPublicKeyInfo` with no trailing bytes, where:
+   - the algorithm OID is `rsaEncryption` (1.2.840.113549.1.1.1);
+   - the `subjectPublicKey` bit string holds a DER PKCS#1 `RSAPublicKey`;
+   - the modulus `n` is odd and 512 to 8192 bits long;
+   - the public exponent `e` is odd, `3 <= e <= 2^33 - 1`, and `e < n`.
+
+   Each piece's source signature is as long as the modulus in bytes. A `pubkey` that
+   fails any of these checks is **rejected**, never treated as absent: a player that
+   cannot parse the key would otherwise play the stream unsigned, so a junk key would
+   silently turn verification off. A live descriptor that fails these rules is never
+   accepted from any source defined by this protocol; only the catalog compatibility
+   path, which is outside this protocol, has its own rules.
+
+For a **VOD** descriptor:
+
+5. `length` is a positive integer, and the number of 20-byte piece hashes in `pieces`
+   equals `ceil(length / piece_length)`.
+
+The tracker list and other metadata outside the infohash selector are hints
+([§2.4](#24-content-hash-namespaces)).
+
 **Derivations.**
 
 - `sha256`: SHA-256 of the payload bytes.
-- `btih`: the swarm infohash derived from the decoded descriptor, by the selector rules
-  in [transport file § Infohash derivation](transport-file.md#infohash-derivation--validated-corrected-2026-07-01)
-  (live descriptors use the fifteen-key selector; legacy wrapped VOD uses the six-field
-  selector).
-- BEP 9 locator (`b` in pointers): SHA-1 of the payload bytes.
+- `btih`: **live payloads only**. It is the swarm infohash derived from the decoded
+  descriptor by the live fifteen-key selector in
+  [transport file § Infohash derivation](transport-file.md#infohash-derivation--validated-corrected-2026-07-01).
+  A VOD payload has no `btih` derivation in this protocol ([§2.4](#24-content-hash-namespaces)).
 
-**Acceptance rules.** A payload is accepted only if all of the following hold:
-
-1. it decodes as a transport file (magic, version, valid PKCS#7 padding, one bencoded
-   dictionary with no trailing data);
-2. its protection field classifies as public; a protected (premium) descriptor is
-   rejected;
-3. piece and chunk geometry are valid: a chunk length of 16,384 bytes (the AceStream
-   wire constant) and a positive piece length that is a multiple of it and at most
-   8 MiB;
-4. **a live descriptor carries a source public key**: `authmethod` is the byte string
-   `RSA`, and `pubkey` is a non-empty byte string of at most 2048 bytes. Live stream
-   data is checked against this key piece by piece, so the descriptor alone decides
-   which source a client trusts. A live descriptor without one is **never** accepted
-   from any source defined by this protocol. Only the AceStream catalog compatibility
-   path, which is outside this protocol, has its own rules;
-5. a VOD descriptor carries its piece hashes, consistent with its length and piece
-   length.
-
-The tracker list and other metadata that the infohash does not cover are hints
-([§2.4](#24-content-hash-namespaces)).
+**Peer retrieval (non-standard, optional).** AceStream-compatible peers, Outpace
+broadcasts among them, use their own convention to serve a wrapped transport.
+The key is `SHA-1(payload)`, the pointer's `b` locator. A peer that holds the payload
+announces that key on trackers and the DHT as if it were an infohash. On a peer
+connection for that key, it sends the payload bytes through the `ut_metadata`
+extension message format. The receiver checks `SHA-1` against the key, then the
+content hash. This is **not standard BEP 9**: BEP 9 transfers a torrent info
+dictionary whose SHA-1 is the infohash, and ordinary BitTorrent peers do not serve
+payloads this way. Outpace implements it as its raw-hash metadata path
+([note 63](notes/63-bep9-content-id-policy.md)). Clients MAY use it; resolvers and
+bundles remain the portable ways to fetch a payload.
 
 ## 5. HTTP API `/v1`
 
@@ -573,8 +635,11 @@ This is a record set ([§3.6](#36-record-sets-and-chains)) plus:
 - `stale` (optional, default `false`): `true` when a relay serves a cached answer because
   its upstream sources failed ([§8](#8-relay-behaviour)).
 
-For a `key:` name, `ttl` MUST NOT exceed the pointer's `x - now`; for an attested
-answer, it MUST NOT exceed the earliest attestation `x - now`.
+For a `key:` name, `ttl` MUST NOT exceed `max(0, x - now)` for the pointer's `x`. For
+an attested answer, it MUST NOT exceed `max(0, x - now)` for the earliest attestation
+`x`. An answer inside the clock-skew window (`x < now <= x + S`) is still acceptable
+([§7.1](#71-checking-an-answer)) but carries `ttl` 0: it may be used for the request
+that fetched it and is not cached. Past `x + S` it is not served at all.
 
 **Not found (`404`):**
 
@@ -621,7 +686,9 @@ Request (at most **16 KiB**):
 ```
 
 - 1 to **32** names. Duplicate names after normalisation, invalid names or unsupported
-  namespaces reject the whole request with `400`. Clients check `/v1/info` first.
+  namespaces reject the whole request with `400`. The error body gives the zero-based
+  `index` of the first offending name ([§5.7](#57-errors-and-rate-limits)). Clients
+  check `/v1/info` first.
 - Response `200`, at most **4 MiB**:
 
   ```json
@@ -633,7 +700,10 @@ Request (at most **16 KiB**):
   `retry_after` in place of the header.
 - When the body would otherwise exceed 4 MiB, a resolver MAY omit `content` from
   `found` results and give `"content_ref": "sha256:<hex>"` instead. The client fetches
-  that hash with `GET /v1/resolve/sha256:<hex>` and checks it as usual.
+  that hash with `GET /v1/resolve/sha256:<hex>` and checks it as usual. Only a resolver
+  that serves and advertises the `sha256` namespace in `/v1/info` may elide content; one
+  that does not must stay within the limit by answering fewer names per request (it
+  lowers `max_batch_names`).
 - Batch answers carry no HTTP caching headers (`Cache-Control: no-store`). Each result's
   `ttl` or `negative_ttl` governs reuse.
 - A resolver counts every name in a batch towards its rate limits.
@@ -675,7 +745,7 @@ Reserved for publishing self-certifying records. It is **not part of v1 conforma
 ```
 
 - `namespaces` and `media_types` list what this resolver answers. A client does not
-  send it names in other namespaces.
+  send it names in other namespaces. A resolver that uses `content_ref` lists `sha256`.
 - `attestation_keys` is empty when the resolver does not attest. It may list more than
   one key during a key rollover.
 - `limits` lists this resolver's limits. A resolver MAY lower any limit, but never
@@ -687,8 +757,10 @@ Reserved for publishing self-certifying records. It is **not part of v1 conforma
 ### 5.7 Errors and rate limits
 
 Errors have the form `{ "error": { "code": "<token>", "message": "<text>" } }`.
-Messages are for humans, and MUST NOT echo tokens. Errors are not outcomes: they mean
-the request could not be considered.
+Messages are for humans, and MUST NOT echo tokens. For a batch request rejected because
+of one name, the error object also has `"index": <n>`, the zero-based position of the
+first offending name. Errors are not outcomes: they mean the request could not be
+considered.
 
 | HTTP | `code` | when |
 |---|---|---|
@@ -787,6 +859,10 @@ including the last; there are no CRs and no blank lines.
    {"bundle_signature":{"key":"<64 hex ed25519 public key>","sig":"<base64 signature>"}}
    ```
 
+   The line is an object whose **only** member is `bundle_signature`, whose value has
+   exactly the members `key` and `sig`. Any other member makes the bundle invalid. A
+   line with a `bundle_signature` member is never read as an entry.
+
 The whole file is at most **64 MiB**. Recommended file extension: `.resolver-bundle`.
 
 ### 6.2 Signature
@@ -803,10 +879,23 @@ Hashing first lets a reader verify a large bundle in one streaming pass. Because
 signature line must be last, truncating a signed bundle removes the signature. An
 importer that expects a key then rejects the file instead of accepting a prefix of it.
 
-What a signature means: the signer vouches for the bundle's vouched-for entries
-(`acestream:` names). Signed or not, self-checking and self-certifying entries are
-checked on their own. A signature never makes an entry pass a check it would otherwise
-fail.
+Verification is strict ed25519, as for pointers ([§7.1](#71-checking-an-answer)): the
+key must be a canonical encoding of a point that is not of small order.
+
+What a signature means depends on the reader's configuration:
+
+- **With an expected key configured** for the import or file source, the signature must
+  verify under that key. The signer then vouches for the bundle's vouched-for entries
+  (`acestream:` names), and those entries carry the provenance "bundle signed by
+  `<key>`".
+- **Without an expected key**, a valid signature proves only that the file is intact.
+  Anyone can sign a bundle with a key of their own, so the signature says nothing about
+  who made the mappings. The entries carry "unsigned bundle" provenance, exactly as if
+  the signature line were absent.
+
+Signed or not, self-checking and self-certifying entries are checked on their own. A
+signature never makes an entry pass a check it would otherwise fail. Attestations inside
+entries are evaluated independently of the bundle signature ([§7.2](#72-source-chain)).
 
 ### 6.3 Reading rules
 
@@ -828,9 +917,11 @@ fail.
   not answer.
 - Each entry is checked exactly as an API answer for its namespace would be
   ([§7.1](#71-checking-an-answer)), at import time and again when it answers.
-- Unsigned bundles MAY be accepted. Their vouched entries then carry the provenance
-  "unsigned bundle", and implementations SHOULD warn. An importer configured with an
-  expected key requires a valid signature by that key.
+- Unsigned bundles, and signed bundles read without an expected key, MAY be accepted.
+  Their vouched entries then carry the provenance "unsigned bundle", and implementations
+  SHOULD warn. Such entries are usable only if the user trusts that bundle as a source
+  for `acestream:`, or if an entry carries an attestation by a key the user trusts.
+  An importer configured with an expected key requires a valid signature by that key.
 - Bundles are user data. They are never committed to a repository and never contain
   real identifiers in public fixtures.
 
@@ -865,10 +956,14 @@ equals `d`.
    ([§3.4](#34-pointer-record)), and verify `sig` under `k`. Use strict verification:
    reject non-canonical encodings and small-order keys, as `verify_strict` does in
    `ed25519-dalek`.
-4. `now <= x + S`; otherwise the pointer has expired.
+4. `now <= x + S`, otherwise the pointer has expired; and `x <= now + 2,592,000 + S`,
+   otherwise its expiry is too far ahead (at most 30 days, as for attestations). A
+   pointer inside the skew window (`x < now <= x + S`) is accepted with `ttl` 0
+   ([§5.3](#53-get-v1resolvename)).
 5. `content.hash == "sha256:" + hex(h)` and `content.media_type == t`.
-6. If `b` is present, it equals SHA-1 of the payload. If `i` is present, it equals the
-   payload's derived `btih`.
+6. If `b` is present, the media type defines a peer locator and `b` equals it (SHA-1 of
+   the payload for `application/x-acestream-transport`). If `i` is present, the payload
+   has a `btih` derivation (for AceStream transports, it is live) and `i` equals it.
 7. **Sequence memory.** The client remembers the highest `seq` it has accepted for each
    `key:` name, at least for the life of the process; it SHOULD persist this in a
    bounded store. It rejects a pointer with a lower `seq`. A pointer with an equal `seq`
@@ -877,18 +972,24 @@ equals `d`.
 
 **`acestream:<id>`:**
 
-1. Every attestation in the chain must be valid, even when none is required. The client
-   decodes `a` (at most 1024 bytes, canonical bencode, the required keys present) and
-   checks:
+1. Every attestation in the chain must be valid, even one by a key the client does not
+   trust. The client decodes `a` (at most 1024 bytes, canonical bencode, the required
+   keys present) and checks:
    - `n` equals the name, `h` equals the content hash and `t` equals `media_type`;
    - `i <= now + S`, `now <= x + S` and `i < x <= i + 2,592,000`;
-   - the signature verifies over `"open-resolver-v1 attestation" 0x00 a` under `key`.
+   - `key` is a canonical encoding of a point that is not of small order, and the
+     signature verifies strictly over `"open-resolver-v1 attestation" 0x00 a` under it.
 
    An invalid attestation rejects the whole answer.
-2. If the user configured attestation keys for this source, at least one attestation
-   must be signed by one of those keys. Without configured keys, the answer is vouched
-   for by the source itself: the HTTPS resolver, or the bundle signer or importer.
-3. The source must be one the user trusts for `acestream:` ([§7.2](#72-source-chain)).
+2. The answer is vouched for under one of the two trust modes in
+   [§7.2](#72-source-chain): it comes from a source trusted for `acestream:` (meeting
+   that source's pinned keys, if any), or it carries a valid attestation by a key in the
+   client's trusted attester set.
+3. **Replay.** For each attestation by a trusted key, the client remembers the highest
+   `i` it has accepted for the pair (name, attester key). It keeps this at least for the
+   life of the process, in a bounded store, and rejects an attestation by that key for
+   that name with a lower `i`. When several acceptable answers for a name are at hand at
+   once, the client prefers the one whose trusted attestation has the highest `i`.
 
 ### 7.2 Source chain
 
@@ -897,11 +998,21 @@ in AceStream-compatible clients, the AceStream catalog. This section is the
 interoperable core of Outpace's chain policy (#612); details such as timings are local
 choices.
 
-- **Trust per namespace.** Each source has a trust level for each namespace it serves.
-  Any source may answer self-checking and self-certifying names. Only sources the user
-  explicitly configured as trusted for a vouched namespace may answer it. A `key:`
-  pointer found in the DHT, for example, needs no trust in the DHT; an `acestream:`
-  answer from a bundle needs the user to have accepted that bundle as a voucher.
+- **Trust per namespace.** Any source may answer self-checking and self-certifying
+  names: a `key:` pointer found in the DHT, for example, needs no trust in the DHT. A
+  vouched namespace (`acestream:`) is accepted under one of two trust modes, both
+  configured by the user:
+  - **Source trust.** The user marks a source (a resolver, or a bundle with or without
+    an expected signer key) as trusted for `acestream:`. Its answers are accepted with
+    or without attestations. The user MAY also pin a key set `K_S` **for that source**;
+    each answer from it must then carry a valid attestation by a key in `K_S`.
+  - **Attester trust.** The user configures one **client-wide** set `K` of trusted
+    attestation keys. An answer from **any** source, including untrusted relays,
+    bundles of unknown origin and sources not trusted for `acestream:`, is accepted
+    when it carries a valid attestation by a key in `K`.
+
+  An answer that meets neither mode is not acceptable. Provenance records the delivering
+  source and, when an attestation made the answer acceptable, the attester key.
 - **Parallel and staggered.** Clients MAY ask sources in parallel with staggered starts,
   in their configured order. The first **acceptable** answer wins: one that passes
   [§7.1](#71-checking-an-answer) and comes from a source trusted for the namespace.
@@ -915,10 +1026,13 @@ choices.
   and for how long (honouring `Retry-After`). It skips or delays that source instead of
   waiting through its timeout on every lookup.
 - **Saved copies only after errors.** Cached answers past their `ttl` may be used only
-  when every fresh attempt is unavailable ("stale-if-error"). A stale answer never
-  outlives its pointer's or attestation's `x`. Content records are immutable, so they
-  may be kept longer in a bounded cache, but they answer a name only through a valid
-  chain.
+  when every fresh attempt is unavailable ("stale-if-error"). Every cached answer
+  records when it was fetched. A stale answer never outlives its pointer's or
+  attestation's `x`. A stale vouched answer (`acestream:`) is also limited to the
+  smaller of the source's `stale-if-error` value and **7 days** (604,800 seconds) after
+  its `ttl` ran out, counted from the fetch time; with no `stale-if-error` value, the
+  limit is 7 days. Content records are immutable, so they may be kept longer in a
+  bounded cache, but they answer a name only through a valid chain.
 
 ### 7.3 Provenance
 
@@ -926,6 +1040,8 @@ Every accepted answer is labelled with its provenance:
 
 - the **source** that delivered it: a resolver URL, a bundle file and its signer, the
   DHT, the catalog or a local store;
+- the **attester key**, when an attestation made the answer acceptable
+  ([§7.2](#72-source-chain));
 - the **origin** that source claims, from the record set's `provenance.origin`;
 - `hops`, the number of relays the answer passed through, as claimed.
 
@@ -938,7 +1054,7 @@ Registered origin tokens:
 | `operator` | The resolver's operator entered or confirmed the mapping. |
 | `bundle` | The answer was imported from a bundle. |
 | `dht` | A pointer fetched from the BitTorrent DHT. |
-| `peer` | A payload fetched from peers over BEP 9. |
+| `peer` | A payload fetched from peers, through a payload type's peer retrieval convention ([§4.2](#42-applicationx-acestream-transport)). |
 | `unknown` | No claim. |
 
 Clients ignore unknown tokens and treat them as `unknown`.
@@ -979,7 +1095,10 @@ other relays.
 - **Outcomes.** Found if any upstream gives an acceptable answer. Not found only if
   every upstream answered definitively (its `negative_ttl` is at most the smallest
   upstream one). Otherwise unavailable, unless a stale cached answer is still within
-  every expiry; it is then served with `"stale": true`.
+  every expiry and the stale limits of [§7.2](#72-source-chain); it is then served with
+  `"stale": true` and `ttl` 0.
+- **Fetch times.** A relay records when it fetched each cached answer and measures its
+  stale limits from that time, never from when it last served the answer.
 - **Bounded.** The cache is bounded in entries and bytes, and batch fan-out to
   upstreams is bounded and rate-limited.
 - **No logs of names.** A relay does not log names, tokens or content hashes at default
@@ -1002,6 +1121,15 @@ other relays.
   address. The key itself is public, and the target links lookups for the same name.
 - **No names in logs.** This applies to resolvers, relays and clients at default
   verbosity.
+- **Cache probes.** A relay's cache is shared by its users. Response time, `ttl`,
+  `stale` and found versus not-found can reveal whether another user recently resolved
+  a name. Relays SHOULD give tokens only to users who may learn this about each other.
+  They MAY add jitter or answer from the cache only for names the same token asked for
+  before.
+- **Write probes.** On a resolver that implements the reserved `PUT`, a
+  `content_required` error reveals that the resolver does not hold a content hash, and
+  its absence reveals that it does. `PUT` therefore requires a token with write
+  permission, and its answers are rate-limited like lookups.
 - **Bundles are personal data.** A bundle shows what its creator watched. Sharing one
   shares that.
 
@@ -1017,18 +1145,32 @@ other relays.
 - **Denial.** Any source can lie with "not found" or stay silent. Several independent
   sources and the definitive-not-found rules limit the damage. Clients never cache a
   not-found answer longer than its clamped `negative_ttl`.
-- **Rollback.** Sequence memory and pointer expiry bound replay of old pointers. A
-  fresh client has no memory, so it can be rolled back to any pointer that has not
-  expired. Publishers SHOULD keep expiries short, for example at most a few days for
-  live streams.
+- **Rollback.** Sequence memory and pointer expiry bound replay of old pointers. Pointer
+  expiry is at most 30 days ahead. A fresh client has no memory, so it can be rolled
+  back to any pointer that has not expired. Publishers SHOULD keep expiries short, for
+  example at most a few days for live streams.
+- **Attestation replay.** Within its validity, an older attestation can be replayed to a
+  client that has not yet seen a newer one by the same key, for example after a mapping
+  changed. Clients remember the highest `i` per name and attester key and prefer the
+  newest attestation, and live mappings SHOULD use an `x` of at most 24 hours. A fresh
+  client is still exposed for the remaining validity of any attestation it is shown.
 - **Key compromise.** v1 has no revocation. An attacker holding a `key:` private key
   can publish a pointer with the maximum `seq`. The owner then moves to a new name. A
   future revision may add a signed revocation record.
-- **Attestation keys** are trust anchors only when the client pins them. A key learned
-  from `/v1/info` over an untrusted relay proves nothing.
-- **SHA-1.** It is used only where BitTorrent requires it: `btih` names, BEP 44 DHT
-  targets and BEP 9 locators. Every binding between a pointer and content uses
-  SHA-256. The limits of `btih` are in [§2.4](#24-content-hash-namespaces).
+- **Attestation keys** are trust anchors only when the user configures them
+  ([§7.2](#72-source-chain)). A key learned from `/v1/info` over an untrusted relay, or a
+  key that signs a bundle read without an expected key, proves nothing. Attestation and
+  bundle signatures use the same strict ed25519 verification as pointers.
+- **SHA-1.** It is used only where BitTorrent or AceStream requires it: `btih` names,
+  BEP 44 DHT targets and the AceStream peer locator. Every binding between a pointer or
+  attestation and content uses SHA-256. The limits of `btih` are in
+  [§2.4](#24-content-hash-namespaces); it is defined only for live payloads, because the
+  wrapped VOD identity does not cover piece hashes.
+- **Source keys.** A live payload's RSA key must parse and be usable for per-piece
+  signature checks ([§4.2](#42-applicationx-acestream-transport)). A key a player cannot
+  parse would make it play the stream unsigned, so such payloads are rejected.
+- **Peer retrieval.** The AceStream peer convention is optional and non-standard. A
+  payload fetched that way passes the same checks as one from any other source.
 - **Signature domains.** Pointers, attestations and bundles use distinct signing
   inputs: the BEP 44 buffer starts with `3:seq` or `4:salt`, and the others start with
   their `open-resolver-v1 …` domain strings and a NUL byte. A signature valid in one
@@ -1036,6 +1178,7 @@ other relays.
 - **Parsing.** Every input is bounded before it is parsed: names, JSON depth, base64
   and bencode lengths, payloads, bodies, batch sizes, bundle lines and files. Bencode
   values must be canonical, and duplicate JSON members or bencode keys are rejected.
+  Bencoded `v` and `a` values, unknown keys included, nest at most 8 containers deep.
   Decompression is bounded.
 - **No server-side fetching.** Names never contain URLs, and no namespace makes a
   resolver fetch an address taken from a request. A resolver contacts only its
@@ -1049,13 +1192,16 @@ other relays.
 
 ## 11. Test vectors
 
-Every value below is synthetic. Keys come from fixed, obviously synthetic seeds. The
-payload is the synthetic transport committed at
-[`tests/vectors/catalog/response.xml`](../../tests/vectors/catalog/response.xml)
-(name `Synthetic`, pubkey `synthetic-key`, tracker under `example.invalid`). The only
-content id is the placeholder. The vectors were computed with a throwaway script. The
-BEP 44 signing input it uses reproduces both signatures published in BEP 44's own test
-vectors.
+Every value below is synthetic. The ed25519 keys come from fixed, obviously synthetic
+seeds. The payload is a synthetic live transport generated for this document: name
+`Synthetic`, a 1024-bit RSA source key generated for it, and a tracker under
+`example.invalid`. The only content id is the placeholder. The vectors were computed
+with a throwaway script. Its BEP 44 signing input reproduces both signatures published
+in BEP 44's own test vectors. Outpace's live transport decoder accepts the payload with
+a 128-byte piece signature length and derives the same infohash.
+
+Unless a vector says otherwise, it is evaluated at **`now` = 1796083200**
+(2026-12-01T00:00:00Z).
 
 ### 11.1 Keys
 
@@ -1067,36 +1213,44 @@ vectors.
 
 ### 11.2 Content record
 
-Payload: 212 bytes.
+Payload: 356 bytes.
 
 ```text
-QWNlU3RyZWFtVHJhbnNwb3J0AAJJPutWVYcu6KpFqotiPEFP0CZtujyCUV/CpGmf8qA6mS6IjO05ydZsUocGWYd7G8ow8gu8YlVHYdKyPFFsCLYNLDipZ0X+NyA0BpKOdYzwlVc5U676ilV4yiI70nr6NSGXugNVcygwvbDxzSRzPuatGChOP/6cISVemkbwA8/z7wDq0jv+Nd3Wstev7V0jrxFMeYonmCcmiAX3x9QUTKSMCi8agTozXTZ9roETqbfDZs7P1cob2OvRbvzPHt0RRfc=
+QWNlU3RyZWFtVHJhbnNwb3J0AAJJPutWVYcu6KpFqotiPEFP0CZtujyCUV/CpGmf8qA6mS6IjO05ydZsUocGWYd7G8ow8gu8YlVHYdKyPFFsCLYNLDipZ0X+NyA0BpKOdYzwlVc5U676ilV4yiI70nr6NSEQR+pRT8QONJiD0rk35XyENYubamu+vBJHyyCBEN3Udyqne2jHH1o3YvlAGP5jd65iQgPY54Shz293ZaBVCsyesFUDFgZM6mpmKIAQPkw/cSWOJYGbWIVNW6eu7spRlF35olRX0FY2gTRm/q/AsitNVoiFK7EGt7KruQEudT9pQUU3dm8zmZKHO5azy2i2/HdhXIRNOhVdBglbPujnUm/hlF0bFWJ/NAh7XAhP/tip5vCe0Y3XG1CILDm53MtR1dibMKNb6KV1m/HIjkQzRwnfjRWe04x88qd2hlR0UxI14YHi3dMB+TZhjkn0SV7T2fI=
 ```
 
 | value | result |
 |---|---|
-| decoded descriptor | `authmethod=RSA`, `bitrate=1000000`, `chunk_length=16384`, `name=Synthetic`, `piece_length=65536`, `pubkey=synthetic-key`, one tracker; live; passes [§4.2](#42-applicationx-acestream-transport) |
-| content hash | `sha256:3dbd6d475f06c759de54db58dacd7952f96cdc29287b11367c4a60784e32a079` |
-| `btih` derivation | `3fcaa32b32a75d1b1524bdd5bb9120a0f48e534f` |
-| BEP 9 locator (SHA-1 of payload) | `6f6c6a3de5d65944cf8328f0ae2059a200d99192`, the fixture's existing `checksum` |
+| decoded descriptor | `authmethod=RSA`, `bitrate=1000000`, `chunk_length=16384`, `name=Synthetic`, `piece_length=65536`, `pubkey` = 162-byte RSA `SubjectPublicKeyInfo` (1024-bit modulus, `e` = 65537), one tracker; no `pieces`, so live; passes [§4.2](#42-applicationx-acestream-transport) |
+| content hash | `sha256:a8a2475904ff54d7046d19f6b979dff32654611c5fe425bc8c1a3bfbc4b489ab` |
+| `btih` derivation (live) | `428c4ef147d86acbdcc1950c152190a31b023c49` |
+| AceStream peer locator (SHA-1 of payload) | `87c82ff192d0bc8f82be57a91ad4765562cbd6fb` |
 
-So `GET /v1/resolve/sha256:3dbd6d475f06c759de54db58dacd7952f96cdc29287b11367c4a60784e32a079`
-and `GET /v1/resolve/btih:3fcaa32b32a75d1b1524bdd5bb9120a0f48e534f` both answer with
+So `GET /v1/resolve/sha256:a8a2475904ff54d7046d19f6b979dff32654611c5fe425bc8c1a3bfbc4b489ab`
+and `GET /v1/resolve/btih:428c4ef147d86acbdcc1950c152190a31b023c49` both answer with
 an empty chain and this content record. Uppercase forms of either name normalise to
 these.
+
+**Negative: a source key that does not parse.** The synthetic transport in
+[`tests/vectors/catalog/response.xml`](../../tests/vectors/catalog/response.xml) has the
+same shape, but its `pubkey` is the 13-byte string `synthetic-key`. Its content hash is
+`sha256:3dbd6d475f06c759de54db58dacd7952f96cdc29287b11367c4a60784e32a079`. It **fails**
+acceptance rule 4 and is rejected for every name, including that `sha256:` name. A
+player that ignored rule 4 would treat the stream as unsigned: Outpace's decoder reports
+no signature length for it.
 
 ### 11.3 Pointer record
 
 Name: `key:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c/demo`,
-salt `demo`, `seq` 7, expiry `x` = 1798761600 (2027-01-01T00:00:00Z).
+salt `demo`, `seq` 7, expiry `x` = 1796688000 (`now` + 7 days).
 
 `v` (120 bytes) is the canonical bencoding of
-`{b: <20-byte locator>, h: <32-byte hash>, t: "application/x-acestream-transport", x: 1798761600}`:
+`{b: <20-byte locator>, h: <32-byte hash>, t: "application/x-acestream-transport", x: 1796688000}`:
 
 ```text
-v (base64)  ZDE6YjIwOm9saj3l1llEz4Mo8K4gWaIA2ZGSMTpoMzI6Pb1tR18Gx1neVNtY2s15Uvls3CkoexE2fEpgeE4yoHkxOnQzMzphcHBsaWNhdGlvbi94LWFjZXN0cmVhbS10cmFuc3BvcnQxOnhpMTc5ODc2MTYwMGVl
+v (base64)  ZDE6YjIwOofIL/GS0LyPgr5XqRrUdlViy9b7MTpoMzI6qKJHWQT/VNcEbRn2uXnf8yZUYRxf5CW8jBo7+8S0iasxOnQzMzphcHBsaWNhdGlvbi94LWFjZXN0cmVhbS10cmFuc3BvcnQxOnhpMTc5NjY4ODAwMGVl
 signed      "4:salt4:demo3:seqi7e1:v" || v
-sig         C58EDP/qZ4b688N58t/R6pIWckiUTmkEo88FuvpPlNuU87Fzfj1xC1LmI1CfZK2yodCkZH+FME8S8YK7K3ndBw==
+sig         C468BJQa1i7l8XP6ArHDgVmpvERer56bS2Ra7z2baqxbLHbL2dQOKShbHETSAEwc7GtOpAfamPf7u1sKxe18AA==
 DHT target  SHA-1(public key || "demo") = 23c824b3a4531d0f2fe8910063fa37ab741a93b1
 ```
 
@@ -1104,15 +1258,26 @@ The same `v` signed with other inputs, for the replacement and negative cases:
 
 | case | signature (base64) | expected result |
 |---|---|---|
-| `seq` 8, salt `demo` | `k6sSb3Kg+Ghcw5Dy/7VZ4I1woodavkXwCfhOBitxGs9oQ0Ti3q1pj4BuJuFThuc8MBqjkrNzLS/SOR7WwOzFBg==` | valid; replaces `seq` 7 |
-| `seq` 6, salt `demo` | `AEAJHbX2+PGICxtV5uKPxvFZ1T1v1rs3lO4786j7bYXZ5sE+F5o7oe6LI5msuUo0hJjgLEJRx0i6sHwBaBxVAg==` | valid signature; rejected as stale by a client that has seen `seq` 7 |
-| `seq` 7, no salt | `xkH8K/l0TO4ZJd6nAfPohVRcZY3QiINee3Lo2kvaSGfwLnAsqphLZhQzW4TB3T2PRQ7U02TTHTqpfzYh4csIAA==` | valid for `key:8a88…6f5c` (no label) only |
+| `seq` 8, salt `demo` | `8ctxtF969Fr7AIVshSj/qb6eQmr2Z2fhgkGFB9jBFeHKN+2ZbWgFj65TfHZ52Y4zKOgx3UK0siKkmOYAobuoBg==` | valid; replaces `seq` 7 |
+| `seq` 6, salt `demo` | `bnuFq64WiqqhxNf2B6RTXSFlww7/aWY8nW6nvCggoWw/pzRywJYrqsjjZWpoBaUde7sM1ubZX7s95Jnsjs1RDA==` | valid signature; rejected as stale by a client that has seen `seq` 7 |
+| `seq` 7, no salt | `togdKTzPO5EkMIxl5dRCAY50R4hADlC9p2u8/jYVdiTsSmmbI5XxU6OOSgJsgGPSeB0Kn1ubgCrg+Bqw70S5Dg==` | valid for `key:8a88…6f5c` (no label) only |
 
-Negative checks against the `seq` 7 record:
+**Expiry too far ahead.** `seq` 9 with `x` = 1798761600 (`now` + 31 days):
+
+```text
+v (base64)  ZDE6YjIwOofIL/GS0LyPgr5XqRrUdlViy9b7MTpoMzI6qKJHWQT/VNcEbRn2uXnf8yZUYRxf5CW8jBo7+8S0iasxOnQzMzphcHBsaWNhdGlvbi94LWFjZXN0cmVhbS10cmFuc3BvcnQxOnhpMTc5ODc2MTYwMGVl
+signed      "4:salt4:demo3:seqi9e1:v" || v
+sig         flnNdpAb85IdIBsXMKiWkYXWI+1XOcgZf3QtmC1mmUeV+zd31UPIFuwzoJyJNFJKCQItb/Up8I6qk3JUJevtDA==
+```
+
+The signature is valid, but `x > now + 2,592,000 + S`, so the pointer is rejected.
+
+Other checks against the `seq` 7 record:
 
 - the `seq` 7 signature presented for the unlabelled name, or with `seq` changed to 8
   without re-signing, fails verification;
-- evaluated at `now` = 1798761901 (`x + S + 1`), the pointer has expired;
+- at `now` = 1796688001 (`x + 1`, inside the skew window) the pointer is accepted with
+  `ttl` 0; at `now` = 1796688301 (`x + S + 1`) it has expired;
 - the same pointer with any payload byte changed fails at the content hash;
 - the same pointer with a payload whose SHA-1 differs from `b` (even if a fresh pointer
   were signed for its SHA-256) fails the locator check.
@@ -1120,20 +1285,36 @@ Negative checks against the `seq` 7 record:
 ### 11.4 Attestation
 
 Name `acestream:0123456789abcdef0123456789abcdef01234567` (the placeholder), resolver
-key from [§11.1](#111-keys), `i` = 1796083200, `x` = 1796688000 (7 days later), `o`
+key from [§11.1](#111-keys), `i` = 1796083200, `x` = 1796169600 (24 hours later), `o`
 = `catalog`.
 
 `a` (177 bytes) is the canonical bencoding of `{h, i, n, o, t, x}`:
 
 ```text
-a (base64)  ZDE6aDMyOj29bUdfBsdZ3lTbWNrNeVL5bNwpKHsRNnxKYHhOMqB5MTppaTE3OTYwODMyMDBlMTpuNTA6YWNlc3RyZWFtOjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1NjcxOm83OmNhdGFsb2cxOnQzMzphcHBsaWNhdGlvbi94LWFjZXN0cmVhbS10cmFuc3BvcnQxOnhpMTc5NjY4ODAwMGVl
+a (base64)  ZDE6aDMyOqiiR1kE/1TXBG0Z9rl53/MmVGEcX+QlvIwaO/vEtImrMTppaTE3OTYwODMyMDBlMTpuNTA6YWNlc3RyZWFtOjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1NjcxOm83OmNhdGFsb2cxOnQzMzphcHBsaWNhdGlvbi94LWFjZXN0cmVhbS10cmFuc3BvcnQxOnhpMTc5NjE2OTYwMGVl
 signed      "open-resolver-v1 attestation" 0x00 || a
-sig         qBZ6eem3Y4AVp0Atw6kRducFWHAbwQxUSToZVSqqMvjKs40ij6kL0eBUdXD/VdsuN7yODBTkM22yn5fZIFvOCA==
+sig         GB066+6dgfBdQyTRqrjZgofIS0SIFIbIPIr7MBfJsmN/VU6i6q8GJneVVCbrXKw1joKrKCOdqCcxN/kPjVEtCw==
 ```
 
-Negative checks: the signature fails over `a` without the domain prefix; a client
-pinned to a different attestation key rejects the answer; the attestation presented for
-any other name fails the `n` check; at `now` = 1796688301 it has expired.
+**Replay.** An older attestation by the same key for the same name and content, with
+`i` = 1796079600 (an hour earlier) and `x` = 1796166000:
+
+```text
+a (base64)  ZDE6aDMyOqiiR1kE/1TXBG0Z9rl53/MmVGEcX+QlvIwaO/vEtImrMTppaTE3OTYwNzk2MDBlMTpuNTA6YWNlc3RyZWFtOjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1NjcxOm83OmNhdGFsb2cxOnQzMzphcHBsaWNhdGlvbi94LWFjZXN0cmVhbS10cmFuc3BvcnQxOnhpMTc5NjE2NjAwMGVl
+sig         Rp63dLxULV5pzb3CU3ndcvGVGKdGm+DQ+0XOZoVVQF0VFDdNvQHb2BMyJuevqVWt1C+TD+HYdOzV84274bghCQ==
+```
+
+It is valid on its own. A client that trusts the resolver key and has already accepted
+the `i` = 1796083200 attestation rejects it as older.
+
+Other checks:
+
+- the signature fails over `a` without the domain prefix;
+- a client whose trusted attester set holds a different key accepts the answer only
+  from a source it trusts for `acestream:` (source trust), and rejects it from an
+  untrusted relay;
+- the attestation presented for any other name fails the `n` check;
+- at `now` = 1796169901 (`x + S + 1`) it has expired.
 
 ### 11.5 Outcomes
 
@@ -1149,6 +1330,9 @@ GET /v1/resolve/acestream:0123456789abcdef0123456789abcdef01234567   (upstream t
 
 GET /v1/resolve/acestream:0123
 → 400, {"error":{"code":"invalid_name","message":"…"}}
+
+POST /v1/resolve  {"names":["sha256:a8a2475904ff54d7046d19f6b979dff32654611c5fe425bc8c1a3bfbc4b489ab","x-example:1"]}
+→ 400, {"error":{"code":"unsupported_namespace","message":"…","index":1}}
 ```
 
 ### 11.6 Bundle
@@ -1157,20 +1341,25 @@ A signed bundle with the two record sets above. Each line ends with LF.
 
 ```text
 {"format":"open-resolver-bundle","version":1,"created":1796083200}
-{"name":"key:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c/demo","chain":[{"type":"pointer","seq":7,"v":"ZDE6YjIwOm9saj3l1llEz4Mo8K4gWaIA2ZGSMTpoMzI6Pb1tR18Gx1neVNtY2s15Uvls3CkoexE2fEpgeE4yoHkxOnQzMzphcHBsaWNhdGlvbi94LWFjZXN0cmVhbS10cmFuc3BvcnQxOnhpMTc5ODc2MTYwMGVl","sig":"C58EDP/qZ4b688N58t/R6pIWckiUTmkEo88FuvpPlNuU87Fzfj1xC1LmI1CfZK2yodCkZH+FME8S8YK7K3ndBw=="}],"content":{"type":"content","hash":"sha256:3dbd6d475f06c759de54db58dacd7952f96cdc29287b11367c4a60784e32a079","media_type":"application/x-acestream-transport","payload":"QWNlU3RyZWFtVHJhbnNwb3J0AAJJPutWVYcu6KpFqotiPEFP0CZtujyCUV/CpGmf8qA6mS6IjO05ydZsUocGWYd7G8ow8gu8YlVHYdKyPFFsCLYNLDipZ0X+NyA0BpKOdYzwlVc5U676ilV4yiI70nr6NSGXugNVcygwvbDxzSRzPuatGChOP/6cISVemkbwA8/z7wDq0jv+Nd3Wstev7V0jrxFMeYonmCcmiAX3x9QUTKSMCi8agTozXTZ9roETqbfDZs7P1cob2OvRbvzPHt0RRfc="},"provenance":{"origin":"publisher"}}
-{"name":"acestream:0123456789abcdef0123456789abcdef01234567","chain":[{"type":"attestation","key":"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394","a":"ZDE6aDMyOj29bUdfBsdZ3lTbWNrNeVL5bNwpKHsRNnxKYHhOMqB5MTppaTE3OTYwODMyMDBlMTpuNTA6YWNlc3RyZWFtOjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1NjcxOm83OmNhdGFsb2cxOnQzMzphcHBsaWNhdGlvbi94LWFjZXN0cmVhbS10cmFuc3BvcnQxOnhpMTc5NjY4ODAwMGVl","sig":"qBZ6eem3Y4AVp0Atw6kRducFWHAbwQxUSToZVSqqMvjKs40ij6kL0eBUdXD/VdsuN7yODBTkM22yn5fZIFvOCA=="}],"content":{"type":"content","hash":"sha256:3dbd6d475f06c759de54db58dacd7952f96cdc29287b11367c4a60784e32a079","media_type":"application/x-acestream-transport","payload":"QWNlU3RyZWFtVHJhbnNwb3J0AAJJPutWVYcu6KpFqotiPEFP0CZtujyCUV/CpGmf8qA6mS6IjO05ydZsUocGWYd7G8ow8gu8YlVHYdKyPFFsCLYNLDipZ0X+NyA0BpKOdYzwlVc5U676ilV4yiI70nr6NSGXugNVcygwvbDxzSRzPuatGChOP/6cISVemkbwA8/z7wDq0jv+Nd3Wstev7V0jrxFMeYonmCcmiAX3x9QUTKSMCi8agTozXTZ9roETqbfDZs7P1cob2OvRbvzPHt0RRfc="},"provenance":{"origin":"catalog"}}
-{"bundle_signature":{"key":"ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1","sig":"2DXmgJe/oPAR0qBDp//1Kk9ab4fRmZC59i6DJRSvYnMftsp8Cec7HoPQsuBHIVwTRzJDJe72Fit+DUssq5pSDA=="}}
+{"name":"key:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c/demo","chain":[{"type":"pointer","seq":7,"v":"ZDE6YjIwOofIL/GS0LyPgr5XqRrUdlViy9b7MTpoMzI6qKJHWQT/VNcEbRn2uXnf8yZUYRxf5CW8jBo7+8S0iasxOnQzMzphcHBsaWNhdGlvbi94LWFjZXN0cmVhbS10cmFuc3BvcnQxOnhpMTc5NjY4ODAwMGVl","sig":"C468BJQa1i7l8XP6ArHDgVmpvERer56bS2Ra7z2baqxbLHbL2dQOKShbHETSAEwc7GtOpAfamPf7u1sKxe18AA=="}],"content":{"type":"content","hash":"sha256:a8a2475904ff54d7046d19f6b979dff32654611c5fe425bc8c1a3bfbc4b489ab","media_type":"application/x-acestream-transport","payload":"QWNlU3RyZWFtVHJhbnNwb3J0AAJJPutWVYcu6KpFqotiPEFP0CZtujyCUV/CpGmf8qA6mS6IjO05ydZsUocGWYd7G8ow8gu8YlVHYdKyPFFsCLYNLDipZ0X+NyA0BpKOdYzwlVc5U676ilV4yiI70nr6NSEQR+pRT8QONJiD0rk35XyENYubamu+vBJHyyCBEN3Udyqne2jHH1o3YvlAGP5jd65iQgPY54Shz293ZaBVCsyesFUDFgZM6mpmKIAQPkw/cSWOJYGbWIVNW6eu7spRlF35olRX0FY2gTRm/q/AsitNVoiFK7EGt7KruQEudT9pQUU3dm8zmZKHO5azy2i2/HdhXIRNOhVdBglbPujnUm/hlF0bFWJ/NAh7XAhP/tip5vCe0Y3XG1CILDm53MtR1dibMKNb6KV1m/HIjkQzRwnfjRWe04x88qd2hlR0UxI14YHi3dMB+TZhjkn0SV7T2fI="},"provenance":{"origin":"publisher","hops":0}}
+{"name":"acestream:0123456789abcdef0123456789abcdef01234567","chain":[{"type":"attestation","key":"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394","a":"ZDE6aDMyOqiiR1kE/1TXBG0Z9rl53/MmVGEcX+QlvIwaO/vEtImrMTppaTE3OTYwODMyMDBlMTpuNTA6YWNlc3RyZWFtOjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1NjcxOm83OmNhdGFsb2cxOnQzMzphcHBsaWNhdGlvbi94LWFjZXN0cmVhbS10cmFuc3BvcnQxOnhpMTc5NjE2OTYwMGVl","sig":"GB066+6dgfBdQyTRqrjZgofIS0SIFIbIPIr7MBfJsmN/VU6i6q8GJneVVCbrXKw1joKrKCOdqCcxN/kPjVEtCw=="}],"content":{"type":"content","hash":"sha256:a8a2475904ff54d7046d19f6b979dff32654611c5fe425bc8c1a3bfbc4b489ab","media_type":"application/x-acestream-transport","payload":"QWNlU3RyZWFtVHJhbnNwb3J0AAJJPutWVYcu6KpFqotiPEFP0CZtujyCUV/CpGmf8qA6mS6IjO05ydZsUocGWYd7G8ow8gu8YlVHYdKyPFFsCLYNLDipZ0X+NyA0BpKOdYzwlVc5U676ilV4yiI70nr6NSEQR+pRT8QONJiD0rk35XyENYubamu+vBJHyyCBEN3Udyqne2jHH1o3YvlAGP5jd65iQgPY54Shz293ZaBVCsyesFUDFgZM6mpmKIAQPkw/cSWOJYGbWIVNW6eu7spRlF35olRX0FY2gTRm/q/AsitNVoiFK7EGt7KruQEudT9pQUU3dm8zmZKHO5azy2i2/HdhXIRNOhVdBglbPujnUm/hlF0bFWJ/NAh7XAhP/tip5vCe0Y3XG1CILDm53MtR1dibMKNb6KV1m/HIjkQzRwnfjRWe04x88qd2hlR0UxI14YHi3dMB+TZhjkn0SV7T2fI="},"provenance":{"origin":"catalog","hops":0}}
+{"bundle_signature":{"key":"ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1","sig":"vk8B7Ar5zSDYCvVA6aIDvFCokDey9bOwwkjpwVnobXvRuPvqVnzOn9oOUr+SCmXs1ETR1mhk0xMvrpVXNKH1Cw=="}}
 ```
 
 ```text
-SHA-256(first three lines)  4be2209f38c1cf1705ef7c89be137fcb33a0d9fba9f1379a1395fb12fecd2c7a
+SHA-256(first three lines)  07f29b872a3a2ab59ad63eb30262e9cccbd9584159bf8232cf1bb310f9f0fc4d
 ```
+
+Read with the bundle signer's key configured as the expected key, the `acestream:`
+entry is vouched for as "bundle signed by `ed4928c6…37d1`". Read without an expected
+key, the signature still verifies but proves only integrity, and the entry has
+"unsigned bundle" provenance ([§6.2](#62-signature)).
 
 Negative checks: removing the last entry leaves the signature over different bytes, and
 verification fails. Removing the signature line yields an unsigned bundle, which an
-importer expecting the bundle key rejects. Any byte after the signature line, or a
-second entry named `acestream:0123456789abcdef0123456789abcdef01234567`, rejects the
-whole bundle.
+importer expecting the bundle key rejects. Any byte after the signature line, an extra
+member in the signature line, or a second entry named
+`acestream:0123456789abcdef0123456789abcdef01234567` rejects the whole bundle.
 
 Implementations SHOULD turn these vectors into tests (#613, #615, #616). Test fixtures
 built from them stay synthetic, and generated bundles are committed only when they
@@ -1184,15 +1373,19 @@ contain nothing but these synthetic values.
 | `key:` label (BEP 44 salt) | 1–64 bytes |
 | pointer `v` | 1000 bytes (BEP 44) |
 | pointer `seq` | `0 ..= 2^53 - 1` |
-| attestation `a` | 1024 bytes; validity at most 30 days |
+| pointer expiry `x` | at most 30 days (2,592,000 s) ahead, plus `S` |
+| attestation `a` | 1024 bytes; validity at most 30 days; SHOULD be at most 24 hours for live mappings |
 | attestations per chain | 4 |
+| bencode nesting in `v` and `a` | 8 |
 | payload | 1 MiB decoded |
+| live source key (`pubkey`) | 2048 bytes; RSA modulus 512–8192 bits |
 | JSON nesting | 8 |
 | single response body | 2 MiB |
 | batch request | 32 names, 16 KiB |
-| batch response | 4 MiB (content may be elided via `content_ref`) |
-| `ttl` | `0 ..= 86,400` s |
+| batch response | 4 MiB (only a resolver that serves `sha256` may elide content via `content_ref`) |
+| `ttl` | `0 ..= 86,400` s, and at most `max(0, x - now)` for pointers and attestations |
 | `negative_ttl` | `0 ..= 3600` s |
+| stale use of an `acestream:` answer | the smaller of `stale-if-error` and 7 days after `ttl` ran out, never past `x` |
 | client wait on `Retry-After` | at most 600 s |
 | clock skew `S` | 300 s |
 | bundle header line | 4 KiB |
