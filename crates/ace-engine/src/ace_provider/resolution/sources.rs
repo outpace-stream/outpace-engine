@@ -570,13 +570,25 @@ where
 
     async fn resolve(self, name: &Name) -> Outcome<Self::Answer, VodMiss> {
         match self {
-            // The payload already passed the acceptance rules; whether it is VOD is decided
-            // when it decodes.
+            // The payload already passed the acceptance rules; one that is not a playable
+            // VOD descriptor is a misbehaving answer (spec §5.7): unavailable, so the chain
+            // goes on to the catalog or the next resolver instead of ending the start.
             Self::Resolver(lookup) => match lookup.resolver.resolve(lookup.resolvers, name).await {
-                Outcome::Found(answer) => Outcome::Found(Ok(VodBytes {
-                    attested: answer.vouch.is_attested(),
-                    bytes: answer.payload,
-                })),
+                Outcome::Found(answer) => {
+                    match vod_info_from_transport(&answer.payload) {
+                        Ok(info) if info.ensure_playable().is_ok() => {}
+                        _ => {
+                            crate::alog!(
+                                "[resolver] accepted payload did not decode as playable VOD"
+                            );
+                            return Outcome::Unavailable(VodMiss::Resolver);
+                        }
+                    }
+                    Outcome::Found(Ok(VodBytes {
+                        attested: answer.vouch.is_attested(),
+                        bytes: answer.payload,
+                    }))
+                }
                 Outcome::NotFound { ttl, .. } => Outcome::NotFound {
                     ttl,
                     reason: VodMiss::Resolver,

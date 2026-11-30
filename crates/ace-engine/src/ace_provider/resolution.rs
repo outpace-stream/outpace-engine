@@ -3,7 +3,7 @@ use super::engine_alias::{self, AliasTarget};
 use super::*;
 use crate::provider::ResolutionProvenance;
 use crate::resolvers::{MAX_RESOLVERS, RESOLVER_STAGGER};
-use ace_resolve::chain::{Ended, Failed, Stale};
+use ace_resolve::chain::{Combined, Ended, Failed, Stale};
 #[cfg(test)]
 use ace_resolve::down::RETRY_BUDGET;
 use ace_resolve::{Answered, Chain, Entry, Freshness, Name, Namespace, Provenance, Resolution};
@@ -706,10 +706,27 @@ impl AceProvider {
                 answer: InfohashAnswer::Step(step),
                 provenance,
             }) => return step.map(|step| (step, traced(provenance))),
-            Resolution::Failed(Failed {
-                ended: [ended, ..], ..
-            }) => ended,
+            Resolution::Failed(failed) => failed,
         };
+        // A catalog not-found refuses the id only when every resolver asked also said
+        // not-found (spec §7.2); otherwise the lookup was unavailable, and an outage of an
+        // open resolver never starts the cooldown. Catalog-only lookups are unchanged: absent
+        // resolver slots do not change the combined outcome.
+        let combined = failure.combined();
+        let [failure, ..] = failure.ended;
+        if let (Ended::NotFound { reason, .. }, Combined::Unavailable) = (&failure, combined) {
+            let detail = match reason {
+                InfohashMiss::Catalog(error) => format!("{error:?}"),
+                _ => "no answer".into(),
+            };
+            return Err(ProviderStartFailure::new(
+                StartFailureKind::Resolution(ace_swarm::resolve::ResolveFailureKind::Network),
+                ProviderError::UnresolvableNetwork(format!(
+                    "{} Catalog lookup failed: {detail}; an open resolver was unavailable.",
+                    unresolved_infohash_message(id)
+                )),
+            ));
+        }
         self.remember_infohash_failure(requested);
         let error = match failure {
             Ended::Rejected(InfohashMiss::Mismatch) => {
@@ -978,23 +995,32 @@ impl AceProvider {
             Resolution::Found(Answered { answer, provenance }) => {
                 answer.map(|vod| (vod.bytes, traced(provenance)))
             }
-            Resolution::Failed(Failed {
-                ended: [catalog, .., peers],
-                ..
-            }) => Err(match (catalog, peers) {
-                (_, Ended::Unavailable(Some(VodMiss::Peers(error)))) => error,
+            Resolution::Failed(failed) => Err(match (failed.combined(), failed.ended) {
+                (_, [.., Ended::Unavailable(Some(VodMiss::Peers(error)))]) => error,
+                // A catalog not-found refuses the id only when every resolver asked also said
+                // not-found (spec §7.2).
                 (
+                    Combined::Unavailable,
+                    [Ended::NotFound {
+                        reason: VodMiss::Catalog(error),
+                        ..
+                    }, ..],
+                ) => ProviderError::Network(format!(
+                    "vod content-id catalog resolution failed: {error:?}; an open resolver was unavailable"
+                )),
+                (_, [catalog, ..]) => match catalog {
                     Ended::NotFound {
                         reason: VodMiss::Catalog(error),
                         ..
                     }
-                    | Ended::Unavailable(Some(VodMiss::Catalog(error))),
-                    _,
-                ) => disabled_content_id_fallback(&error),
-                // Each source above always answers or fails with its own reason.
-                _ => ProviderError::Network(
-                    "vod content-id resolution ended without an answer".into(),
-                ),
+                    | Ended::Unavailable(Some(VodMiss::Catalog(error))) => {
+                        disabled_content_id_fallback(&error)
+                    }
+                    // Each source above always answers or fails with its own reason.
+                    _ => ProviderError::Network(
+                        "vod content-id resolution ended without an answer".into(),
+                    ),
+                },
             }),
         }
     }
@@ -1027,10 +1053,28 @@ fn content_id_failure(failed: Failed<ContentIdMiss, CONTENT_ID_SLOTS>) -> Provid
         };
         return ProviderStartFailure::from(error);
     }
+    let combined = failed.combined();
     let [catalog, .., peers] = failed.ended;
     // Opted-in peers run last: their failure is the start's.
     if peers.ran() {
         return no_metadata_peer();
+    }
+    // A catalog not-found refuses the id only when every resolver asked also said not-found
+    // (spec §7.2). Catalog-only lookups are unchanged: absent slots do not change the outcome.
+    if let (
+        Ended::NotFound {
+            reason: ContentIdMiss::Catalog(error),
+            ..
+        },
+        Combined::Unavailable,
+    ) = (&catalog, combined)
+    {
+        return ProviderStartFailure::new(
+            StartFailureKind::Resolution(ace_swarm::resolve::ResolveFailureKind::Network),
+            ProviderError::Network(format!(
+                "content-id catalog resolution failed: {error:?}; an open resolver was unavailable"
+            )),
+        );
     }
     match catalog {
         Ended::NotFound {

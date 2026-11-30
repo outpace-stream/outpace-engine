@@ -200,21 +200,7 @@ async fn a_resolver_answer_with_an_unusable_key_never_plays() {
 
 #[tokio::test]
 async fn vod_content_ids_resolve_through_a_resolver() {
-    use ace_wire::bencode::Bencode;
-    let descriptor: std::collections::BTreeMap<Vec<u8>, Bencode> = [
-        ("authmethod", Bencode::Bytes(b"none".to_vec())),
-        ("bitrate", Bencode::Int(1_000_000)),
-        ("chunk_length", Bencode::Int(16_384)),
-        ("length", Bencode::Int(65_537)),
-        ("name", Bencode::Bytes(b"Synthetic VOD".to_vec())),
-        ("piece_length", Bencode::Int(65_536)),
-        ("pieces", Bencode::Bytes(vec![7; 40])),
-        ("pubkey", Bencode::Bytes(Vec::new())),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.as_bytes().to_vec(), value))
-    .collect();
-    let payload = ace_wire::transport::encode_transport(&Bencode::Dict(descriptor));
+    let payload = synthetic_vod_transport();
     let fake = Fake::start(move |_| {
         let set = ace_resolve::record::RecordSet {
             content: ace_resolve::record::ContentRecord::new(
@@ -234,6 +220,105 @@ async fn vod_content_ids_resolve_through_a_resolver() {
         .await
         .unwrap();
     assert_eq!(info.total_length, 65_537);
+}
+
+fn synthetic_vod_transport() -> Vec<u8> {
+    use ace_wire::bencode::Bencode;
+    let descriptor: std::collections::BTreeMap<Vec<u8>, Bencode> = [
+        ("authmethod", Bencode::Bytes(b"none".to_vec())),
+        ("bitrate", Bencode::Int(1_000_000)),
+        ("chunk_length", Bencode::Int(16_384)),
+        ("length", Bencode::Int(65_537)),
+        ("name", Bencode::Bytes(b"Synthetic VOD".to_vec())),
+        ("piece_length", Bencode::Int(65_536)),
+        ("pieces", Bencode::Bytes(vec![7; 40])),
+        ("pubkey", Bencode::Bytes(Vec::new())),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.as_bytes().to_vec(), value))
+    .collect();
+    ace_wire::transport::encode_transport(&Bencode::Dict(descriptor))
+}
+
+fn down_resolver() -> Reply {
+    Reply::json(503, serde_json::json!({"status": "unavailable"})).header("retry-after", "30")
+}
+
+#[tokio::test]
+async fn an_unplayable_vod_answer_from_a_resolver_leaves_the_catalog_answer() {
+    // A live descriptor is acceptable to the protocol but not playable as VOD: the resolver
+    // is unavailable for this start, and the slower catalog still answers (spec §5.7).
+    let fake = Fake::start(|_| content_id_answer()).await;
+    let provider = provider(&fake);
+    let info = provider
+        .resolve_vod_info_with_catalog(&format!("cid:{PLACEHOLDER_ID}"), async {
+            tokio::time::sleep(RESOLVER_STAGGER + Duration::from_millis(500)).await;
+            Ok(synthetic_vod_transport())
+        })
+        .await
+        .unwrap();
+    assert_eq!(fake.hits().len(), 1, "the resolver answered first");
+    assert_eq!(info.total_length, 65_537);
+}
+
+#[tokio::test]
+async fn a_catalog_not_found_with_a_down_resolver_is_unavailable_not_a_refusal() {
+    // Spec §7.2: the combined result is not-found only when every applicable source said so.
+    let fake = Fake::start(|_| down_resolver()).await;
+    let with = provider(&fake);
+    let without = AceProvider::new(Arc::new(Identity::generate()), 0);
+    let catalog = || async { Err(ResolveError::Catalog("catalog has no such id")) };
+    let refused = without
+        .resolve_content_id_prepared_with_catalog_classified(PLACEHOLDER_ID, catalog())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(refused.error, ProviderError::Backend(_)));
+    let failure = with
+        .resolve_content_id_prepared_with_catalog_classified(PLACEHOLDER_ID, catalog())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(fake.hits().len(), 1);
+    assert!(matches!(failure.error, ProviderError::Network(_)));
+    assert_eq!(
+        failure.kind,
+        StartFailureKind::Resolution(ace_swarm::resolve::ResolveFailureKind::Network)
+    );
+    let vod = with
+        .resolve_vod_info_with_catalog(&format!("cid:{PLACEHOLDER_ID}"), async {
+            Err(ResolveError::Catalog("catalog has no such id"))
+        })
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(vod, ProviderError::Network(_)), "{vod:?}");
+}
+
+#[tokio::test]
+async fn a_down_resolver_never_starts_the_infohash_cooldown() {
+    let fake = Fake::start(|_| down_resolver()).await;
+    let provider = provider(&fake);
+    let catalog = || async { Err(ResolveError::Catalog("catalog has no such infohash")) };
+    let failure = provider
+        .resolve_infohash_with_catalog_classified(VECTOR_BTIH, catalog())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        failure.kind,
+        StartFailureKind::Resolution(ace_swarm::resolve::ResolveFailureKind::Network)
+    );
+    assert!(provider.infohash_failures.lock().unwrap().is_empty());
+    // Catalog-only: a not-found still refuses the id and starts the cooldown, as before.
+    let alone = AceProvider::new(Arc::new(Identity::generate()), 0);
+    let refused = alone
+        .resolve_infohash_with_catalog_classified(VECTOR_BTIH, catalog())
+        .await
+        .err()
+        .unwrap();
+    assert_ne!(refused.kind, StartFailureKind::Cooldown);
+    assert_eq!(alone.infohash_failures.lock().unwrap().len(), 1);
 }
 
 // The saved-descriptor store is Unix-only.
