@@ -14,7 +14,7 @@
 //! file on any malformed row, and restored rows are validated again exactly as on record. File
 //! names are constants: no path is derived from request input. Loading is lazy, so startup does
 //! no extra I/O, and every disk step runs on a blocking thread.
-use super::catalog_outage::{CatalogOutage, Remembered};
+use super::catalog_outage::{CatalogOutage, Epoch, Remembered};
 use ace_swarm::private_dir::{resolve_ancestors, FailureKey, PrivateDir};
 use ace_swarm::types::{StreamInfo, StreamMetadata};
 use ace_wire::protection::Protection;
@@ -264,13 +264,20 @@ impl DescriptorFallback {
             .map_or(Remembered::No, |inner| inner.outage.remembered())
     }
 
-    /// A lookup found every catalog host unavailable.
-    pub(crate) fn note_catalog_outage(&self) {
-        let Some(inner) = &self.0 else { return };
-        if inner.outage.note() {
+    /// Taken when a catalog lookup starts, for [`Self::note_catalog_outage`].
+    pub(crate) fn outage_epoch(&self) -> Option<Epoch> {
+        self.0.as_ref().map(|inner| inner.outage.epoch())
+    }
+
+    /// A lookup that started at `epoch` found every catalog host unavailable.
+    pub(crate) fn note_catalog_outage(&self, epoch: Option<Epoch>) {
+        let (Some(inner), Some(epoch)) = (&self.0, epoch) else {
+            return;
+        };
+        if inner.outage.note(epoch) {
             crate::alog!(
-                "[resolve] catalog unreachable on every host; ids with a saved descriptor \
-                 start from it while the catalog is retried in the background"
+                "[resolve] catalog unavailable on every host; ids with a saved descriptor \
+                 start from it while the catalog is retried"
             );
         }
     }
@@ -283,12 +290,32 @@ impl DescriptorFallback {
         }
     }
 
+    /// Run `task` on the runtime as one of the store's tasks, so [`Self::settled`] waits for
+    /// it. Boxed as a plain unit future, so the spawn shares tokio's task code.
+    pub(crate) fn spawn_task(&self, task: futures::future::BoxFuture<'static, ()>) {
+        let Some(inner) = &self.0 else { return };
+        /// Ends the task's registration even if the runtime drops it unfinished.
+        struct Registered(Arc<Tasks>);
+        impl Drop for Registered {
+            fn drop(&mut self) {
+                self.0.finish();
+            }
+        }
+        inner.tasks.active.fetch_add(1, Ordering::SeqCst);
+        let registered = Registered(Arc::clone(&inner.tasks));
+        let task: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
+            let _registered = registered;
+            task.await;
+        });
+        tokio::spawn(task);
+    }
+
     #[cfg(test)]
     pub(crate) fn outage_for_test(&self) -> &CatalogOutage {
         &self.0.as_ref().expect("enabled store").outage
     }
 
-    /// Wait until no load, write or eviction task is running.
+    /// Wait until no load, write, eviction or catalog retry task is running.
     #[cfg(test)]
     pub(crate) async fn settled(&self) {
         let Some(inner) = &self.0 else { return };

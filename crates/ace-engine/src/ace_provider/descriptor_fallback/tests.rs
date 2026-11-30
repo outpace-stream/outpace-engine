@@ -173,7 +173,7 @@ fn disabled_store_is_inert() {
     ] {
         assert!(!store.is_enabled());
         store.record(KEY, &info(7));
-        store.note_catalog_outage();
+        store.note_catalog_outage(store.outage_epoch());
         assert_eq!(store.catalog_outage(), Remembered::No);
         assert_eq!(store.len_for_test(), 0);
     }
@@ -319,7 +319,7 @@ async fn catalog_outage_is_shared_by_every_id_and_cleared_by_an_answer() {
     let dir = temp_dir();
     let store = DescriptorFallback::new(&dir, 8);
     assert_eq!(store.catalog_outage(), Remembered::No);
-    store.note_catalog_outage();
+    store.note_catalog_outage(store.outage_epoch());
     // Not tied to an id: a clone (another start) sees it too.
     assert_eq!(store.clone().catalog_outage(), Remembered::Outage);
     // Recording a descriptor is not itself a catalog answer.

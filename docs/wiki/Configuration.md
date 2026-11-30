@@ -340,10 +340,15 @@ catalog isn't.
   that failed. A start whose id has a saved copy uses it at once, without asking the catalog.
   An id with no saved copy still asks the catalog and waits for its answer, so the outage
   never fails a start that the catalog could have resolved.
-- While the outage is remembered, the catalog is retried in the background: 30 seconds after
-  the outage, then after 1, 2, 4 and at most 5 minutes while it stays down. A retry is made
-  only when a start uses a saved copy, so an idle daemon sends nothing. The start that
-  triggers it keeps its saved copy; a fresh answer replaces the saved copy for later starts.
+- While the outage is remembered, the catalog is retried 30 seconds after the outage, then
+  every minute while it stays down. A retry is made only when a start uses a saved copy, so
+  an idle daemon sends nothing. The start that triggers the retry waits for it for up to 1
+  second: if the catalog has recovered, that start gets the fresh descriptor, and otherwise
+  it uses its saved copy while the retry finishes in the background. A fresh answer also
+  replaces the saved copy for later starts.
+- So after the catalog recovers, starts of other ids with a saved copy may keep using that
+  copy, without asking the catalog, for up to about a minute (until the next retry). While
+  the catalog stays down, the start that triggers each retry takes up to 1 second longer.
 - Any catalog answer, including a rejection, ends the outage. An outage that no lookup has
   confirmed for 10 minutes is forgotten, and the next start asks the catalog first again.
 - Descriptors older than 30 days are dropped. When the store is full, the oldest descriptor
@@ -363,7 +368,7 @@ catalog isn't.
   fallback works only until the daemon restarts.
 
 The log shows `[resolve] catalog unreachable; using the last-known-good descriptor stored
-<N>m ago` each time a saved descriptor is used. `[resolve] catalog unreachable on every host`
+<N>m ago` each time a saved descriptor is used. `[resolve] catalog unavailable on every host`
 marks the start of a remembered outage, and `[resolve] catalog reachable again` its end.
 
 ### Catalog hosts
@@ -405,6 +410,10 @@ OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
   are asked at once, one request each. The `[catalog] lookup failed on every host:` log line
   gives the reason for each host asked, including those still waiting at the deadline, and
   the number of hosts never asked.
+- Through [`OUTPACE_PROXY`](#outbound-proxy), or any other path where a healthy host takes
+  longer than 0.75 seconds to answer, a lookup may also ask the second or third host before
+  the first one answers. The first valid answer is used, and there is still at most one
+  request per listed host.
 - The system resolver resolves names, or the proxy resolves them while
   [`OUTPACE_PROXY`](#outbound-proxy) is in use. Resolved addresses share the host's timeout,
   so a slow connection attempt may use the time available to subsequent addresses.
