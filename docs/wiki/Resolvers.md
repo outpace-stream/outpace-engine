@@ -92,7 +92,7 @@ vouches for it. With the default `trust=acestream`, that is the resolver. With p
 `attesters`, it must carry an attestation by one of those keys or by a key in
 `OUTPACE_RESOLVER_ATTESTERS`. With `trust=none`, it must carry an attestation by a key in
 `OUTPACE_RESOLVER_ATTESTERS`; with none listed, the resolver isn't asked for content ids at
-all, so it never learns which streams you start.
+all, so it is never told the content ids you start. It still sees your infohash lookups.
 
 An answer that fails a check is ignored and logged as `[resolver] resolver=N gave an answer
 that failed its checks: …`.

@@ -332,8 +332,9 @@ catalog isn't.
 
 - The saved copy is used **only** when the catalog can't be reached: a timeout, a refused or
   failed connection, or every catalog host answering with an error status such as `503`. A
-  reply that rejects the id, including "not found", never falls back. (edge) With
-  [resolvers](Resolvers) configured, a fresh resolver answer within 2 seconds wins over the
+  reply that rejects the id, including "not found", never falls back. (edge) While the
+  catalog is remembered as down, with [resolvers](Resolvers) configured, a fresh resolver
+  answer within 2 seconds wins over the
   saved copy; after that the saved copy is used and the resolvers are cancelled. A resolver's
   "not found" doesn't withhold it.
 - (edge) A catalog retry that gets a definitive answer (the id is unknown, protected or not a
