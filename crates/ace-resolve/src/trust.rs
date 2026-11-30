@@ -5,7 +5,8 @@
 //! answer is then usable from any source. A vouched (`acestream:`) answer also needs a voucher:
 //!
 //! - **source trust**: the delivering source is trusted for vouched names. A source may pin a
-//!   key set, and then each answer from it must carry a valid attestation by a pinned key;
+//!   key set, and then source trust needs a valid attestation by a pinned key (attester trust
+//!   below still applies to that source);
 //! - **attester trust**: the answer carries a valid attestation by a key in the client-wide
 //!   trusted set, whatever source delivered it.
 //!
@@ -35,7 +36,8 @@ pub const MEMORY_ENTRIES: usize = 1024;
 pub struct SourceTrust {
     /// The source vouches for vouched names on its own.
     pub vouches: bool,
-    /// With `vouches`, each answer must also carry a valid attestation by one of these keys.
+    /// With `vouches`, source trust also needs a valid attestation by one of these keys. An
+    /// attestation by a client-wide trusted key still vouches through attester trust.
     pub pinned: Option<Box<[AttesterKey]>>,
 }
 
@@ -182,7 +184,11 @@ impl Checker {
                         .map(|a| Vouch::Attester(a.key))
                 };
                 let vouch = match (source.vouches, source.pinned.as_deref()) {
-                    (true, Some(pinned)) => attested_by(pinned),
+                    // Source trust with a pinned set fails without a pinned attestation, but
+                    // attester trust still accepts a client-wide key from any source (§7.2).
+                    (true, Some(pinned)) => {
+                        attested_by(pinned).or_else(|| attested_by(&self.attesters))
+                    }
                     (true, None) => Some(Vouch::Source),
                     (false, _) => attested_by(&self.attesters),
                 };
@@ -354,6 +360,16 @@ mod tests {
         assert_eq!(
             checker.accept(&set.name, &set, &VectorRules, NOW, &pinned([9; 32])),
             Err(Refused::NotVouched)
+        );
+        // Attester trust applies to any source, a pinned one included (§7.2): a client-wide
+        // key vouches even when the source pins other keys.
+        let client_wide = Checker::new(vec![unhex(RESOLVER_KEY)]);
+        assert_eq!(
+            client_wide
+                .accept(&set.name, &set, &VectorRules, NOW, &pinned([9; 32]))
+                .unwrap()
+                .vouch,
+            Vouch::Attester(unhex(RESOLVER_KEY))
         );
         let bare = RecordSet {
             chain: Vec::new(),
