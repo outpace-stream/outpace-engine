@@ -566,7 +566,7 @@ async fn resolve_via_catalog_from(
     content_id: &str,
 ) -> Result<StreamInfo, ResolveError> {
     hex20(content_id)?;
-    live_catalog_query(hosts, "pid", content_id, None).await
+    live_catalog_query(hosts, CatalogTiming::PRODUCTION, "pid", content_id, None).await
 }
 
 /// Resolve a swarm infohash using the engine's signed, padded-Base64 catalog query.
@@ -581,7 +581,14 @@ async fn resolve_infohash_via_catalog_from(
 ) -> Result<StreamInfo, ResolveError> {
     let requested = hex20(infohash)?;
     let value = Base64::encode_string(&requested);
-    live_catalog_query(hosts, "infohash", &value, Some(requested)).await
+    live_catalog_query(
+        hosts,
+        CatalogTiming::PRODUCTION,
+        "infohash",
+        &value,
+        Some(requested),
+    )
+    .await
 }
 
 /// Fetch the raw (encrypted) `AceStreamTransport` bytes for `content_id` from the signed
@@ -598,11 +605,12 @@ pub async fn catalog_transport_bytes(content_id: &str) -> Result<Vec<u8>, Resolv
 
 async fn live_catalog_query(
     hosts: &[CatalogEndpoint],
+    timing: CatalogTiming,
     parameter: &str,
     value: &str,
     requested: Option<[u8; 20]>,
 ) -> Result<StreamInfo, ResolveError> {
-    catalog_lookup_from(hosts, CatalogTiming::PRODUCTION, |endpoint| {
+    catalog_lookup_from(hosts, timing, |endpoint| {
         fetch_catalog_host(endpoint, parameter, value, |transport| {
             let result = match requested {
                 Some(hash) => catalog_infohash_info(&transport, hash),
@@ -2896,6 +2904,11 @@ mod failure_cause_tests {
     const HEALTHY_TRANSPORT: &[u8] =
         include_bytes!("../../../tests/vectors/transport/synthetic-live-512k.bin");
     const MALFORMED_TRANSPORT: &[u8] = b"malformed descriptor";
+    // A backup can start only after an earlier attempt is rejected.
+    const FAILURE_TRIGGERED: CatalogTiming = CatalogTiming {
+        stagger: CATALOG_LOOKUP_DEADLINE.saturating_add(Duration::from_secs(1)),
+        ..CatalogTiming::PRODUCTION
+    };
 
     async fn two_catalogs(
         first: CatalogReply,
@@ -2931,7 +2944,7 @@ mod failure_cause_tests {
             Signed(HEALTHY_TRANSPORT.to_vec()),
         )
         .await;
-        let result = resolve_via_catalog_from(&hosts, ID).await;
+        let result = live_catalog_query(&hosts, FAILURE_TRIGGERED, "pid", ID, None).await;
         assert_eq!(result.map(|info| info.piece_length), Ok(524_288));
         assert_catalog_query(first, "&pid=").await;
         assert_catalog_query(second, "&pid=").await;
@@ -2953,7 +2966,15 @@ mod failure_cause_tests {
         assert_ne!(other.infohash, requested);
         let (hosts, [first, second]) =
             two_catalogs(Signed(other_swarm), Signed(HEALTHY_TRANSPORT.to_vec())).await;
-        let result = resolve_infohash_via_catalog_from(&hosts, &hex::encode(requested)).await;
+        let value = Base64::encode_string(&requested);
+        let result = live_catalog_query(
+            &hosts,
+            FAILURE_TRIGGERED,
+            "infohash",
+            &value,
+            Some(requested),
+        )
+        .await;
         assert_eq!(result.map(|info| info.infohash), Ok(requested));
         assert_catalog_query(first, "&infohash=").await;
         assert_catalog_query(second, "&infohash=").await;
@@ -3022,9 +3043,15 @@ mod failure_cause_tests {
             (protected, Some(ResolveError::ProtectedContent)),
         ];
         for (transport, expected) in responses {
-            let (hosts, [first, second]) =
-                two_catalogs(Signed(transport), Signed(HEALTHY_TRANSPORT.to_vec())).await;
-            let error = resolve_via_catalog_from(&hosts, ID)
+            let (first_addr, first) = one_request_catalog("127.0.0.1:0", Signed(transport))
+                .await
+                .unwrap();
+            let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hosts = [
+                CatalogEndpoint::Ip(first_addr),
+                CatalogEndpoint::Ip(backup.local_addr().unwrap()),
+            ];
+            let error = live_catalog_query(&hosts, FAILURE_TRIGGERED, "pid", ID, None)
                 .await
                 .and_then(|info| info.ensure_playable())
                 .unwrap_err();
@@ -3035,10 +3062,11 @@ mod failure_cause_tests {
             }
             assert_catalog_query(first, "&pid=").await;
             assert!(
-                !second.is_finished(),
-                "a terminal first reply beat the stagger"
+                tokio::time::timeout(Duration::from_millis(20), backup.accept())
+                    .await
+                    .is_err(),
+                "a terminal first reply must not contact the backup"
             );
-            second.abort();
         }
     }
 
