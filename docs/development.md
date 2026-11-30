@@ -7,6 +7,7 @@ Contributor notes: the local gate, live-network testing, the Rust API surface an
 - [`superpowers/specs/2026-06-28-acestream-engine-reimplementation-design.md`](superpowers/specs/2026-06-28-acestream-engine-reimplementation-design.md): original architecture and scope.
 - [`protocol/wire-protocol.md`](protocol/wire-protocol.md): consolidated peer-wire protocol notes.
 - [`protocol/transport-file.md`](protocol/transport-file.md): transport container and infohash math.
+- [`protocol/open-resolver-v1.md`](protocol/open-resolver-v1.md): open resolver protocol v1 (names, records, `/v1` API, bundles).
 - [`protocol/notes/`](protocol/notes/): chronological reverse-engineering and live validation notes.
 - [`testing/interop-swarm.md`](testing/interop-swarm.md): the `swarmtest` engine/Outpace interop harness. It runs on demand and locally only, and needs Docker plus the proprietary engine, so it isn't part of CI.
 - [`testing/fuzzing.md`](testing/fuzzing.md): parser fuzz targets. Committed seeds replay in `cargo test`; mutation campaigns run locally with `cargo-fuzz`.
