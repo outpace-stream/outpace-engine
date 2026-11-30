@@ -257,6 +257,13 @@ impl DescriptorFallback {
         (age <= MAX_AGE_SECS).then(|| (stored.info.clone(), Duration::from_secs(age)))
     }
 
+    /// Whether an outage is remembered, without claiming a retry. Cheap: no store access.
+    pub(crate) fn catalog_outage_remembered(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|inner| inner.outage.is_remembered())
+    }
+
     /// Whether the catalog is remembered as down; see [`CatalogOutage::remembered`].
     pub(crate) fn catalog_outage(&self) -> Remembered {
         self.0
@@ -291,7 +298,7 @@ impl DescriptorFallback {
     }
 
     /// Run `task` on the runtime as one of the store's tasks, so [`Self::settled`] waits for
-    /// it. Boxed as a plain unit future, so the spawn shares tokio's task code.
+    /// it.
     pub(crate) fn spawn_task(&self, task: futures::future::BoxFuture<'static, ()>) {
         let Some(inner) = &self.0 else { return };
         /// Ends the task's registration even if the runtime drops it unfinished.

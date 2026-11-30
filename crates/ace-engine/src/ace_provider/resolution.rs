@@ -267,34 +267,45 @@ impl AceProvider {
             // rather than wait through every catalog host again (#611). Once per backoff
             // window a start retries the catalog and waits briefly for it, so a recovered
             // catalog serves it fresh data. An id with nothing saved asks the catalog below.
-            let remembered = self.descriptor_fallback.catalog_outage();
-            if remembered != Remembered::No {
+            // The saved copy is read before a retry is claimed: a start cancelled while
+            // reading it must not hold the claim.
+            if self.descriptor_fallback.catalog_outage_remembered() {
                 if let Some((saved, age)) = self.saved_descriptor(key).await? {
-                    if remembered == Remembered::RetryDue {
-                        let retry = retry_catalog(self.descriptor_fallback.clone(), key, catalog);
-                        if let Ok(Ok(info)) = tokio::time::timeout(RETRY_BUDGET, retry).await {
-                            crate::alog!("[ace] resolved content id via catalog");
-                            self.infohash_index.put(info.clone());
-                            return Ok(ContentIdStep::Resolved(ResolvedContentId::Catalog(info)));
+                    // `No` here means the outage was forgotten meanwhile: ask the catalog in
+                    // the foreground below.
+                    let claim = self.descriptor_fallback.catalog_outage();
+                    if claim != Remembered::No {
+                        if claim == Remembered::RetryDue {
+                            let retry =
+                                retry_catalog(self.descriptor_fallback.clone(), key, catalog);
+                            if let Ok(Ok(info)) = tokio::time::timeout(RETRY_BUDGET, retry).await {
+                                crate::alog!("[ace] resolved content id via catalog");
+                                self.infohash_index.put(info.clone());
+                                return Ok(ContentIdStep::Resolved(ResolvedContentId::Catalog(
+                                    info,
+                                )));
+                            }
                         }
+                        log_saved_descriptor(age);
+                        return Ok(ContentIdStep::Resolved(ResolvedContentId::Provider(saved)));
                     }
-                    log_saved_descriptor(age);
-                    return Ok(ContentIdStep::Resolved(ResolvedContentId::Provider(saved)));
                 }
-                // Nothing saved: the foreground lookup below is the retry and reports it.
+                // Nothing saved: the foreground lookup below reports to the outage memory.
             }
-            let epoch = self.descriptor_fallback.outage_epoch();
+            // The lookup reports to the outage memory from inside the shared fetch, which runs
+            // once per real lookup: a start that joins an earlier start's lookup must not
+            // report that lookup's failure under its own, later epoch.
+            let fallback = self.descriptor_fallback.clone();
+            let catalog = async move {
+                let epoch = fallback.outage_epoch();
+                let result = catalog.await;
+                match &result {
+                    Err(error) if error.is_catalog_outage() => fallback.note_catalog_outage(epoch),
+                    _ => fallback.note_catalog_answer(),
+                }
+                result
+            };
             let catalog_result = self.resolve_cache.resolve_with(content_id, catalog).await;
-            match &catalog_result {
-                Ok(_) => self.descriptor_fallback.note_catalog_answer(),
-                Err(CatalogLookupError::Catalog(error)) if error.is_catalog_outage() => {
-                    self.descriptor_fallback.note_catalog_outage(epoch)
-                }
-                Err(CatalogLookupError::Catalog(_)) => {
-                    self.descriptor_fallback.note_catalog_answer()
-                }
-                Err(CatalogLookupError::Capacity) => {}
-            }
             let catalog_error = match catalog_result {
                 Ok(info) => {
                     if let Err(error) = info.ensure_playable() {
@@ -1516,6 +1527,41 @@ mod catalog_outage_tests {
             .unwrap();
         provider.descriptor_fallback.settled().await;
         assert_eq!(backoff(&provider), None, "the stale failure was ignored");
+        finish(provider, dir).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_joining_an_earlier_failing_lookup_does_not_undo_a_newer_answer() {
+        // A starts a lookup of ID; another id then resolves (the catalog answered); B joins
+        // A's lookup; A's lookup fails. The failure belongs to A's lookup, which started
+        // before the answer, so no outage is remembered.
+        let dir = temp_dir();
+        let provider = AceProvider::new(Arc::new(Identity::generate()), 0)
+            .with_descriptor_fallback(dir.clone(), 8);
+        let first = resolve_with(&provider, ID, async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            outage()
+        });
+        let later = async {
+            tokio::task::yield_now().await;
+            resolve_with(&provider, &other_id(), async { Ok(info(9)) })
+                .await
+                .unwrap();
+            assert_eq!(
+                provider.resolve_cache.pending_waiters_for_test(ID),
+                Some(1),
+                "A's lookup is still running"
+            );
+            resolve_with(&provider, ID, never_asked()).await
+        };
+        let (first, joined) = tokio::join!(first, later);
+        for result in [first, joined] {
+            assert_eq!(
+                result.err().unwrap().kind,
+                StartFailureKind::Resolution(ResolveFailureKind::Network)
+            );
+        }
+        assert_eq!(backoff(&provider), None, "the older failure was ignored");
         finish(provider, dir).await;
     }
 

@@ -88,6 +88,16 @@ impl CatalogOutage {
         self.remembered_at(Instant::now())
     }
 
+    /// Whether an outage is remembered, without claiming a retry.
+    pub(crate) fn is_remembered(&self) -> bool {
+        let now = Instant::now();
+        self.0
+            .lock()
+            .unwrap()
+            .outage
+            .is_some_and(|outage| now.saturating_duration_since(outage.confirmed_at) < MEMORY)
+    }
+
     fn remembered_at(&self, now: Instant) -> Remembered {
         let mut state = self.0.lock().unwrap();
         let Some(outage) = state.outage.as_mut() else {

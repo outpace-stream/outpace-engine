@@ -210,9 +210,10 @@ played before can still start:
   ago` in the log. That start used the saved copy.
 - (edge) The first start during an outage waits for the catalog hosts to fail, about 6
   seconds when they drop packets. After that, `[resolve] catalog unavailable on every host`
-  is logged and every channel with a saved copy starts from it at once. About once a minute,
-  one of those starts retries the catalog and waits up to 1 second for it. `[resolve] catalog
-  reachable again` means lookups are back to normal.
+  is logged and every channel with a saved copy starts from it at once. 30 seconds after the
+  outage and then every minute while it lasts, one of those starts retries the catalog and
+  waits up to 1 second for it. `[resolve] catalog reachable again` means lookups are back
+  to normal.
 - A content id that never played on this daemon, or whose saved copy is older than 30
   days, can't fall back. It fails with `network`.
 - The saved copy only helps if the swarm still uses the same infohash. If the start then
