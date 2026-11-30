@@ -4,7 +4,9 @@
 //!
 //! This is a focused, time-bounded *lookup client* (not a full routing-table node): it
 //! bootstraps off the well-known routers, walks closer to the target collecting `nodes`,
-//! and harvests any `values` (peers) it's handed along the way.
+//! and harvests any `values` (peers) it's handed along the way. The same walk also drives
+//! BEP-44 `get`/`put` for mutable and immutable items ([`item`]); being a client only,
+//! outpace never stores items for other nodes.
 
 use crate::resolver::Resolver;
 use ace_wire::bencode::Bencode;
@@ -141,6 +143,12 @@ pub struct GetPeersResponse {
     /// The KRPC transaction id (`t`) this reply echoes, used to correlate it against the
     /// outbound query it answers. Empty if the response omitted `t`.
     pub txid: Vec<u8>,
+    /// The responding node's id (`r.id`), when it is 20 bytes. A BEP-44 `put` uses it to
+    /// pick the nodes closest to the item's target.
+    pub id: Option<[u8; 20]>,
+    /// A BEP-44 item (`r.v`, with `k`, `seq` and `sig` for a mutable item), unverified.
+    /// Only `get` replies carry one; [`item`] checks it before use.
+    pub item: Option<item::ItemReply>,
 }
 
 /// Parse a KRPC response, extracting `r.values` (peers), `r.nodes` (compact nodes), and
@@ -182,6 +190,13 @@ pub fn parse_response(buf: &[u8]) -> Option<GetPeersResponse> {
         .get(b"token")
         .and_then(Bencode::as_bytes)
         .map(|b| b.to_vec());
+    out.id = r
+        .get(b"id")
+        .and_then(Bencode::as_bytes)
+        .and_then(|b| <[u8; 20]>::try_from(b).ok());
+    if r.get(b"v").is_some() {
+        out.item = item::ItemReply::from_response(buf, r);
+    }
     // Transaction id lives at the top level (`t`), alongside `r`/`y` — capture it so the walk
     // can correlate this reply against the query it answers.
     out.txid = v
@@ -231,6 +246,12 @@ struct DhtWalkMetrics {
     peers_discovered: usize,
     /// Compact node records harvested from accepted responses (`r.nodes`).
     nodes_discovered: usize,
+    /// Accepted responses that carried a BEP-44 item (`r.v`), before it is verified.
+    /// Diagnostic only: an unverified item is no progress.
+    items_discovered: usize,
+    /// Items the walk's callback accepted ([`WalkStep::accepted`]). An item walk counts
+    /// only these as progress when deciding on the dead-end recovery round.
+    items_accepted: usize,
     /// Datagrams that failed to parse as a well-formed `get_peers` response and were not
     /// recognizable KRPC errors.
     malformed_responses: usize,
@@ -277,6 +298,44 @@ fn distance(id: &[u8; 20], target: &[u8; 20]) -> [u8; 20] {
     d
 }
 
+/// What a walk asks each node. Every kind returns closer `nodes` and a write `token`, so
+/// one walk implementation serves peer discovery and BEP-44 items alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookupQuery {
+    /// BEP-5 `get_peers` for the target infohash.
+    GetPeers,
+    /// BEP-44 `get` for the target item; `seq` asks nodes to omit an item that is not newer.
+    GetItem { seq: Option<i64> },
+}
+
+/// What a walk callback reports about one correlated reply. A callback returning `bool`
+/// reports only whether to stop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WalkStep {
+    /// End the walk now.
+    stop: bool,
+    /// The reply carried an item the operation verified and kept.
+    accepted: bool,
+}
+
+impl From<bool> for WalkStep {
+    fn from(stop: bool) -> Self {
+        WalkStep {
+            stop,
+            accepted: false,
+        }
+    }
+}
+
+impl LookupQuery {
+    fn build(self, node_id: &[u8; 20], target: &[u8; 20], txid: &[u8]) -> Vec<u8> {
+        match self {
+            LookupQuery::GetPeers => build_get_peers(node_id, target, txid),
+            LookupQuery::GetItem { seq } => item::build_get(node_id, target, seq, txid),
+        }
+    }
+}
+
 /// Iterative `get_peers` walk toward `infohash`, shared by `dht_get_peers` (harvest peers)
 /// and `dht_announce_peer` (harvest tokens to announce back with). Seeds the frontier from
 /// bootstrap routers, keeps queries outstanding to the closest not-yet-queried nodes, and calls
@@ -309,6 +368,30 @@ async fn dht_walk_with_bootstraps(
     cache: Option<&NodeCache>,
     on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> bool,
 ) -> DhtWalkMetrics {
+    dht_query_walk_with_bootstraps(
+        LookupQuery::GetPeers,
+        infohash,
+        budget,
+        sock,
+        bootstraps,
+        resolver,
+        cache,
+        on_response,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dht_query_walk_with_bootstraps<R: Into<WalkStep>>(
+    query: LookupQuery,
+    infohash: &[u8; 20],
+    budget: Duration,
+    sock: &UdpSocket,
+    bootstraps: &[&str],
+    resolver: Resolver,
+    cache: Option<&NodeCache>,
+    on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> R,
+) -> DhtWalkMetrics {
     let deadline = tokio::time::Instant::now() + budget;
     let mut lookups = tokio::task::JoinSet::new();
     for (i, host) in bootstraps.iter().take(BOOTSTRAP.len()).enumerate() {
@@ -325,6 +408,7 @@ async fn dht_walk_with_bootstraps(
         lookups,
         cache,
         MAX_QUERIES,
+        query,
         on_response,
     )
     .await
@@ -402,6 +486,7 @@ async fn dht_walk_from_bootstrap_seeds(
         tokio::task::JoinSet::new(),
         cache,
         MAX_QUERIES,
+        LookupQuery::GetPeers,
         on_response,
     )
     .await
@@ -424,6 +509,7 @@ async fn dht_walk_frontier(
         tokio::task::JoinSet::new(),
         None,
         MAX_QUERIES,
+        LookupQuery::GetPeers,
         on_response,
     )
     .await
@@ -644,7 +730,7 @@ enum RecoveryQuery {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn dht_walk_owned(
+async fn dht_walk_owned<R: Into<WalkStep>>(
     infohash: &[u8; 20],
     deadline: Instant,
     sock: &UdpSocket,
@@ -653,7 +739,8 @@ async fn dht_walk_owned(
     mut lookups: BootstrapLookups,
     cache: Option<&NodeCache>,
     max_queries: usize,
-    mut on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> bool,
+    lookup: LookupQuery,
+    mut on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> R,
 ) -> DhtWalkMetrics {
     let node_id = session_node_id();
     let mut answered = Answered::default();
@@ -720,7 +807,7 @@ async fn dht_walk_owned(
             queried.insert(addr);
             let txid = next_txid.to_be_bytes();
             next_txid = next_txid.wrapping_add(1);
-            let query = build_get_peers(&node_id, infohash, &txid);
+            let query = lookup.build(&node_id, infohash, &txid);
             let sent =
                 tokio::time::timeout_at(tokio_deadline, sock.send_to(&query, SocketAddr::V4(addr)))
                     .await
@@ -746,7 +833,10 @@ async fn dht_walk_owned(
             && lookups.is_empty()
             && !metrics.query_cap_reached
             && recovery_started_at.is_none()
-            && metrics.peers_discovered == 0
+            && match lookup {
+                LookupQuery::GetPeers => metrics.peers_discovered == 0,
+                LookupQuery::GetItem { .. } => metrics.items_accepted == 0,
+            }
         {
             // The frontier ran dry inside the budget without a single peer, usually because
             // the routers' first referrals were all silent (#494). Once per walk, ask every
@@ -756,7 +846,9 @@ async fn dht_walk_owned(
             // round found nothing new and only made the walk longer. `peers_discovered` only
             // counts correlated replies, so spoofed traffic can neither start nor suppress
             // the round. `dht_announce_peer` walks follow the same rule; they run in the
-            // background, so the extra round costs them nothing visible.
+            // background, so the extra round costs them nothing visible. A BEP-44 item walk
+            // counts items its callback verified and kept instead of peers: an unverified
+            // `r.v` is no progress, so it cannot suppress the round either.
             //
             // Nodes that answered earlier walks (#522) join the round, so a network where
             // the routers are slow or unreachable still has somewhere live to restart from.
@@ -776,7 +868,7 @@ async fn dht_walk_owned(
                 next_txid = next_txid.wrapping_add(1);
                 let query = match kind {
                     RecoveryQuery::FindNode => build_find_node(&node_id, &rand::random(), &txid),
-                    RecoveryQuery::GetPeers => build_get_peers(&node_id, infohash, &txid),
+                    RecoveryQuery::GetPeers => lookup.build(&node_id, infohash, &txid),
                 };
                 let sent = tokio::time::timeout_at(
                     tokio_deadline,
@@ -906,6 +998,7 @@ async fn dht_walk_owned(
         }
         metrics.peers_discovered += resp.peers.len();
         metrics.nodes_discovered += resp.nodes.len();
+        metrics.items_discovered += usize::from(resp.item.is_some());
         for (id, addr) in &resp.nodes {
             frontier.entry(distance(id, infohash)).or_insert(*addr);
         }
@@ -914,7 +1007,9 @@ async fn dht_walk_owned(
             let last = *frontier.keys().next_back().unwrap();
             frontier.remove(&last);
         }
-        if on_response(src, &resp) {
+        let step: WalkStep = on_response(src, &resp).into();
+        metrics.items_accepted += usize::from(step.accepted);
+        if step.stop {
             break 'walk;
         }
     }
@@ -930,7 +1025,7 @@ async fn dht_walk_owned(
         cache.record_answered(&entries);
     }
     crate::alog!(
-        "[dht] walk done: seeded={} queried={} valid={} peers={} nodes={} malformed={} \
+        "[dht] walk done: seeded={} queried={} valid={} peers={} nodes={} items={} malformed={} \
          krpc_err={} uncorrelated={} timeouts={} recovery_queries={} recovery_peers={} \
          frontier_exhausted={} query_cap_reached={}",
         metrics.bootstrap_seeded,
@@ -938,6 +1033,7 @@ async fn dht_walk_owned(
         metrics.valid_responses,
         metrics.peers_discovered,
         metrics.nodes_discovered,
+        metrics.items_discovered,
         metrics.malformed_responses,
         metrics.krpc_errors,
         metrics.uncorrelated_responses,
@@ -2075,6 +2171,7 @@ mod tests {
             lookups,
             None,
             MAX_QUERIES,
+            LookupQuery::GetPeers,
             |_src, resp| {
                 accepted |= resp.peers.contains(&peer);
                 false
@@ -2261,6 +2358,7 @@ mod tests {
             tokio::task::JoinSet::new(),
             None,
             CAP,
+            LookupQuery::GetPeers,
             |_, _| false,
         )
         .await;
@@ -2831,6 +2929,62 @@ mod tests {
         assert_eq!(metrics.recovery_queries, 0);
         assert!(metrics.frontier_exhausted);
         assert!(elapsed < Duration::from_millis(300), "took {elapsed:?}");
+    }
+
+    /// A reply carrying a BEP-44 item (`r.v`) and neither peers nor nodes.
+    fn item_only_response(txid: &[u8]) -> Vec<u8> {
+        let mut r: BTreeMap<Vec<u8>, Bencode> = BTreeMap::new();
+        r.insert(b"id".to_vec(), Bencode::Bytes(vec![7; 20]));
+        r.insert(b"v".to_vec(), Bencode::Int(1));
+        let mut top: BTreeMap<Vec<u8>, Bencode> = BTreeMap::new();
+        top.insert(b"r".to_vec(), Bencode::Dict(r));
+        top.insert(b"t".to_vec(), Bencode::Bytes(txid.to_vec()));
+        top.insert(b"y".to_vec(), Bencode::Bytes(b"r".to_vec()));
+        Bencode::Dict(top).encode()
+    }
+
+    #[tokio::test]
+    async fn only_accepted_progress_suppresses_the_recovery_round() {
+        // The router answers everything with an `r.v` item and nothing else. A `get_peers`
+        // walk holds no peers and an item walk whose callback refuses the item holds nothing,
+        // so both still run the recovery round, as `get_peers` does on main. Only an item walk
+        // that accepted the item has progress and skips it.
+        for (lookup, accept, rounds) in [
+            (LookupQuery::GetPeers, false, 1),
+            (LookupQuery::GetItem { seq: None }, false, 1),
+            (LookupQuery::GetItem { seq: None }, true, 0),
+        ] {
+            let router_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let router = v4_addr(&router_sock);
+            let (router_task, _asked) =
+                scripted_router(router_sock, |_, _, txid| Some(item_only_response(txid)));
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let metrics = dht_walk_owned(
+                &[0; 20],
+                Instant::now() + Duration::from_secs(2),
+                &client,
+                BTreeMap::from([([0xff; 20], router)]),
+                vec![BootstrapNode {
+                    addr: router,
+                    answered: false,
+                }],
+                tokio::task::JoinSet::new(),
+                None,
+                MAX_QUERIES,
+                lookup,
+                |_, resp| WalkStep {
+                    stop: false,
+                    accepted: accept && resp.item.is_some(),
+                },
+            )
+            .await;
+            router_task.abort();
+            assert!(metrics.items_discovered > 0, "{lookup:?}: {metrics:?}");
+            assert_eq!(
+                metrics.recovery_queries, rounds,
+                "{lookup:?} accept={accept}: {metrics:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3477,3 +3631,5 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod comparison;
+
+pub mod item;
