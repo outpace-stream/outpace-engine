@@ -67,7 +67,7 @@ const MAX_PUBKEY_BYTES: usize = 2048;
 struct Stored {
     at: u64,
     info: StreamInfo,
-    /// The catalog's raw transport, which decodes to `info`, for export only.
+    /// The catalog's raw transport, for export only. It decoded to `info` when it was recorded.
     transport: Option<Arc<[u8]>>,
 }
 
@@ -829,11 +829,9 @@ fn parse_row(row: &str, time: u64) -> io::Result<Option<([u8; 20], Stored)>> {
         sig_len,
         source_pubkey,
     };
-    // A transport that no longer decodes to the row's descriptor is dropped, not a reason to
-    // distrust the row: lookups never use it.
-    let transport = transport
-        .filter(|transport| transport_matches(transport, &info))
-        .map(Arc::from);
+    // Kept as stored, unchecked: lookups never use it, and an export checks every entry it
+    // writes as an importer will (`verify_set`), so decoding it here would only slow loads.
+    let transport = transport.map(Arc::from);
     Ok(Some((
         key,
         Stored {

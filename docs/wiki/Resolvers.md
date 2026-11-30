@@ -148,7 +148,7 @@ outpace descriptors export --sign-key ~/.config/outpace-bundle.key --out channel
 - the [last-known-good descriptors](Configuration#last-known-good-descriptors) this machine
   saved from the catalog, marked `"origin": "catalog"`. Only descriptors saved by an edge
   build carry what a bundle needs; older ones are exported once the catalog answers for them
-  again;
+  again. On Windows the saved descriptors live in memory only, so an export there has none;
 - the entries of the bundles you imported as trusted, marked `"origin": "bundle"`. Entries of
   bundles imported with `--trust none` aren't re-exported, except self-checking ones.
 

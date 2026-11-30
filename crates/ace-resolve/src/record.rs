@@ -728,11 +728,6 @@ fn check_pointer(
     let locator: Option<[u8; 20]> = fixed(value.get(b"b"))?;
     let swarm: Option<[u8; 20]> = fixed(value.get(b"i"))?;
     verify_strict(key, &pointer.signing_input(label), &pointer.signature)?;
-    if now > expires.saturating_add(CLOCK_SKEW)
-        || expires > now.saturating_add(MAX_VALIDITY + CLOCK_SKEW)
-    {
-        return Err(VerifyError::Expired);
-    }
     if content.hash.0 != target || content.media_type.as_bytes() != media_type {
         return Err(VerifyError::WrongName);
     }
@@ -745,6 +740,13 @@ fn check_pointer(
         if rules.btih(&content.media_type, &content.payload) != Some(swarm) {
             return Err(VerifyError::HintMismatch);
         }
+    }
+    // Time checks last: `Expired` then means every other check passed, so a bundle reader can
+    // keep an expired entry without keeping a malformed one (spec §6.3).
+    if now > expires.saturating_add(CLOCK_SKEW)
+        || expires > now.saturating_add(MAX_VALIDITY + CLOCK_SKEW)
+    {
+        return Err(VerifyError::Expired);
     }
     Ok(expires)
 }
@@ -787,11 +789,12 @@ fn check_attestation(
     {
         return Err(VerifyError::WrongName);
     }
-    if issued > now.saturating_add(CLOCK_SKEW)
-        || now > expires.saturating_add(CLOCK_SKEW)
-        || issued >= expires
-        || expires > issued.saturating_add(MAX_VALIDITY)
-    {
+    // A validity range that no clock can make valid is malformed; only the checks against
+    // `now` give `Expired`, and they come last (spec §6.3).
+    if issued >= expires || expires > issued.saturating_add(MAX_VALIDITY) {
+        return Err(VerifyError::Malformed);
+    }
+    if issued > now.saturating_add(CLOCK_SKEW) || now > expires.saturating_add(CLOCK_SKEW) {
         return Err(VerifyError::Expired);
     }
     Ok((issued, expires))

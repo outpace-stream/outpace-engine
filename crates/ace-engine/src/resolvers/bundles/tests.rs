@@ -329,3 +329,79 @@ async fn imported_bundles_answer_as_one_more_source_after_the_listed_ones() {
     std::fs::remove_dir_all(data).unwrap();
     std::fs::remove_dir_all(sources).unwrap();
 }
+
+#[tokio::test]
+async fn a_descriptor_without_a_usable_source_key_rejects_the_whole_bundle() {
+    use ace_resolve::record::{Claim, ContentRecord, VerifyError, ACESTREAM_TRANSPORT};
+    // A well-formed entry with a correct hash, whose live descriptor has no usable RSA key.
+    let entry = RecordSet {
+        name: content_id(),
+        chain: Vec::new(),
+        content: ContentRecord::new(
+            ACESTREAM_TRANSPORT,
+            crate::resolvers::tests::junk_key_transport(),
+        ),
+        claim: Claim::default(),
+    };
+    let mut writer = bundle::Writer::new(Vec::new(), Some(NOW)).unwrap();
+    writer.push(&entry).unwrap();
+    let bytes = writer.finish(None).unwrap();
+    let dir = temp_dir();
+    let path = write(&dir, "junk.resolver-bundle", &bytes);
+    let store = dir.join("bundles");
+    let error = import(&store, &path, None, true, NOW).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ImportError::Bundle(BundleError::Check {
+                line: 2,
+                error: VerifyError::Unacceptable
+            })
+        ),
+        "{error}"
+    );
+    assert!(list_imported(&store).unwrap().is_empty());
+    let resolvers = Resolvers::new(&settings(&path, "", None)).with_clock(|| NOW);
+    assert!(matches!(
+        resolve_at(&resolvers, &content_id()).await,
+        Outcome::Unavailable(Miss("bundle unavailable"))
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// How long the first lookup's validating pass takes, per entry, for a bundle of `n` entries
+/// of the vector's live descriptor under distinct content ids. Bounded, local, release mode:
+/// `cargo test --release -p ace-engine --lib bundle_scan_measurement -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bundle_scan_measurement() {
+    let vector = bundle::scan(SIGNED, &TransportRules, NOW, None).unwrap();
+    let name = content_id();
+    let located = vector.locate(&name).unwrap();
+    let line = &SIGNED[located.offset as usize..][..located.len as usize];
+    let template = RecordSet::decode(line).unwrap();
+    for entries in [64usize, 1024, bundle::MAX_ENTRIES] {
+        let mut writer = bundle::Writer::new(Vec::new(), Some(NOW)).unwrap();
+        for index in 0..entries {
+            let mut id = [0u8; 20];
+            id[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            writer
+                .push(&RecordSet {
+                    name: Name::AceStream(id),
+                    chain: Vec::new(),
+                    ..template.clone()
+                })
+                .unwrap();
+        }
+        let bytes = writer.finish(Some(&[3; 32])).unwrap();
+        let began = std::time::Instant::now();
+        let index = bundle::scan(bytes.as_slice(), &TransportRules, NOW, None).unwrap();
+        let elapsed = began.elapsed();
+        assert_eq!(index.len(), entries);
+        eprintln!(
+            "scan: {entries} entries, {} B: {elapsed:?} ({:?} per entry)",
+            bytes.len(),
+            elapsed / entries as u32
+        );
+    }
+}

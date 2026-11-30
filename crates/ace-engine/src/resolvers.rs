@@ -133,8 +133,16 @@ impl ResolverSettings {
 
     /// Add the bundles imported under `data_dir`. Trusted attester keys need a source.
     pub fn with_imported(mut self, data_dir: &std::path::Path) -> Result<Self, String> {
-        self.imported = bundles::list_imported(&bundles::imported_dir(data_dir))
-            .map_err(|error| format!("cannot read the imported bundles: {error}"))?;
+        // An unreadable store is logged and skipped, as the saved descriptors are: it must not
+        // stop the daemon.
+        self.imported =
+            bundles::list_imported(&bundles::imported_dir(data_dir)).unwrap_or_else(|error| {
+                crate::alog!(
+                    "[bundle] cannot read the imported bundles: {}; starting without them",
+                    error.kind()
+                );
+                Vec::new()
+            });
         if !self.has_sources() && !self.attesters.is_empty() {
             return Err(
                 "OUTPACE_RESOLVER_ATTESTERS needs OUTPACE_RESOLVERS or an imported bundle"

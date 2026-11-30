@@ -612,7 +612,7 @@ async fn a_cancelled_reopening_lookup_still_writes_what_it_owes() {
 }
 
 #[test]
-fn a_kept_transport_round_trips_and_a_mismatched_one_is_dropped_with_the_row_kept() {
+fn a_kept_transport_round_trips_unchecked_and_lookups_ignore_it() {
     let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(1_048_576);
     let signed = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
     let time = now();
@@ -625,14 +625,14 @@ fn a_kept_transport_round_trips_and_a_mismatched_one_is_dropped_with_the_row_kep
     let (_, restored) = parse_row(&encoded, time).unwrap().unwrap();
     assert_eq!(restored.transport.as_deref(), Some(transport.as_slice()));
     assert_eq!(restored.info, signed);
-    // A transport that decodes to another descriptor: the row stays, the transport goes.
-    let other = Stored {
-        info: info(7),
+    // Loading never decodes the transport: a row whose transport is junk still restores its
+    // descriptor. Export checks each entry before writing it.
+    let junk = Stored {
+        transport: Some(Arc::from(&b"junk"[..])),
         ..stored
     };
-    let (_, restored) = parse_row(&encode_row(&KEY, &other), time).unwrap().unwrap();
-    assert_eq!(restored.info, info(7));
-    assert!(restored.transport.is_none());
+    let (_, restored) = parse_row(&encode_row(&KEY, &junk), time).unwrap().unwrap();
+    assert_eq!(restored.info, signed);
     // Larger than the transport limit: the whole file is rejected, as any oversized field.
     let huge = format!("{} {}", row(time), "00".repeat(MAX_TRANSPORT_BYTES + 1));
     assert!(parse(&file(&[huge]), time).is_err());
@@ -659,4 +659,65 @@ fn only_a_noted_transport_that_decodes_to_the_recorded_descriptor_is_kept() {
         .unwrap()
         .iter()
         .all(|(seen, _)| *seen != [0x5c; 20]));
+}
+
+/// The healthy-path cost of keeping the catalog transport: `record()` of a fresh catalog answer
+/// with and without a noted transport, and bytes per row. Bounded, local, release mode:
+/// `cargo test --release -p ace-engine --lib record_transport_measurement -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn record_transport_measurement() {
+    const RUNS: u32 = 2000;
+    let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(1_048_576);
+    let signed = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
+    // In memory only (an empty directory disables disk), so only `record()` itself is timed.
+    let measure = |note: bool| {
+        let mut total = Duration::ZERO;
+        for run in 0..RUNS {
+            let store = DescriptorFallback(Some(Arc::new(Inner {
+                path: PathBuf::from("/nonexistent/outpace-measure"),
+                capacity: 8,
+                state: Mutex::default(),
+                io: Mutex::new(Io::Unavailable(Instant::now())),
+                outage: DownMemory::default(),
+                tasks: Arc::default(),
+            })));
+            let key = (run as u64).to_be_bytes().repeat(3)[..20]
+                .try_into()
+                .unwrap();
+            if note {
+                note_catalog_transport(key, &transport);
+            }
+            let began = Instant::now();
+            store.record(key, &signed);
+            total += began.elapsed();
+        }
+        total / RUNS
+    };
+    let without = measure(false);
+    let with = measure(true);
+    let time = now();
+    let plain = encode_row(
+        &KEY,
+        &Stored {
+            at: time,
+            info: signed.clone(),
+            transport: None,
+        },
+    );
+    let kept = encode_row(
+        &KEY,
+        &Stored {
+            at: time,
+            info: signed,
+            transport: Some(transport.clone().into()),
+        },
+    );
+    eprintln!(
+        "record(): without transport {without:?}, with transport {with:?}; transport {} B; row on disk {} B -> {} B; in memory +{} B per entry",
+        transport.len(),
+        plain.len() + 1,
+        kept.len() + 1,
+        transport.len()
+    );
 }

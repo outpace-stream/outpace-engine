@@ -480,3 +480,29 @@ async fn bundle_answers_never_enter_the_saved_descriptors() {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(descriptors);
 }
+
+/// Startup with the catalog blocked and a bundle configured: how long a content-id start waits
+/// for its descriptor (stagger plus the first lookup's validating pass). Bounded, local, release:
+/// `cargo test --release -p ace-engine --lib bundle_startup_measurement -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn bundle_startup_measurement() {
+    const RUNS: u32 = 20;
+    let mut total = Duration::ZERO;
+    for _ in 0..RUNS {
+        // A fresh provider and bundle source each run: the file is validated every time.
+        let (provider, dir) = bundle_provider(None);
+        let began = StdInstant::now();
+        provider
+            .resolve_content_id_with_catalog(PLACEHOLDER_ID, blocked_catalog())
+            .await
+            .unwrap();
+        total += began.elapsed();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    eprintln!(
+        "catalog blocked: with a bundle mean {:?} over {RUNS} runs (stagger {:?})",
+        total / RUNS,
+        RESOLVER_STAGGER
+    );
+}

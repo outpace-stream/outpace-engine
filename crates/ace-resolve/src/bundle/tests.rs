@@ -337,3 +337,26 @@ fn keys_parse_only_as_canonical_lowercase_hex() {
     assert_eq!(parse_key(&SIGNER.to_uppercase()), None);
     assert_eq!(parse_key(&SIGNER[..62]), None);
 }
+
+#[test]
+fn an_expired_entry_still_has_to_pass_every_other_check() {
+    // The pointer names the vector's content; pair it with other content. Even once the
+    // pointer has expired, the mismatch rejects the bundle: expiry never hides a bad entry.
+    let mut wrong = set(KEY_DEMO);
+    wrong.content = crate::record::ContentRecord::new(
+        crate::record::ACESTREAM_TRANSPORT,
+        b"AceStreamTransport other".to_vec(),
+    );
+    let mut writer = Writer::new(Vec::new(), None).unwrap();
+    writer.push(&wrong).unwrap();
+    let bytes = writer.finish(None).unwrap();
+    for now in [NOW, NOW + 60 * 86_400] {
+        assert_eq!(
+            scan(bytes.as_slice(), &VectorRules, now, None).unwrap_err(),
+            BundleError::Check {
+                line: 2,
+                error: VerifyError::WrongName
+            }
+        );
+    }
+}
