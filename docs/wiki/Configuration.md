@@ -395,14 +395,16 @@ OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
   OUTPACE_CATALOG_HOSTS=catalog.example.net:80,5.252.161.191,77.120.105.88,64.227.119.64,163.172.187.185
   ```
 
-- Every endpoint must serve the AceStream catalog protocol. The first reply that passes the
-  signature, nonce and checksum checks supplies the descriptor. Outpace then decodes it and,
-  for an infohash lookup, checks that it matches the requested infohash. A mismatch fails the
-  lookup.
+- Every endpoint must serve the AceStream catalog protocol. For live lookups, Outpace checks
+  each reply's signature, nonce and checksum, then decodes its descriptor. A malformed
+  descriptor or a swarm descriptor with a different infohash from the one requested lets
+  the next host start at once. Recognized HLS replies and protection refusals end the lookup
+  and go through the usual playback policy. VOD and `/server/api` metadata inspection use
+  the first authenticated reply and decode its descriptor after host selection.
 - (edge) A lookup asks the hosts in order without waiting for each one to give up. It asks
   the first host, then the next one 0.75 seconds later if no answer has arrived, and so on,
-  keeping the earlier requests open. A host that refuses the connection or rejects the reply
-  lets the next one start at once. A healthy host answers in well under a second, so a
+  keeping the earlier requests open. A refused connection or rejected reply lets the next
+  host start at once. A healthy host answers in well under a second, so a
   reachable first host is normally the only one asked. A blocked host delays the next one by
   at most 0.75 seconds: the fifth host in a list starts at most 3 seconds after the first.
 - Each host gets at most 4 seconds and the whole lookup at most 16 seconds. When every
@@ -423,8 +425,10 @@ OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
   to change or remove it. When embedding Outpace, later runtime instances share that list,
   even if created with the default configuration.
 - Stream search and broadcast catalog registration use other services and ignore it.
-- If every host fails, an HTTP `200` response that fails catalog reply validation counts as
-  a rejection and prevents [last-known-good descriptor fallback](#last-known-good-descriptors).
+- If every host fails, a readable HTTP `200` reply that fails catalog validation, an
+  authenticated malformed descriptor or a mismatched swarm counts as a rejection. For a live
+  content ID, an authenticated malformed descriptor takes precedence, evicts the
+  [saved descriptor](#last-known-good-descriptors), and ends resolution with a descriptor error.
 
 ## Limits and admission
 

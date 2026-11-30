@@ -224,9 +224,11 @@ played before can still start:
   built-in hosts: put your endpoint first, and add the built-in hosts after it if you want
   them as backups.
 - An error status from every catalog host (such as `403` or `503`) counts as an outage and
-  falls back. A page served with status `200` that isn't a catalog reply counts as a
-  rejection, so it doesn't fall back. The `[catalog] lookup failed on every host:` line shows
-  which kind of failure each host gave.
+  falls back. A status `200` page with invalid catalog data counts as a rejection. For live
+  lookups, Outpace also tries other hosts after an authenticated malformed descriptor or a
+  swarm infohash mismatch. If every host fails and a host returned an authenticated malformed
+  descriptor for a content ID, Outpace reports it as a descriptor error and discards the saved
+  copy. The `[catalog] lookup failed on every host:` line shows each host's result.
 - Keep the data directory on persistent storage (the container's `/var/lib/outpace` volume),
   or the saved descriptors are lost at each restart.
 
