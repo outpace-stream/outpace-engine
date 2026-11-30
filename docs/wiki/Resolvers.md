@@ -56,18 +56,25 @@ Each entry is a URL followed by optional space-separated options:
 
 - **Content ids and infohashes.** `cid:<id>` / `acestream://<id>` starts (live and VOD) and
   bare-infohash starts. A resolver's `/v1/info` is read once in the background; a resolver
-  that says it doesn't serve content ids or infohashes isn't asked for them.
-- **The catalog first.** Each start asks the catalog at once and the first resolver one
-  second later, the next resolver a second after that, and so on. A healthy catalog answers
-  in well under a second, so resolvers normally aren't asked at all. If the catalog fails at
-  once (connection refused, name not resolvable), the resolvers are asked at once. The first
-  acceptable answer wins and the others are cancelled.
+  that says it doesn't serve content ids or infohashes isn't asked for them. An info reply
+  without a `namespaces` list is ignored, and the resolver is asked for both.
+- **The catalog first.** A start whose descriptor isn't already cached asks the catalog at
+  once and the first resolver one second later, the next resolver a second after that, and so
+  on. A healthy catalog answers in well under a second, so resolvers normally aren't asked at
+  all. If the catalog fails at once (connection refused, name not resolvable), the first
+  resolver is asked at once. Each later resolver still waits for its own second, unless every
+  source before it has already ended without an answer. The first acceptable answer wins and
+  the others are cancelled.
 - **Catalog outage with a saved descriptor.** While the catalog is remembered as down, a start
   whose id has a [last-known-good descriptor](Configuration#last-known-good-descriptors)
   asks the resolvers at once and waits at most 2 seconds for a fresh answer. Then it plays the
   saved descriptor and cancels the resolvers still running.
-- **Not found.** A start fails as before when the catalog fails, with the catalog's reason.
-  A resolver's "not found" is remembered for the time it gives (at most an hour).
+- **Not found.** When no source gives an acceptable answer, the start fails with the
+  catalog's reason, as it would without resolvers. The id is refused only when every source
+  asked said "not found": if the catalog said so but a resolver was down or gave an unusable
+  answer, the start fails as a network error, and a bare infohash is not held back from an
+  immediate retry. A resolver's "not found" is remembered for the time it gives (at most an
+  hour).
 - **Down resolvers.** A resolver that times out, refuses, answers `503` or `429`, or rejects
   its token is skipped for 5 seconds, then for longer while it stays down (up to a minute), or
   for as long as its `Retry-After` asks (up to 10 minutes). The first request after that wait
@@ -107,7 +114,9 @@ the stream's infohash playable on its own.
 
 With the [outbound proxy](Outbound-Proxy) active, resolver requests go through it, with host
 names resolved by the proxy. Resolvers on `localhost` or a loopback address, over `http://`
-or `https://`, are always reached directly.
+or `https://`, are always reached directly. A proxy URL the HTTP client can't use as given
+(for example one with a non-ASCII host name) makes resolver requests fail; they never fall
+back to a direct connection.
 
 ## Logs
 
