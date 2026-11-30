@@ -143,8 +143,26 @@ async fn exchange(
             .map(str::to_owned)
     };
     let etag = text(header::ETAG);
-    let cache_control = text(header::CACHE_CONTROL);
+    // Several field lines are one comma-separated list (RFC 9110 §5.3).
+    let cache_control = headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .map(|value| value.to_str().ok())
+        .collect::<Option<Vec<_>>>()
+        .filter(|lines| !lines.is_empty())
+        .map(|lines| lines.join(", "));
     let retry_after = text(header::RETRY_AFTER);
+    // A busy reply is classified by its status and `Retry-After` alone: its body is never
+    // read, so a body that fails cannot turn the server's hint into an ordinary failure.
+    if matches!(status, 429 | 503) {
+        return Ok(ApiResponse {
+            status,
+            etag,
+            cache_control,
+            retry_after,
+            body: Vec::new(),
+        });
+    }
     if response
         .content_length()
         .is_some_and(|length| length > request.max_body as u64)
@@ -173,4 +191,65 @@ async fn exchange(
         retry_after,
         body,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A one-shot server on loopback that answers the first request with `head` and `body`,
+    /// then closes the connection.
+    async fn serve_once(response: &'static [u8]) -> FetchUrl {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let _ = stream.write_all(response).await;
+        });
+        FetchUrl::parse_source(
+            &format!("http://{addr}/v1/resolve/x"),
+            FetchPolicy {
+                allow_non_global: true,
+            },
+        )
+        .unwrap()
+    }
+
+    async fn get(url: &FetchUrl) -> Result<ApiResponse, FetchError> {
+        api_get(ApiRequest {
+            url,
+            bearer: None,
+            if_none_match: None,
+            max_body: 4096,
+            connect_timeout: Duration::from_secs(5),
+            deadline: Duration::from_secs(5),
+            loopback_only: true,
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_busy_reply_keeps_its_retry_after_when_its_body_fails() {
+        // The body is cut short: a declared length the server never sends.
+        let url = serve_once(
+            b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 120\r\ncontent-length: 100\r\n\r\n{\"err",
+        )
+        .await;
+        let reply = get(&url).await.unwrap();
+        assert_eq!(reply.status, 429);
+        assert_eq!(reply.retry_after.as_deref(), Some("120"));
+    }
+
+    #[tokio::test]
+    async fn cache_control_field_lines_are_combined() {
+        let url = serve_once(
+            b"HTTP/1.1 304 Not Modified\r\ncache-control: private\r\ncache-control: max-age=0\r\n\r\n",
+        )
+        .await;
+        let reply = get(&url).await.unwrap();
+        assert_eq!(reply.cache_control.as_deref(), Some("private, max-age=0"));
+    }
 }
