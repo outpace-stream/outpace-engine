@@ -674,3 +674,60 @@ async fn untrusted_sources_do_not_count_toward_a_vouched_outcome() {
         Combined::Unavailable
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_held_copy_waits_for_other_sources_only_for_its_hold() {
+    let name = acestream();
+    let copies = Copies::holding(9);
+    for (resolver_delay, retry_due, expect, elapsed) in [
+        // Another source slower than the hold: the copy answers at the hold and cancels it.
+        (Duration::from_secs(8), false, (9, false), SAVED_COPY_HOLD),
+        // Also after a retry of the down source that does not answer within its budget.
+        (Duration::from_secs(8), true, (9, false), SAVED_COPY_HOLD),
+        // A fresh answer inside the hold wins over the copy.
+        (500 * MS, false, (5, true), 500 * MS),
+    ] {
+        let log = log();
+        let down = DownMemory::default();
+        down.note(down.epoch());
+        if retry_due {
+            down.age_for_test(down.backoff_for_test().unwrap());
+        }
+        let mut catalog = Scripted::new("catalog", Duration::ZERO, Script::Never, &log);
+        catalog.retry = Some((Duration::from_secs(10), Some(Script::Found(1))));
+        let chain = Chain::new(
+            &name,
+            [
+                Some(Entry::new(catalog, Start::Now)),
+                Some(Entry::new(
+                    Scripted::new("resolver", resolver_delay, Script::Found(5), &log),
+                    Start::After(Duration::from_secs(1)),
+                )),
+                Some(Entry::new(
+                    Scripted::new("late", Duration::from_secs(8), Script::Found(6), &log),
+                    Start::After(Duration::from_secs(4)),
+                )),
+            ],
+        )
+        .with_saved(Stale {
+            entry: 0,
+            copies: &copies,
+            down: Some(&down),
+        });
+        let began = Instant::now();
+        let (answer, provenance) = found(chain.resolve(accept_all).await);
+        assert_eq!(
+            (answer, provenance.freshness == Freshness::Fresh),
+            expect,
+            "resolver after {resolver_delay:?}, retry due {retry_due}"
+        );
+        assert_eq!(began.elapsed(), elapsed);
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line == "late started"),
+            "a source due after the hold is never asked"
+        );
+    }
+}

@@ -208,6 +208,20 @@ impl DownMemory {
         new
     }
 
+    /// A lookup that claimed the retry ([`Remembered::RetryDue`]) at `epoch` gave it up without
+    /// a result, for example because it was cancelled: release the claim, so the next lookup
+    /// may retry at once instead of after the claim goes stale. Ignored once an answer has been
+    /// seen since `epoch`.
+    pub fn abandon_retry(&self, epoch: Epoch) {
+        let mut state = self.state.lock().unwrap();
+        if state.epoch != epoch.0 {
+            return;
+        }
+        if let Some(outage) = state.outage.as_mut() {
+            outage.retrying = None;
+        }
+    }
+
     /// The source answered: forget the outage, and ignore failures of lookups that started
     /// before. Returns whether an outage was remembered.
     pub fn clear(&self) -> bool {
@@ -243,6 +257,23 @@ mod tests {
     /// Note a failure for a lookup that started just now.
     fn fail(outage: &DownMemory, now: Instant) -> bool {
         outage.note_at(outage.epoch(), now, Duration::ZERO)
+    }
+
+    #[test]
+    fn an_abandoned_retry_can_be_claimed_again_at_once() {
+        let outage = DownMemory::default();
+        let t0 = Instant::now();
+        fail(&outage, t0);
+        let due = t0 + BASE_BACKOFF;
+        assert_eq!(outage.remembered_at(due), Remembered::RetryDue);
+        assert_eq!(outage.remembered_at(due), Remembered::Outage, "claimed");
+        outage.abandon_retry(outage.epoch());
+        assert_eq!(outage.remembered_at(due), Remembered::RetryDue);
+        // An answer since the claim makes a late release a no-op.
+        let epoch = outage.epoch();
+        outage.clear();
+        outage.abandon_retry(epoch);
+        assert_eq!(outage.remembered_at(due), Remembered::No);
     }
 
     #[test]
