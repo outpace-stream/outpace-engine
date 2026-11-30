@@ -10,6 +10,7 @@
 //! through [`PayloadRules`], so AceStream transport decoding never leaks in here.
 
 use crate::bencode::{self, Value};
+use crate::json::Object;
 use crate::name::Name;
 use base64ct::{Base64, Encoding};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -237,21 +238,32 @@ impl std::error::Error for DecodeError {}
 #[derive(Deserialize)]
 pub(crate) struct WireSet {
     pub(crate) name: String,
-    #[serde(default, deserialize_with = "bounded_chain")]
+    // Required even when empty (spec §3.6).
+    #[serde(deserialize_with = "bounded_chain")]
     pub(crate) chain: Vec<WireRecord>,
-    pub(crate) content: Option<WireContent>,
-    pub(crate) provenance: Option<WireProvenance>,
+    pub(crate) content: Option<Object<WireContent>>,
+    pub(crate) provenance: Option<Object<WireProvenance>>,
 }
 
+/// One chain record. Its members are checked only for the record's own `type`: a member
+/// another type defines is ignored whatever its value (spec §3.2).
 #[derive(Deserialize)]
 pub(crate) struct WireRecord {
     #[serde(rename = "type")]
     kind: String,
-    seq: Option<u64>,
-    v: Option<String>,
-    sig: Option<String>,
-    key: Option<String>,
-    a: Option<String>,
+    seq: Option<serde_json::Value>,
+    v: Option<serde_json::Value>,
+    sig: Option<serde_json::Value>,
+    key: Option<serde_json::Value>,
+    a: Option<serde_json::Value>,
+}
+
+/// A member's string value; any other value is malformed.
+fn text(value: Option<serde_json::Value>) -> Result<String, DecodeError> {
+    match value {
+        Some(serde_json::Value::String(text)) => Ok(text),
+        _ => Err(DecodeError::Record),
+    }
 }
 
 #[derive(Deserialize)]
@@ -290,8 +302,8 @@ pub(crate) fn bounded_chain<'de, D: serde::Deserializer<'de>>(
         ) -> Result<Self::Value, A::Error> {
             let mut chain = Vec::new();
             while chain.len() <= MAX_ATTESTATIONS {
-                match seq.next_element()? {
-                    Some(record) => chain.push(record),
+                match seq.next_element::<Object<WireRecord>>()? {
+                    Some(Object(record)) => chain.push(record),
                     None => return Ok(chain),
                 }
             }
@@ -312,7 +324,7 @@ impl RecordSet {
 
     pub(crate) fn from_wire(wire: WireSet) -> Result<Self, DecodeError> {
         let name = Name::parse(&wire.name).map_err(|_| DecodeError::Name)?;
-        let content = wire.content.ok_or(DecodeError::Json)?;
+        let Object(content) = wire.content.ok_or(DecodeError::Json)?;
         if content.kind != "content" {
             return Err(DecodeError::Record);
         }
@@ -338,7 +350,7 @@ impl RecordSet {
             .collect::<Result<Vec<_>, _>>()?;
         let claim = wire
             .provenance
-            .map(|provenance| Claim {
+            .map(|Object(provenance)| Claim {
                 origin: provenance
                     .origin
                     .as_deref()
@@ -389,15 +401,15 @@ impl RecordSet {
 }
 
 fn chain_record(wire: WireRecord) -> Result<ChainRecord, DecodeError> {
-    let signature = |sig: Option<String>| -> Result<[u8; 64], DecodeError> {
-        let sig = sig.ok_or(DecodeError::Record)?;
+    let signature = |sig: Option<serde_json::Value>| -> Result<[u8; 64], DecodeError> {
+        let sig = text(sig)?;
         if sig.len() != 88 {
             return Err(DecodeError::Record);
         }
         base64(&sig)?.try_into().map_err(|_| DecodeError::Record)
     };
-    let bounded = |text: Option<String>, max: usize| -> Result<Vec<u8>, DecodeError> {
-        let text = text.ok_or(DecodeError::Record)?;
+    let bounded = |value: Option<serde_json::Value>, max: usize| -> Result<Vec<u8>, DecodeError> {
+        let text = text(value)?;
         if text.len() > max.div_ceil(3) * 4 {
             return Err(DecodeError::Record);
         }
@@ -405,12 +417,16 @@ fn chain_record(wire: WireRecord) -> Result<ChainRecord, DecodeError> {
     };
     match wire.kind.as_str() {
         "pointer" => Ok(ChainRecord::Pointer(Pointer {
-            seq: wire.seq.ok_or(DecodeError::Record)?,
+            seq: wire
+                .seq
+                .as_ref()
+                .and_then(serde_json::Value::as_u64)
+                .ok_or(DecodeError::Record)?,
             value: bounded(wire.v, MAX_POINTER_VALUE_BYTES)?,
             signature: signature(wire.sig)?,
         })),
         "attestation" => {
-            let key = wire.key.ok_or(DecodeError::Record)?;
+            let key = text(wire.key)?;
             let key = match Name::parse(&format!("key:{key}")) {
                 Ok(Name::Key {
                     key: bytes,

@@ -34,10 +34,35 @@ impl fmt::Display for JsonError {
 
 impl std::error::Error for JsonError {}
 
-/// Check `document` against the common rules, then decode it as `T`.
+/// Check `document` against the common rules, then decode it as `T`, which must be a JSON
+/// object: never a positional array.
 pub fn decode<T: serde::de::DeserializeOwned>(document: &[u8]) -> Result<T, JsonError> {
     check(document)?;
-    serde_json::from_slice(document).map_err(JsonError)
+    let mut deserializer = serde_json::Deserializer::from_slice(document);
+    let Object(value) =
+        <Object<T> as serde::Deserialize>::deserialize(&mut deserializer).map_err(JsonError)?;
+    deserializer.end().map_err(JsonError)?;
+    Ok(value)
+}
+
+/// A `T` decoded only from a JSON object. A derived struct decoder also fills its fields by
+/// position from an array, which the protocol's object-shaped members never allow.
+pub(crate) struct Object<T>(pub(crate) T);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visit<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> Visitor<'de> for Visit<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Object<T>, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        de.deserialize_map(Visit(std::marker::PhantomData))
+    }
 }
 
 /// Check `document` against the common rules without decoding it.

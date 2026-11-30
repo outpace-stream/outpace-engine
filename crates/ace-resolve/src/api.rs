@@ -5,7 +5,7 @@
 //! unsupported_namespace`) or "not modified" (`304`). Whether a found answer is *usable* is
 //! decided afterwards by [`crate::trust::Checker::accept`].
 
-use crate::json;
+use crate::json::{self, Object};
 use crate::name::Name;
 use crate::record::{DecodeError, RecordSet, WireContent, WireProvenance, WireRecord, WireSet};
 use serde::Deserialize;
@@ -95,7 +95,7 @@ struct WireAnswer {
     status: Option<String>,
     name: Option<String>,
     negative_ttl: Option<u64>,
-    error: Option<WireError>,
+    error: Option<Object<WireError>>,
 }
 
 #[derive(Deserialize)]
@@ -134,7 +134,7 @@ pub fn classify(requested: &Name, reply: Reply<'_>) -> Outcome {
         },
         400 => match json::decode::<WireAnswer>(reply.body) {
             Ok(WireAnswer {
-                error: Some(WireError { code: Some(code) }),
+                error: Some(Object(WireError { code: Some(code) })),
                 ..
             }) if code == "unsupported_namespace" => Outcome::NotApplicable,
             _ => Outcome::Unavailable(Unavailable::Status(400)),
@@ -152,10 +152,11 @@ fn found(requested: &Name, reply: Reply<'_>) -> Result<Found, DecodeError> {
     struct WireFound {
         status: String,
         name: String,
-        #[serde(default, deserialize_with = "crate::record::bounded_chain")]
+        // Required even when empty (spec §3.6).
+        #[serde(deserialize_with = "crate::record::bounded_chain")]
         chain: Vec<WireRecord>,
-        content: Option<WireContent>,
-        provenance: Option<WireProvenance>,
+        content: Option<Object<WireContent>>,
+        provenance: Option<Object<WireProvenance>>,
         ttl: u64,
         stale: Option<bool>,
     }
@@ -195,16 +196,34 @@ fn strong_etag(etag: &str) -> bool {
             .all(|b| b == 0x21 || (0x23..=0x7e).contains(&b))
 }
 
-/// `max-age` from a `Cache-Control` value, clamped to [`MAX_TTL`].
+/// `max-age` from a `Cache-Control` value, clamped to [`MAX_TTL`]. Directives split only at
+/// commas outside quoted strings, so a comma inside another directive's quoted value never
+/// starts a directive (RFC 9111 §5.2). Several field lines are joined with `,` first.
 pub fn max_age(cache_control: &str) -> Option<Duration> {
-    cache_control.split(',').find_map(|directive| {
+    let directive = |directive: &str| -> Option<Duration> {
         let (name, value) = directive.trim().split_once('=')?;
         if !name.trim().eq_ignore_ascii_case("max-age") {
             return None;
         }
         let seconds: u64 = value.trim().trim_matches('"').parse().ok()?;
         Some(Duration::from_secs(seconds).min(MAX_TTL))
-    })
+    };
+    let (mut quoted, mut escaped, mut start) = (false, false, 0);
+    for (at, byte) in cache_control.bytes().enumerate() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b',' if !quoted => {
+                if let Some(age) = directive(&cache_control[start..at]) {
+                    return Some(age);
+                }
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    directive(&cache_control[start..])
 }
 
 /// A `Retry-After` in delta seconds, clamped to [`MAX_RETRY_AFTER`]. The protocol sends
@@ -312,7 +331,8 @@ pub fn info(body: &[u8]) -> Option<Info> {
     struct WireInfo {
         protocol: String,
         version: u64,
-        #[serde(default)]
+        // Required: a reply that omits it is not a usable info document, so the resolver is
+        // asked for every namespace as if `/v1/info` had failed. An explicit `[]` is kept.
         namespaces: FirstTokens,
         #[serde(default)]
         attestation_keys: Count,
@@ -538,5 +558,42 @@ mod tests {
             super::info(br#"{"protocol":"open-resolver","version":1,"namespaces":[1]}"#),
             None
         );
+    }
+
+    #[test]
+    fn max_age_splits_only_at_unquoted_commas() {
+        assert_eq!(
+            max_age("private, max-age=120"),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            max_age(r#"private, ext="a,max-age=600,b", max-age=0"#),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            max_age(r#"ext="a\",max-age=600", max-age=5"#),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(max_age(r#"ext="a,max-age=600""#), None);
+    }
+
+    #[test]
+    fn info_needs_its_namespaces_member() {
+        assert_eq!(info(br#"{"protocol":"open-resolver","version":1}"#), None);
+        let empty = info(br#"{"protocol":"open-resolver","version":1,"namespaces":[]}"#).unwrap();
+        assert!(empty.namespaces.is_empty());
+    }
+
+    #[test]
+    fn a_found_answer_needs_its_chain_member() {
+        let mut set: serde_json::Value = serde_json::from_str(KEY_DEMO.trim_end()).unwrap();
+        let requested = name(set["name"].as_str().unwrap());
+        set["status"] = "found".into();
+        set["ttl"] = 60.into();
+        let body = set.to_string();
+        assert!(found(&requested, reply(200, &body)).is_ok());
+        set.as_object_mut().unwrap().remove("chain");
+        let body = set.to_string();
+        assert!(found(&requested, reply(200, &body)).is_err());
     }
 }

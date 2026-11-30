@@ -362,3 +362,99 @@ fn malformed_record_sets_are_rejected() {
         assert_eq!(decoded.err(), Some(error), "{document}");
     }
 }
+
+#[test]
+fn record_members_are_checked_only_for_their_own_type() {
+    // `key` belongs to attestations: on a pointer it is ignored, whatever its value.
+    let document =
+        KEY_DEMO
+            .trim_end()
+            .replacen("\"type\":\"pointer\"", "\"type\":\"pointer\",\"key\":1", 1);
+    assert_eq!(set(&document), set(KEY_DEMO));
+    // The pointer's own members are still checked.
+    let document = KEY_DEMO
+        .trim_end()
+        .replacen("\"seq\":7", "\"seq\":\"7\"", 1);
+    assert_eq!(
+        RecordSet::decode(document.as_bytes()).err(),
+        Some(DecodeError::Record)
+    );
+}
+
+#[test]
+fn object_members_are_never_decoded_from_arrays() {
+    let mut document: serde_json::Value = serde_json::from_str(KEY_DEMO.trim_end()).unwrap();
+    let content = &document["content"];
+    let positional = serde_json::json!([
+        content["type"],
+        content["hash"],
+        content["media_type"],
+        content["payload"]
+    ]);
+    document["content"] = positional;
+    assert_eq!(
+        RecordSet::decode(document.to_string().as_bytes()).err(),
+        Some(DecodeError::Json)
+    );
+    // Nor a whole record set, nor a chain record.
+    assert!(RecordSet::decode(b"[\"key:00\",[],{}]").is_err());
+    let mut document: serde_json::Value = serde_json::from_str(KEY_DEMO.trim_end()).unwrap();
+    let record = &document["chain"][0];
+    document["chain"][0] =
+        serde_json::json!([record["type"], record["seq"], record["v"], record["sig"]]);
+    assert_eq!(
+        RecordSet::decode(document.to_string().as_bytes()).err(),
+        Some(DecodeError::Json)
+    );
+}
+
+#[test]
+fn a_record_set_needs_its_chain_member() {
+    let mut document: serde_json::Value = serde_json::from_str(KEY_DEMO.trim_end()).unwrap();
+    document.as_object_mut().unwrap().remove("chain");
+    assert_eq!(
+        RecordSet::decode(document.to_string().as_bytes()).err(),
+        Some(DecodeError::Json)
+    );
+}
+
+#[test]
+fn an_unknown_pointer_field_may_hold_any_canonical_integer() {
+    // Spec §3.4: unknown fields of `v` are ignored but still signed; BEP 3 does not bound
+    // integers. A known field out of range is still malformed.
+    let signer = SigningKey::from_bytes(&[1; 32]);
+    let base = set(KEY_DEMO);
+    let named = name(&format!(
+        "key:{}/demo",
+        hex(signer.verifying_key().as_bytes())
+    ));
+    let signed = |value: Vec<u8>| {
+        let mut pointer = Pointer {
+            seq: 7,
+            value,
+            signature: [0; 64],
+        };
+        pointer.signature = signer.sign(&pointer.signing_input(Some("demo"))).to_bytes();
+        RecordSet {
+            name: named.clone(),
+            chain: vec![ChainRecord::Pointer(pointer)],
+            ..base.clone()
+        }
+    };
+    let original = &pointer(&base).value;
+    let mut value = original[..original.len() - 1].to_vec();
+    value.extend_from_slice(b"1:zi9223372036854775808ee");
+    assert!(verify_set(&named, &signed(value), &VectorRules, NOW).is_ok());
+    let expiry = b"1:xi1796688000e";
+    let at = original
+        .windows(expiry.len())
+        .position(|window| window == expiry)
+        .unwrap();
+    let mut value = original[..at].to_vec();
+    value.extend_from_slice(b"1:xi18446744073709551616e");
+    value.extend_from_slice(&original[at + expiry.len()..]);
+    assert_eq!(
+        verify_set(&named, &signed(value), &VectorRules, NOW),
+        Err(VerifyError::Malformed)
+    );
+}

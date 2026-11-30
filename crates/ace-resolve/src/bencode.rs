@@ -4,13 +4,16 @@
 //! Only canonical input is accepted: dictionary keys strictly increasing (so no duplicates),
 //! integers without leading zeros or `-0`, string lengths without leading zeros, at most
 //! [`MAX_DEPTH`] nested containers, and no trailing bytes. Values borrow from the input.
+//! Integers are unbounded (BEP 3): one is kept as its canonical digits and converted only when
+//! a known field reads it, so an unknown field with a large integer never rejects the value.
 
 /// Deepest container nesting accepted in `v` and `a` (spec §10).
 pub const MAX_DEPTH: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value<'a> {
-    Int(i64),
+    /// The canonical decimal digits, with a leading `-` when negative.
+    Int(&'a [u8]),
     Bytes(&'a [u8]),
     List(Vec<Value<'a>>),
     /// Entries in canonical (strictly increasing key) order.
@@ -35,9 +38,11 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// The integer, when it fits an `i64`.
     pub fn as_int(&self) -> Option<i64> {
         match self {
-            Self::Int(value) => Some(*value),
+            // Canonical digits are ASCII, so the text conversion never fails.
+            Self::Int(digits) => std::str::from_utf8(digits).ok()?.parse().ok(),
             _ => None,
         }
     }
@@ -71,9 +76,7 @@ fn value(input: &[u8], depth: usize) -> Result<(Value<'_>, &[u8]), NotCanonical>
             if !canonical {
                 return Err(NotCanonical);
             }
-            let text = std::str::from_utf8(digits).map_err(|_| NotCanonical)?;
-            let value = text.parse::<i64>().map_err(|_| NotCanonical)?;
-            Ok((Value::Int(value), &input[end + 1..]))
+            Ok((Value::Int(digits), &input[end + 1..]))
         }
         Some(b'l') | Some(b'd') => {
             if depth >= MAX_DEPTH {
@@ -162,9 +165,18 @@ mod tests {
         assert_eq!(value.get(b"c").and_then(Value::as_bytes), Some(&b"xyz"[..]));
         assert_eq!(
             value.get(b"b"),
-            Some(&Value::List(vec![Value::Bytes(b""), Value::Int(0)]))
+            Some(&Value::List(vec![Value::Bytes(b""), Value::Int(b"0")]))
         );
         assert_eq!(value.get(b"d"), None);
+    }
+
+    #[test]
+    fn large_integers_parse_and_read_only_when_they_fit() {
+        let value = parse(b"d1:ai9223372036854775808e1:bi-9223372036854775808ee").unwrap();
+        assert_eq!(value.get(b"a").and_then(Value::as_int), None);
+        assert_eq!(value.get(b"b").and_then(Value::as_int), Some(i64::MIN));
+        // Still canonical only.
+        assert_eq!(parse(b"i09223372036854775808e"), Err(NotCanonical));
     }
 
     #[test]
