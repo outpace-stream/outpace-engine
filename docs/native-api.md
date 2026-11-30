@@ -711,9 +711,13 @@ pool has placed its cursor; the attempt-only response (no running session) omits
 as it omits `livepos`. All values are piece indexes or piece counts from the snapshot
 `livepos` already reads, so it adds no sampling:
 
-- `head`: the trusted live head, the corroborated live edge with one vote per host.
-  Once output has started, a single host cannot move it past the pieces it has
-  actually delivered. It never moves backward and is never behind `cursor - 1`.
+- `head`: the trusted live head. Once output has started it is the corroborated live
+  edge, with one vote per host: with two or more hosts it follows the second-highest
+  advertised edge, and a lone host can lift it at most one request horizon past the
+  highest piece received, so it can run ahead of what has been received or delivered.
+  Before the first byte is emitted, the startup policy applies instead and a single
+  candidate's claim can move it, so a pre-output `head` does not mean peers agree. It
+  never moves backward and is never behind `cursor - 1`.
 - `request_head`: the highest piece any request may target (the trusted head or the
   highest claim a candidate advertised, whichever is higher); equal to `livepos.last`.
 - `cursor`: the next piece reassembly needs; equal to `livepos.pos`.
