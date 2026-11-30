@@ -312,12 +312,18 @@ impl Continuity {
         let candidate = match second {
             _ if self.emitted == 0 => highest,
             Some(second) => second,
-            None => highest.min(
-                self.received_edge
-                    .saturating_add(self.live_recovery.max_piece_advance),
+            None => within_received(
+                highest,
+                self.received_edge,
+                self.live_recovery.max_piece_advance,
             ),
         };
         self.head = self.head.max(candidate);
+    }
+
+    /// Highest piece actually received (or the startup head, before any).
+    pub(super) fn received_edge(&self) -> u64 {
+        self.received_edge
     }
 
     pub(super) fn resume_cursor(&self) -> ResumeCursor {
@@ -707,6 +713,15 @@ fn slice_credit(
             (start < end).then(|| (start - range.start..end - range.start, credit.clone()))
         })
         .collect()
+}
+
+/// `head`, believed at most `horizon` pieces past `received_edge`, the highest piece
+/// actually received. Pieces past the real live edge do not exist yet, so no claim,
+/// however many hosts repeat it, lifts this bound faster than real pieces arrive. The
+/// single-host trusted head uses one request horizon; the lagging-upstream decision uses
+/// no horizon at all (#606).
+pub(super) fn within_received(head: u64, received_edge: u64, horizon: u64) -> u64 {
+    head.min(received_edge.saturating_add(horizon))
 }
 
 #[cfg(test)]
