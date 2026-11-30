@@ -208,13 +208,20 @@ played before can still start:
 
 - Look for `[resolve] catalog unreachable; using the last-known-good descriptor stored <N>m
   ago` in the log. That start used the saved copy.
+- (edge) The first start during an outage waits for the catalog hosts to fail, about 6
+  seconds when they drop packets. After that, `[resolve] catalog unreachable on every host`
+  is logged and every channel with a saved copy starts from it at once, while the catalog is
+  retried in the background. `[resolve] catalog reachable again` means lookups are back to
+  normal.
 - A content id that never played on this daemon, or whose saved copy is older than 30
   days, can't fall back. It fails with `network`.
 - The saved copy only helps if the swarm still uses the same infohash. If the start then
   stays in `connecting`, the channel has probably moved to a new swarm. Only a fresh catalog
   answer can fix that: try a VPN or `OUTPACE_PROXY` for the catalog requests (see
   [Outbound Proxy](Outbound-Proxy)), or, on edge builds, list catalog endpoints your network
-  can reach in [`OUTPACE_CATALOG_HOSTS`](Configuration#catalog-hosts).
+  can reach in [`OUTPACE_CATALOG_HOSTS`](Configuration#catalog-hosts). The list replaces the
+  built-in hosts: put your endpoint first, and add the built-in hosts after it if you want
+  them as backups.
 - An error status from every catalog host (such as `403` or `503`) counts as an outage and
   falls back. A page served with status `200` that isn't a catalog reply counts as a
   rejection, so it doesn't fall back. The `[catalog] lookup failed on every host:` line shows
