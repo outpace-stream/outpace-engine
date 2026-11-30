@@ -97,7 +97,7 @@ A status response looks like this:
 | `recovery` | Counters for reconnects, pool rebuilds, skipped gaps and rejected pieces. Rising numbers mean a struggling swarm. |
 | `lag` | How far behind the live edge the stream is, for live streams. `head_pieces` counts pieces between what Outpace needs next (`cursor`) and the live edge its peers agree on (`head`; before playback starts a single peer's claim can set it); `request_pieces` does the same for the furthest piece it may ask for (`request_head`). `head_ms` turns `head_pieces` into an estimated duration, or is `null` until one can be measured. `lag` is `null` until the stream has a live position. From `edge` (not yet in a numbered release). |
 | `metadata` | Title, advertised bitrate (bits/s) and categories from the descriptor, or `null`, `null` and `[]`. |
-| `resolution` | Where the stream's descriptor came from. `source` is `catalog` (the AceStream catalog, or descriptors it gave earlier), `peer` (the opt-in [raw-hash peer fallback](Configuration#discovery-trackers-and-resolution)), `broadcast` (your own broadcast), `local` (a `local:` descriptor) or `transport-url`. `namespace` is `acestream` for a content id, `btih` for an infohash, or `null`. `saved_age_s` is set when the catalog was unreachable and Outpace used the descriptor it saved for this id that many seconds ago; otherwise `null`. `resolution` is absent only before the stream has a session, in the short reply given while it resolves or after a failed start. Once a session exists it is present, also while the stream is still connecting or buffering. From `edge` (not yet in a numbered release). |
+| `resolution` | Where the stream's descriptor came from. `source` is `catalog` (the AceStream catalog, or descriptors it gave earlier), `peer` (the opt-in [raw-hash peer fallback](Configuration#discovery-trackers-and-resolution)), `broadcast` (your own broadcast), `local` (a `local:` descriptor) or `transport-url`. `namespace` is `acestream` for a content id, `btih` for an infohash, or `null`. `saved_age_s` is set when the catalog was unreachable and Outpace used the descriptor it saved for this id that many seconds ago; otherwise `null`. `resolution` is only in replies from a running session, where it is present from the start, also while the stream is still connecting or buffering. It is absent from the short record replies: while the stream resolves, while the start is still connecting before a session exists, after a failed start, and after the stream has [ended](#after-a-stream-ends). From `edge` (not yet in a numbered release). |
 | `normalization` | Audio-conversion state when [live audio normalisation](HLS-Output#audio-normalisation) is on, otherwise `null`. |
 
 #### Start phase
@@ -114,8 +114,8 @@ A status response looks like this:
 | `ended` | The stream ended after it started; `reason` says why. See [After a stream ends](#after-a-stream-ends). |
 
 The status route answers from the moment a playback URL is opened, before the stream exists.
-While it is still `resolving` or `connecting`, and for about 60 seconds after a start
-`failed`, the response carries only `network`, `id`, `phase`, `error`, `clients` (`0`),
+While it is still `resolving` or `connecting` and no session exists yet, and for about 60 seconds after a start
+`failed`, the response is a short record that carries only `network`, `id`, `phase`, `error`, `clients` (`0`),
 `client_list` (`[]`) and `peers` (`0`):
 
 ```json
