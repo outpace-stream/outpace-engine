@@ -71,9 +71,10 @@ Each entry is a URL followed by optional space-separated options:
   saved descriptor and cancels the resolvers still running.
 - **Not found.** When no source gives an acceptable answer, the start fails with the
   catalog's reason, as it would without resolvers. The id is refused only when every
-  applicable source said "not found". Every resolver applies to a bare infohash. For a
-  content id, only resolvers trusted for content ids apply: a `trust=none` resolver, asked only
-  because attester keys are set, does not count, so its outage cannot change the result. If
+  applicable source said "not found". For a bare infohash, every resolver that serves
+  `btih` applies. For a content id, only resolvers trusted for content ids apply. A
+  `trust=none` resolver, asked only because attester keys are set, can still answer with a
+  trusted attestation, but its "not found" or outage does not count toward the result. If
   the catalog said "not found" but an applicable resolver was down or gave an unusable answer,
   the start fails as a network error, and a bare infohash is not held back from an immediate
   retry. A resolver's "not found" is remembered for the time it gives (at most an
