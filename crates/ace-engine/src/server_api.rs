@@ -312,6 +312,15 @@ mod tests {
     }
 
     #[test]
+    fn outbound_user_agent_follows_the_reported_version() {
+        let v = version_result();
+        assert_eq!(
+            ace_swarm::user_agent::OUTPACE,
+            format!("outpace/{}", v["version"].as_str().unwrap())
+        );
+    }
+
+    #[test]
     fn version_code_packs_semver_components() {
         assert_eq!(version_code("0.1.0"), 100);
         assert_eq!(version_code("1.2.3"), 10_203);

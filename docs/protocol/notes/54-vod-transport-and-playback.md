@@ -52,7 +52,9 @@ a local mock BitTorrent seeder — no live swarm required.
 
 ## Scope and follow-ups
 
-Single-file only; multi-file is rejected with a clear error. Deliberately deferred:
+Single-file only at the time of this note. Native selection of one file of multi-file
+metainfo came later (#79); see the multi-file section of `transport-file.md`. Deliberately
+deferred:
 multi-peer rarest-first VOD scheduling, reseeding downloaded VOD pieces via `SeedRegistry`, and
 live-swarm validation against a real public VOD transport (which would also confirm/adjust the
 synthesized `length`/`files` schema — see `transport-file.md`).

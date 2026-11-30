@@ -201,6 +201,7 @@ async fn source_runtime() -> (AppState, crate::runtime::EngineRuntime) {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: Some(runtime.broadcasts.clone()),
     };
     (app, runtime)
@@ -659,6 +660,7 @@ async fn options51_api_pull_attach_uses_the_named_profile() {
                     piece_length: Some(131_072),
                     quality: Some("HD".to_owned()),
                     categories: Some(vec![]),
+                    register: false,
                 },
             ),
         ]))

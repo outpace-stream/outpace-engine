@@ -145,10 +145,13 @@ impl ace_swarm::live_session::LiveObserver for LiveMetrics {
         self.publish_position(
             position.map(|position| LivePositionStats {
                 pos: position.pos,
+                delivered: position.delivered,
                 last: position.last,
+                head: position.head,
                 live_first: position.live_first,
                 live_last: position.live_last,
                 buffer_pieces: position.buffer_pieces,
+                buffer_pieces_ms: buffer_ms,
                 buffer_complete: position.buffer_complete,
             }),
             buffer_ms,
@@ -161,6 +164,7 @@ impl ace_swarm::live_session::LiveObserver for LiveMetrics {
             position.live_first = None;
             position.live_last = None;
             position.buffer_pieces = 0;
+            position.buffer_pieces_ms = 0;
             position.buffer_complete = false;
         }
         measured.buffer_ms = 0;
@@ -271,7 +275,9 @@ mod tests {
         assert_eq!(metrics.received.load(Ordering::Relaxed), 17);
         let position = LivePosition {
             pos: Some(19),
+            delivered: Some(17),
             last: Some(23),
+            head: Some(27),
             live_first: Some(29),
             live_last: Some(31),
             buffer_pieces: 37,
@@ -306,15 +312,18 @@ mod tests {
         assert_eq!(snapshot.buffer_ms, 41);
         let position = snapshot.livepos.unwrap();
         assert!(position.buffer_complete);
+        assert_eq!(position.buffer_pieces_ms, 41);
+        assert_eq!(position.head, Some(27));
         assert_eq!(
             (
                 position.pos,
+                position.delivered,
                 position.last,
                 position.live_first,
                 position.live_last,
                 position.buffer_pieces
             ),
-            (Some(19), Some(23), Some(29), Some(31), 37)
+            (Some(19), Some(17), Some(23), Some(29), Some(31), 37)
         );
         LiveObserver::clear_active_coverage(metrics.as_ref());
         let snapshot = metrics.snapshot();
@@ -330,15 +339,19 @@ mod tests {
         );
         let position = snapshot.livepos.unwrap();
         assert!(!position.buffer_complete);
-        assert_eq!((position.pos, position.last), (Some(19), Some(23)));
+        assert_eq!(
+            (position.pos, position.last, position.head),
+            (Some(19), Some(23), Some(27))
+        );
         assert_eq!(
             (
                 position.live_first,
                 position.live_last,
                 position.buffer_pieces,
+                position.buffer_pieces_ms,
                 snapshot.buffer_ms
             ),
-            (None, None, 0, 0)
+            (None, None, 0, 0, 0)
         );
         LiveObserver::publish_position(metrics.as_ref(), None, 0);
         LiveObserver::clear_active_coverage(metrics.as_ref());

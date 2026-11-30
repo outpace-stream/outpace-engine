@@ -25,6 +25,12 @@ impl ResumeCursor {
         let head = i64::try_from(self.head).unwrap_or(i64::MAX);
         needed > head && window.max_piece >= head
     }
+
+    /// The lowest window `max_piece` [`Self::window_can_resume`] accepts: exactly its edge,
+    /// `min(next_needed, head)`. A peer whose window ends below it can only download from us.
+    pub(super) fn floor(&self) -> u64 {
+        self.next_needed.min(self.head)
+    }
 }
 
 /// First piece to request given a peer window and a configured prefetch depth.
@@ -52,7 +58,9 @@ impl Continuity {
             observer.publish_position(
                 Some(LivePosition {
                     pos: Some(self.reasm.next_needed()),
-                    last: Some(self.head),
+                    delivered: self.delivered_cursor(),
+                    last: Some(self.request_head()),
+                    head: Some(self.trusted_head()),
                     live_first: bounds.map(|b| b.0),
                     live_last: bounds.map(|b| b.1),
                     buffer_pieces: 0,
@@ -60,6 +68,21 @@ impl Continuity {
                 }),
                 0,
             );
+        }
+    }
+
+    /// Published delivery cursor, never ahead of the reassembler cursor.
+    pub(super) fn delivered_cursor(&self) -> Option<u64> {
+        self.delivered
+            .map(|piece| piece.min(self.reasm.next_needed()))
+    }
+
+    /// Advance the delivery cursor once the staged piece has no output left to send.
+    pub(super) fn note_output_sent(&mut self) {
+        if self.pending_output.is_empty() {
+            if let Some(piece) = self.output_piece.take() {
+                self.delivered = Some(piece.saturating_add(1));
+            }
         }
     }
 
@@ -135,6 +158,8 @@ impl Continuity {
                 ),
                 pending_output: Default::default(),
                 pending_credit: Default::default(),
+                output_piece: None,
+                delivered: None,
                 resync_credit: Vec::new(),
                 resync_tail: 0,
                 output_ceiling: None,
@@ -157,16 +182,20 @@ impl Continuity {
                 active_peers: ActivePeers::new(),
                 received_chunks: BTreeMap::new(),
                 piece_producers: BTreeMap::new(),
+                solo: Default::default(),
                 #[cfg(test)]
                 contribution_observer: None,
                 requested_at: HashMap::new(),
                 next_needed_since: EffectiveInstant(now),
                 head: max_piece,
+                advertised_head: max_piece,
+                received_edge: max_piece,
                 startup_deadline: None,
                 startup_prefetch: false,
                 request_floor: Arc::new(AtomicU64::new(start)),
                 prefetch,
                 emitted: 0,
+                refresh_backoff: Default::default(),
                 next_log: 1 << 20,
                 authenticated_logged: false,
             },
@@ -197,10 +226,16 @@ impl Continuity {
         max_piece: u64,
         policy: &crate::peer_policy::PeerPolicy,
     ) -> u64 {
-        self.head = self.head.max(max_piece);
+        // The new primary becomes the sole active peer, so its claim is a lone vote.
+        self.advertised_head = self.advertised_head.max(max_piece);
+        self.advance_trusted_head(max_piece, None);
         self.scheduler.clear_in_flight();
         self.active_peers = ActivePeers::new();
         self.received_chunks.clear();
+        // Peer ids restart with each pool, so no solo owner survives; its partial goes too.
+        for piece in self.solo.release_all() {
+            self.restart_solo_piece(piece);
+        }
         // Retained partial and authenticated ahead pieces keep their producer evidence.
         if !self.has_delivery_work() {
             self.requested_at.clear();
@@ -224,18 +259,87 @@ impl Continuity {
             self.arm_output_gate();
         }
         self.piece_producers.retain(|&piece, _| piece >= resume);
+        self.solo.prune_below(resume);
         resume
+    }
+
+    /// Highest piece any request may target; each peer's own window still bounds it.
+    pub(super) fn request_head(&self) -> u64 {
+        self.head.max(self.advertised_head)
+    }
+
+    /// The trusted head, never behind a piece playback has already passed. Positions we
+    /// advertise and resume decisions use this, since requests may run ahead of `head`.
+    pub(super) fn trusted_head(&self) -> u64 {
+        self.head.max(self.reasm.next_needed().saturating_sub(1))
+    }
+
+    /// A candidate's claim before it is admitted. It always widens the request bound.
+    /// Before the first byte it also moves the trusted head, as the startup policy
+    /// (#170, #521) lets a fresher window win; afterwards it waits to be corroborated.
+    pub(super) fn note_candidate_claim(&mut self, claim: u64) {
+        self.advertised_head = self.advertised_head.max(claim);
+        if self.emitted == 0 {
+            self.head = self.head.max(claim);
+        }
+    }
+
+    /// Advance the trusted head from the active peers' advertised edges (#560).
+    ///
+    /// Once media has been emitted, two or more hosts trust the second-highest edge, so
+    /// a lone outlier cannot move playback. Each host votes once, however many
+    /// connections it holds (#598); "host" is the IP alone, so peers behind one public
+    /// address (CGNAT, a NAT'd LAN, several engines on 127.0.0.1) also share one vote.
+    /// That errs conservative: such a group falls back to the single-host cap below.
+    /// A single host is the only evidence there is
+    /// and is trusted, but only up to one request horizon beyond the highest piece
+    /// actually received, however many claims it sends. Requests still follow its full
+    /// claim, so received pieces keep lifting the cap behind an honest peer (and
+    /// [`skip_evicted_gap`](Self::skip_evicted_gap) still follows a lone peer whose
+    /// window has moved on). Before the first byte, the startup corroboration policy
+    /// (#170, #521) governs instead: nothing has played yet, and a fresher independent
+    /// window is exactly the evidence that a provisional first window is stale.
+    ///
+    /// The head never moves backward, and a peer's vote leaves with it from
+    /// [`ActivePeers`]. One pass over the bounded active set, without allocation.
+    pub(super) fn refresh_trusted_head(&mut self) {
+        if let Some((highest, second)) = self.active_peers.top_two_edges() {
+            self.advance_trusted_head(highest, second);
+        }
+    }
+
+    fn advance_trusted_head(&mut self, highest: u64, second: Option<u64>) {
+        let candidate = match second {
+            _ if self.emitted == 0 => highest,
+            Some(second) => second,
+            None => within_received(
+                highest,
+                self.received_edge,
+                self.live_recovery.max_piece_advance,
+            ),
+        };
+        self.head = self.head.max(candidate);
+    }
+
+    /// Highest piece actually received (or the startup head, before any).
+    pub(super) fn received_edge(&self) -> u64 {
+        self.received_edge
     }
 
     pub(super) fn resume_cursor(&self) -> ResumeCursor {
         ResumeCursor {
             next_needed: self.reasm.next_needed(),
-            head: self.head,
+            head: self.trusted_head(),
         }
     }
 
     pub(super) fn window_can_resume(&self, window: &WireLivePosition) -> bool {
         self.resume_cursor().window_can_resume(window)
+    }
+
+    /// See [`ResumeCursor::floor`]; published for inbound adoption (#589).
+    pub(super) fn resume_floor(&self) -> u64 {
+        self.resume_cursor().floor()
     }
 
     /// Rejected bytes cannot complete a request. Forget the partial chunk count and all
@@ -249,13 +353,53 @@ impl Continuity {
         self.requested_at.remove(&piece);
     }
 
-    /// While the startup decision withholds output, completed pieces cannot drain, so the
-    /// scheduler must remember them (#521); otherwise use the ordinary completion path.
-    /// Only a piece the reassembler actually holds is remembered: a receipt count that
-    /// reached the chunk total without assembling the piece must stay requestable.
-    pub(super) fn complete_scheduled(&mut self, piece: u64) {
-        if self.startup_deadline.is_some() && self.reasm.ready_piece(piece).is_some() {
-            self.scheduler.on_complete_withheld(piece);
+    /// Whether every accepted block of `piece`, plus the block from `addr` that just
+    /// completed it, came from `addr`. Call before the piece's bookkeeping is released.
+    pub(super) fn single_source(&self, piece: u64, addr: SocketAddrV4) -> bool {
+        self.piece_producers
+            .get(&piece)
+            .is_none_or(|producer| *producer == Some(addr))
+    }
+
+    /// A solo piece lost its owner: forget that owner's partial bytes so the next peer
+    /// fetches every chunk itself, and requeue it. Peer slots are left to the caller,
+    /// so a silent owner's held slot steers the retry to another peer.
+    pub(super) fn restart_solo_piece(&mut self, piece: u64) {
+        self.reasm.discard_partial(piece);
+        self.received_chunks.remove(&piece);
+        self.piece_producers.remove(&piece);
+        self.scheduler.on_drop(piece);
+        self.requested_at.remove(&piece);
+    }
+
+    /// Owned solo pieces whose owner has sent nothing for the solo silence timeout,
+    /// restarted for another peer. Empty, without allocating, on the normal path.
+    pub(super) fn release_silent_solo(&mut self, now: EffectiveInstant) -> Vec<u64> {
+        if self.solo.is_empty() {
+            return Vec::new();
+        }
+        self.solo.prune_below(self.reasm.next_needed());
+        let silent = self
+            .solo
+            .release_silent(now, self.live_recovery.solo_silence_timeout());
+        for &piece in &silent {
+            self.restart_solo_piece(piece);
+        }
+        silent
+    }
+
+    /// A completed piece waits in the reassembler until output drains to it: while the
+    /// startup decision withholds output (#521), and after startup whenever it lands ahead
+    /// of a still-missing cursor piece or before output takes it (#597). The scheduler
+    /// remembers it meanwhile so it is never downloaded again; the memory is pruned as
+    /// the cursor passes it. Only a piece the reassembler actually holds is remembered: a
+    /// receipt count that reached the chunk total without assembling the piece must stay
+    /// requestable. Callers pass `held` because they already know it: the publication
+    /// path only completes a piece the reassembler holds, so the hot path pays no lookup.
+    pub(super) fn complete_scheduled(&mut self, piece: u64, held: bool) {
+        self.received_edge = self.received_edge.max(piece);
+        if held {
+            self.scheduler.on_complete_held(piece);
         } else {
             self.scheduler.on_complete(piece);
         }
@@ -267,7 +411,9 @@ impl Continuity {
         chunks.insert(chunk);
         if chunks.len() >= chunks_per_piece {
             self.received_chunks.remove(&piece);
-            self.complete_scheduled(piece);
+            // Cold path (once per piece, usually the #521 not-assembled case): check here.
+            let held = self.reasm.ready_piece(piece).is_some();
+            self.complete_scheduled(piece, held);
             // The piece may have been re-requested from more than one peer (retransmission);
             // clear it from every peer's slot and stop its retransmit timer.
             self.active_peers.complete_everywhere(piece);
@@ -302,6 +448,7 @@ impl Continuity {
             .iter()
             .filter(|(_, &at)| now.duration_since(at) >= self.live_recovery.request_timeout())
             .map(|(&p, _)| p)
+            .filter(|&p| self.solo.is_empty() || !self.solo.owned(p))
             .collect()
     }
 
@@ -335,6 +482,7 @@ impl Continuity {
         self.requested_at.retain(|&p, _| p >= floor);
         self.received_chunks.retain(|&p, _| p >= floor);
         self.piece_producers.retain(|&p, _| p >= floor);
+        self.solo.prune_below(floor);
         self.next_needed_since = now;
         Some(floor)
     }
@@ -370,6 +518,7 @@ impl Continuity {
         self.requested_at.retain(|&p, _| p >= target);
         self.received_chunks.retain(|&p, _| p >= target);
         self.piece_producers.retain(|&p, _| p >= target);
+        self.solo.prune_below(target);
         self.next_needed_since = now;
         Some(target)
     }
@@ -535,6 +684,9 @@ impl Continuity {
         addr: SocketAddrV4,
         window: WireLivePosition,
     ) {
+        // An admitted peer's claim bounds requests at once; the trusted head waits for
+        // corroboration in `refresh_trusted_head` (#560).
+        self.advertised_head = self.advertised_head.max(window.max_piece.max(0) as u64);
         self.active_peers.insert(id, addr, window);
     }
 
@@ -561,4 +713,48 @@ fn slice_credit(
             (start < end).then(|| (start - range.start..end - range.start, credit.clone()))
         })
         .collect()
+}
+
+/// `head`, believed at most `horizon` pieces past `received_edge`, the highest piece
+/// actually received. Pieces past the real live edge do not exist yet, so no claim,
+/// however many hosts repeat it, lifts this bound faster than real pieces arrive. The
+/// single-host trusted head uses one request horizon; the lagging-upstream decision uses
+/// no horizon at all (#606).
+pub(super) fn within_received(head: u64, received_edge: u64, horizon: u64) -> u64 {
+    head.min(received_edge.saturating_add(horizon))
+}
+
+#[cfg(test)]
+mod resume_floor_tests {
+    use super::*;
+
+    fn window(max_piece: i64) -> WireLivePosition {
+        WireLivePosition {
+            min_piece: 0,
+            max_piece,
+            position: -1,
+            distance_from_source: 1,
+        }
+    }
+
+    /// Inbound adoption keeps a peer below the floor with the seeder, so the floor must be
+    /// exactly the edge the pool's own stale-window check applies: accepted at the floor,
+    /// rejected one piece below it.
+    #[test]
+    fn floor_is_the_exact_edge_of_window_can_resume() {
+        // Behind the head, at the head, caught up past the head, and the very first piece.
+        for (next_needed, head) in [(100, 120), (120, 120), (121, 120), (0, 0), (5, 3)] {
+            let cursor = ResumeCursor { next_needed, head };
+            let floor = cursor.floor() as i64;
+            assert!(
+                cursor.window_can_resume(&window(floor)),
+                "accepted at the floor: next_needed={next_needed} head={head}"
+            );
+            assert!(
+                !cursor.window_can_resume(&window(floor - 1)),
+                "rejected below the floor: next_needed={next_needed} head={head}"
+            );
+            assert!(cursor.window_can_resume(&window(floor + 1000)));
+        }
+    }
 }

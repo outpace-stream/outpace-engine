@@ -41,10 +41,19 @@ pub struct LiveRecoveryStats {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LivePositionStats {
     pub pos: Option<u64>,
+    /// Next piece whose media has not been fully handed to the source channel.
+    pub delivered: Option<u64>,
+    /// Pool request head: the highest piece any request may target.
     pub last: Option<u64>,
+    /// Trusted (corroborated) live head.
+    pub head: Option<u64>,
     pub live_first: Option<u64>,
     pub live_last: Option<u64>,
     pub buffer_pieces: u64,
+    /// Measured duration of `buffer_pieces`, in milliseconds. Unlike `SourceStats::buffer_ms`
+    /// it is never replaced by a decorator's own buffer (the startup reservoir), so it stays
+    /// in the same units as `buffer_pieces`. Meaningful only when `buffer_complete`.
+    pub buffer_pieces_ms: u64,
     pub buffer_complete: bool,
 }
 
@@ -102,13 +111,17 @@ pub trait VodByteSource: Send {
     async fn next(&mut self) -> Option<Bytes>;
 }
 
-/// A resolved single-file VOD: its total length is known, and verified byte ranges can be
+/// A resolved VOD torrent: its total length is known, and verified byte ranges can be
 /// opened on demand. Splitting resolution from range-opening lets the HTTP layer read the total
 /// length once (to validate a `Range` header) before deciding which pieces to download, so seek
 /// requests fetch only the covering pieces rather than the whole file.
+///
+/// Lengths and ranges here are torrent-wide. A multi-file torrent ([`Self::files`] is `Some`)
+/// is never served whole: callers select one file through [`crate::vod_select`], which views
+/// that file's span on this same handle.
 #[async_trait]
 pub trait VodContent: Send + Sync {
-    /// Total content length of the whole file in bytes.
+    /// Torrent-wide content length in bytes (the single file, or every multi-file entry).
     fn content_length(&self) -> u64;
     /// Open a verified byte source for the inclusive byte range `[start, end]`. The returned
     /// source emits exactly those bytes, each SHA-1-verified (per covering piece) before
@@ -118,6 +131,13 @@ pub trait VodContent: Send + Sync {
         start: u64,
         end: u64,
     ) -> Result<Box<dyn VodByteSource>, ProviderError>;
+    /// Raw metainfo `info.files` table, or `None` for single-file content. Deliberately not
+    /// defaulted: a wrapper that forgot to forward it would expose a multi-file torrent as
+    /// one aggregate file.
+    fn files(&self) -> Option<&[ace_swarm::types::VodFile]>;
+    /// Prepare to serve the selected multi-file entry `index` (the disk-space preflight for
+    /// its covering pieces). Single-file content is checked once at resolution instead.
+    async fn prepare_file(&self, index: usize) -> Result<(), ProviderError>;
 }
 
 /// Result of preparing a live content id without opening its media source.

@@ -6,7 +6,7 @@ use crate::hls::{HlsPackager, HlsStatus};
 use crate::manager::StreamManager;
 use crate::provider::{ProviderError, VodByteSource, VodContent};
 use crate::session::{StreamEvent, StreamSession};
-use crate::start_status::{StartError, StartPhase};
+use crate::start_status::{EndReason, StartError, StartPhase, OUTPUT_STALL_AFTER};
 use ace_swarm::listen::SeedRegistry;
 use ace_swarm::resolve::infohash_hex;
 use ace_swarm::types::StreamMetadata;
@@ -14,7 +14,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::{routing::get, routing::put, Json, Router};
+use axum::{routing::get, routing::post, routing::put, Json, Router};
 use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::json;
@@ -46,6 +46,8 @@ mod broadcast;
 mod broadcast_source;
 mod cast;
 mod compat;
+mod hls_as_ts;
+pub mod host_guard;
 mod origin_history;
 mod origin_hls;
 mod search;
@@ -56,6 +58,7 @@ mod vod;
 use broadcast::*;
 use broadcast_source::*;
 use compat::*;
+use hls_as_ts::*;
 use origin_history::*;
 use origin_hls::*;
 use streams::*;
@@ -73,6 +76,50 @@ fn stream_metadata_json(metadata: &StreamMetadata) -> serde_json::Value {
         "bitrate": metadata.bitrate.map(|rate| rate.saturating_mul(8)),
         "categories": metadata.categories,
     })
+}
+
+/// IP of the request's TCP peer, recorded once per subscription or HLS lease for the
+/// `client_list` of `/streams`. It is the socket peer only: forwarding headers such as
+/// `X-Forwarded-For` are never read, so behind a reverse proxy it is the proxy's address.
+/// `None` when the router is served without connect info (in-process tests).
+pub(super) struct ClientAddr(pub(super) Option<std::net::IpAddr>);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientAddr {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        use axum::extract::connect_info::{ConnectInfo, MockConnectInfo};
+        use std::net::SocketAddr;
+        let peer = match parts.extensions.get::<ConnectInfo<SocketAddr>>() {
+            Some(ConnectInfo(peer)) => Some(*peer),
+            None => parts
+                .extensions
+                .get::<MockConnectInfo<SocketAddr>>()
+                .map(|MockConnectInfo(peer)| *peer),
+        };
+        Ok(Self(peer.map(|peer| peer.ip())))
+    }
+}
+
+impl ClientAddr {
+    /// Attach this request's address to the subscription it opened.
+    pub(super) fn record(&self, subscription: &crate::session::Subscription) {
+        if let Some(address) = self.0 {
+            subscription.set_client_address(address);
+        }
+    }
+}
+
+/// The bounded `client_list` of one session snapshot (its `count` is the `clients` field).
+fn client_list_json(snapshot: &crate::session::ClientSnapshot) -> serde_json::Value {
+    snapshot
+        .clients
+        .iter()
+        .map(|client| json!({ "address": client.address, "since": client.since }))
+        .collect()
 }
 
 /// Read readiness and render under the same media lock. A recovery between a readiness
@@ -125,6 +172,9 @@ pub struct AppState {
     pub search: Option<Arc<crate::acestream_search::SearchService>>,
     /// Opt-in managed origin-HLS relay (`OUTPACE_MANAGED_HLS`); `None` keeps direct handoff.
     pub origin_hls: Option<Arc<crate::origin_hls::OriginHls>>,
+    /// Opt-in HLS-as-TS output for `/ace/getstream` (`OUTPACE_HLS_AS_TS`); `None` keeps the
+    /// handoff or relay.
+    pub hls_as_ts: Option<Arc<crate::hls_as_ts::HlsAsTs>>,
     /// B1: origination state. `None` disables `PUT /broadcast/{name}` (404) — e.g. in tests
     /// that don't need it.
     pub broadcasts: Option<BroadcastState>,
@@ -225,6 +275,22 @@ impl BroadcastState {
             .await
     }
 
+    /// Save the sticky catalog registration intent of an existing broadcast and, with
+    /// `start`, begin registering it. Private peer mode never registers.
+    pub(crate) async fn request_registration(
+        &self,
+        name: &str,
+        start: bool,
+    ) -> Result<crate::broadcast::CatalogRegistration, RegistrationRefused> {
+        if self.peer_policy.is_private() {
+            return Err(RegistrationRefused::PrivateMode);
+        }
+        self.registry
+            .request_registration(name, start)
+            .await
+            .map_err(RegistrationRefused::Broadcast)
+    }
+
     pub fn close_admissions(&self) {
         self.registry.close_admissions();
     }
@@ -236,6 +302,30 @@ impl BroadcastState {
     pub async fn shutdown(&self) -> Result<(), crate::broadcast::BroadcastError> {
         self.registry.shutdown().await
     }
+}
+
+/// Refuse a cross-site browser request. Browsers send `Origin` on every cross-origin `POST`,
+/// including the "simple" ones a page can send without a CORS preflight; native clients such
+/// as curl and the Android app send none. State-changing `POST` routes (renderer control, catalog
+/// registration) must not be driven by whatever web page a local browser happens to open.
+pub(super) fn cross_site(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return false;
+    };
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    let origin_host = origin.to_str().ok().and_then(|origin| {
+        origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+    });
+    !matches!((origin_host, host), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
+}
+
+/// Why a catalog registration request was refused.
+#[derive(Debug)]
+pub(crate) enum RegistrationRefused {
+    PrivateMode,
+    Broadcast(crate::broadcast::BroadcastError),
 }
 
 /// `GET /debug/memstats` — diagnostic heap counters. With `--features profiling`
@@ -298,6 +388,7 @@ pub fn router_with_services(
     cast: Option<Arc<crate::cast::CastService>>,
 ) -> Router {
     let compat = state.experimental_ace_compat;
+    let hls_as_ts = state.hls_as_ts.is_some();
     let mut router = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/origin-hls/status", get(origin_hls_status))
@@ -335,7 +426,8 @@ pub fn router_with_services(
             put(broadcast_ingest)
                 .get(broadcast_transport)
                 .delete(broadcast_delete),
-        );
+        )
+        .route("/broadcast/{name}/register", post(broadcast_register));
     if compat {
         router = router
             .route("/ace/getstream", get(ace_getstream))
@@ -355,6 +447,12 @@ pub fn router_with_services(
             .route("/ace/cmd/{id}/{token}", get(ace_command))
             .route("/server/api", get(server_api))
             .route("/webui/api/service", get(server_api));
+        // Registered only when enabled, so a disabled daemon answers exactly as before.
+        if hls_as_ts {
+            router = router
+                .route("/ace/hlsts/{token}", get(hls_ts_playback))
+                .route("/ace/hlsts/{token}/{action}", get(hls_ts_control));
+        }
     }
     if state.search.is_some() && !state.peer_policy.is_private() {
         router = router.route("/search", get(search::search));

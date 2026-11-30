@@ -27,9 +27,10 @@ struct HttpTransport;
 impl Transport for HttpTransport {
     fn fetch<'a>(&'a self, raw_url: &'a str, budget: &'a mut usize) -> FetchFuture<'a> {
         Box::pin(async move {
-            if let Some(identity) = ace_swarm::engine_profile::identity() {
-                return fetch_as_engine(raw_url, budget, &identity.user_agent).await;
+            if ace_swarm::engine_profile::identity().is_some() {
+                return fetch_as_engine(raw_url, budget, ace_swarm::user_agent::outbound()).await;
             }
+            // `http_fetch` sends the shared User-Agent.
             let policy = FetchPolicy::default();
             let url = FetchUrl::parse_source(raw_url, policy)
                 .map_err(|_| SearchError::InvalidSettings)?;

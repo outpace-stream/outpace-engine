@@ -4,8 +4,9 @@
 use crate::provider::{SourceStats, StatsHandle, TsSource};
 use ace_swarm::types::StreamMetadata;
 use bytes::Bytes;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 use tokio::sync::{broadcast, watch, Mutex};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,10 +23,14 @@ pub enum StreamEvent {
 /// A live session: pulls from one `TsSource` and broadcasts TS chunks to subscribers.
 pub struct StreamSession {
     tx: broadcast::WeakSender<StreamEvent>,
-    subscribers: Arc<AtomicU64>,
+    /// Every live [`Subscription`]: the subscriber count is this registry's length, so the
+    /// count and the client list can never disagree.
+    clients: Arc<std::sync::Mutex<ClientRegistry>>,
     support_pins: AtomicU64,
-    /// Set once by the pump when the first media chunk leaves the session.
-    output_started: Arc<AtomicBool>,
+    /// When the pump last published a media chunk, as [`OutputClock`] ticks; zero before the
+    /// first chunk. Written by the pump only, and amortized: see [`OUTPUT_STAMP_EVERY`].
+    last_output: Arc<AtomicU64>,
+    output_clock: OutputClock,
     stats: Arc<Mutex<SourceStats>>,
     live_stats: Option<StatsHandle>,
     metadata: StreamMetadata,
@@ -44,10 +49,133 @@ impl Drop for StreamSession {
     }
 }
 
-/// A subscription that decrements the live subscriber count on drop.
+/// Most client entries a [`ClientSnapshot`] carries. The count stays exact past it; only the
+/// reported list is truncated (oldest subscriptions first).
+pub const CLIENT_LIST_CAP: usize = 64;
+
+/// One subscription as reported by the HTTP API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientInfo {
+    /// TCP peer of the HTTP request that opened the subscription, canonicalized so an
+    /// IPv4-mapped IPv6 peer reads as IPv4. `None` until the HTTP layer records it, or for a
+    /// connection served without peer information.
+    pub address: Option<IpAddr>,
+    /// Unix seconds when the subscription was opened.
+    pub since: u64,
+}
+
+/// A consistent `(count, list)` view of a session's subscriptions, taken under one lock.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientSnapshot {
+    pub count: u64,
+    /// The `count` oldest subscriptions, at most [`CLIENT_LIST_CAP`] of them.
+    pub clients: Vec<ClientInfo>,
+}
+
+/// Entries are appended in subscription order. There is one entry per live
+/// [`Subscription`], each of which already owns a broadcast receiver, so the registry grows
+/// only with state that exists anyway; reporting is capped separately.
+#[derive(Default)]
+struct ClientRegistry {
+    next_id: u64,
+    entries: Vec<(u64, ClientInfo)>,
+}
+
+/// Most chunks the pump publishes back to back (its source never waiting) before it reads the
+/// clock again. Bounds how stale [`StreamSession::output_idle`] can be during a burst.
+const OUTPUT_STAMP_EVERY: u32 = 256;
+
+/// Millisecond ticks since a session was created, offset by one so that zero can mean
+/// "no output yet" in a single atomic. A `u64` of milliseconds never wraps in practice.
+///
+/// Linux and Android read `CLOCK_MONOTONIC_COARSE` (one tick resolution, a few ms, which is
+/// ample for a seconds-scale stall threshold) because the pump reads it each time its source
+/// waits;
+/// other platforms, and kernels without the coarse clock, use [`std::time::Instant`].
+#[derive(Clone, Copy)]
+struct OutputClock {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    origin_ms: u64,
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    origin: std::time::Instant,
+}
+
+impl OutputClock {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn new() -> Self {
+        Self {
+            origin_ms: coarse_monotonic_ms(),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn elapsed_ms(&self) -> u64 {
+        coarse_monotonic_ms().saturating_sub(self.origin_ms)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn now(&self) -> u64 {
+        self.elapsed_ms().min(u64::MAX - 1) + 1
+    }
+
+    fn since(&self, tick: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(self.now().saturating_sub(tick))
+    }
+}
+
+/// `CLOCK_MONOTONIC_COARSE` in milliseconds, falling back to a process-wide
+/// [`std::time::Instant`] origin when the kernel lacks the coarse clock.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn coarse_monotonic_ms() -> u64 {
+    static FALLBACK_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts) } == 0 {
+        let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+        let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+        return secs.saturating_mul(1000).saturating_add(nanos / 1_000_000);
+    }
+    let origin = FALLBACK_ORIGIN.get_or_init(std::time::Instant::now);
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// A subscription that removes its client entry (and so decrements the live subscriber
+/// count) on drop.
 pub struct Subscription {
     pub rx: broadcast::Receiver<StreamEvent>,
-    count: Arc<AtomicU64>,
+    clients: Arc<std::sync::Mutex<ClientRegistry>>,
+    id: u64,
+}
+
+impl Subscription {
+    /// Record the peer address of the HTTP request that owns this subscription. Called once
+    /// per subscription, never per chunk.
+    pub fn set_client_address(&self, address: IpAddr) {
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, info)) = clients.entries.iter_mut().find(|(id, _)| *id == self.id) {
+            info.address = Some(address.to_canonical());
+        }
+    }
 }
 
 /// Logical support ownership, separate from playback subscriptions.
@@ -69,7 +197,10 @@ impl SupportPin {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        self.count.fetch_sub(1, Ordering::SeqCst);
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = clients.entries.iter().position(|(id, _)| *id == self.id) {
+            clients.entries.remove(index);
+        }
     }
 }
 
@@ -110,22 +241,42 @@ impl StreamSession {
         let weak_tx = tx.downgrade();
         let pump_tx = tx;
         let pump_stats = stats.clone();
-        let output_started = Arc::new(AtomicBool::new(false));
-        let pump_output_started = output_started.clone();
+        let output_clock = OutputClock::new();
+        let last_output = Arc::new(AtomicU64::new(0));
+        let pump_last_output = last_output.clone();
         let failed_sources = cleanup.failed_sources();
         let mut control = cleanup.spawn(move |mut cancel| async move {
             use futures::FutureExt;
             let pull_result = std::panic::AssertUnwindSafe(async {
-                // Local copy: one shared store per session, not per chunk.
-                let mut started = false;
+                // Chunks published since `last_output` was last stamped. The clock is read for
+                // the first chunk, when the source first has to wait after publishing (so a
+                // stall or EOF is measured from the last real output), every
+                // `OUTPUT_STAMP_EVERY` chunks of a burst the source returns without waiting,
+                // and when the loop ends with chunks still unstamped. That last stamp never
+                // covers a wait: a wait flushes first, so the chunks were published just now.
+                let mut unstamped: u32 = 0;
+                let stamp = |unstamped: &mut u32| {
+                    pump_last_output.store(output_clock.now(), Ordering::Release);
+                    *unstamped = 0;
+                };
                 loop {
-                    let chunk = tokio::select! {
-                        biased;
-                        _ = async {
-                            if *cancel.borrow_and_update() { return; }
-                            let _ = cancel.changed().await;
-                        } => break,
-                        chunk = source.next() => chunk,
+                    let chunk = {
+                        let mut next = source.next();
+                        let next = std::future::poll_fn(|cx| {
+                            let poll = std::future::Future::poll(next.as_mut(), cx);
+                            if poll.is_pending() && unstamped != 0 {
+                                stamp(&mut unstamped);
+                            }
+                            poll
+                        });
+                        tokio::select! {
+                            biased;
+                            _ = async {
+                                if *cancel.borrow_and_update() { return; }
+                                let _ = cancel.changed().await;
+                            } => break,
+                            chunk = next => chunk,
+                        }
                     };
                     let Some(chunk) = chunk else { break };
                     if *cancel.borrow() {
@@ -147,10 +298,15 @@ impl StreamSession {
                         None => StreamEvent::Data(chunk),
                     };
                     let _ = pump_tx.send(event);
-                    if !started {
-                        started = true;
-                        pump_output_started.store(true, Ordering::Release);
+                    unstamped += 1;
+                    if unstamped >= OUTPUT_STAMP_EVERY
+                        || pump_last_output.load(Ordering::Relaxed) == 0
+                    {
+                        stamp(&mut unstamped);
                     }
+                }
+                if unstamped != 0 {
+                    stamp(&mut unstamped);
                 }
             })
             .catch_unwind()
@@ -172,9 +328,10 @@ impl StreamSession {
         control.transfer();
         Arc::new(StreamSession {
             tx: weak_tx,
-            subscribers: Arc::new(AtomicU64::new(0)),
+            clients: Arc::default(),
             support_pins: AtomicU64::new(0),
-            output_started,
+            last_output,
+            output_clock,
             stats,
             live_stats,
             metadata,
@@ -218,10 +375,23 @@ impl StreamSession {
     }
 
     pub fn subscribe(&self) -> Subscription {
-        self.subscribers.fetch_add(1, Ordering::SeqCst);
+        let rx = self.raw_receiver();
+        let since = unix_now();
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = clients.next_id;
+        clients.next_id += 1;
+        clients.entries.push((
+            id,
+            ClientInfo {
+                address: None,
+                since,
+            },
+        ));
+        drop(clients);
         Subscription {
-            rx: self.raw_receiver(),
-            count: self.subscribers.clone(),
+            rx,
+            clients: self.clients.clone(),
+            id,
         }
     }
 
@@ -232,11 +402,40 @@ impl StreamSession {
 
     /// True once the session has published its first media chunk.
     pub fn output_started(&self) -> bool {
-        self.output_started.load(Ordering::Acquire)
+        self.last_output.load(Ordering::Acquire) != 0
+    }
+
+    /// Time since the session last published a media chunk; `None` before the first one.
+    pub fn output_idle(&self) -> Option<std::time::Duration> {
+        match self.last_output.load(Ordering::Acquire) {
+            0 => None,
+            tick => Some(self.output_clock.since(tick)),
+        }
     }
 
     pub fn subscriber_count(&self) -> u64 {
-        self.subscribers.load(Ordering::SeqCst)
+        let clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        clients.entries.len() as u64
+    }
+
+    /// The subscriber count and up to [`CLIENT_LIST_CAP`] client entries, read together.
+    pub fn client_snapshot(&self) -> ClientSnapshot {
+        let clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        ClientSnapshot {
+            count: clients.entries.len() as u64,
+            clients: clients
+                .entries
+                .iter()
+                .take(CLIENT_LIST_CAP)
+                .map(|(_, info)| *info)
+                .collect(),
+        }
+    }
+
+    /// Whether the source has ended: the pump dropped its sender, so a new receiver would only
+    /// see EOF.
+    pub(crate) fn source_ended(&self) -> bool {
+        self.tx.strong_count() == 0
     }
 
     /// A receiver that does NOT count as a client (used by internal consumers like the HLS
@@ -269,6 +468,159 @@ mod tests {
     use crate::provider::StreamProvider;
     use crate::testprovider::TestProvider;
     use ace_swarm::types::StreamMetadata;
+
+    /// Plays a script: `Chunk` returns media immediately, `Wait` blocks until the test releases
+    /// it, and the script's end is EOF.
+    #[derive(Clone, Copy)]
+    enum Step {
+        Chunk,
+        Wait,
+    }
+
+    struct Scripted {
+        steps: std::collections::VecDeque<Step>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl TsSource for Scripted {
+        async fn next(&mut self) -> Option<Bytes> {
+            loop {
+                match self.steps.pop_front()? {
+                    Step::Chunk => return Some(Bytes::from_static(&[0x47; 188])),
+                    Step::Wait => self.release.notified().await,
+                }
+            }
+        }
+        fn stats(&self) -> SourceStats {
+            SourceStats::default()
+        }
+    }
+
+    /// Runs `steps`, releasing each `Wait` after `pause`, and returns `output_idle` at EOF.
+    async fn idle_at_eof(steps: &[Step], pause: std::time::Duration) -> std::time::Duration {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let session = StreamSession::start(
+            Box::new(Scripted {
+                steps: steps.iter().copied().collect(),
+                release: release.clone(),
+            }),
+            64,
+        );
+        assert_eq!(session.output_idle(), None);
+        let waits = steps.iter().filter(|s| matches!(s, Step::Wait)).count();
+        for _ in 0..waits {
+            tokio::time::sleep(pause).await;
+            release.notify_one();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !session.source_ended() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let idle = session.output_idle().expect("media was published");
+        assert!(session.stop().await);
+        idle
+    }
+
+    #[tokio::test]
+    async fn output_idle_counts_from_the_last_chunk_not_from_eof() {
+        use Step::{Chunk, Wait};
+        let pause = std::time::Duration::from_millis(300);
+        let at_least = std::time::Duration::from_millis(250);
+        // A partial burst, then a long wait for EOF: idle counts from the burst.
+        let idle = idle_at_eof(&[Chunk, Chunk, Chunk, Wait], pause).await;
+        assert!(idle >= at_least, "partial burst then wait: {idle:?}");
+        // A chunk after a long wait, then EOF at once: idle counts from that chunk.
+        let idle = idle_at_eof(&[Chunk, Wait, Chunk], pause).await;
+        assert!(idle < at_least, "delayed chunk then EOF: {idle:?}");
+        // A burst after a wait, then a wait for EOF.
+        let idle = idle_at_eof(&[Chunk, Wait, Chunk, Chunk, Wait], pause).await;
+        assert!(idle >= at_least, "second burst then wait: {idle:?}");
+    }
+
+    /// Bounded synthetic benchmark of the session pump: one source, one draining subscriber.
+    /// `burst` sources return every chunk immediately; `channel` sources are fed by a producer
+    /// task over a bounded channel, as the live swarm source is.
+    /// `cargo test --release -p ace-engine session_pump_measurement -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "measurement; run in release with --ignored --nocapture"]
+    async fn session_pump_measurement() {
+        const CHUNKS: u64 = 2_000_000;
+        struct Counted {
+            left: u64,
+            chunk: Bytes,
+            feed: Option<tokio::sync::mpsc::Receiver<Bytes>>,
+            /// Holds the first chunk until the measuring subscriber exists.
+            gate: Option<tokio::sync::oneshot::Receiver<()>>,
+        }
+        #[async_trait::async_trait]
+        impl TsSource for Counted {
+            async fn next(&mut self) -> Option<Bytes> {
+                if let Some(gate) = self.gate.take() {
+                    let _ = gate.await;
+                }
+                if let Some(feed) = &mut self.feed {
+                    return feed.recv().await;
+                }
+                if self.left == 0 {
+                    return None;
+                }
+                self.left -= 1;
+                Some(self.chunk.clone())
+            }
+            fn stats(&self) -> SourceStats {
+                SourceStats::default()
+            }
+        }
+        for mode in ["burst", "channel"] {
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..5 {
+                let chunk = Bytes::from(vec![0x47u8; 188 * 7]);
+                let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+                let feed = (mode == "channel").then(|| {
+                    let (tx, rx) = tokio::sync::mpsc::channel(64);
+                    let chunk = chunk.clone();
+                    tokio::spawn(async move {
+                        for _ in 0..CHUNKS {
+                            if tx.send(chunk.clone()).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    rx
+                });
+                let source = Counted {
+                    left: CHUNKS,
+                    chunk,
+                    feed,
+                    gate: Some(gate_rx),
+                };
+                let session = StreamSession::start(Box::new(source), 4096);
+                let mut sub = session.subscribe();
+                let started = std::time::Instant::now();
+                let _ = gate_tx.send(());
+                let mut received = 0u64;
+                loop {
+                    match sub.rx.recv().await {
+                        Ok(_) => received += 1,
+                        Err(broadcast::error::RecvError::Lagged(n)) => received += n,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                let elapsed = started.elapsed();
+                assert_eq!(received, CHUNKS);
+                assert!(session.stop().await);
+                best = best.min(elapsed);
+            }
+            eprintln!(
+                "session_pump_measurement: mode={mode} {CHUNKS} chunks, best of 5 {best:?} ({:.1} ns/chunk)",
+                best.as_nanos() as f64 / CHUNKS as f64
+            );
+        }
+    }
 
     #[tokio::test]
     async fn playback_failure_survives_decorators_eof_and_confirmed_cleanup() {
@@ -505,5 +857,70 @@ mod tests {
             sub.rx.recv().await.unwrap(),
             StreamEvent::Data(Bytes::from_static(b"after"))
         );
+    }
+
+    fn pending_session() -> Arc<StreamSession> {
+        struct Pending;
+        #[async_trait::async_trait]
+        impl TsSource for Pending {
+            async fn next(&mut self) -> Option<Bytes> {
+                std::future::pending().await
+            }
+            fn stats(&self) -> SourceStats {
+                SourceStats::default()
+            }
+        }
+        StreamSession::start(Box::new(Pending), 4)
+    }
+
+    #[tokio::test]
+    async fn client_entries_follow_subscription_lifetime_and_order() {
+        let session = pending_session();
+        let first = session.subscribe();
+        first.set_client_address("::ffff:192.168.1.20".parse().unwrap());
+        let unaddressed = session.subscribe();
+        let last = session.subscribe();
+        last.set_client_address("127.0.0.1".parse().unwrap());
+
+        let snapshot = session.client_snapshot();
+        assert_eq!(snapshot.count, 3);
+        assert_eq!(snapshot.count, session.subscriber_count());
+        let addresses: Vec<_> = snapshot.clients.iter().map(|c| c.address).collect();
+        assert_eq!(
+            addresses,
+            [
+                Some("192.168.1.20".parse().unwrap()),
+                None,
+                Some("127.0.0.1".parse().unwrap())
+            ]
+        );
+        assert!(snapshot.clients.iter().all(|c| c.since > 0));
+
+        drop(unaddressed);
+        let snapshot = session.client_snapshot();
+        assert_eq!(snapshot.count, 2);
+        assert_eq!(snapshot.clients.len(), 2);
+        assert_eq!(
+            snapshot.clients[1].address,
+            Some("127.0.0.1".parse().unwrap())
+        );
+        drop((first, last));
+        assert_eq!(session.client_snapshot(), ClientSnapshot::default());
+        assert_eq!(session.subscriber_count(), 0);
+        session.stop().await;
+    }
+
+    #[tokio::test]
+    async fn client_list_is_capped_while_the_count_stays_exact() {
+        let session = pending_session();
+        let subs: Vec<_> = (0..CLIENT_LIST_CAP + 5)
+            .map(|_| session.subscribe())
+            .collect();
+        let snapshot = session.client_snapshot();
+        assert_eq!(snapshot.count, (CLIENT_LIST_CAP + 5) as u64);
+        assert_eq!(snapshot.clients.len(), CLIENT_LIST_CAP);
+        drop(subs);
+        assert_eq!(session.client_snapshot().count, 0);
+        session.stop().await;
     }
 }

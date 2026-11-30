@@ -8,6 +8,7 @@ use crate::provider::{
 };
 use crate::session::{StreamSession, Subscription};
 use crate::start_failure::{ProviderStartFailure, StartFailureKind};
+use crate::start_status::EndReason;
 use ace_swarm::types::{StreamInfo, StreamMetadata};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -15,6 +16,11 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
+
+mod hls_variants;
+pub use hls_variants::HlsVariantPin;
+#[cfg(test)]
+pub(crate) use hls_variants::MAX_AUDIO_VARIANTS;
 
 /// A resolved VOD plus its last-access time (for idle expiry), keyed by `(network, id)`.
 type VodCacheEntry = (Arc<dyn VodContent>, Instant);
@@ -371,6 +377,8 @@ pub struct StreamManager {
     // Completion handles only: never retain media or cancel a replacement generation.
     stopping: StdMutex<StopCompletions>,
     packagers: Mutex<HashMap<(String, String), HlsEntry>>,
+    /// Bounded per-stream audio-language packagers on the same sessions.
+    hls_variants: hls_variants::HlsVariants,
     /// Synchronous pending/cancellation bookkeeping so a dropped future cleans up in `Drop`.
     hls_transitions: Arc<StdMutex<HlsLifecycleState>>,
     /// Serializes only short HLS publication/reap/stop map operations, never provider work.
@@ -574,6 +582,7 @@ impl StreamManager {
             sessions: Mutex::new(HashMap::new()),
             stopping: StdMutex::new(HashMap::new()),
             packagers: Mutex::new(HashMap::new()),
+            hls_variants: Default::default(),
             hls_transitions: Arc::new(StdMutex::new(HlsLifecycleState::default())),
             hls_finalization: Mutex::new(()),
             session_start_locks: StdMutex::new(HashMap::new()),
@@ -936,6 +945,21 @@ impl StreamManager {
         .map_err(ProviderError::from)
     }
 
+    /// Turn a held viewer subscription into a support pin. `release_support` and idle
+    /// retirement read the pin and subscriber counts under `sessions`; converting under the
+    /// same lock (pin first, then the subscription) means neither can read zero demand between
+    /// the two steps and retire a session that is about to be pinned.
+    pub(crate) async fn subscription_to_support(
+        &self,
+        session: &Arc<StreamSession>,
+        subscription: crate::session::Subscription,
+    ) -> crate::session::SupportPin {
+        let _sessions = self.sessions.lock().await;
+        let pin = session.support_pin();
+        drop(subscription);
+        pin
+    }
+
     /// Release one logical pin, joining its generation only when no demand remains.
     /// `false` means another owner, a pending start, or a replacement prevented retirement.
     pub async fn release_support(
@@ -983,6 +1007,7 @@ impl StreamManager {
                 return Ok(false);
             }
             sessions.remove(&key);
+            self.record_session_end(&key, &session, EndReason::Idle);
             self.record_stop(&key, session.completion_receiver());
             session.cancel();
             let entry = packagers.remove(&key);
@@ -1229,8 +1254,31 @@ impl StreamManager {
         Ok(acquire(map.entry(key).or_insert(session).clone()))
     }
 
+    /// Remember why `session` left the map, so the status route can report it for a while
+    /// before it answers `404`. Called before the session is cancelled: a failed audio
+    /// normalization reports `failed`, a source that already stopped producing reports
+    /// `source_ended` (unless an operator stopped it), and anything else ends with `fallback`.
+    fn record_session_end(&self, key: &StreamKey, session: &StreamSession, fallback: EndReason) {
+        use crate::start_status::{AttemptStatus, StartError};
+        let failure = session
+            .playback_state()
+            .and_then(|state| match state.snapshot().phase {
+                crate::audio_normalize::PlaybackPhase::Failed(reason) => Some(reason),
+                _ => None,
+            });
+        let status = match failure {
+            Some(reason) => AttemptStatus::Failed(StartError::from_normalization(reason)),
+            None if fallback != EndReason::Stopped && session.source_ended() => {
+                AttemptStatus::Ended(EndReason::SourceEnded)
+            }
+            None => AttemptStatus::Ended(fallback),
+        };
+        self.start_attempts.record_end(key.clone(), status);
+    }
+
     /// The recorded live start attempt for `(network, id)` when no session answers for it:
-    /// in progress (`resolving`/`connecting`) or failed within the retention window.
+    /// in progress (`resolving`/`connecting`), failed within the retention window, or a
+    /// session that ended (or failed) after it started, within the same window.
     pub fn start_status(
         &self,
         network: &str,
@@ -1491,7 +1539,18 @@ impl StreamManager {
                 entry.media.stop();
                 entry.control.cancel();
             }
-            let session = self.sessions.lock().await.remove(&key);
+            let variants = self.hls_variants.take_stream(&key);
+            drop(self.retire_hls_variants(variants.into_iter().map(|e| (key.clone(), e))));
+            let session = {
+                // Record the end while the map lock is held, as every retirement path does:
+                // a status read that misses the session then always finds its end record.
+                let mut sessions = self.sessions.lock().await;
+                let session = sessions.remove(&key);
+                if let Some(session) = &session {
+                    self.record_session_end(&key, session, EndReason::Stopped);
+                }
+                session
+            };
             if let Some(session) = &session {
                 self.record_stop(&key, session.completion_receiver());
                 session.cancel();
@@ -1551,9 +1610,34 @@ impl StreamManager {
             .collect()
     }
 
+    /// Active sessions as `(network, id, clients, metadata)`, each client snapshot taken
+    /// atomically so its count and list agree.
+    pub async fn list_clients(
+        &self,
+    ) -> Vec<(
+        String,
+        String,
+        crate::session::ClientSnapshot,
+        StreamMetadata,
+    )> {
+        self.sessions
+            .lock()
+            .await
+            .iter()
+            .map(|((n, i), s)| {
+                (
+                    n.clone(),
+                    i.clone(),
+                    s.client_snapshot(),
+                    s.metadata().clone(),
+                )
+            })
+            .collect()
+    }
+
     /// Retire idle entries, then wait for their cleanup to be confirmed.
     #[cfg(test)]
-    async fn reap_idle_at(&self, now: Instant) {
+    pub(crate) async fn reap_idle_at(&self, now: Instant) {
         self.retire_idle_at(now).await.confirm().await;
     }
 
@@ -1608,6 +1692,7 @@ impl StreamManager {
                     .collect();
                 for key in expired {
                     if let Some(session) = sessions.remove(&key) {
+                        self.record_session_end(&key, &session, EndReason::Idle);
                         self.record_stop(&key, session.completion_receiver());
                         session.cancel();
                         retired_sessions.push(session);
@@ -1631,6 +1716,7 @@ impl StreamManager {
                     controls.push(entry.control);
                 }
             }
+            controls.extend(self.retire_hls_variants(self.hls_variants.take_idle()));
             (controls, retired_sessions)
         };
         IdleRetirement {
@@ -1700,13 +1786,15 @@ impl StreamManager {
                 entry.control.cancel();
             }
             controls.extend(entries.drain().map(|(_, entry)| entry.control));
-            sessions.extend(
-                self.sessions
-                    .lock()
-                    .await
-                    .drain()
-                    .map(|(_, session)| session),
-            );
+            controls.extend(self.retire_hls_variants(self.hls_variants.take_all()));
+            {
+                // Record each end under the map lock, as the other retirement paths do.
+                let mut map = self.sessions.lock().await;
+                for (key, session) in map.drain() {
+                    self.record_session_end(&key, &session, EndReason::Stopped);
+                    sessions.push(session);
+                }
+            }
             for session in &sessions {
                 session.cancel();
             }
@@ -2909,6 +2997,12 @@ mod tests {
         ) -> Result<Box<dyn crate::provider::VodByteSource>, ProviderError> {
             Err(ProviderError::NotFound)
         }
+        fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+            None
+        }
+        async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -3013,6 +3107,12 @@ mod tests {
                 _end: u64,
             ) -> Result<Box<dyn VodByteSource>, ProviderError> {
                 Err(ProviderError::NotFound)
+            }
+            fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+                None
+            }
+            async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+                Ok(())
             }
         }
         #[async_trait]
@@ -3598,6 +3698,28 @@ mod tests {
         m.reap_idle_at(Instant::now()).await;
         assert!(m.get("blocking", "compatibility").await.is_none());
         assert!(m.get_hls("blocking", "compatibility").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn subscription_converts_to_a_support_pin_under_the_sessions_lock() {
+        let m = StreamManager::new(registry());
+        let (session, subscription) = m.get_or_subscribe("test", "convert").await.unwrap();
+        // Hold the lock the demand readers (`release_support`, idle retirement) take.
+        let readers = m.sessions.lock().await;
+        let mut convert = Box::pin(m.subscription_to_support(&session, subscription));
+        assert!(futures::poll!(&mut convert).is_pending());
+        // A reader under the lock still sees the viewer: the conversion hasn't started.
+        assert_eq!(session.subscriber_count(), 1);
+        assert_eq!(session.support_pin_count(), 0);
+        drop(readers);
+        let pin = convert.await;
+        assert_eq!(session.subscriber_count(), 0);
+        assert_eq!(session.support_pin_count(), 1);
+        m.reap_idle_at(Instant::now() + m.grace + Duration::from_secs(1))
+            .await;
+        assert!(m.get("test", "convert").await.is_some(), "the pin keeps it");
+        drop(pin);
+        m.shutdown().await;
     }
 
     #[tokio::test]

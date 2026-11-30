@@ -9,7 +9,10 @@ use crate::broadcast_pull::{
     parse_non_global_source_opt_in, parse_source_configs, validate_source_map,
     ValidatedSourceConfig,
 };
-use crate::config::{load_or_create_identity, safe_in_memory_pool_limit, CacheType, Config};
+use crate::config::{
+    load_or_create_identity, safe_in_memory_pool_limit, CacheType, Config,
+    MAX_DESCRIPTOR_FALLBACK_ENTRIES,
+};
 #[cfg(test)]
 use crate::http::router;
 use crate::http::{AppState, BroadcastState};
@@ -150,6 +153,20 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     if let Ok(bind) = std::env::var("OUTPACE_BIND") {
         config.bind = bind.parse()?;
     }
+    match std::env::var("OUTPACE_ALLOWED_HOSTS") {
+        Ok(raw) => {
+            config.allowed_hosts = crate::http::host_guard::AllowedHosts::parse(&raw)
+                .map_err(|error| format!("OUTPACE_ALLOWED_HOSTS {error}"))?;
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("OUTPACE_ALLOWED_HOSTS must be valid UTF-8".into());
+        }
+    }
+    if let Ok(raw) = std::env::var("OUTPACE_HOST_CHECK") {
+        config.host_check = crate::http::host_guard::HostCheck::parse(&raw)
+            .ok_or("OUTPACE_HOST_CHECK must be default or strict")?;
+    }
     if let Ok(bind) = std::env::var("OUTPACE_RTMP_BIND") {
         config.rtmp_bind = bind.parse()?;
     }
@@ -278,6 +295,9 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     if let Some(v) = bool_from_env("OUTPACE_ENABLE_INBOUND")? {
         config.enable_inbound = v;
     }
+    if let Some(v) = bool_from_env("OUTPACE_ADOPT_INBOUND")? {
+        config.adopt_inbound = v;
+    }
     if let Some(v) = bool_from_env("OUTPACE_ENABLE_PORT_MAPPING")? {
         config.enable_port_mapping = v;
     }
@@ -298,11 +318,26 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     if let Some(v) = bool_from_env("OUTPACE_BEP9_CONTENT_ID_FALLBACK")? {
         config.bep9_content_id_fallback = v;
     }
+    match std::env::var("OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES") {
+        Ok(v) => {
+            config.descriptor_fallback_entries = v.parse().map_err(|_| {
+                format!("OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES must be an integer from 0 to {MAX_DESCRIPTOR_FALLBACK_ENTRIES}")
+            })?;
+            validate_descriptor_fallback_entries(config.descriptor_fallback_entries)?;
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES must be valid UTF-8".into());
+        }
+    }
     if let Some(v) = bool_from_env("OUTPACE_BROADCAST_CATALOG_REGISTER")? {
         config.broadcast_catalog_register = v;
     }
     if let Some(v) = bool_from_env("OUTPACE_MANAGED_HLS")? {
         config.managed_hls = v;
+    }
+    if let Some(v) = bool_from_env("OUTPACE_HLS_AS_TS")? {
+        config.hls_as_ts = v;
     }
     if let Some(v) = bool_from_env("OUTPACE_METRICS")? {
         config.metrics = v;
@@ -311,6 +346,7 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
         config.enable_cast = v;
     }
     config.proxy = crate::outbound_proxy::settings_from_env()?;
+    config.catalog_hosts = catalog_hosts_from_env(std::env::var("OUTPACE_CATALOG_HOSTS"))?;
     crate::outbound_proxy::normalize_proxy_env(
         &mut config,
         bool_from_env("OUTPACE_ENABLE_INBOUND")?,
@@ -351,6 +387,20 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     validate_cache_budget(&config)?;
     config.support_sources.validate(&config)?;
     Ok(config)
+}
+
+/// `OUTPACE_CATALOG_HOSTS`: unset keeps the built-in hosts. Diagnostics never echo the value.
+fn catalog_hosts_from_env(
+    raw: Result<String, std::env::VarError>,
+) -> Result<ace_swarm::catalog_hosts::CatalogHosts, Box<dyn std::error::Error>> {
+    match raw {
+        Ok(raw) => ace_swarm::catalog_hosts::CatalogHosts::parse(&raw)
+            .map_err(|error| format!("OUTPACE_CATALOG_HOSTS {error}").into()),
+        Err(std::env::VarError::NotPresent) => Ok(Default::default()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("OUTPACE_CATALOG_HOSTS must be valid UTF-8".into())
+        }
+    }
 }
 
 fn optional_private_env(name: &'static str) -> Result<Option<String>, Box<dyn std::error::Error>> {
@@ -399,6 +449,16 @@ fn inbound_admission_from_config(config: &Config) -> ace_swarm::listen::InboundA
         max_unchoked: config.max_unchoked,
     }
     .admission()
+}
+
+fn validate_descriptor_fallback_entries(entries: usize) -> Result<(), Box<dyn std::error::Error>> {
+    if entries > MAX_DESCRIPTOR_FALLBACK_ENTRIES {
+        return Err(format!(
+            "OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES must be at most {MAX_DESCRIPTOR_FALLBACK_ENTRIES}"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn bool_from_env(name: &str) -> Result<Option<bool>, Box<dyn std::error::Error>> {
@@ -484,6 +544,12 @@ fn preflight_disk_cache_paths(config: &Config) -> Result<(), Box<dyn std::error:
     if data.starts_with(&cache) {
         return Err("OUTPACE_CACHE_DIR must not equal or contain OUTPACE_DATA_DIR".into());
     }
+    if cache.starts_with(data.join(crate::config::DESCRIPTOR_FALLBACK_SUBDIR)) {
+        return Err(
+            "OUTPACE_CACHE_DIR must not be inside the descriptor store <OUTPACE_DATA_DIR>/descriptors"
+                .into(),
+        );
+    }
     ensure_disk_cache_is_dedicated(&cache)
 }
 
@@ -522,6 +588,16 @@ fn prepare_disk_cache_paths(config: &mut Config) -> Result<(), Box<dyn std::erro
             "OUTPACE_CACHE_DIR {} must not equal or contain OUTPACE_DATA_DIR {}; use a cache directory nested inside the data directory or a separate path",
             config.cache_dir.display(),
             config.data_dir.display()
+        )
+        .into());
+    }
+    // The wiped cache must not swallow the descriptor fallback store either (#562).
+    let descriptors = data_dir.join(crate::config::DESCRIPTOR_FALLBACK_SUBDIR);
+    if cache_dir.starts_with(&descriptors) {
+        return Err(format!(
+            "OUTPACE_CACHE_DIR {} must not be inside {}, which keeps last-known-good descriptors",
+            config.cache_dir.display(),
+            descriptors.display()
         )
         .into());
     }
@@ -738,6 +814,10 @@ fn url_host_from_ip(ip: IpAddr) -> String {
 fn ace_provider_from_config(provider: AceProvider, config: &Config) -> AceProvider {
     provider
         .with_bep9_content_id_fallback(config.bep9_content_id_fallback)
+        .with_descriptor_fallback(
+            config.descriptor_fallback_dir(),
+            config.descriptor_fallback_entries,
+        )
         .with_prefetch_pieces(config.prefetch_pieces)
         .with_startup_buffer(config.startup_buffer)
         .with_live_recovery(config.live_recovery)
@@ -765,6 +845,7 @@ pub async fn build_runtime(
     if config.session_buffer == 0 {
         return Err("OUTPACE_SESSION_BUFFER must be >= 1".into());
     }
+    validate_descriptor_fallback_entries(config.descriptor_fallback_entries)?;
     config.startup_buffer.validate()?;
     config.live_recovery.validate()?;
     config.hls.validate()?;
@@ -786,6 +867,9 @@ pub async fn build_runtime(
     crate::engine_identity::apply(&config)?;
     // Before any provider, listener or announcer opens a socket.
     ace_swarm::proxy::install(&config.proxy);
+    if !config.peer_policy.is_private() {
+        ace_swarm::catalog_hosts::install(&config.catalog_hosts);
+    }
 
     // Fail fast on a misconfigured disk cache, and start from a clean slate: wipe the cache root
     // so per-infohash dirs orphaned by a hard crash (no `Drop` ran) don't survive a restart. The
@@ -812,6 +896,13 @@ pub async fn build_runtime(
 
     // Register enabled providers. Only "ace" exists today; the registry is the path for more.
     let seed_registry = ace_swarm::listen::SeedRegistry::new();
+    if config.adopt_inbound {
+        if config.enable_inbound {
+            seed_registry.enable_inbound_adoption();
+        } else {
+            crate::alog!("[inbound] OUTPACE_ADOPT_INBOUND has no effect while inbound is off");
+        }
+    }
     // Public-reachability monitor (issue #22): only created when inbound serving is on. With
     // inbound off we can never be dialed, so nothing harvests `yourip` or counts inbound peers
     // and the whole feature is inert — no behavior change (issue #22 task 5).
@@ -825,9 +916,19 @@ pub async fn build_runtime(
     // one value so tracker + DHT + PEX advertise one identical endpoint.
     let inbound_peer_port = config.enable_inbound.then_some(config.peer_listen.port());
     let (announce_port_tx, announce_port_rx) = tokio::sync::watch::channel(inbound_peer_port);
+    // Parsed once, so its warnings are logged once: minted into new broadcasts and added to
+    // the content-id lookup trackers (#578). Private mode contacts no trackers.
+    let process_trackers = if config.peer_policy.is_private() {
+        vec![]
+    } else {
+        broadcast_trackers_from_env()
+    };
     if config.networks.iter().any(|n| n == "ace") {
         let provider = AceProvider::new(identity.clone(), config.peer_listen.port())
             .with_peer_policy(config.peer_policy.clone())
+            .with_trackers(crate::ace_provider::content_id_lookup_trackers(
+                &process_trackers,
+            ))
             .with_local_descriptors(local_descriptors.clone())
             .with_bootstrap_peers(bootstrap_peers)
             .with_seed_registry(seed_registry.clone())
@@ -868,11 +969,7 @@ pub async fn build_runtime(
         seed_registry: seed_registry.clone(),
         // Process trackers select fresh identities only. Resumed announcements use the
         // validated transport's own list, including an empty list.
-        trackers: if config.peer_policy.is_private() {
-            vec![]
-        } else {
-            broadcast_trackers_from_env()
-        },
+        trackers: process_trackers,
         store_bytes: config.seed_store_bytes,
         inbound_peer_port: announce_port_rx,
     };
@@ -882,6 +979,9 @@ pub async fn build_runtime(
     broadcasts.registry.set_catalog_registration(
         config.broadcast_catalog_register && !config.peer_policy.is_private(),
     );
+    broadcasts
+        .registry
+        .set_catalog_allowed(!config.peer_policy.is_private());
 
     // Reconstruct/reserve identities without starting announcements or readers. Serving
     // startup owns network work only after listeners are established.
@@ -1117,6 +1217,10 @@ async fn serve_http_inner(
         let (history, budget) = manager.history_context();
         crate::origin_hls::OriginHls::new_with_history(FetchPolicy::default(), history, budget)
     });
+    // Like the relay, HLS-as-TS always applies the public-destination policy.
+    let hls_as_ts = config
+        .hls_as_ts
+        .then(|| crate::hls_as_ts::HlsAsTs::new(FetchPolicy::default()));
     let search = if config.acestream_services.enabled {
         Some(Arc::new(
             crate::acestream_search::SearchService::new(config.acestream_services.clone())
@@ -1134,6 +1238,7 @@ async fn serve_http_inner(
         experimental_ace_compat: config.experimental_ace_compat,
         search,
         origin_hls,
+        hls_as_ts,
         broadcasts: Some(broadcasts.clone()),
     };
 
@@ -1321,46 +1426,51 @@ async fn serve_http_inner(
         if config.metrics {
             app = crate::metrics::instrument(app, manager, &networks);
         }
+        app = crate::http::host_guard::layer(app, config.allowed_hosts.clone(), config.host_check);
         if let Some(ready) = ready {
             ready();
         }
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                // Axum runs this future in its own task. Cancelling the outer serving future
-                // drops the runtime tasks owner, which must wake it to release its state too.
-                tokio::select! {
-                    () = shutdown => {}
-                    () = async {
-                        while !*background_cancelled.borrow_and_update() {
-                            if background_cancelled.changed().await.is_err() {
-                                break;
-                            }
+        // Connect info gives `/streams` each subscription's TCP peer address.
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            // Axum runs this future in its own task. Cancelling the outer serving future
+            // drops the runtime tasks owner, which must wake it to release its state too.
+            tokio::select! {
+                () = shutdown => {}
+                () = async {
+                    while !*background_cancelled.borrow_and_update() {
+                        if background_cancelled.changed().await.is_err() {
+                            break;
                         }
-                    } => {}
-                }
-                // Close/cancel before HTTP graceful drain can wait on a live request body.
-                draining_broadcasts.close_admissions();
-                if let Some(cancel) = cancel_srt {
-                    cancel.cancel();
-                }
-                cancel_rtmp.send_replace(true);
-                cancel_background.send_replace(true);
-                if let Some(service) = draining_support {
-                    if !service.shutdown().await {
-                        crate::alog!("[support] shutdown cleanup failed");
                     }
+                } => {}
+            }
+            // Close/cancel before HTTP graceful drain can wait on a live request body.
+            draining_broadcasts.close_admissions();
+            if let Some(cancel) = cancel_srt {
+                cancel.cancel();
+            }
+            cancel_rtmp.send_replace(true);
+            cancel_background.send_replace(true);
+            if let Some(service) = draining_support {
+                if !service.shutdown().await {
+                    crate::alog!("[support] shutdown cleanup failed");
                 }
-                // Continuous stream responses end only when their source sender closes, so
-                // stop the manager before HTTP drain waits on those bodies. Otherwise any
-                // connected viewer holds shutdown open. Support is already stopped above.
-                if !draining_manager.shutdown().await {
-                    crate::alog!("[runtime] stream manager cleanup failed");
-                }
-                if let Err(error) = draining_broadcasts.shutdown().await {
-                    crate::alog!("[broadcast] shutdown: {}", error.code());
-                }
-            })
-            .await?;
+            }
+            // Continuous stream responses end only when their source sender closes, so
+            // stop the manager before HTTP drain waits on those bodies. Otherwise any
+            // connected viewer holds shutdown open. Support is already stopped above.
+            if !draining_manager.shutdown().await {
+                crate::alog!("[runtime] stream manager cleanup failed");
+            }
+            if let Err(error) = draining_broadcasts.shutdown().await {
+                crate::alog!("[broadcast] shutdown: {}", error.code());
+            }
+        })
+        .await?;
         Ok(())
     }
     .await;
@@ -1754,6 +1864,7 @@ mod tests {
             experimental_ace_compat: config.experimental_ace_compat,
             search: None,
             origin_hls: None,
+            hls_as_ts: None,
             broadcasts: None,
         });
         drop(_restore);
@@ -1927,6 +2038,22 @@ mod tests {
     }
 
     #[test]
+    fn hls_as_ts_env_defaults_off_and_parses_strictly() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let name = "OUTPACE_HLS_AS_TS";
+        let _restore = EnvRestore::clear(&[name]);
+        assert!(!config_from_env().unwrap().hls_as_ts);
+        for (value, expected) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+            std::env::set_var(name, value);
+            assert_eq!(config_from_env().unwrap().hls_as_ts, expected);
+        }
+        for invalid in ["", "yes", "ture", " 1"] {
+            std::env::set_var(name, invalid);
+            assert!(config_from_env().unwrap_err().to_string().contains(name));
+        }
+    }
+
+    #[test]
     fn enable_cast_env_defaults_off_and_parses_strictly() {
         let _guard = ENV_LOCK.lock().unwrap();
         let name = "OUTPACE_ENABLE_CAST";
@@ -1943,6 +2070,87 @@ mod tests {
     }
 
     #[test]
+    fn allowed_hosts_env_parses_lists_and_rejects_malformed_entries() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let name = "OUTPACE_ALLOWED_HOSTS";
+        let _restore = EnvRestore::clear(&[name, "OUTPACE_HOST_CHECK", "OUTPACE_PRIVATE_PEERS"]);
+        let config = config_from_env().unwrap();
+        assert_eq!(config.allowed_hosts, Default::default());
+        assert_eq!(
+            config.host_check,
+            crate::http::host_guard::HostCheck::Default
+        );
+        std::env::set_var(name, " outpace.example.com, ,*.tail.example ");
+        std::env::set_var("OUTPACE_HOST_CHECK", "strict");
+        let config = config_from_env().unwrap();
+        assert_eq!(
+            Vec::<String>::from(config.allowed_hosts),
+            ["outpace.example.com", "*.tail.example"]
+        );
+        assert_eq!(
+            config.host_check,
+            crate::http::host_guard::HostCheck::Strict
+        );
+        std::env::set_var("OUTPACE_HOST_CHECK", "secret");
+        let error = config_from_env().unwrap_err().to_string();
+        assert!(error.starts_with("OUTPACE_HOST_CHECK"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+        std::env::remove_var("OUTPACE_HOST_CHECK");
+        for invalid in ["outpace.example.com:443", "http://secret.example"] {
+            std::env::set_var(name, invalid);
+            let error = config_from_env().unwrap_err().to_string();
+            assert!(error.starts_with(name), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
+    #[test]
+    fn catalog_hosts_env_defaults_to_built_ins_and_rejects_malformed_lists() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let name = "OUTPACE_CATALOG_HOSTS";
+        let _restore = EnvRestore::clear(&[name, "OUTPACE_PRIVATE_PEERS"]);
+        assert!(config_from_env().unwrap().catalog_hosts.is_built_in());
+        std::env::set_var(
+            name,
+            " catalog.example.net:80, 192.0.2.10 ,[2001:db8::10]:8082",
+        );
+        let shown: Vec<_> = config_from_env()
+            .unwrap()
+            .catalog_hosts
+            .endpoints()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "catalog.example.net:80",
+                "192.0.2.10:8081",
+                "[2001:db8::10]:8082"
+            ]
+        );
+        for invalid in ["", "192.0.2.10,", "192.0.2.10:0", "bad_host.example"] {
+            std::env::set_var(name, invalid);
+            let error = config_from_env().unwrap_err().to_string();
+            assert!(error.starts_with(name), "{error}");
+            assert!(!error.contains("bad_host"), "{error}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::env::set_var(name, std::ffi::OsStr::from_bytes(b"192.0.2.10\xff"));
+            let error = config_from_env().unwrap_err().to_string();
+            assert_eq!(error, "OUTPACE_CATALOG_HOSTS must be valid UTF-8");
+        }
+        // Private mode never contacts the catalog; a valid list is not a conflict there.
+        std::env::set_var(name, "192.0.2.10");
+        std::env::set_var("OUTPACE_PRIVATE_PEERS", "127.0.0.1:8621");
+        let config = config_from_env().unwrap();
+        assert!(config.peer_policy.is_private());
+        assert!(!config.catalog_hosts.is_built_in());
+    }
+
+    #[test]
     fn metrics_env_defaults_off_and_parses_strictly() {
         let _guard = ENV_LOCK.lock().unwrap();
         let name = "OUTPACE_METRICS";
@@ -1955,6 +2163,82 @@ mod tests {
         for invalid in ["", "yes", " 1"] {
             std::env::set_var(name, invalid);
             assert!(config_from_env().unwrap_err().to_string().contains(name));
+        }
+    }
+
+    #[test]
+    fn descriptor_fallback_env_defaults_on_bounds_and_disables_with_zero() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let name = "OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES";
+        let _restore = EnvRestore::clear(&[name, "OUTPACE_DATA_DIR"]);
+        let config = config_from_env().unwrap();
+        assert_eq!(config.descriptor_fallback_entries, 64);
+        assert_eq!(
+            config.descriptor_fallback_dir(),
+            config.data_dir.join("descriptors"),
+            "outside the cache dir, which disk mode wipes at startup"
+        );
+        for (value, expected) in [("0", 0), ("1", 1), ("512", 512)] {
+            std::env::set_var(name, value);
+            assert_eq!(
+                config_from_env().unwrap().descriptor_fallback_entries,
+                expected
+            );
+        }
+        for invalid in ["", "-1", "513", "64 ", "many"] {
+            std::env::set_var(name, invalid);
+            assert!(config_from_env().unwrap_err().to_string().contains(name));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            std::env::set_var(name, std::ffi::OsStr::from_bytes(b"6\xff"));
+            assert!(config_from_env().unwrap_err().to_string().contains(name));
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_config_rejects_an_oversized_descriptor_fallback_before_any_disk_work() {
+        let root = std::env::temp_dir().join(format!(
+            "outpace-descriptor-entries-{}",
+            rand::random::<u64>()
+        ));
+        let config = Config {
+            data_dir: root.clone(),
+            descriptor_fallback_entries: MAX_DESCRIPTOR_FALLBACK_ENTRIES + 1,
+            enable_inbound: false,
+            ..Config::default()
+        };
+        let error = build_runtime(config, vec![])
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES"),
+            "{error}"
+        );
+        assert!(
+            !root.exists(),
+            "validation runs before any directory is created"
+        );
+    }
+
+    #[test]
+    fn daemon_provider_receives_descriptor_fallback_from_config() {
+        for (entries, enabled) in [(0, false), (8, true)] {
+            let config = Config {
+                descriptor_fallback_entries: entries,
+                ..Config::default()
+            };
+            let provider = ace_provider_from_config(
+                AceProvider::new(Arc::new(ace_wire::identity::Identity::generate()), 0),
+                &config,
+            );
+            assert_eq!(
+                crate::ace_provider::test_support::descriptor_fallback_enabled(&provider),
+                enabled
+            );
         }
     }
 
@@ -2397,6 +2681,7 @@ mod tests {
         let names = [
             "OUTPACE_ENABLE_SEEDING",
             "OUTPACE_ENABLE_INBOUND",
+            "OUTPACE_ADOPT_INBOUND",
             "OUTPACE_ENABLE_PORT_MAPPING",
             "OUTPACE_ACE_COMPAT",
             "OUTPACE_EXPERIMENTAL_ACE_COMPAT",
@@ -2638,6 +2923,31 @@ mod tests {
         };
         prepare_disk_cache_paths(&mut config).unwrap();
         assert!(config.cache_dir.starts_with(&config.data_dir));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn disk_cache_inside_the_descriptor_store_is_rejected() {
+        let root = std::env::temp_dir().join(format!(
+            "outpace-cache-in-descriptors-{}",
+            rand::random::<u64>()
+        ));
+        for cache_dir in [root.join("descriptors"), root.join("descriptors/cache")] {
+            let mut config = Config {
+                data_dir: root.clone(),
+                cache_type: CacheType::Disk,
+                cache_dir,
+                ..Config::default()
+            };
+            assert!(preflight_disk_cache_paths(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("descriptor store"));
+            assert!(prepare_disk_cache_paths(&mut config)
+                .unwrap_err()
+                .to_string()
+                .contains("last-known-good descriptors"));
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -3032,6 +3342,9 @@ mod support_topology_tests;
 #[cfg(test)]
 mod tests_srt;
 
+#[cfg(test)]
+#[path = "runtime/tests_host_guard.rs"]
+mod tests_host_guard;
 #[cfg(test)]
 #[path = "runtime/tests_shutdown_drain.rs"]
 mod tests_shutdown_drain;

@@ -116,6 +116,12 @@ impl VodContent for MemVod {
             len,
         }))
     }
+    fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+        None
+    }
+    async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+        Ok(())
+    }
 }
 #[async_trait]
 impl StreamProvider for MemVodProvider {
@@ -144,6 +150,7 @@ fn memvod_router(data: Vec<u8>) -> Router {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     })
 }
@@ -242,6 +249,7 @@ fn memvod_hls_router(data: Vec<u8>, seg_packets: usize) -> Router {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     })
 }
@@ -344,6 +352,12 @@ impl VodContent for NoSpaceVod {
             "not enough free disk space: the disk filled during the download".into(),
         ))
     }
+    fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+        None
+    }
+    async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+        Ok(())
+    }
 }
 #[async_trait]
 impl StreamProvider for NoSpaceProvider {
@@ -382,6 +396,7 @@ fn nospace_router(full_on_open: bool) -> (Router, Arc<std::sync::atomic::AtomicU
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     });
     (router, resolutions)
@@ -431,4 +446,302 @@ async fn vod_disk_full_mid_download_is_507_and_drops_the_cached_handle() {
             expected_resolutions
         );
     }
+}
+
+// A multi-file torrent served from memory. `resolutions` proves every file of it shares the
+// one manager-cached handle.
+struct MultiVodProvider {
+    resolutions: Arc<std::sync::atomic::AtomicUsize>,
+}
+struct MultiVod {
+    data: Vec<u8>,
+    files: Vec<ace_swarm::types::VodFile>,
+}
+#[async_trait]
+impl VodContent for MultiVod {
+    fn content_length(&self) -> u64 {
+        self.data.len() as u64
+    }
+    async fn open_range(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<Box<dyn VodByteSource>, ProviderError> {
+        let slice = self.data[start as usize..=end as usize].to_vec();
+        let len = slice.len() as u64;
+        Ok(Box::new(MemVodSource {
+            chunk: Some(Bytes::from(slice)),
+            len,
+        }))
+    }
+    fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+        Some(&self.files)
+    }
+    async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+#[async_trait]
+impl StreamProvider for MultiVodProvider {
+    fn network(&self) -> &'static str {
+        "multivod"
+    }
+    async fn open(&self, _id: &str) -> Result<Box<dyn TsSource>, ProviderError> {
+        Err(ProviderError::NotFound)
+    }
+    async fn resolve_vod(&self, _id: &str) -> Result<Box<dyn VodContent>, ProviderError> {
+        self.resolutions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let file = |offset, length, padding| ace_swarm::types::VodFile {
+            offset,
+            length,
+            padding,
+        };
+        Ok(Box::new(MultiVod {
+            data: multi_data(),
+            // 0: [0, 700); 1: padding [700, 752); 2: zero-length; 3: [752, 2252); 4: [2252, 3000).
+            files: vec![
+                file(0, 700, false),
+                file(700, 52, true),
+                file(752, 0, false),
+                file(752, 1500, false),
+                file(2252, 748, false),
+            ],
+        }))
+    }
+}
+
+fn multi_data() -> Vec<u8> {
+    (0..=250u8).cycle().take(3000).collect()
+}
+
+fn multivod_router() -> (Router, Arc<std::sync::atomic::AtomicUsize>) {
+    let resolutions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut r = ProviderRegistry::new();
+    r.register(std::sync::Arc::new(MultiVodProvider {
+        resolutions: resolutions.clone(),
+    }));
+    let hls = crate::config::HlsConfig {
+        segment_packets: 3,
+        window_segments: 6,
+        segment_duration_ms: 2000,
+        ..crate::config::HlsConfig::default()
+    };
+    let app = router(AppState {
+        peer_policy: Default::default(),
+        manager: StreamManager::with_config(r, 256, hls),
+        networks: vec!["multivod".into()],
+        resolve_content_ids_in_getstream: false,
+        ace_sessions: Arc::new(AceSessionStore::default()),
+        experimental_ace_compat: false,
+        search: None,
+        origin_hls: None,
+        hls_as_ts: None,
+        broadcasts: None,
+    });
+    (app, resolutions)
+}
+
+async fn get(app: &Router, uri: &str, range: Option<&str>) -> (StatusCode, HeaderMap, Bytes) {
+    let mut request = Request::get(uri);
+    if let Some(range) = range {
+        request = request.header(header::RANGE, range);
+    }
+    let resp = app
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, headers, body)
+}
+
+#[tokio::test]
+async fn selected_file_ranges_and_lengths_are_relative_to_that_file() {
+    let (app, resolutions) = multivod_router();
+    let data = multi_data();
+
+    let (status, headers, body) = get(&app, "/vod/multivod/x?index=3", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_LENGTH], "1500");
+    assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(&body[..], &data[752..2252]);
+
+    let (status, headers, body) = get(&app, "/vod/multivod/x?index=3", Some("bytes=5-9")).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers[header::CONTENT_RANGE], "bytes 5-9/1500");
+    assert_eq!(headers[header::CONTENT_LENGTH], "5");
+    assert_eq!(&body[..], &data[757..=761]);
+
+    let (status, headers, body) = get(&app, "/vod/multivod/x?index=3", Some("bytes=-4")).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers[header::CONTENT_RANGE], "bytes 1496-1499/1500");
+    assert_eq!(&body[..], &data[2248..2252]);
+
+    // A range valid for the torrent but past the file is unsatisfiable for the file.
+    let (status, headers, _) = get(&app, "/vod/multivod/x?index=3", Some("bytes=1500-")).await;
+    assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(headers[header::CONTENT_RANGE], "bytes */1500");
+
+    let (status, headers, body) = get(&app, "/vod/multivod/x?index=4", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_LENGTH], "748");
+    assert_eq!(&body[..], &data[2252..]);
+
+    // A zero-length file keeps the existing empty response, even with a Range header.
+    let (status, headers, body) = get(&app, "/vod/multivod/x?index=2", Some("bytes=0-")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_LENGTH], "0");
+    assert!(body.is_empty());
+
+    assert_eq!(
+        resolutions.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "every file shares one resolved torrent handle"
+    );
+}
+
+#[tokio::test]
+async fn refused_file_selectors_get_typed_errors_and_no_media_bytes() {
+    let (app, _) = multivod_router();
+    for (uri, status, code) in [
+        (
+            "/vod/multivod/x",
+            StatusCode::BAD_REQUEST,
+            "file_index_required",
+        ),
+        (
+            "/vod/multivod/x?index=abc",
+            StatusCode::BAD_REQUEST,
+            "invalid_file_index",
+        ),
+        (
+            "/vod/multivod/x?index=-1",
+            StatusCode::BAD_REQUEST,
+            "invalid_file_index",
+        ),
+        (
+            "/vod/multivod/x?index=3&index=3",
+            StatusCode::BAD_REQUEST,
+            "invalid_file_index",
+        ),
+        (
+            "/vod/multivod/x?index=1",
+            StatusCode::NOT_FOUND,
+            "padding_file",
+        ),
+        (
+            "/vod/multivod/x?index=5",
+            StatusCode::NOT_FOUND,
+            "file_index_out_of_range",
+        ),
+        (
+            "/vod/multivod/x/manifest.m3u8",
+            StatusCode::BAD_REQUEST,
+            "file_index_required",
+        ),
+        (
+            "/vod/multivod/x/manifest.m3u8?index=1",
+            StatusCode::NOT_FOUND,
+            "padding_file",
+        ),
+        (
+            "/vod/multivod/x/seg/0.ts",
+            StatusCode::BAD_REQUEST,
+            "file_index_required",
+        ),
+        (
+            "/vod/multivod/x/seg/0.ts?index=9",
+            StatusCode::NOT_FOUND,
+            "file_index_out_of_range",
+        ),
+    ] {
+        let (got, headers, body) = get(&app, uri, None).await;
+        assert_eq!(got, status, "{uri}");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json", "{uri}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], code, "{uri}");
+    }
+    // Single-file content only has file 0.
+    let (status, _, body) = get(
+        &memvod_router((0..20u8).collect()),
+        "/vod/memvod/x?index=1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "file_index_out_of_range");
+}
+
+#[tokio::test]
+async fn vod_hls_selector_round_trips_from_manifest_into_every_segment() {
+    let (app, _) = multivod_router();
+    let (status, _, body) = get(&app, "/vod/multivod/x/manifest.m3u8?index=3", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = std::str::from_utf8(&body).unwrap().to_owned();
+    let segments: Vec<&str> = text.lines().filter(|l| l.starts_with("/vod/")).collect();
+    // 1500 file bytes over 564-byte segments: 3 segments, all selecting file 3.
+    assert_eq!(
+        segments,
+        [
+            "/vod/multivod/x/seg/0.ts?index=3",
+            "/vod/multivod/x/seg/1.ts?index=3",
+            "/vod/multivod/x/seg/2.ts?index=3",
+        ]
+    );
+    let mut joined = Vec::new();
+    for segment in segments {
+        let (status, headers, body) = get(&app, segment, None).await;
+        assert_eq!(status, StatusCode::OK, "{segment}");
+        assert_eq!(headers[header::CONTENT_TYPE], "video/mp2t");
+        joined.extend_from_slice(&body);
+    }
+    assert_eq!(joined, multi_data()[752..2252]);
+    assert_eq!(
+        get(&app, "/vod/multivod/x/seg/3.ts?index=3", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // A zero-length file has an empty, terminated playlist.
+    let (status, _, body) = get(&app, "/vod/multivod/x/manifest.m3u8?index=2", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = std::str::from_utf8(&body).unwrap();
+    assert!(!text.contains("/seg/"));
+    assert!(text.trim_end().ends_with("#EXT-X-ENDLIST"));
+}
+
+#[tokio::test]
+async fn single_file_hls_without_a_selector_is_unchanged_and_index_zero_is_carried() {
+    let data: Vec<u8> = (0..255u8).cycle().take(1500).collect();
+    let app = memvod_hls_router(data.clone(), 3);
+    let (status, _, body) = get(&app, "/vod/memvod/x/manifest.m3u8", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let layout = crate::hls::VodHlsLayout::new(
+        1500,
+        crate::config::HlsConfig {
+            segment_packets: 3,
+            window_segments: 6,
+            segment_duration_ms: 2000,
+            ..crate::config::HlsConfig::default()
+        },
+    );
+    assert_eq!(
+        std::str::from_utf8(&body).unwrap(),
+        layout.playlist("memvod", "x")
+    );
+    assert!(!layout.playlist("memvod", "x").contains('?'));
+
+    let (_, _, body) = get(&app, "/vod/memvod/x/manifest.m3u8?index=0", None).await;
+    let text = std::str::from_utf8(&body).unwrap();
+    assert!(text.contains("/vod/memvod/x/seg/1.ts?index=0\n"));
+    let (status, _, body) = get(&app, "/vod/memvod/x/seg/1.ts?index=0", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], &data[564..1128]);
+    let (status, _, body) = get(&app, "/vod/memvod/x?index=0", Some("bytes=5-9")).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(&body[..], &data[5..=9]);
 }

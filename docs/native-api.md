@@ -49,12 +49,12 @@ outpace broadcast sports --public-host stream.example
 | `GET /networks` | `200 application/json`, `{"networks":["ace"]}` | Provider networks configured in this daemon. |
 | `GET /network-policy` | `200 application/json` | Peer-network mode: `{"mode":"public","allowed_peer_count":null}`, or in [private peer mode](private-peer-mode.md) `mode` `private` with `allowed_peer_count` and `inbound_peer_connections`/`public_discovery`/`public_advertising` all `false`. Always includes a `proxy` object with `mode`, current `path`, `udp_trackers`, `dht` and `inbound_advertised`; never the proxy endpoint or credentials. |
 | `GET /debug/memstats` | `200 application/json` | Allocator counters. On jemalloc builds (64-bit, non-MSVC, non-Android): `allocator` `jemalloc`, `epoch_error` (`null` on success), and `allocated`, `active`, `resident`, `retained`, `mapped` in bytes (`null` if a counter cannot be read). Other builds return only `{"allocator":"system"}`. |
-| `GET /streams` | `200 application/json`, `{"streams":[...]}` | Active shared sessions. Entries have `network`, `id`, direct-client count `clients`, and descriptor `metadata`. |
+| `GET /streams` | `200 application/json`, `{"streams":[...]}` | Active shared sessions. Entries have `network`, `id`, client count `clients`, the per-client `client_list` (see [Stream clients](#stream-clients)), and descriptor `metadata`. |
 | `GET /streams/<network>/<id>` | `200 video/mp2t` streaming body | Default live playback for dot-free provider ids; starts or joins the same shared session as the explicit `.ts` form. When the descriptor supplies a title, the response includes `Icy-Name`. Dotted ids, unknown networks, and invalid ids return `404`. An `ih:` selector without a verified descriptor returns `422` with a plain-text reason. Malformed `cid:`/`ih:` selectors return `400`. |
 | `GET /streams/<network>/<id>.ts` | `200 video/mp2t` streaming body | Explicit continuous MPEG-TS form; equivalent for dot-free ids, preserves dots within the provider id, and includes `Icy-Name` when the descriptor supplies a title. |
 | `GET /streams/<network>/<id>.m3u8` | `200 application/vnd.apple.mpegurl` | Starts or joins live HLS packaging and returns a sliding playlist. The same `422` applies. |
 | `GET /streams/<network>/<id>/seg/<n>.ts` | `200 video/mp2t` | Retained live HLS segment. Missing, expired, or not-yet-produced segments return `404`; a segment request alone never starts a stream. |
-| `GET /streams/<network>/<id>/status` | `200 application/json` | Active-session status; `404` before playback starts or after teardown. |
+| `GET /streams/<network>/<id>/status` | `200 application/json` | Active-session status, including `clients` and `client_list`; `404` before playback starts or after teardown. |
 | `DELETE /streams/<network>/<id>` | `204` | Force-stops an active session; `404` if inactive. A `.ts` or `.m3u8` suffix is also accepted. |
 | `GET /origin-hls/status` | `200 application/json`, `{"enabled":false,"active_sessions":0}` | Managed origin-HLS relay state; never contains tokens or origin URLs. See [Origin HLS](#origin-hls). |
 | `GET /origin-hls/<token>/<resource>` | `200`/`206` playlist or media | Only with `OUTPACE_MANAGED_HLS=1`; otherwise `404`. |
@@ -355,6 +355,7 @@ An active stream status response has stable field names and numeric counters:
   "network": "ace",
   "id": "<id>",
   "clients": 1,
+  "client_list": [{"address": "192.168.1.20", "since": 1763100000}],
   "peers": 4,
   "bitrate": 2450000,
   "buffer_ms": 6200,
@@ -367,6 +368,14 @@ An active stream status response has stable field names and numeric counters:
     "skipped_evicted_gaps": 0,
     "signature_rejects": 0,
     "active_upstreams": 4
+  },
+  "lag": {
+    "head": 1206,
+    "request_head": 1208,
+    "cursor": 1203,
+    "head_pieces": 3,
+    "request_pieces": 5,
+    "head_ms": 4500
   },
   "metadata": {
     "title": "Example Sports",
@@ -387,7 +396,7 @@ A failed source remains observable until normal stop/idle teardown; another requ
 does not automatically start a replacement child.
 
 `clients` counts direct consumers of the shared byte stream; internal HLS packaging does not
-inflate it. The top-level `bitrate` is the measured session rate; `metadata.bitrate` is the
+inflate it. See [Stream clients](#stream-clients) for what counts and for `client_list`. The top-level `bitrate` is the measured session rate; `metadata.bitrate` is the
 descriptor's advertised rate converted from its raw bytes-per-second unit. Both JSON rates
 are bits per second (conversion saturates at the unsigned 64-bit maximum). `buffer_ms` is the
 estimated duration currently queued on the server, and `uploaded` is bytes. In particular, `buffer_ms` is not a
@@ -399,6 +408,47 @@ The descriptor title is authoritative for both `metadata.title` and `Icy-Name`; 
 invent a title.
 Live HLS media playlists are unchanged because they have no portable stream-title field.
 
+
+## Stream clients
+
+`GET /streams` entries and active `GET /streams/<network>/<id>/status` responses carry
+`clients` and `client_list`. Both come from one per-session registry: every subscription
+adds an entry when it opens and its RAII guard removes it when the subscription is dropped,
+so the count and the list are read together and never disagree.
+
+```json
+{"network":"ace","id":"cid:0123456789abcdef0123456789abcdef01234567","clients":2,
+ "client_list":[{"address":"192.168.1.20","since":1763100000},
+                {"address":"127.0.0.1","since":1763100042}]}
+```
+
+- `address` is the IP of the TCP peer of the HTTP request that opened the subscription.
+  IPv4-mapped IPv6 peers are shown as IPv4. Forwarding headers such as `X-Forwarded-For`
+  are never read, so behind a reverse proxy every client shows the proxy's address. It is
+  `null` only when the router runs without connect info (in-process tests).
+- `since` is the Unix time, in seconds, when that subscription opened.
+- Entries are in subscription order, oldest first. The list holds at most 64 entries;
+  `clients` stays exact beyond that and only the list is truncated.
+- The start-attempt form of the status response (`resolving`, `connecting`, or a retained
+  `failed`) has `clients: 0` and `client_list: []`.
+
+What counts as one client:
+
+| Playback | One client per | Address recorded | Removed when |
+| --- | --- | --- | --- |
+| Direct MPEG-TS (`/streams/<network>/<id>`, `.ts`) | open response body | the playback request | the body is dropped (client disconnect, EOF, stop) |
+| Compat direct TS (`/ace/getstream`, `/ace/r/...`) | open response body | the playback request (not a `format=json` mint, which opens nothing) | the body is dropped or its lease ends |
+| Compat HLS (`/ace/manifest.m3u8`) | playback lease | the request that opened the lease, once | the lease stops, expires or is evicted; playlist and segment fetches do no client work |
+| Cast (`/cast/s/...`) | renderer fetch, plus a short-lived controller entry while `play` runs | the renderer, or the controller that called `play` | the fetch ends, or `play` returns |
+| Native HLS (`/streams/<network>/<id>.m3u8`) | not counted (no lease) | - | - |
+
+VOD (`/vod/...`) does not appear in `/streams`. The list costs one small registry entry
+per subscription or lease and no per-chunk work.
+
+Privacy: the list is always included. Anyone who can reach `OUTPACE_BIND` can see which IP
+addresses are watching each stream; keep the API on loopback or a trusted network, or put an
+authenticating proxy in front of it.
+
 ## Origin HLS
 
 Some descriptors carry no swarm: they name an HTTP(S) HLS manifest. These are not
@@ -406,7 +456,7 @@ peer-to-peer sources, so Outpace never opens a session for them.
 
 **Default: direct handoff.** Live playback routes (`/streams/…`, `/ace/getstream`,
 `/ace/manifest.m3u8`, and a compat JSON lease's `playback_url`) answer `302` with the
-origin URL and `Cache-Control: no-store`. The player then talks to the origin itself.
+origin URL (for `/ace/getstream`, unless [HLS-as-TS](#hls-as-ts) is on) and `Cache-Control: no-store`. The player then talks to the origin itself.
 Compat JSON starts that resolve early return `playback_url` (the origin URL),
 `is_direct: true` and `transport: "hls"`, without stat or command URLs. The daemon makes
 no outbound request to the origin.
@@ -480,6 +530,74 @@ native timeshift; see [managed-origin TS replay](timeshift.md#managed-origin-ts-
 checks must look at it as well as `/streams`, because relay viewers are not stream
 sessions.
 
+### HLS-as-TS
+
+**Opt-in: `OUTPACE_HLS_AS_TS=1`.** Only `/ace/getstream` changes: for an origin
+descriptor it serves one continuous `video/mp2t` body instead of the handoff or relay.
+`/ace/manifest.m3u8`, native `/streams/…` routes and `get_media_files` are unchanged, so
+with both switches on, `getstream` serves TS and `manifest.m3u8` uses the relay. A
+direct start fetches the first playlist and opens the first segment before answering,
+so an unusable origin, including one that refuses its segments, gets one of the relay
+error codes above (with `X-Outpace-Upstream-Status` for an origin HTTP error). A `format=json` start returns `playback_url`
+`/ace/hlsts/<token>` with `stat_url` (`/ace/hlsts/<token>/stat`) and `command_url`
+(`/ace/hlsts/<token>/cmd`); stat reports `dl` and the bytes delivered, and `method=stop`
+is the only command. A compat TS lease whose source resolves late plays the origin as TS
+and keeps its lease. These routes exist only while the switch is on.
+
+A master playlist is followed one level only, to its highest-`BANDWIDTH` variant (the
+later one on a tie) among those whose `AUDIO` group is not a separate rendition with its
+own URI; a master with no such variant answers `415`. The media playlist must hold whole,
+unencrypted MPEG-TS segments (no `EXT-X-KEY` method other than `NONE`, no `EXT-X-MAP`,
+no byte ranges, no segment or target duration over 20 seconds); otherwise the start
+answers `415`. A viewer starts three segments behind the live edge and fetches each new
+segment in order, one at a time, under the same fetch policy, redirect rule and
+30-second deadline as the relay, with segments capped at 32 MiB. Everything before the
+answer (playlists and up to three starting-segment attempts) shares one 30-second budget;
+a start still waiting on the origin when it runs out answers `504`. Requests send the
+shared `User-Agent: outpace/<version>`, or the engine User-Agent with
+`OUTPACE_ACESTREAM_IDENTITY`, as the relay does.
+Bodies are forwarded on 188-byte packet boundaries. The response aborts with an error
+for a non-TS segment, a playlist that becomes unsupported, a viewer that delivered no
+data, or a client still waiting to take a segment when its deadline passes. Media
+sequence restarts, including a lower discontinuity sequence, rejoin the live edge. A
+viewer ends when the client leaves, its lease is stopped or expires, the playlist ends,
+or 45 seconds pass without a new segment. At most 256 JSON leases are kept; a full table
+replaces the least recently used lease that has no viewer.
+Origin body frames larger than 256 KiB, which the HTTP/1 parser can return under
+backpressure, are forwarded as zero-copy 256 KiB slices instead of failing the segment.
+Capacity: 16 viewers, 64 outstanding JSON leases, and 8 queued pieces per viewer, each
+holding at most one 417,792-byte parser buffer (about 3.2 MiB per viewer, 51 MiB in
+all). Over capacity, starts answer `503 origin_capacity`.
+
+### Local engine aliases
+
+A catalog-authenticated content-id entry may name the broadcaster's own stock engine,
+for example `http://127.0.0.1:6878/ace/getstream?id=<content id>`. That URL is a typed
+reference, not an origin: Outpace never fetches it, hands it to a player or relays it.
+It qualifies only when all of these hold, checked on the raw text so that no URL
+normalisation widens the accepted forms:
+
+- scheme `http://`, no userinfo, no fragment;
+- host a literal loopback address in canonical form (`127.0.0.0/8` dotted decimal, or
+  `[::1]`), never a name; an optional canonical decimal port;
+- path exactly `/ace/manifest.m3u8` or `/ace/getstream`;
+- a query of `key=value` pairs, strictly percent-decoded, holding exactly one
+  `infohash`, `id` or `content_id` key with a 40-hex value and nothing else.
+
+A manifest URL on `localhost`, a dotted-digit `127.` host or a loopback IPv6 literal, with a path
+under `/ace/`, that fails any rule is refused: native starts answer `422`
+(`unresolvable`) and compat starts return their in-band error. Any other manifest URL
+keeps the HLS handoff above. A qualifying alias resolves its target
+once through the normal resolver: an infohash target needs an authenticated catalog
+descriptor bound to that infohash, and a content-id target follows the content-id rules
+below, its own HLS origin being handed off as usual. A target that is itself such an
+alias, or the requested content id, is refused. The session stays keyed by the
+requested content id. Nothing about the alias is cached: the requested entry is looked
+up on every resolution, as for any HLS-origin entry (twice on a cold compat start, which
+resolves once to answer and once to open), while the verified target lands in the usual
+infohash index or catalog cache. Private peer mode never consults the catalog,
+so it never sees an alias. Errors and logs name neither the URL nor its identifiers.
+
 ## Content-id resolution
 
 Live and VOD content-id inputs resolve through the catalog by default. Catalog failure
@@ -543,7 +661,8 @@ session broadcast backlog, HLS retention and all client buffers. It can correctl
 approach zero after draining and must not be interpreted as player lead.
 
 `livepos` is null until a position is known. Otherwise `pos` is the next piece
-needed by reassembly, `last` the last observed provider head, `live_first` and
+needed by reassembly, `last` the pool's request head (the highest piece any request
+may target), native-only `head` the trusted live head described under `lag`, `live_first` and
 `live_last` the advertised active-window bounds (null when unavailable), and
 `buffer_pieces` the complete contiguous pieces ready at that cursor. `is_live` is
 1; `first_ts` and `last_ts` are null because no verified mapping to engine
@@ -585,6 +704,35 @@ retained snapshots preserve historical counters.
 
 Compatibility `/ace/stat` keeps its established fields and mappings unchanged;
 these recovery observations are exposed only by native status.
+
+`lag` reports how far the live pool's cursor trails the live edge (#601). It is null
+for sources that publish no live position (VOD and non-pool providers) and until the
+pool has placed its cursor; the attempt-only response (no running session) omits it,
+as it omits `livepos`. All values are piece indexes or piece counts from the snapshot
+`livepos` already reads, so it adds no sampling:
+
+- `head`: the trusted live head. Once output has started it is the corroborated live
+  edge, with one vote per host: with two or more hosts it follows the second-highest
+  advertised edge, and a lone host can lift it at most one request horizon past the
+  highest piece received, so it can run ahead of what has been received or delivered.
+  Before the first byte is emitted, the startup policy applies instead and a single
+  candidate's claim can move it, so a pre-output `head` does not mean peers agree. It
+  never moves backward and is never behind `cursor - 1`.
+- `request_head`: the highest piece any request may target (the trusted head or the
+  highest claim a candidate advertised, whichever is higher); equal to `livepos.last`.
+- `cursor`: the next piece reassembly needs; equal to `livepos.pos`.
+- `head_pieces`: `head - cursor`, saturating at 0. 0 means only the head piece (or
+  nothing) is outstanding.
+- `request_pieces`: `request_head - cursor`, saturating at 0.
+- `head_ms`: `head_pieces` scaled by the pool's measured duration per ready piece (the
+  duration of the `livepos.buffer_pieces` complete pieces at the cursor, divided by their
+  count). Null unless `livepos.buffer_complete` is true and both are nonzero. It uses the
+  pool's own measurement, so it is not `buffer_ms / livepos.buffer_pieces` while the
+  startup reservoir is collecting or draining, when top-level `buffer_ms` reports the
+  reservoir instead. It is an estimate, not a playback-clock measurement.
+
+A `head_pieces` that grows over successive polls means the pool is falling behind the
+live edge. Compatibility `/ace/stat` does not expose `lag` or `livepos.head`.
 
 ## Live startup buffering
 

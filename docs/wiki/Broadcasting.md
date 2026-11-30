@@ -123,7 +123,7 @@ Things to know:
 ## SRT ingest
 
 > **Only in special builds.** SRT isn't in any
-> release binary or published image. Build from a release tag such as `v1.2.1`,
+> release binary or published image. Build from a release tag such as `v1.4.0`,
 > on native Linux with `--features srt` and libsrt 1.5.7 or newer; see [Installation](Installation#building-with-srt-ingest).
 
 SRT gives you an **encrypted** input over UDP, useful for publishing from a remote encoder.
@@ -187,12 +187,19 @@ With Compose, forward it through `compose.override.yml`; see
 | `piece_length` | power of two, 65536–1048576 | `65536` |
 | `quality` | `auto`, `SD` or `HD` | `auto` |
 | `categories` | up to 32 distinct labels of 1–128 bytes | `["other"]` |
+| `register` | `true` or `false` (edge) | `false` |
 
 Unknown fields, wrong types and out-of-range values stop startup with
 `invalid_broadcast_options`.
 
+`register: true` opts the broadcast into [catalog
+registration](#registering-with-the-acestream-catalog). Unlike the other fields it isn't part
+of the descriptor: it applies to new and existing broadcasts alike, it is saved with the
+identity, and setting it back to `false` or removing it doesn't clear it. In private peer mode
+the key is ignored and nothing is saved, so leaving private mode later needs a fresh opt-in.
+
 Profiles apply when an identity is **created**. For an existing broadcast, any field you set
-explicitly must match what was stored, or the broadcast fails with
+explicitly (other than `register`) must match what was stored, or the broadcast fails with
 `broadcast_options_conflict`. To change a broadcast's metadata or trackers, use a new name, or
 `DELETE` the broadcast and recreate it. That gives it a new identity and content id.
 
@@ -203,53 +210,97 @@ never a problem; with tiny budgets, startup fails with `broadcast_store_too_smal
 broadcasts. Outpace announces itself only to `udp://` trackers. To announce to a tracker on a
 private address, also set `OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1`.
 
+The same variable also matters on the **receiving** side. When another Outpace daemon or
+`outpace play` looks up a broadcast's content id through the peer-metadata fallback, it asks
+the built-in public tracker plus the `udp://` entries of its own `OUTPACE_TRACKERS`, and the
+public DHT alongside. The built-in tracker counts toward the 64-tracker limit, so if the
+combined list is longer, the last entries are left out. If your broadcaster uses custom trackers only, set the same
+`OUTPACE_TRACKERS` on the receivers (and `OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1` for a private
+address), or they can only meet the broadcaster on the DHT. The DHT is not used while an
+outbound proxy is active.
+
+Bootstrap peers take precedence: when a receiver has `OUTPACE_ACE_PEERS` (or `outpace play
+--peer`) set, the lookup asks only those peers and skips trackers and the DHT. In
+[private peer mode](Private-Peer-Mode) it asks only the allowed peers.
+
 ## Registering with the AceStream catalog
 
 By default a broadcast's `acestream://` link is the hash of its own descriptor. Stock AceStream
 clients can't resolve it, because they look content ids up in the AceStream catalog and the
 broadcast isn't there.
 
-Set `OUTPACE_BROADCAST_CATALOG_REGISTER=1` to register each broadcast the way the original
-engine does when you ask it for a content id:
+Registering a broadcast with the catalog, as the original engine does when you ask it for a
+content id, gives it a catalog `acestream://` link that stock clients can play. You can choose
+which broadcasts to register:
+
+- **One broadcast (edge):** run `outpace broadcast <name> --register`, call
+  `POST /broadcast/<name>/register` on a running daemon, or set `"register": true` in the name's
+  [profile](#broadcast-profiles).
+- **Every public broadcast (from v1.3.0):** set `OUTPACE_BROADCAST_CATALOG_REGISTER=1`.
 
 ```bash
-OUTPACE_BROADCAST_CATALOG_REGISTER=1 outpace broadcast my-channel
+outpace broadcast my-channel --register
 # later in the log:
 # [broadcast] my-channel: catalog content id 0123456789abcdef0123456789abcdef01234567
+
+curl -X POST http://127.0.0.1:6878/broadcast/my-channel/register
+# 202 {"name":"my-channel","catalog_content_id":null} while registering
+# 200 {"name":"my-channel","catalog_content_id":"0123456789abcdef0123456789abcdef01234567"} once known
 ```
 
-- Registration starts once the broadcast is announcing. It asks the catalog whether the
+- A per-broadcast choice is **saved with the broadcast's identity** and kept on every later
+  run, including runs without `--register`. Registration can't be withdrawn, so the only way
+  to clear the choice is to `DELETE` the broadcast, which also discards its identity.
+- `POST /broadcast/<name>/register` saves the choice and answers at once. If the broadcast is
+  announcing, registration starts now; otherwise it starts when the broadcast starts
+  announcing, exactly as with `--register`. It returns `200` with `catalog_content_id` when
+  the id is already known, and otherwise `202` with `catalog_content_id: null`. Repeating it is safe
+  and never starts a second registration. It returns `404 broadcast_not_found` when the
+  broadcast doesn't exist (it never creates one), and `422 catalog_disabled_in_private_mode`
+  in private peer mode. A cross-site browser request (an `Origin` that doesn't match the
+  `Host`) gets `403 cross_origin`.
+- Registration only runs while the broadcast is announcing. It asks the catalog whether the
   descriptor is already known and uploads it if not. The catalog **assigns** the content id;
   it is a different value from the descriptor hash printed at startup.
 - Failures are logged and retried with backoff from 30 seconds up to 30 minutes.
-- The same descriptor always gets the same catalog id, so restarts reuse it. Deleting a
-  broadcast creates a new identity and therefore a new catalog id.
+- The catalog id is saved next to the identity once known, so a restart reuses it without
+  asking the catalog again, and `outpace broadcast` prints it first. The same descriptor
+  always gets the same catalog id. Deleting a broadcast creates a new identity and therefore a
+  new catalog id.
 - The raw-HTTP `PUT` response includes `catalog_content_id`, which is `null` until
   registration has succeeded.
 - **This publishes the descriptor to the AceStream catalog operator**, including its trackers
   and public key, and makes the broadcast discoverable by its catalog id. There is no
   unregister call. It is off by default and never runs in
-  [private peer mode](Private-Peer-Mode).
+  [private peer mode](Private-Peer-Mode), whatever a broadcast has saved.
 
 ## Watching a broadcast
 
 | From | How |
 | --- | --- |
 | The same daemon | `http://127.0.0.1:6878/streams/ace/<content_id>`. It resolves locally, with no catalog lookup. |
-| A stock AceStream client or any Outpace daemon | The catalog `acestream://` link, once the broadcast is [registered](#registering-with-the-acestream-catalog). |
+| A stock AceStream client or any Outpace daemon | The catalog `acestream://` link, once the broadcast is [registered](#registering-with-the-acestream-catalog). `outpace broadcast` prints it when the id is already saved; otherwise it appears in the log, in the raw-HTTP `PUT` response and in the `POST /broadcast/<name>/register` response. |
 | Another Outpace daemon | Set `OUTPACE_BEP9_CONTENT_ID_FALLBACK=1` on that daemon and play the content id, or play the descriptor URL below. |
 | Any client that takes a transport-file URL | `http://<host>:6878/broadcast/<name>` serves the descriptor. |
 
-The `acestream://` link that Outpace prints uses the descriptor's own hash as its content id.
-Other Outpace daemons can only resolve it through the peer-metadata fallback above, because
-it isn't registered in the public catalog.
+The descriptor-hash `acestream://` link that Outpace prints (labelled Outpace-only when a
+catalog link is printed too) uses the descriptor's own hash as its content id. Other Outpace
+daemons can only resolve it through the peer-metadata fallback above, because that value
+isn't the id the public catalog knows.
+
+How the fallback finds the broadcaster: without bootstrap peers, the receiver asks its lookup
+trackers (see `OUTPACE_TRACKERS` above) and, unless an outbound proxy is active, the DHT at the same time, and tries up to four candidate peers
+at once as they arrive. The first peer whose descriptor matches the content id wins. The
+lookup does not advertise the receiver on the tracker (it announces port 0), because a
+receiver has nothing to serve under that key.
 
 ## Managing broadcasts
 
 | Request | Effect |
 | --- | --- |
 | `GET /broadcast/<name>` | The transport descriptor, or `404` before the identity exists. |
-| `DELETE /broadcast/<name>` | Stops all producers and announcements, and **permanently deletes the identity**. Returns `204` when finished. |
+| `DELETE /broadcast/<name>` | Stops all producers and announcements, and **permanently deletes the identity**, including its saved catalog choice and id. Returns `204` when finished. |
+| `POST /broadcast/<name>/register` | Saves the broadcast's [catalog registration](#registering-with-the-acestream-catalog) choice, and starts registering it if the broadcast is announcing (otherwise once it starts announcing). `200` with `catalog_content_id` when known, `202` otherwise. Publishes the descriptor and can't be undone. A browser request whose `Origin` differs from the `Host` it was sent to gets `403 cross_origin`, so a web page can't trigger it; curl and other clients that send no `Origin` are unaffected. |
 | `DELETE /broadcast/<name>/source` | Stops only the pull source. The identity stays. |
 
 Errors use `{"error":{"code":"..."}}`:
@@ -257,7 +308,9 @@ Errors use `{"error":{"code":"..."}}`:
 | Status | Codes |
 | --- | --- |
 | `400` | `invalid_name`, `invalid_source_config`, `invalid_source_url`, `source_address_blocked` |
-| `404` | `broadcasts_disabled`, `source_not_found` |
+| `403` | `cross_origin` (cross-site browser `POST /broadcast/<name>/register`) |
+| `404` | `broadcasts_disabled`, `source_not_found`, `broadcast_not_found` |
+| `422` | `catalog_disabled_in_private_mode` |
 | `409` | `producer_conflict`, `source_conflict`, `broadcast_options_conflict`, `broadcast_stopping` |
 | `413`, `415` | `source_request_too_large`, `source_content_type_required` |
 | `500` | `broadcast_persistence_failed`, `broadcast_state_invalid`, `piece_index_exhausted` |

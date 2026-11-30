@@ -4,18 +4,19 @@ pub(super) async fn networks(State(s): State<AppState>) -> Json<serde_json::Valu
     Json(json!({ "networks": s.networks }))
 }
 
-/// `GET /streams` — active sessions and their client counts.
+/// `GET /streams` — active sessions, their client counts and (capped) client lists.
 pub(super) async fn list_streams(State(s): State<AppState>) -> Json<serde_json::Value> {
     let streams: Vec<_> = s
         .manager
-        .list()
+        .list_clients()
         .await
         .into_iter()
         .map(|(network, id, clients, metadata)| {
             json!({
                 "network": network,
                 "id": native_public_stream_id(&network, &id),
-                "clients": clients,
+                "clients": clients.count,
+                "client_list": client_list_json(&clients),
                 "metadata": stream_metadata_json(&metadata),
             })
         })
@@ -81,9 +82,10 @@ pub(super) async fn delete_stream(
     }
 }
 
-/// `GET /streams/{network}/{id}/status` — start `phase` and stats for a running session, or
-/// the recorded start attempt (`resolving`/`connecting`, or `failed` with a typed `error`) when
-/// no session answers yet or any more. 404 when neither exists.
+/// `GET /streams/{network}/{id}/status` — `phase`, output liveness (`idle_ms`, `stalled`) and
+/// stats for a running session, or the recorded attempt when no session answers yet or any
+/// more: `resolving`/`connecting`, `failed` with a typed `error`, or `ended` with a `reason`.
+/// 404 when neither exists.
 pub(super) async fn stream_status(
     State(s): State<AppState>,
     Path((network, id)): Path<(String, String)>,
@@ -99,18 +101,25 @@ pub(super) async fn stream_status(
         Some(session) => {
             let stats = session.stats().await;
             let (phase, error) = session_phase(&session, &stats);
+            let idle = session.output_idle();
+            let clients = session.client_snapshot();
             Json(json!({
                 "network": network,
                 "id": native_public_stream_id(&network, &id),
                 "phase": phase.as_str(),
                 "error": error.as_ref().map(StartError::to_json),
-                "clients": session.subscriber_count(),
+                "reason": (phase == StartPhase::Ended).then_some(EndReason::SourceEnded.as_str()),
+                "idle_ms": idle.map(|idle| u64::try_from(idle.as_millis()).unwrap_or(u64::MAX)),
+                "stalled": output_stalled(phase, idle),
+                "clients": clients.count,
+                "client_list": client_list_json(&clients),
                 "occupied_sessions": s.manager.admission_status().0,
                 "max_sessions": s.manager.admission_status().1,
                 "peers": stats.peers,
                 "network_path": ace_swarm::proxy::path(),
                 "bitrate": stats.bitrate,
                 "livepos": native_live_position_json(stats.livepos.as_ref()),
+                "lag": live_lag_json(stats.livepos.as_ref()),
                 "recovery": stats.recovery,
                 "normalization": normalization_status_json(session.playback_state()),
                 "buffer_ms": stats.buffer_ms,
@@ -120,13 +129,19 @@ pub(super) async fn stream_status(
             }))
             .into_response()
         }
-        None => match attempt {
+        // Retirement records a session's end under the map lock, so a missed session whose
+        // record was not there before the lookup has one now.
+        None => match attempt.or_else(|| s.manager.start_status(&network, &id)) {
             Some(attempt) => Json(json!({
                 "network": network,
                 "id": native_public_stream_id(&network, &id),
                 "phase": attempt.phase().as_str(),
                 "error": attempt.error().map(StartError::to_json),
+                "reason": attempt.end_reason().map(EndReason::as_str),
+                "idle_ms": null,
+                "stalled": false,
                 "clients": 0,
+                "client_list": [],
                 "peers": 0,
                 "network_path": ace_swarm::proxy::path(),
             }))
@@ -136,23 +151,41 @@ pub(super) async fn stream_status(
     }
 }
 
-/// Start phase of a running session: `playing` once media has left the session, `failed` when
-/// audio normalization failed before any output, `buffering` while connected peers have not
-/// produced output yet, `connecting` before any peer connects.
+/// A playing session whose source is still open but has published nothing for
+/// [`OUTPUT_STALL_AFTER`] (for example when every upstream peer is gone).
+fn output_stalled(phase: StartPhase, idle: Option<Duration>) -> bool {
+    phase == StartPhase::Playing && idle.is_some_and(|idle| idle >= OUTPUT_STALL_AFTER)
+}
+
+/// Phase of a running session: `failed` when audio normalization failed, `ended` once its
+/// source stopped producing (it leaves the manager shortly after), `playing` once media has left
+/// the session, `buffering` while connected peers have not produced output yet, `connecting`
+/// before any peer connects. A normalization failure after output started reports `playing`
+/// until the source ends.
 fn session_phase(
     session: &StreamSession,
     stats: &crate::provider::SourceStats,
 ) -> (StartPhase, Option<StartError>) {
-    if session.output_started() {
-        return (StartPhase::Playing, None);
-    }
-    if let Some(state) = session.playback_state() {
-        if let crate::audio_normalize::PlaybackPhase::Failed(reason) = state.snapshot().phase {
+    let failure = session
+        .playback_state()
+        .and_then(|state| match state.snapshot().phase {
+            crate::audio_normalize::PlaybackPhase::Failed(reason) => Some(reason),
+            _ => None,
+        });
+    let source_ended = session.source_ended();
+    if let Some(reason) = failure {
+        if source_ended || !session.output_started() {
             return (
                 StartPhase::Failed,
                 Some(StartError::from_normalization(reason)),
             );
         }
+    }
+    if source_ended {
+        return (StartPhase::Ended, None);
+    }
+    if session.output_started() {
+        return (StartPhase::Playing, None);
     }
     let phase = if stats.peers > 0 {
         StartPhase::Buffering
@@ -227,14 +260,16 @@ pub(super) fn start_error_response(status: StatusCode, error: &StartError) -> Re
 /// playlist).
 pub(super) async fn stream_file(
     State(s): State<AppState>,
+    client: ClientAddr,
     Path((network, file)): Path<(String, String)>,
 ) -> Response {
     let timeout = s.manager.hls_startup_timeout();
-    stream_file_with_hls_timeout(State(s), Path((network, file)), timeout).await
+    stream_file_with_hls_timeout(State(s), client, Path((network, file)), timeout).await
 }
 
 pub(super) async fn stream_file_with_hls_timeout(
     State(s): State<AppState>,
+    client: ClientAddr,
     Path((network, file)): Path<(String, String)>,
     timeout: Duration,
 ) -> Response {
@@ -294,6 +329,7 @@ pub(super) async fn stream_file_with_hls_timeout(
         Ok(sess) => sess,
         Err(e) => return stream_start_error(&s, e).await,
     };
+    client.record(&session.1);
     stream_session_response(session, s.manager.hls_startup_timeout()).await
 }
 
@@ -476,6 +512,7 @@ pub(super) async fn ace_stream_session_response(
     mut cancel: tokio::sync::watch::Receiver<bool>,
     direct_lease: Option<AceDirectLeaseGuard>,
     startup_timeout: std::time::Duration,
+    audio_language: Option<ace_media::audio::AudioLanguage>,
 ) -> Response {
     let state = session.playback_state();
     if let Some(state) = &state {
@@ -490,6 +527,10 @@ pub(super) async fn ace_stream_session_response(
     if state.is_some() {
         gate.enable_mpeg2();
         gate.preserve_transport_identity();
+    } else if let Some(language) = audio_language {
+        // Shared live normalization already chose this source's audio; otherwise reorder only
+        // this viewer's PMT so the requested track is the first audio entry.
+        gate.prefer_audio_language(language);
     }
     let stream = futures::stream::unfold(
         (sub, gate, cancel, expires_at, direct_lease, state, false),
@@ -540,8 +581,65 @@ fn native_live_position_json(
     let mut value = live_position_json(position);
     if let (Some(position), Some(object)) = (position, value.as_object_mut()) {
         object.insert("buffer_complete".into(), json!(position.buffer_complete));
+        object.insert("head".into(), json!(position.head));
     }
     value
+}
+
+/// How far our cursor trails the live edge, from the position the pool already publishes:
+/// `head` is the trusted (corroborated) live head, `request_head` the highest piece any
+/// request may target, `cursor` the next piece not yet taken for output. Lags count pieces
+/// past the cursor, so 0 means only the head piece is outstanding. `head_ms` scales the head
+/// lag by the measured ready buffer's duration per piece, and is null until one is measured.
+/// It uses the pool's own `buffer_pieces_ms`, not top-level `buffer_ms`, which the startup
+/// reservoir replaces with its own duration while it collects and drains.
+/// Null when the source publishes no live position or the pool has not placed its cursor.
+fn live_lag_json(position: Option<&crate::provider::LivePositionStats>) -> serde_json::Value {
+    let Some((position, cursor, head)) = position.and_then(|p| Some((p, p.pos?, p.head?))) else {
+        return serde_json::Value::Null;
+    };
+    let head_pieces = head.saturating_sub(cursor);
+    let buffer_ms = position.buffer_pieces_ms;
+    let head_ms =
+        (position.buffer_complete && position.buffer_pieces > 0 && buffer_ms > 0).then(|| {
+            u64::try_from(
+                u128::from(head_pieces) * u128::from(buffer_ms)
+                    / u128::from(position.buffer_pieces),
+            )
+            .unwrap_or(u64::MAX)
+        });
+    json!({
+        "head": head,
+        "request_head": position.last,
+        "cursor": cursor,
+        "head_pieces": head_pieces,
+        "request_pieces": position.last.map(|last| last.saturating_sub(cursor)),
+        "head_ms": head_ms,
+    })
+}
+
+#[cfg(test)]
+mod liveness_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_playing_session_quiet_for_the_threshold_is_stalled() {
+        let quiet = Some(OUTPUT_STALL_AFTER);
+        assert!(output_stalled(StartPhase::Playing, quiet));
+        assert!(!output_stalled(
+            StartPhase::Playing,
+            Some(OUTPUT_STALL_AFTER - Duration::from_millis(1))
+        ));
+        assert!(!output_stalled(StartPhase::Playing, None));
+        for phase in [
+            StartPhase::Buffering,
+            StartPhase::Connecting,
+            StartPhase::Ended,
+            StartPhase::Failed,
+        ] {
+            assert!(!output_stalled(phase, quiet), "{phase:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -551,20 +649,86 @@ mod buffer_contract_tests {
     fn native_completion_is_absent_from_compatibility() {
         let p = crate::provider::LivePositionStats {
             pos: Some(1),
+            delivered: None,
             last: Some(2),
+            head: Some(2),
             live_first: None,
             live_last: None,
             buffer_pieces: 0,
+            buffer_pieces_ms: 0,
             buffer_complete: false,
         };
         assert_eq!(
             native_live_position_json(Some(&p))["buffer_complete"],
             false
         );
-        assert!(live_position_json(Some(&p))
-            .get("buffer_complete")
-            .is_none());
+        assert_eq!(native_live_position_json(Some(&p))["head"], 2);
+        let compat = live_position_json(Some(&p));
+        assert!(compat.get("buffer_complete").is_none());
+        assert!(compat.get("head").is_none());
         assert!(native_live_position_json(None).is_null());
+    }
+
+    #[test]
+    fn lag_reports_head_and_request_distance_from_the_cursor() {
+        let p = crate::provider::LivePositionStats {
+            pos: Some(100),
+            last: Some(112),
+            head: Some(106),
+            buffer_pieces: 4,
+            buffer_pieces_ms: 2_000,
+            buffer_complete: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            live_lag_json(Some(&p)),
+            json!({
+                "head": 106,
+                "request_head": 112,
+                "cursor": 100,
+                "head_pieces": 6,
+                "request_pieces": 12,
+                "head_ms": 3_000,
+            })
+        );
+        // No duration until the ready buffer has been measured.
+        let unmeasured = crate::provider::LivePositionStats {
+            buffer_complete: false,
+            ..p.clone()
+        };
+        assert!(live_lag_json(Some(&unmeasured))["head_ms"].is_null());
+        let zero_ms = crate::provider::LivePositionStats {
+            buffer_pieces_ms: 0,
+            ..p.clone()
+        };
+        assert!(live_lag_json(Some(&zero_ms))["head_ms"].is_null());
+        // A cursor past the head (the head piece already taken) reports no lag.
+        let caught_up = crate::provider::LivePositionStats {
+            pos: Some(107),
+            last: Some(106),
+            ..p.clone()
+        };
+        let lag = live_lag_json(Some(&caught_up));
+        assert_eq!(
+            (lag["head_pieces"].clone(), lag["request_pieces"].clone()),
+            (json!(0), json!(0))
+        );
+    }
+
+    #[test]
+    fn lag_is_null_without_a_live_position_or_head() {
+        assert!(live_lag_json(None).is_null());
+        let no_head = crate::provider::LivePositionStats {
+            pos: Some(3),
+            last: Some(4),
+            ..Default::default()
+        };
+        assert!(live_lag_json(Some(&no_head)).is_null());
+        let no_cursor = crate::provider::LivePositionStats {
+            head: Some(4),
+            ..Default::default()
+        };
+        assert!(live_lag_json(Some(&no_cursor)).is_null());
     }
 }
 
@@ -765,6 +929,7 @@ mod normalization_tests {
                 cancel,
                 None,
                 Duration::from_secs(1),
+                None,
             )
             .await;
             (response, Some(owner))
@@ -824,6 +989,7 @@ mod normalization_tests {
                     cancel,
                     None,
                     Duration::from_secs(1),
+                    None,
                 )
                 .await
             } else {
@@ -895,5 +1061,35 @@ mod normalization_tests {
                 crate::audio_normalize::PlaybackPhase::Failed(Failure::ChildExit)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn shared_live_normalization_ignores_a_ts_audio_language_preference() {
+        let (tx, session) = controlled();
+        tx.send(Ok(crate::test_media::stream(30).into()))
+            .await
+            .unwrap();
+        let (_owner, cancel) = watch::channel(false);
+        let response = ace_stream_session_response(
+            (session.clone(), session.subscribe()),
+            Instant::now() + Duration::from_secs(30),
+            cancel,
+            None,
+            Duration::from_secs(1),
+            ace_media::audio::AudioLanguage::parse("rus"),
+        )
+        .await;
+        let mut body = response.into_body().into_data_stream();
+        let first = timeout(Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        session.stop().await;
+        assert_eq!(
+            crate::test_media::first_pmt_order(&first),
+            Some(vec![0x100, 0x101, 0x102, 0x103]),
+            "the normalized source's own track order is served unchanged"
+        );
     }
 }

@@ -20,23 +20,84 @@ pub(super) fn update_runtime_window(
     if let Some(peer) = peers.get_mut(&peer_id) {
         peer.max_piece = peer.max_piece.max(max_piece);
         continuity.update_peer_window(peer_id, peer.min_piece, peer.max_piece);
+        continuity.refresh_trusted_head();
     }
 }
 
-/// Return the address on failed admission, not an already-accounted peer loss.
-/// Keep its generation current until queued events reach terminal handling.
+/// How [`send_peer_command`] disposed of a message.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PeerSend {
+    /// Queued for the peer worker to write.
+    Queued,
+    /// The command queue was full, so the message was dropped and the peer kept. Only
+    /// best-effort replies go through here (reciprocal chunks, Unchoke), and a peer that
+    /// really stops reading is lost by the worker's own write timeout.
+    Dropped,
+    /// The worker is gone and has been aborted. This is a marker, not an accounted
+    /// loss: the generation stays current until its closed-peer event reaches terminal
+    /// handling, which records the loss exactly once.
+    Lost(SocketAddrV4),
+    /// No such peer.
+    Absent,
+}
+
 pub(super) async fn send_peer_command(
     peer_id: u64,
     msg: PeerMessage,
     peers: &mut BTreeMap<u64, PeerRuntime>,
     _continuity: &mut Continuity,
-) -> Option<SocketAddrV4> {
-    let peer = peers.get(&peer_id)?;
-    if peer.commands.try_send(PeerCommand::Send(msg)).is_err() {
-        peer.worker.abort();
-        Some(peer.addr)
-    } else {
-        None
+) -> PeerSend {
+    let Some(peer) = peers.get(&peer_id) else {
+        return PeerSend::Absent;
+    };
+    match peer.commands.try_send(PeerCommand::Send(msg)) {
+        Ok(()) => PeerSend::Queued,
+        Err(mpsc::error::TrySendError::Full(_)) => PeerSend::Dropped,
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            peer.worker.abort();
+            PeerSend::Lost(peer.addr)
+        }
+    }
+}
+
+/// How many commands a peer's queue may already hold for a reciprocal reply to still be
+/// queued (#570). The queue is shared with our own `RequestPiece` commands, and request
+/// admission only uses its free slots. Without a limit, a peer that requests from us
+/// faster than our uplink drains could fill the queue with replies and leave admission
+/// no slot to request the live head from it. A quarter of the queue (16 of 64) keeps at
+/// least three quarters for requests, and bounds what a new request waits behind at 16
+/// chunks (256 KiB at 16 KiB chunks). The kernel send buffer keeps the socket busy past
+/// that, so a deeper reply backlog would add little upload.
+///
+/// The peer worker also stops reading its socket while it writes a command, so a slow
+/// uplink delays what the peer sends us too. That predates #570; this limit bounds it to
+/// the time the uplink takes to drain at most 16 replies. Removing it fully would need
+/// split read and write halves or a separate priority channel for requests.
+fn reply_backlog_limit(max_capacity: usize) -> usize {
+    (max_capacity / 4).max(1)
+}
+
+/// Whether a reciprocal reply to this peer still fits under [`reply_backlog_limit`].
+/// A closed queue answers true so the send reports the closed worker.
+pub(super) fn has_reply_room(peer: &PeerRuntime) -> bool {
+    let max = peer.commands.max_capacity();
+    peer.commands.is_closed()
+        || max.saturating_sub(peer.commands.capacity()) < reply_backlog_limit(max)
+}
+
+/// [`send_peer_command`] for a reciprocal reply: past [`reply_backlog_limit`] the reply
+/// is [`PeerSend::Dropped`] like a full queue, keeping the rest of the queue for our
+/// requests to that peer.
+pub(super) async fn send_peer_reply(
+    peer_id: u64,
+    msg: PeerMessage,
+    peers: &mut BTreeMap<u64, PeerRuntime>,
+    continuity: &mut Continuity,
+) -> PeerSend {
+    match peers.get(&peer_id) {
+        None => PeerSend::Absent,
+        Some(peer) if !has_reply_room(peer) => PeerSend::Dropped,
+        Some(_) => send_peer_command(peer_id, msg, peers, continuity).await,
     }
 }
 
@@ -268,17 +329,18 @@ pub(super) async fn advance_pool_requests(
             (id, slots)
         })
         .collect();
+    let request_head = continuity.request_head();
     let assignments = continuity.active_peers.assign_with_queue_slots(
         &mut continuity.scheduler,
         continuity.reasm.next_needed(),
-        continuity.head,
+        request_head,
         &queue_slots,
     );
     let now = continuity.output_clock.now(Instant::now());
     let mut failed = HashSet::new();
     for assignment in assignments {
         let admitted = if failed.contains(&assignment.peer_id) {
-            false
+            None
         } else if let Some(peer) = peers.get(&assignment.peer_id) {
             if peer
                 .commands
@@ -291,18 +353,28 @@ pub(super) async fn advance_pool_requests(
                 // Retain this generation for its queued reliable events.
                 peer.worker.abort();
                 failed.insert(assignment.peer_id);
-                false
+                None
             } else {
-                true
+                Some(peer.addr)
             }
         } else {
-            false
+            None
         };
-        if admitted {
+        if let Some(addr) = admitted {
             continuity
                 .requested_at
                 .entry(assignment.piece)
                 .or_insert(now);
+            // A solo piece (#561) belongs to the peer that was just asked for all of it.
+            if !continuity.solo.is_empty()
+                && continuity
+                    .solo
+                    .assign(assignment.piece, assignment.peer_id, addr, now)
+            {
+                continuity.reasm.discard_partial(assignment.piece);
+                continuity.received_chunks.remove(&assignment.piece);
+                continuity.piece_producers.remove(&assignment.piece);
+            }
         } else {
             // Undo only the unsent selection, not old admitted work or B's slots.
             continuity
@@ -410,7 +482,9 @@ pub(super) fn publish_live_stats(
     metrics.publish_position(
         Some(LivePosition {
             pos: Some(c.reasm.next_needed()),
-            last: Some(c.head),
+            delivered: c.delivered_cursor(),
+            last: Some(c.request_head()),
+            head: Some(c.trusted_head()),
             live_first: bounds.map(|(first, _)| first),
             live_last: bounds.map(|(_, last)| last),
             buffer_pieces,
@@ -484,17 +558,29 @@ pub(super) async fn retransmit_stalled_requests(
             continuity.reasm.next_needed()
         );
         for &piece in &timed_out {
-            continuity.scheduler.on_drop(piece);
+            continuity
+                .active_peers
+                .reissue(&mut continuity.scheduler, piece);
             continuity.requested_at.remove(&piece);
         }
+        changed = true;
+    }
+    let silent = continuity.release_silent_solo(continuity.output_clock.now(now));
+    if !silent.is_empty() {
+        crate::alog!(
+            "[ace] handing over {} solo piece(s) whose peer stayed silent > {:?} (from {})",
+            silent.len(),
+            continuity.live_recovery.solo_silence_timeout(),
+            continuity.reasm.next_needed()
+        );
         changed = true;
     }
     if changed {
         let mut lost = advance_pool_requests(peers, continuity, chunks_per_piece).await;
         let mut released = false;
-        for piece in timed_out {
+        for piece in timed_out.into_iter().chain(silent) {
             if !continuity.requested_at.contains_key(&piece) {
-                continuity.active_peers.complete_everywhere(piece);
+                continuity.active_peers.release_everywhere(piece);
                 released = true;
             }
         }
@@ -560,7 +646,20 @@ pub(super) fn drop_peer_runtime(
     continuity.admitted_upstreams = peers.len() as u32;
     continuity.publish_upstreams();
     for piece in continuity.active_peers.remove(peer_id) {
+        // A former owner's held slot must not requeue a solo piece another peer now
+        // owns (#561): reassignment would displace that owner and discard its bytes.
+        if !continuity.solo.is_empty()
+            && continuity.solo.owned(piece)
+            && !continuity.solo.owned_by(piece, peer_id, peer.addr)
+        {
+            continue;
+        }
         continuity.scheduler.on_drop(piece);
+    }
+    if !continuity.solo.is_empty() {
+        for piece in continuity.solo.release_peer(peer_id) {
+            continuity.restart_solo_piece(piece);
+        }
     }
     let addr = peer.addr;
     continuity.workers.retire(peer_id, peer);

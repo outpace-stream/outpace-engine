@@ -484,6 +484,7 @@ async fn ace_direct_and_json_playback_share_source_and_disconnect_independently(
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     });
 
@@ -608,6 +609,7 @@ async fn ace_direct_start_failure_revokes_its_hidden_lease() {
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     });
     let response = app
@@ -646,6 +648,8 @@ async fn ace_playback_start_failures_are_distinct_from_unregistered_network() {
                     .into(),
                 )),
                 "unresolvable" => Err(ProviderError::Unresolvable("no verified metadata".into())),
+                "typed-no-peers" => Err(ProviderError::NoPeers("synthetic diagnostic".into())),
+                "capacity" => Err(ProviderError::CapacityExhausted),
                 // Models the manager's unregistered-network error. AceProvider itself
                 // never returns NotFound, even for unknown or unpublished content ids.
                 _ => Err(ProviderError::NotFound),
@@ -696,6 +700,86 @@ async fn ace_playback_start_failures_are_distinct_from_unregistered_network() {
             assert_eq!(response_text(response).await, reason, "{key}");
         }
     }
+
+    // `Accept: application/json` receives the typed code and compat category instead.
+    for (key, status, code, category) in [
+        ("no-peers", StatusCode::BAD_GATEWAY, "internal", "Backend"),
+        (
+            "typed-no-peers",
+            StatusCode::BAD_GATEWAY,
+            "no_peers",
+            "NoPeers",
+        ),
+        (
+            "unresolvable",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unresolvable",
+            "Unresolvable",
+        ),
+        (
+            "capacity",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "capacity",
+            "CapacityExhausted",
+        ),
+        (
+            "unregistered-network",
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "NotFound",
+        ),
+    ] {
+        let token = sessions.mint(
+            "0123456789abcdef0123456789abcdef01234567".into(),
+            key.into(),
+        );
+        let path = format!("/ace/r/0123456789abcdef0123456789abcdef01234567/{token}");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header(header::ACCEPT, "text/html, application/json;q=0.9")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{key}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json",
+            "{key}"
+        );
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        }
+        let body: serde_json::Value = serde_json::from_str(&response_text(response).await).unwrap();
+        assert_eq!(body["error"]["code"], code, "{key}: {body}");
+        assert_eq!(body["error"]["category"], category, "{key}: {body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("diagnostic"), "{key}: {message}");
+        assert!(!message.contains("peers (no"), "{key}: {message}");
+    }
+
+    // A zero quality excludes JSON: the plain-text body is kept.
+    let token = sessions.mint(
+        "0123456789abcdef0123456789abcdef01234567".into(),
+        "no-peers".into(),
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/ace/r/0123456789abcdef0123456789abcdef01234567/{token}"
+            ))
+            .header(header::ACCEPT, "text/plain, application/json; Q=0.0")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response_text(response).await, "stream start failed");
 }
 
 #[tokio::test]
@@ -886,6 +970,7 @@ async fn ace_stat_and_stop_track_content_id_session() {
     let minted: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let token = minted["response"]["playback_session_id"].as_str().unwrap();
     let stat_path = format!("/ace/stat/cid:{content_id}/{token}");
+    // The first poll starts the source in the background and reports start-up.
     let idle = app
         .clone()
         .oneshot(Request::get(&stat_path).body(Body::empty()).unwrap())
@@ -897,7 +982,7 @@ async fn ace_stat_and_stop_track_content_id_session() {
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["error"], serde_json::Value::Null);
-    assert_eq!(json["response"]["status"], "idle");
+    assert_eq!(json["response"]["status"], "prebuf");
     assert_eq!(json["response"]["infohash"], content_id);
     assert_eq!(
         json["response"]["metadata"],
@@ -978,6 +1063,7 @@ async fn ace_stop_isolates_two_compat_clients_and_preserves_native_consumer() {
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     });
 
@@ -1109,12 +1195,18 @@ fn measured_state(position: bool) -> AppState {
         bitrate: 12288,
         download_rate: 1536,
         upload_rate: 512,
+        // A startup reservoir replaces top-level `buffer_ms` with its own duration; the lag
+        // estimate must keep using the pool's measurement of `buffer_pieces`.
+        buffer_ms: 30_000,
         livepos: position.then_some(crate::provider::LivePositionStats {
             pos: Some(5),
+            delivered: Some(5),
             last: Some(9),
+            head: Some(8),
             live_first: Some(2),
             live_last: Some(9),
             buffer_pieces: 1,
+            buffer_pieces_ms: 1_500,
             buffer_complete: true,
         }),
         recovery: Some(crate::provider::LiveRecoveryStats {
@@ -1151,7 +1243,16 @@ async fn measured_stats_schema_reports_units_positions_and_null_timestamps() {
     assert!(pos.get("buffer_complete").is_none());
     let mut expected_native = pos.clone();
     expected_native["buffer_complete"] = serde_json::json!(true);
+    expected_native["head"] = serde_json::json!(8);
     assert_eq!(native["livepos"], expected_native);
+    assert!(pos.get("head").is_none());
+    assert_eq!(native["lag"]["head"], 8);
+    assert_eq!(native["lag"]["request_head"], 9);
+    assert_eq!(native["lag"]["cursor"], 5);
+    assert_eq!(native["lag"]["head_pieces"], 3);
+    assert_eq!(native["lag"]["request_pieces"], 4);
+    assert_eq!(native["lag"]["head_ms"], 4_500);
+    assert!(json["response"].get("lag").is_none());
     assert_eq!(native["recovery"]["upstream_reconnects"], 2);
     assert_eq!(native["recovery"]["stale_teardowns"], 3);
     assert_eq!(native["recovery"]["skipped_evicted_gaps"], 4);
@@ -1170,21 +1271,24 @@ async fn native_stats_serializes_missing_recovery_as_null() {
     let response = stream_status(State(st), Path(("fix".into(), "stats".into()))).await;
     let native: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
     assert_eq!(native.get("recovery"), Some(&serde_json::Value::Null));
+    assert_eq!(native.get("lag"), Some(&serde_json::Value::Null));
 }
 
 #[tokio::test]
-async fn measured_stats_schema_idle_unknown_and_invalid_token_do_not_start() {
+async fn measured_stats_schema_starting_unknown_and_invalid_token() {
     let st = measured_state(false);
     let token = st.ace_sessions.mint("stats".into(), "stats".into());
-    let Json(idle) = ace_stat(State(st.clone()), Path(("stats".into(), token.clone()))).await;
-    assert_eq!(idle["response"]["speed_down"], 0);
-    assert_eq!(
-        idle["response"].get("livepos"),
-        Some(&serde_json::Value::Null)
-    );
     let Json(error) = ace_stat(State(st.clone()), Path(("stats".into(), "invalid".into()))).await;
     assert!(error["error"].is_string());
     assert!(st.manager.list().await.is_empty());
+    // A valid lease with no source yet reports start-up with zero speeds and no position.
+    let Json(starting) = ace_stat(State(st.clone()), Path(("stats".into(), token.clone()))).await;
+    assert_eq!(starting["response"]["status"], "prebuf");
+    assert_eq!(starting["response"]["speed_down"], 0);
+    assert_eq!(
+        starting["response"].get("livepos"),
+        Some(&serde_json::Value::Null)
+    );
     let _session = st.manager.get_or_start("fix", "stats").await.unwrap();
     let Json(active) = ace_stat(State(st), Path(("stats".into(), token))).await;
     assert_eq!(

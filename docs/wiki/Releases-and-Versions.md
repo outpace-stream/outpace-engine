@@ -13,10 +13,10 @@
   wiki doesn't describe them: run 1.0.0 or later. Version notes in the wiki only name releases
   newer than 1.0.0.
 
-The latest published release is **v1.2.1**, a patch release on top of 1.2.0. See the
-[GitHub Release](https://github.com/outpace-stream/outpace-engine/releases/tag/v1.2.1) for downloads,
-the [1.2.1 notes](https://github.com/outpace-stream/outpace-engine/blob/main/docs/releases/1.2.1.md)
-and [1.2.0 notes](https://github.com/outpace-stream/outpace-engine/blob/main/docs/releases/1.2.0.md)
+The latest published release is **v1.4.0**, a minor release on top of 1.3.0. See the
+[GitHub Release](https://github.com/outpace-stream/outpace-engine/releases/tag/v1.4.0) for downloads,
+the [1.4.0 notes](https://github.com/outpace-stream/outpace-engine/blob/main/docs/releases/1.4.0.md)
+and [1.3.0 notes](https://github.com/outpace-stream/outpace-engine/blob/main/docs/releases/1.3.0.md)
 for recent changes, and the
 [1.0.0 notes](https://github.com/outpace-stream/outpace-engine/blob/main/docs/releases/1.0.0.md)
 for scope, upgrades and validation limits.
@@ -27,7 +27,8 @@ for scope, upgrades and validation limits.
   its downloads and generated change notes.
 - **Curated notes:** for releases that have them, in
   [`docs/releases/`](https://github.com/outpace-stream/outpace-engine/tree/main/docs/releases)
-  (including `1.0.0.md`, `1.0.1.md`, `1.0.2.md`, `1.0.3.md`, `1.1.0.md`, `1.2.0.md` and `1.2.1.md`).
+  (including `1.0.0.md`, `1.0.1.md`, `1.0.2.md`, `1.0.3.md`, `1.1.0.md`, `1.2.0.md`, `1.2.1.md`,
+  `1.3.0.md` and `1.4.0.md`).
 - **Milestones:** <https://github.com/outpace-stream/outpace-engine/milestones> track what each
   version covers.
 
@@ -35,8 +36,8 @@ for scope, upgrades and validation limits.
 
 ```bash
 outpace --version
-docker run --rm ghcr.io/outpace-stream/outpace-engine:1.2.1 --version
-curl "http://127.0.0.1:6878/server/api?method=get_version"   # set OUTPACE_ACE_COMPAT=1 on the daemon through v1.2.1
+docker run --rm ghcr.io/outpace-stream/outpace-engine:1.4.0 --version
+curl "http://127.0.0.1:6878/server/api?method=get_version"   # v1.2.1 and earlier need OUTPACE_ACE_COMPAT=1 on the daemon
 ```
 
 `get_version` returns `version`, a numeric `code` (`MAJOR*10000 + MINOR*100 + PATCH`) and the
@@ -57,11 +58,54 @@ build.
 
 | Tag | Moves? | Architectures | Use for |
 | --- | --- | --- | --- |
-| `X.Y.Z` (e.g. `1.2.1`) | No | amd64, arm64, arm/v7 | Production. Pin this. |
+| `X.Y.Z` (e.g. `1.4.0`) | No | amd64, arm64, arm/v7 | Production. Pin this. |
 | `latest` | With each release | amd64, arm64, arm/v7 | Trying the newest release. |
 | `X.Y.Z-minimal`, `minimal` | Like `X.Y.Z` and `latest` | amd64, arm64, arm/v7 | Smaller `scratch` image. |
 | `edge` | With every merge to `main` | amd64 | Testing unreleased features. |
 | `sha-<commit>` | No | amd64 | Pinning one specific `main` build. |
+
+## v1.4.0 changes
+
+A minor release. Read the [upgrade and rollback notes](https://github.com/outpace-stream/outpace-engine/blob/main/docs/releases/1.4.0.md#upgrade-and-rollback)
+first if you use the disk cache or expose the HTTP API beyond loopback:
+
+- [Last-known-good descriptors](Configuration#last-known-good-descriptors): a live content id
+  that resolved before can start while the catalog is unreachable. On by default;
+  `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` sets how many are kept (#563). With
+  `OUTPACE_CACHE_TYPE=disk`, startup is refused if `OUTPACE_CACHE_DIR` is
+  `<data dir>/descriptors` or inside it.
+- `/ace/getstream` and `/ace/manifest.m3u8` accept `preferred_audio_language=<code>`; see
+  [Audio language](Playing-Streams#audio-language) (#555).
+- Stream status adds `client_list` with viewer IP addresses, readable by anyone who can reach
+  the HTTP API; see [Who is watching](Playing-Streams#who-is-watching) (#551).
+- The first `stat_url` read of a `format=json` TS session starts the stream, so clients that wait
+  for `dl`, such as [Horus](Kodi#horus), can start a stream that isn't running yet (#558).
+- Peers that send pieces failing the source signature are identified and avoided (#564), one
+  peer can no longer move the live position (#565), the startup buffer waits for delivered
+  media (#549), and one DHT lookup sends at most 264 queries (#554).
+- The best-effort Android archives use the size-optimised `dist` profile. Names and layout are
+  unchanged (#547).
+- Known limit: an [HLS-origin](Managed-HLS-Origins#default-direct-handoff) entry in the AceStream
+  catalog plays only through its content ID, not its infohash or a magnet (#569). A compat
+  `url=` selector that points directly at an HLS-origin transport descriptor can still be
+  handed off. Later builds lift this limit; see
+  [Managed HLS Origins](Managed-HLS-Origins#default-direct-handoff).
+
+## v1.3.0 changes
+
+A minor release with one default change; see the
+[1.3.0 notes](https://github.com/outpace-stream/outpace-engine/blob/main/docs/releases/1.3.0.md):
+
+- **The [AceStream-compatible API](Playing-Streams#acestream-compatible-api) is on by default.**
+  Set `OUTPACE_ACE_COMPAT=0` to turn it off. Through v1.2.1 it was off unless you set
+  `OUTPACE_ACE_COMPAT=1`. [Stream-name search](Stream-Search) remains opt-in (#535).
+- Opt-in [catalog registration](Broadcasting#registering-with-the-acestream-catalog) of
+  broadcasts (`OUTPACE_BROADCAST_CATALOG_REGISTER`, #511), and the Bouncecast test-signal
+  generator in the repository (#512).
+- The best-effort `x86_64-linux-android` archive is built with each release (#506).
+- DHT lookups recover after a bootstrap that dead-ends (#520, #527), and live startup prefetches
+  while it corroborates the live position (#528).
+- Panics and fatal exits are logged, and catalog outages are reported as `network` (#530).
 
 ## v1.2.1 fixes
 
@@ -206,9 +250,11 @@ stay in the repository for history.
 
 ## Deferred scope
 
-Multi-file/selected-file VOD (#79), optional broadcast discovery and metadata fields
+Original-engine multi-file VOD parity (#79), optional broadcast discovery and metadata fields
 (#269), and original-engine HLS transport origination/support parity (#272) are explicitly
-deferred. VOD remains single-file; native VOD HLS has approximate byte-based segmentation,
+deferred. Native VOD routes select one file of a multi-file torrent by raw metainfo index,
+tested only against synthetic descriptors; the compatibility API stays single-file. Native VOD
+HLS has approximate byte-based segmentation,
 and PCR/keyframe seeking (#128) remains conditional on a demonstrated player failure.
 Managed HLS relay support does not establish original-engine HLS origination parity.
 These limitations do not disable supported live playback, native HLS or the documented

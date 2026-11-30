@@ -176,9 +176,13 @@ use support::{
     advance_head_from_window, pool_progress_budget, schedule_piece_assignments,
     stale_upstream_budget,
 };
-use support::{read_peer_window, read_window_max, should_refresh_stale_deadline};
+use support::{
+    parse_peer_window, read_peer_window, read_window_max, should_refresh_stale_deadline,
+};
+pub(crate) mod inbound;
 
 mod reconnect;
+mod solo;
 use reconnect::{CandidateKind, SessionCandidates};
 mod warm_peers;
 pub use warm_peers::WarmPeerCache;
@@ -216,8 +220,14 @@ pub(super) enum PeerConnectStage {
 
 #[derive(Debug)]
 pub(super) enum PeerCommand {
-    RequestPiece { piece: u64, chunks_per_piece: u16 },
+    RequestPiece {
+        piece: u64,
+        chunks_per_piece: u16,
+    },
     Send(PeerMessage),
+    /// Announce a newly stored live piece (Acestream id=4), encoded by the worker on the
+    /// stack so the per-peer fan-out allocates nothing.
+    LiveHave(u32),
     Stop,
 }
 
@@ -630,6 +640,11 @@ pub(super) struct Continuity {
     workers: WorkerOwnership,
     pending_output: std::collections::VecDeque<LiveOutput>,
     pending_credit: std::collections::VecDeque<Vec<Arc<OutputCredit>>>,
+    /// Piece whose prepared segments `pending_output` holds; set when a piece is taken.
+    output_piece: Option<u64>,
+    /// Delivery cursor: every piece before it has had all of its output sent to the
+    /// source channel. Lags `reasm.next_needed()` while output is still in the actor.
+    delivered: Option<u64>,
     resync_credit: Vec<(std::ops::Range<usize>, Arc<OutputCredit>)>,
     resync_tail: usize,
     output_ceiling: Option<u64>,
@@ -653,6 +668,8 @@ pub(super) struct Continuity {
     pub(super) received_chunks: BTreeMap<u64, HashSet<u16>>,
     /// None marks mixed producers; entries share the bounded reassembly accept window.
     pub(super) piece_producers: BTreeMap<u64, Option<SocketAddrV4>>,
+    /// Pieces that failed source verification and must be refetched from one peer (#561).
+    pub(super) solo: solo::SoloPieces,
     #[cfg(test)]
     pub(super) contribution_observer: Option<mpsc::UnboundedSender<(u64, SocketAddrV4)>>,
     /// When each still-outstanding piece was (re-)requested — drives per-piece retransmission
@@ -662,7 +679,17 @@ pub(super) struct Continuity {
     /// configured request timeout and no upstream window still covers it, the piece was evicted
     /// and we skip forward rather than freeze.
     next_needed_since: EffectiveInstant,
+    /// Trusted live head: the edge used to place, skip and resume playback and to
+    /// advertise our position. It only moves forward, and only as far as corroborated
+    /// evidence allows (see [`Continuity::refresh_trusted_head`]), so one peer's claim
+    /// cannot move playback to pieces nobody else holds (#560).
     pub(super) head: u64,
+    /// Highest live head any peer has claimed. It only bounds requests, which is safe
+    /// because each peer is only asked for pieces inside its own advertised window.
+    pub(super) advertised_head: u64,
+    /// Highest piece actually received. A lone peer moves the trusted head at most one
+    /// request horizon beyond it, so repeated claims cannot ratchet the head (#560).
+    received_edge: u64,
     /// Only a fresh lone-window pool delays media; reconnect continuity stays authoritative.
     startup_deadline: Option<Instant>,
     /// Pieces may have been prefetched during the startup decision (#521). Until the
@@ -674,6 +701,8 @@ pub(super) struct Continuity {
     /// Pieces behind the live edge to leave as a cushion when re-syncing forward to live.
     pub(super) prefetch: u64,
     pub(super) emitted: u64,
+    /// Lagging-upstream replacement pacing, kept across pool rebuilds (#601).
+    pub(super) refresh_backoff: pool::actor::refresh::RefreshBackoff,
     next_log: u64,
     authenticated_logged: bool,
 }
@@ -681,6 +710,8 @@ pub(super) struct Continuity {
 pub(super) struct OutputCredit {
     producer: SocketAddrV4,
     kind: CandidateKind,
+    /// Produced by an adopted inbound peer, whose ephemeral address is never a warm-peer hint.
+    inbound: bool,
     credited: std::sync::atomic::AtomicBool,
 }
 
@@ -695,6 +726,8 @@ pub(super) struct TransportRecovery {
 pub(super) enum PoolRefill {
     ReservedDiscovered(ConnectedUpstream),
     Learned(ConnectedUpstream),
+    /// A peer that dialled us, offered by the listener (#589). It holds no reservation.
+    Inbound(inbound::InboundOffer),
 }
 
 type CandidateConnectCompletion = (SocketAddrV4, Option<PeerConnectFailure>, bool);
@@ -705,7 +738,8 @@ enum PoolWake {
     Activation(pool::activation::WriteResult),
     WorkerCleanup,
     Reciprocal(Option<(u64, Option<crate::seed::protocol::PreparedReply>)>),
-    Publication,
+    /// A publication step finished; carries the piece it made servable, if any.
+    Publication(Option<u64>),
     Gossip(SessionCandidates),
     ConsumerGone,
     Peer(Option<PeerEvent>),

@@ -415,6 +415,13 @@ config_with_root_redaction! {
     pub support_sources: crate::support_config::SupportSources,
     /// Address the HTTP API binds to.
     pub bind: SocketAddr,
+    /// Extra `Host` names the HTTP API answers (`OUTPACE_ALLOWED_HOSTS`), on top of IP
+    /// literals, `localhost`, and (unless `host_check` is strict) single-label and local-only
+    /// names. Any other name gets `403` to block DNS rebinding; `*` disables the check.
+    /// Validated when the config is built. See [`crate::http::host_guard`].
+    pub allowed_hosts: crate::http::host_guard::AllowedHosts,
+    /// `OUTPACE_HOST_CHECK`: `strict` stops trusting single-label and local-suffix names.
+    pub host_check: crate::http::host_guard::HostCheck,
     /// Provider resources; zero is unlimited.
     pub max_sessions: usize,
     /// Address the RTMP ingest listener binds to.
@@ -484,6 +491,11 @@ config_with_root_redaction! {
     /// localhost by default; the exposed listener is the peer port (`peer_listen`), as with
     /// Acestream. Set `OUTPACE_ENABLE_INBOUND=0` for a pure-leecher deployment.
     pub enable_inbound: bool,
+    /// Offer an inbound peer to the live pool following its infohash when its live window can
+    /// feed that pool, so peers that dial us also serve as download sources (#589). Peers
+    /// below the pool's floor, or that the pool declines, are seeded as before. Only takes
+    /// effect with `enable_inbound`. Off by default. `OUTPACE_ADOPT_INBOUND`.
+    pub adopt_inbound: bool,
     /// Map the inbound peer port on the home gateway (UPnP-IGD / NAT-PMP) so peers behind NAT
     /// can dial us, mirroring the reference engine's `acestream.upnp __forward`. Best-effort and
     /// non-fatal — a mapping failure logs a warning and the daemon continues. Only takes effect
@@ -507,6 +519,9 @@ config_with_root_redaction! {
     /// Serve resolved origin HLS through a bounded local relay instead of handing the client
     /// the origin URL. Off by default. `OUTPACE_MANAGED_HLS`.
     pub managed_hls: bool,
+    /// Serve resolved origin HLS from `/ace/getstream` as one MPEG-TS body instead of
+    /// handing it off. Off by default. `OUTPACE_HLS_AS_TS`.
+    pub hls_as_ts: bool,
     /// Serve Prometheus text metrics at `GET /metrics` on the HTTP bind. Off by default.
     /// `OUTPACE_METRICS`.
     pub metrics: bool,
@@ -515,6 +530,10 @@ config_with_root_redaction! {
     pub enable_cast: bool,
     /// Allow the outpace raw-transport-hash BEP-9 content-id fallback. Defaults off.
     pub bep9_content_id_fallback: bool,
+    /// Last-known-good live descriptors kept under `<data_dir>/descriptors` and used only when
+    /// the catalog cannot be reached (#562). `0` disables the fallback; at most
+    /// [`MAX_DESCRIPTOR_FALLBACK_ENTRIES`]. `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES`.
+    pub descriptor_fallback_entries: usize,
     /// Register each public broadcast's transport with the AceStream catalog, as the original
     /// engine does on request, so its catalog `acestream://` id plays on stock clients. Sends the
     /// transport to the catalog operator. Off by default. `OUTPACE_BROADCAST_CATALOG_REGISTER`.
@@ -535,9 +554,28 @@ config_with_root_redaction! {
     /// serialized config cannot carry proxy credentials; `Debug` redacts them.
     #[serde(skip)]
     pub proxy: ace_swarm::proxy::ProxySettings,
+    /// Ordered signed `/gettorrent` catalog endpoints (`OUTPACE_CATALOG_HOSTS`). The default
+    /// is the built-in public hosts; private mode never contacts the catalog.
+    #[serde(skip)]
+    pub catalog_hosts: ace_swarm::catalog_hosts::CatalogHosts,
 }
 
+/// The descriptor fallback store's directory under the data directory.
+pub(crate) const DESCRIPTOR_FALLBACK_SUBDIR: &str = "descriptors";
+/// Default `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES`.
+pub const DEFAULT_DESCRIPTOR_FALLBACK_ENTRIES: usize =
+    crate::ace_provider::descriptor_fallback::DEFAULT_ENTRIES;
+/// Largest accepted `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES`.
+pub const MAX_DESCRIPTOR_FALLBACK_ENTRIES: usize =
+    crate::ace_provider::descriptor_fallback::MAX_ENTRIES;
+
 impl Config {
+    /// Where the last-known-good descriptor store lives. Under the data directory, because the
+    /// disk cache is wiped at startup.
+    pub(crate) fn descriptor_fallback_dir(&self) -> PathBuf {
+        self.data_dir.join(DESCRIPTOR_FALLBACK_SUBDIR)
+    }
+
     pub(crate) fn normalization_config(&self) -> HlsAudioConfig {
         HlsAudioConfig {
             normalize: self.hls_audio.normalize || self.live_audio_normalize,
@@ -558,6 +596,8 @@ impl Default for Config {
             support_sources: Default::default(),
             max_sessions: 0,
             bind: "127.0.0.1:6878".parse().unwrap(),
+            allowed_hosts: Default::default(),
+            host_check: Default::default(),
             rtmp_bind: "127.0.0.1:1935".parse().unwrap(),
             srt: Default::default(),
             data_dir,
@@ -582,21 +622,25 @@ impl Default for Config {
             seed_ttl_secs: 300,
             enable_seeding: true,
             enable_inbound: true,
+            adopt_inbound: false,
             enable_port_mapping: false,
             port_map_backend: ace_swarm::portmap::PortMapBackend::Auto,
             port_map_external_port: None,
             experimental_ace_compat: true,
             acestream_services: Default::default(),
             managed_hls: false,
+            hls_as_ts: false,
             enable_cast: false,
             metrics: false,
             bep9_content_id_fallback: false,
+            descriptor_fallback_entries: DEFAULT_DESCRIPTOR_FALLBACK_ENTRIES,
             broadcast_catalog_register: false,
             broadcast_options: BTreeMap::new(),
             broadcast_sources: BTreeMap::new(),
             allow_non_global_broadcast_source: false,
             acestream_identity: AcestreamIdentitySettings::default(),
             proxy: Default::default(),
+            catalog_hosts: Default::default(),
         }
     }
 }
@@ -943,6 +987,7 @@ mod tests {
             "Acestream HTTP compatibility is on by default, matching the Acestream engine"
         );
         assert!(!c.managed_hls, "managed origin HLS must remain opt-in");
+        assert!(!c.hls_as_ts, "HLS-as-TS output must remain opt-in");
         assert!(!c.metrics, "the metrics endpoint must remain opt-in");
         assert!(!c.enable_cast, "casting must remain opt-in");
         assert!(

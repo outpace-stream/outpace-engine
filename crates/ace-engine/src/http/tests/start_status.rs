@@ -52,6 +52,7 @@ fn app_state(provider: Arc<dyn StreamProvider>) -> AppState {
         experimental_ace_compat: false,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     }
 }
@@ -122,6 +123,8 @@ async fn native_start_failures_return_typed_json_and_status_retains_them() {
             assert_eq!(status_body["phase"], "failed", "{id}: {status_body}");
             assert_eq!(status_body["error"], body["error"], "{id}");
             assert_eq!(status_body["peers"], 0);
+            assert_eq!(status_body["clients"], 0);
+            assert_eq!(status_body["client_list"], json!([]));
             assert_eq!(status_body["network"], "fail");
             assert_eq!(status_body["id"], id);
         }
@@ -464,4 +467,178 @@ async fn a_provider_error_after_stop_leaves_no_status_record() {
         assert_eq!(phase(&app).await.0, StatusCode::NOT_FOUND, "{suffix}");
         state.manager.shutdown().await;
     }
+}
+
+/// Opens sources that publish one chunk, then stay open until `end` is notified and end.
+struct EndingProvider {
+    end: Arc<Notify>,
+}
+
+struct EndingSource {
+    end: Arc<Notify>,
+    sent: bool,
+}
+
+#[async_trait]
+impl TsSource for EndingSource {
+    async fn next(&mut self) -> Option<Bytes> {
+        if !self.sent {
+            self.sent = true;
+            return Some(Bytes::copy_from_slice(&FIXTURE[..188 * 4]));
+        }
+        self.end.notified().await;
+        None
+    }
+    fn stats(&self) -> SourceStats {
+        SourceStats::default()
+    }
+}
+
+#[async_trait]
+impl StreamProvider for EndingProvider {
+    fn network(&self) -> &'static str {
+        "end"
+    }
+    async fn open(&self, _id: &str) -> Result<Box<dyn TsSource>, ProviderError> {
+        Ok(Box::new(EndingSource {
+            end: self.end.clone(),
+            sent: false,
+        }))
+    }
+}
+
+async fn status_of(app: &Router, id: &str) -> (StatusCode, serde_json::Value) {
+    let response = get(app, &format!("/streams/end/{id}/status")).await;
+    let status = response.status();
+    if status != StatusCode::OK {
+        return (status, serde_json::Value::Null);
+    }
+    (status, json_body(response).await)
+}
+
+async fn wait_for_phase(app: &Router, id: &str, phase: &str) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, body) = status_of(app, id).await;
+            if body["phase"] == phase {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{id} reaches {phase}"))
+}
+
+#[tokio::test]
+async fn status_reports_output_liveness_and_why_a_session_ended() {
+    let provider = Arc::new(EndingProvider {
+        end: Arc::new(Notify::new()),
+    });
+    let state = app_state(provider.clone());
+    let app = router(state.clone());
+
+    // Playing: liveness is reported, nothing has ended.
+    state.manager.get_or_start("end", "eof").await.unwrap();
+    let body = wait_for_phase(&app, "eof", "playing").await;
+    assert!(body["idle_ms"].is_u64(), "{body}");
+    assert_eq!(body["stalled"], false, "{body}");
+    assert!(body["reason"].is_null(), "{body}");
+    assert!(body["error"].is_null(), "{body}");
+
+    // The source ends while the session is still in the manager: `ended`, not `playing`.
+    provider.end.notify_one();
+    let body = wait_for_phase(&app, "eof", "ended").await;
+    assert_eq!(body["reason"], "source_ended", "{body}");
+    assert_eq!(body["stalled"], false, "{body}");
+
+    // Once retired, the end is still reported (with the reason) instead of a bare 404.
+    state.manager.reap_idle_at(Instant::now()).await;
+    assert!(state.manager.get("end", "eof").await.is_none());
+    let (status, body) = status_of(&app, "eof").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["phase"], "ended", "{body}");
+    assert_eq!(body["reason"], "source_ended", "{body}");
+    assert!(body["error"].is_null(), "{body}");
+    assert!(body["idle_ms"].is_null(), "{body}");
+    assert_eq!(body["stalled"], false, "{body}");
+    assert_eq!(body["clients"], 0);
+
+    // A session retired after its last client left, with its source still open.
+    state.manager.get_or_start("end", "idle").await.unwrap();
+    wait_for_phase(&app, "idle", "playing").await;
+    state.manager.reap_idle_at(Instant::now()).await;
+    let (status, body) = status_of(&app, "idle").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["phase"], "ended", "{body}");
+    assert_eq!(body["reason"], "idle", "{body}");
+
+    // An operator stop.
+    state.manager.get_or_start("end", "stop").await.unwrap();
+    wait_for_phase(&app, "stop", "playing").await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::delete("/streams/end/stop")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let body = wait_for_phase(&app, "stop", "ended").await;
+    assert_eq!(body["reason"], "stopped", "{body}");
+
+    // A new start replaces the record: the running session answers again.
+    state.manager.get_or_start("end", "stop").await.unwrap();
+    let body = wait_for_phase(&app, "stop", "playing").await;
+    assert!(body["reason"].is_null(), "{body}");
+    state.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_session_retired_after_normalization_failed_reports_failed() {
+    let state = app_state(Arc::new(NormalizationFailedProvider));
+    let app = router(state.clone());
+    state.manager.get_or_start("norm", "child").await.unwrap();
+    state.manager.reap_idle_at(Instant::now()).await;
+    assert!(state.manager.get("norm", "child").await.is_none());
+    let response = get(&app, "/streams/norm/child/status").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["phase"], "failed", "{body}");
+    assert_eq!(body["error"]["code"], "internal", "{body}");
+    assert!(body["reason"].is_null(), "{body}");
+}
+
+#[tokio::test]
+async fn engine_shutdown_leaves_a_stopped_record_for_status_readers() {
+    let provider = Arc::new(EndingProvider {
+        end: Arc::new(Notify::new()),
+    });
+    let state = app_state(provider);
+    let app = router(state.clone());
+    state.manager.get_or_start("end", "shut").await.unwrap();
+    wait_for_phase(&app, "shut", "playing").await;
+    // A status read racing shutdown either sees the session or its end record, never 404.
+    let reader = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let mut seen = Vec::new();
+            for _ in 0..200 {
+                let (status, body) = status_of(&app, "shut").await;
+                seen.push((status, body["phase"].clone()));
+                tokio::task::yield_now().await;
+            }
+            seen
+        }
+    });
+    assert!(state.manager.shutdown().await);
+    for (status, phase) in reader.await.unwrap() {
+        assert_eq!(status, StatusCode::OK, "{phase}");
+    }
+    let (status, body) = status_of(&app, "shut").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["phase"], "ended", "{body}");
+    assert_eq!(body["reason"], "stopped", "{body}");
 }

@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-mod compression;
+pub(crate) mod compression;
 mod history;
 use history::{CaptureTicket, OriginHistory, Retained};
 pub use history::{OriginHistoryStatus, OriginHistoryView, OriginSeekTarget};
@@ -1135,7 +1135,7 @@ async fn cancelled(cancel: &mut watch::Receiver<bool>) {
         }
     }
 }
-fn random_token() -> String {
+pub(crate) fn random_token() -> String {
     use rand::TryRng;
     let mut bytes = [0; 32];
     rand::rngs::SysRng

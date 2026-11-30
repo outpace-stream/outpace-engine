@@ -23,6 +23,7 @@
 // (see the `ace_log` crate docs for the distinction).
 pub use ace_log::alog;
 
+pub mod catalog_hosts;
 pub mod catalog_register;
 pub mod dht;
 pub mod discover;
@@ -34,6 +35,7 @@ pub mod listen;
 pub mod live_session;
 pub mod peer_policy;
 pub mod portmap;
+pub mod private_dir;
 pub mod proxy;
 pub mod reachability;
 pub mod resolve;
@@ -43,4 +45,5 @@ pub mod seed;
 pub mod socks5;
 pub mod store;
 pub mod types;
+pub mod user_agent;
 pub mod vod;

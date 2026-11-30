@@ -15,6 +15,7 @@ before retiring the old engine; acceptance does not qualify every deployment.
 | `http://host:6878/ace/getstream?id=<id>` | Same URL, on by default. |
 | `/ace/manifest.m3u8?id=<id>` (HLS) | Same, on by default. |
 | `format=json` sessions with `playback_url`, `stat_url`, `command_url` | Same. `stat_url` reports speed, peers and downloaded bytes. |
+| `preferred_audio_language=<code>` | Accepted on `getstream` and `manifest.m3u8`. MPEG-TS lists the matching track first; HLS switches to it only when its codec is one HLS would play (an AAC track when the stream has AAC). See [Playing Streams](Playing-Streams#audio-language). |
 | `/server/api?method=get_version`, `get_status`, ... | A documented subset. See [Playing Streams](Playing-Streams#control-api). |
 | `acestream://<id>` links | `outpace play acestream://<id>`, or the native `/streams/ace/<id>`. |
 | HTTP port 6878 | Same port. |
@@ -33,8 +34,9 @@ handshake and work with compat off.
   HTTP compatibility alone does not enable it. Older clients that need
   reverse content-ID lookup still require an integration change; use explicit infohash selectors.
 - **No legacy seek or file selection**, and no VOD through the compat API. Native `/vod` supports
-  single-file content with byte ranges. Multi-file selection and PCR/keyframe-based VOD HLS
-  seeking are outside the supported subset; see [Playing Streams](Playing-Streams#live-and-vod).
+  byte ranges, and picks one file of a multi-file torrent with `?index=<n>` (raw metainfo file
+  order; whether it matches the original engine's numbering is unverified). PCR/keyframe-based
+  VOD HLS seeking is outside the supported subset; see [Playing Streams](Playing-Streams#multi-file-vod).
 - **No port 62062** and no UDP 8621 listener.
 - **No access-token authentication** on the compat API. Protect it with your network.
 - **Different timings.** Startup buffering, error codes and discovery differ. Outpace waits for a

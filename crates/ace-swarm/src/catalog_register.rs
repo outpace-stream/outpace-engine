@@ -193,15 +193,12 @@ async fn call(
     } else {
         format!("{host}:{port}")
     };
-    let user_agent = match engine_profile::identity() {
-        Some(identity) => identity.random_catalog_user_agent(),
-        None => "outpace/0.1".to_string(),
-    };
+    let user_agent = crate::user_agent::outbound();
     let head = match body {
         Some(body) => {
-            engine_profile::engine_post_head(&path_and_query, &host_header, &user_agent, body.len())
+            engine_profile::engine_post_head(&path_and_query, &host_header, user_agent, body.len())
         }
-        None => engine_profile::engine_request_head(&path_and_query, &host_header, &user_agent),
+        None => engine_profile::engine_request_head(&path_and_query, &host_header, user_agent),
     };
 
     let mut stream = crate::proxy::connect_host(host, port)
@@ -389,10 +386,11 @@ mod tests {
     }
 
     /// A one-host mock catalog: answers each request with `reply(path, body)` signed for the
-    /// request's nonce, and records what it received.
+    /// request's nonce, and records what it received: path, body and User-Agent.
+    #[allow(clippy::type_complexity)]
     async fn mock_catalog(
         reply: impl Fn(&str, &[u8]) -> String + Send + Sync + 'static,
-    ) -> (u16, Arc<Mutex<Vec<(String, Vec<u8>)>>>) {
+    ) -> (u16, Arc<Mutex<Vec<(String, Vec<u8>, String)>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -419,9 +417,14 @@ mod tests {
                     }
                 };
                 let path = head.split(' ').nth(1).unwrap().to_string();
+                let user_agent = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("User-Agent: "))
+                    .unwrap_or_default()
+                    .to_string();
                 let r = query(&path).into_iter().find(|(k, _)| k == "_r").unwrap().1;
                 let xml = signed(&reply(&path, &body).replace("NONCE", &r));
-                log.lock().unwrap().push((path, body));
+                log.lock().unwrap().push((path, body, user_agent));
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
                     xml.len()
@@ -452,6 +455,9 @@ mod tests {
         assert!(seen[0].0.starts_with("/checktorrent?"));
         assert!(seen[1].0.starts_with("/puttorrent?"));
         assert_eq!(seen[1].1, transport, "puttorrent uploads the raw transport");
+        for (_, _, user_agent) in seen.iter() {
+            assert_eq!(user_agent, crate::user_agent::OUTPACE);
+        }
     }
 
     #[tokio::test]

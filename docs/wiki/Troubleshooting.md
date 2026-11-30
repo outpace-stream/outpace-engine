@@ -27,6 +27,7 @@ Outpace validates all settings before it opens any listener, and names the probl
 | `... must be >= ...`, `... must be <= ...` | A value is out of range or contradicts another one. See [Configuration](Configuration). |
 | `OUTPACE_CACHE_DIR ... is not a dedicated Outpace cache` | The disk-cache directory isn't empty and has no `.outpace-cache` marker. Point it at an empty directory, or create the marker only if everything in it may be deleted. |
 | `OUTPACE_CACHE_DIR must not equal or contain OUTPACE_DATA_DIR` | Use a cache directory inside the data directory, or somewhere separate. |
+| `OUTPACE_CACHE_DIR ... must not be inside ... descriptors` | `<data dir>/descriptors` holds the [last-known-good descriptors](Configuration#last-known-good-descriptors), and the cache is wiped at startup. Move the cache to another directory, such as `<data dir>/cache`. |
 | `exceeds this target's conservative ...-byte memory-cache limit` | Lower `OUTPACE_SEED_STORE_BYTES`, or use `OUTPACE_CACHE_TYPE=disk`. Common on 32-bit. |
 | `broadcast_store_too_small` | `OUTPACE_SEED_STORE_BYTES` must hold at least one full broadcast piece. |
 | `invalid_broadcast_options`, `invalid_source_config` | Fix the JSON in `OUTPACE_BROADCAST_OPTIONS` or `OUTPACE_BROADCAST_SOURCES`. |
@@ -88,7 +89,7 @@ The `reason` on the `[prebuffer]` line tells you why playback started:
 | --- | --- |
 | `TargetDuration` | The full target was reached. |
 | `Deadline` | The 15-second limit expired; playback started with what was there. |
-| `BacklogExhausted` | Every piece the peers hold up to the live edge has arrived, so playback started with that shorter backlog instead of waiting for the target. |
+| `BacklogExhausted` | Every piece the peers hold up to the live edge has arrived and been handed to the player, so playback started with that shorter backlog instead of waiting for the target. |
 | `ByteLimit` | The 128 MiB cap was hit. |
 | `EndOfStream` | The source ended during startup. |
 | `Disabled` | Prebuffering is off. |
@@ -111,20 +112,56 @@ most players retry on their own.
 
 Check the stream's `/status` while it stalls:
 
+- `stalled: true` (with `idle_ms` climbing): the server itself has sent no media for 10 seconds
+  or more, so the stall isn't in the player or the network between you and Outpace. If
+  `stalled` stays `false` and `idle_ms` stays low, the server is still sending: look at the
+  player or that network instead.
+- `phase` is `ended` with `reason: "source_ended"`: Outpace gave up on the source, or it ended.
+  Open the stream again.
 - `peers` dropping, or `recovery.upstream_reconnects` and `recovery.stale_teardowns` climbing:
   the swarm is losing peers. Outpace reconnects on its own.
+- `lagging upstream ... replacing it` in the log: a full pool dropped a peer whose pieces end
+  just past what Outpace needs next, while another peer that is well ahead was already
+  sending pieces. "Ahead" is measured against the live edge other peers agree on, but never
+  past the newest piece Outpace has actually received, so peers that only claim a far edge
+  cannot get the others dropped. Outpace then keeps that slot for a fresher peer for up to
+  15 seconds. Peers it turns down in that time can be dialled again as soon as the wait
+  ends. After turning down 15 peers it stops waiting early: the next usable peer whose
+  pieces reach at least as far as the dropped peer's takes the slot. A peer further behind
+  than the dropped one is still turned down until the 15 seconds are up.
+  Each wait ends with one `lagging-upstream slot reservation ended` line that says whether
+  a fresh peer took the slot, or the pool was rebuilt first, and how many peers were turned
+  down. Outpace replaces at most one peer every 10 seconds, and backs off to one every few
+  minutes when no fresher peer turns up, also across pool rebuilds. When two waits in a row
+  only turned down peers that were themselves lagging, the swarm has nothing fresher to
+  offer, and Outpace waits about 11 minutes, then 16 minutes, between replacements, until a
+  fresh peer takes a held slot and starts sending. A few of these lines are normal on busy
+  channels. From `edge` (not yet in a numbered release).
+- `lag.head_pieces` climbing steadily: Outpace is falling further behind the live edge.
+  Its peers may be slow to deliver, or the cursor may be stuck waiting for a missing piece
+  while the edge moves on. A small, steady value is normal. Treat a growing value as a reason
+  to look at `bitrate` and `recovery` alongside it; it often comes before a drained buffer
+  and a stall. From `edge` (not yet in a numbered release).
 - `recovery.skipped_evicted_gaps` climbing: peers no longer had the pieces Outpace needed, so
   it skipped ahead. That shows up as a jump or glitch in the picture.
 - `bitrate` far below `metadata.bitrate`: not enough upload capacity in the swarm.
+- `recovery.signature_rejects` climbing: peers sent pieces that failed the broadcaster's
+  signature. Outpace never plays those bytes. It fetches the failed piece again from a single
+  peer, and a peer whose solo fetch fails again is disconnected and not redialled for two
+  minutes. A first failure penalises nobody, because the piece's blocks may have come from
+  several peers.
 
 Matching log lines:
 
 ```text
 [ace] re-requesting 3 piece(s) outstanding > 1.5s (from ...)
 [ace] upstream pool stale ...
+[ace] ...: lagging upstream window max=... (next needed ..., corroborated head ...); replacing it
+[ace] lagging-upstream slot reservation ended: ...; declined ... candidate(s) behind the freshness floor ...
 [ace] rebuilding upstream pool: reason=PoolStale ...
 [ace] next needed piece evicted from all upstream windows; skipping ahead to ...
 [ace] cursor fell too far behind live edge ...; re-syncing forward to piece ...
+[ace] ...: solo fetch of piece ... failed source signature; disconnecting and avoiding it for 120s
 ```
 
 What helps:
@@ -154,12 +191,36 @@ curl "http://127.0.0.1:6878/streams/ace/${CONTENT_ID:?set a content id}/status"
 | `phase` stays `connecting` | No peer connected yet. See [No peers, or discovery fails](#no-peers-or-discovery-fails). |
 | `phase` stays `buffering` | Peers are connected but media isn't arriving. See [Slow startup](#slow-startup). |
 | `no_peers` | Nobody is sharing the stream right now. Try a stream you know is live. |
-| `network` | The catalog couldn't be reached. Check VPNs, WARP and firewalls. The log line `[catalog] lookup failed on every host:` gives each catalog host's cause, such as `Catalog("catalog timeout")`. |
+| `network` | The catalog couldn't be reached and there was no saved descriptor for the id. Check VPNs, WARP and firewalls. The log line `[catalog] lookup failed on every host:` gives each catalog host's cause, such as `Catalog("catalog timeout")`. See [The catalog is blocked or unreachable](#the-catalog-is-blocked-or-unreachable). |
 | `unresolvable` | The id has no verified descriptor; `message` says what to try (often the `cid:` content id). |
 | `protected` | Encrypted content. Outpace doesn't play it. |
 | `capacity` | The session cap, the catalog resolver or audio conversion is at capacity. Retry shortly; see [Too many streams](#too-many-streams). |
 | `no_space` | VOD only, with the disk cache: the file won't fit on the cache disk (`507`), and `message` gives both sizes. Free space on the disk holding `OUTPACE_CACHE_DIR`, move it to a bigger disk, lower `OUTPACE_SEED_STORE_BYTES` or `OUTPACE_VOD_DISK_RESERVE_BYTES`, or use the memory cache. See [VOD free-space check](Configuration#vod-free-space-check). |
 | `internal` | Something else failed. Check the log. |
+
+## The catalog is blocked or unreachable
+
+Some networks block the AceStream catalog hosts, for example some ISPs during football
+matches. The swarm's peers are often still reachable. Outpace keeps the last good descriptor
+of each content id it has played (see
+[Last-known-good descriptors](Configuration#last-known-good-descriptors)), so a channel that
+played before can still start:
+
+- Look for `[resolve] catalog unreachable; using the last-known-good descriptor stored <N>m
+  ago` in the log. That start used the saved copy.
+- A content id that never played on this daemon, or whose saved copy is older than 30
+  days, can't fall back. It fails with `network`.
+- The saved copy only helps if the swarm still uses the same infohash. If the start then
+  stays in `connecting`, the channel has probably moved to a new swarm. Only a fresh catalog
+  answer can fix that: try a VPN or `OUTPACE_PROXY` for the catalog requests (see
+  [Outbound Proxy](Outbound-Proxy)), or, on edge builds, list catalog endpoints your network
+  can reach in [`OUTPACE_CATALOG_HOSTS`](Configuration#catalog-hosts).
+- An error status from every catalog host (such as `403` or `503`) counts as an outage and
+  falls back. A page served with status `200` that isn't a catalog reply counts as a
+  rejection, so it doesn't fall back. The `[catalog] lookup failed on every host:` line shows
+  which kind of failure each host gave.
+- Keep the data directory on persistent storage (the container's `/var/lib/outpace` volume),
+  or the saved descriptors are lost at each restart.
 
 ## No peers, or discovery fails
 
@@ -184,12 +245,18 @@ with `no_peers`:
   content is gone for good.
 - A content id of a broadcast made by another Outpace daemon only resolves with
   `OUTPACE_BEP9_CONTENT_ID_FALLBACK=1`. See [Broadcasting](Broadcasting#watching-a-broadcast).
+  If it still fails with `no metadata peer responded`, check that the receiver can reach the
+  broadcaster's trackers: a broadcaster with custom `OUTPACE_TRACKERS` needs the same entries
+  on the receiver, or a working DHT (no outbound proxy).
 
 `[dht] walk done: ... peers=N` tells you how many peers the DHT found. When a search runs
 out of nodes to ask before finding any peer, it asks the bootstrap routers once more,
 together with up to a few DHT nodes that answered earlier searches in the last 15 minutes
 (remembered in memory only, so a fresh process starts with none):
 `recovery_queries` counts those extra queries and `recovery_peers` the peers they led to.
+A search sends at most 256 lookup queries, plus up to 8 recovery queries if it runs dry
+before finding peers. `query_cap_reached=true` means the lookup limit stopped it, which a
+search that finds peers normally never reaches.
 
 ## No inbound peers
 
@@ -215,6 +282,23 @@ Work through these:
 
 Playback doesn't need inbound peers. You can also run download-only
 (`OUTPACE_ENABLE_INBOUND=0`).
+
+## The API answers 403 Forbidden
+
+The body says `outpace: Host not allowed`, and the log has
+`[http] refused request with Host ...`. The client reached Outpace by a public DNS name that
+isn't listed. This guard blocks DNS-rebinding attacks from web pages. Either:
+
+- add the name to `OUTPACE_ALLOWED_HOSTS` (comma-separated, `*.example.com` for subdomains);
+- or use the server's IP address, `localhost`, or a local name such as `nas.local`.
+
+Router and VPN names that look local but aren't on the built-in list need an entry too, for
+example `box.fritz.box` (FRITZ!Box), `nas.home`, `server.corp`, or a Tailscale MagicDNS name
+(`*.ts.net`): `OUTPACE_ALLOWED_HOSTS=box.fritz.box,*.ts.net`. With
+`OUTPACE_HOST_CHECK=strict`, single-label and `.local`/`.lan` names need one as well.
+
+See [Allowed host names](Configuration#allowed-host-names). Behind a reverse proxy, the name to
+add is the one the proxy forwards in `Host`.
 
 ## Too many streams
 
@@ -327,4 +411,6 @@ lines, IPv6 addresses or base32 magnet links.
 
 Ask in [Discussions](https://github.com/outpace-stream/outpace-engine/discussions). See the
 [FAQ](FAQ) for common questions: do you need the official engine, Docker, VLC,
-Jellyfin and Dispatcharr, broadcasting, and the differences from the official engine.
+Jellyfin and Dispatcharr, broadcasting, and the differences from the official engine. The
+[Jellyfin](Jellyfin), [Dispatcharr](Dispatcharr) and [Kodi](Kodi) guides cover problems specific
+to those clients.

@@ -292,6 +292,7 @@ async fn qualify() {
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

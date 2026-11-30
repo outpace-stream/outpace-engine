@@ -203,6 +203,7 @@ fn content_and_info_with_length(total_len: usize) -> (Vec<u8>, VodInfo) {
             trackers: vec![],
             piece_hashes,
             total_length: total_len as u64,
+            files: None,
         },
     )
 }

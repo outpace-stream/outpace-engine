@@ -17,7 +17,7 @@ Examples use `http://127.0.0.1:6878` and the placeholder id
 
 | Input | Native form | Notes |
 | --- | --- | --- |
-| Content id (40 hex characters) | `/streams/ace/<id>` or `/streams/ace/cid:<id>` | The usual AceStream id. Resolved through the AceStream catalog. |
+| Content id (40 hex characters) | `/streams/ace/<id>` or `/streams/ace/cid:<id>` | The usual AceStream id. Resolved through the AceStream catalog. A live id that played before also starts from its [saved descriptor](Configuration#last-known-good-descriptors) when the catalog can't be reached. An entry that names the broadcaster's local engine plays the swarm it points to; see [Local engine aliases](Managed-HLS-Origins#local-engine-aliases). |
 | Infohash | `/streams/ace/ih:<infohash>` | A swarm hash. Plays only if Outpace can find a verified descriptor for it (its own broadcasts, ones seen before, or the catalog). Otherwise `422`. |
 | Transport file (`.acelive` / `.torrent` URL) | via the compat `url=` selector or `outpace play <url>` | Fetched over HTTP(S) with a 1 MiB limit, no redirects, and private addresses refused. |
 | Magnet (`magnet:?xt=urn:btih:...`) | via compat `magnet=` or `outpace play` | Reduced to its infohash, then treated like an infohash. BitTorrent v2 magnets aren't supported. |
@@ -62,7 +62,11 @@ A status response looks like this:
   "id": "cid:0123456789abcdef0123456789abcdef01234567",
   "phase": "playing",
   "error": null,
+  "reason": null,
+  "idle_ms": 40,
+  "stalled": false,
   "clients": 1,
+  "client_list": [{"address": "192.168.1.20", "since": 1763100000}],
   "peers": 4,
   "bitrate": 2450000,
   "buffer_ms": 6200,
@@ -70,39 +74,47 @@ A status response looks like this:
   "peers_served": 2,
   "recovery": {"upstream_reconnects": 0, "stale_teardowns": 0,
                "skipped_evicted_gaps": 0, "signature_rejects": 0, "active_upstreams": 4},
+  "lag": {"head": 1206, "request_head": 1208, "cursor": 1203,
+          "head_pieces": 3, "request_pieces": 5, "head_ms": 4500},
   "metadata": {"title": "My Channel", "bitrate": 2450000, "categories": ["other"]}
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
-| `phase` | Where the start is: `resolving`, `connecting`, `buffering`, `playing` or `failed`. See below. |
+| `phase` | Where the stream is: `resolving`, `connecting`, `buffering`, `playing`, `failed` or `ended`. See below. |
 | `error` | `{"code": ..., "message": ...}` when `phase` is `failed`, otherwise `null`. |
-| `clients` | Direct MPEG-TS viewers. HLS viewers don't add to it. |
+| `reason` | Why the stream ended (`stopped`, `idle` or `source_ended`) when `phase` is `ended`, otherwise `null`. See [After a stream ends](#after-a-stream-ends). |
+| `idle_ms` | Milliseconds since the stream last sent out media, or `null` before the first media. It is updated at least every few hundred chunks, so during a fast burst it can lag by a fraction of a second. |
+| `stalled` | `true` while `phase` is `playing` but no media has gone out for 10 seconds or more, for example because every upstream peer is gone. It turns `false` again when media resumes. |
+| `clients` | Viewers of the stream: direct MPEG-TS players and compatibility HLS leases. Native HLS (`.m3u8`) viewers don't add to it. See [Who is watching](#who-is-watching). |
+| `client_list` | One `{"address", "since"}` entry per client, oldest first, at most 64. See [Who is watching](#who-is-watching). |
 | `peers` | Connected upstream peers. |
 | `bitrate` | Measured incoming media rate in bits per second, over about five seconds. |
 | `buffer_ms` | Media queued on the **server**. It isn't the player's buffer and can correctly be near zero. |
 | `uploaded`, `peers_served` | What you have uploaded to other peers. |
 | `recovery` | Counters for reconnects, pool rebuilds, skipped gaps and rejected pieces. Rising numbers mean a struggling swarm. |
+| `lag` | How far behind the live edge the stream is, for live streams. `head_pieces` counts pieces between what Outpace needs next (`cursor`) and the live edge its peers agree on (`head`; before playback starts a single peer's claim can set it); `request_pieces` does the same for the furthest piece it may ask for (`request_head`). `head_ms` turns `head_pieces` into an estimated duration, or is `null` until one can be measured. `lag` is `null` until the stream has a live position. From `edge` (not yet in a numbered release). |
 | `metadata` | Title, advertised bitrate (bits/s) and categories from the descriptor, or `null`, `null` and `[]`. |
 | `normalization` | Audio-conversion state when [live audio normalisation](HLS-Output#audio-normalisation) is on, otherwise `null`. |
 
 #### Start phase
 
-`phase` tells a player or app why a stream hasn't started yet:
+`phase` tells a player or app why a stream hasn't started yet, or whether it stopped:
 
 | `phase` | Meaning |
 | --- | --- |
 | `resolving` | Resolving the id to its descriptor. |
 | `connecting` | Descriptor known; looking for and connecting to peers. |
 | `buffering` | Connected to peers; waiting for the first media. |
-| `playing` | Media is flowing out of the stream. |
-| `failed` | The start failed; `error` says why. A running stream also reports `failed` when [audio normalisation](HLS-Output#audio-normalisation) failed before any media went out. |
+| `playing` | Media has started flowing out of the stream. `playing` stays set during a stall; check `stalled` and `idle_ms`. |
+| `failed` | The start failed; `error` says why. A running stream also reports `failed` when [audio normalisation](HLS-Output#audio-normalisation) failed before any media went out, or once its source has ended after audio normalisation failed. |
+| `ended` | The stream ended after it started; `reason` says why. See [After a stream ends](#after-a-stream-ends). |
 
 The status route answers from the moment a playback URL is opened, before the stream exists.
 While it is still `resolving` or `connecting`, and for about 60 seconds after a start
-`failed`, the response carries only `network`, `id`, `phase`, `error`, `clients` (`0`) and
-`peers` (`0`):
+`failed`, the response carries only `network`, `id`, `phase`, `error`, `clients` (`0`),
+`client_list` (`[]`) and `peers` (`0`):
 
 ```json
 {
@@ -111,16 +123,71 @@ While it is still `resolving` or `connecting`, and for about 60 seconds after a 
   "phase": "failed",
   "error": { "code": "no_peers", "message": "no peer is sharing this stream" },
   "clients": 0,
+  "client_list": [],
   "peers": 0
 }
 ```
 
-Outpace remembers at most 64 such start attempts. A new start of the same stream replaces the
-old record. A stopped or cancelled start leaves none.
+Outpace remembers at most 64 such start attempts and ended streams in total. A new start of the
+same stream replaces the old record. A start that is stopped or cancelled before the stream
+exists leaves none.
+
+#### After a stream ends
+
+When a stream that has started stops, its status keeps answering for about 60 seconds with
+the same short response, `"phase": "ended"` and a `reason`, before it returns `404`:
+
+```json
+{
+  "network": "ace",
+  "id": "cid:0123456789abcdef0123456789abcdef01234567",
+  "phase": "ended",
+  "error": null,
+  "reason": "source_ended",
+  "idle_ms": null,
+  "stalled": false,
+  "clients": 0,
+  "client_list": [],
+  "peers": 0
+}
+```
+
+| `reason` | Meaning |
+| --- | --- |
+| `stopped` | Stopped with `DELETE /streams/<network>/<id>`. |
+| `idle` | Torn down after its last viewer, HLS client and lease left. |
+| `source_ended` | The source stopped producing media: the upstream ended, or Outpace gave up on it. Viewers that are still connected see the end of the stream. A running stream reports `ended` with this reason from the moment its source ends until it is torn down. |
+
+If [audio normalisation](HLS-Output#audio-normalisation) had failed, the stream reports
+`"phase": "failed"` with the `error` instead. A player that sees its stream end can read
+`reason` to decide whether to reopen it (`idle`, `source_ended`) or not (`stopped`).
 
 The status route never starts a stream. It returns `404` when the stream isn't running and
-has no recent start attempt. Use it (and `/streams`) for monitoring. **Don't poll a playback
+has no recent start attempt or end record. Use it (and `/streams`) for monitoring. **Don't poll a playback
 URL as a health check**, because that starts or keeps alive a real stream.
+
+### Who is watching
+
+From v1.4.0, `GET /streams` and each stream's `/status` list the devices watching it in `client_list`,
+next to the `clients` count:
+
+```json
+{"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567", "clients": 2,
+ "client_list": [{"address": "192.168.1.20", "since": 1763100000},
+                 {"address": "127.0.0.1", "since": 1763100042}]}
+```
+
+- `address` is the IP address the player connected from. Outpace doesn't read
+  `X-Forwarded-For`: behind a reverse proxy, every viewer shows the proxy's address.
+- `since` is when that viewer started, in Unix seconds.
+- A direct MPEG-TS player is one entry for as long as it stays connected. An
+  `/ace/manifest.m3u8` HLS viewer is one entry for its playback lease, recorded from the
+  request that opened it, and leaves when the lease is stopped or expires. A TV you [cast](Casting)
+  to is listed under the TV's address. Native `.m3u8` viewers aren't listed.
+- At most 64 entries are listed; `clients` stays exact beyond that.
+
+Anyone who can reach the HTTP API can see these addresses. Keep `OUTPACE_BIND` on loopback or a
+trusted network, as [Deployment](Deployment) recommends.
 
 ### Stopping a stream
 
@@ -162,12 +229,22 @@ the status route answers `404`: read the `error` from the start response itself.
 | --- | --- | --- |
 | `not_found` | `404` | Unknown network, or the start was refused. |
 | `no_peers` | `404` (`502` for VOD) | Nobody is sharing the stream right now: no metadata peer answered, or initial discovery found no peer. |
-| `network` | `404` (`502` for VOD); `422` for an `ih:` infohash | The catalog couldn't be reached. Check the network, VPN and firewall. |
+| `network` | `404` (`502` for VOD); `422` for an `ih:` infohash | The catalog couldn't be reached, and no [saved descriptor](Configuration#last-known-good-descriptors) could stand in. Check the network, VPN and firewall. |
 | `unresolvable` | `422` (`502` for public VOD) | The id has no verified descriptor. `message` explains why and what to try instead. |
 | `protected` | `422` | Encrypted or invalid-protection content, which Outpace doesn't play. |
 | `capacity` | `503` + `Retry-After: 1` (`404` when the catalog resolver is saturated) | The [session cap](Configuration#limits-and-admission), the catalog resolver or audio conversion is at capacity. Retry later. |
 | `no_space` | `507` | VOD only, with the disk cache: the file doesn't fit in the free space on the cache disk, or the disk filled during the download. `message` gives the required and available sizes. See [VOD free-space check](Configuration#vod-free-space-check). |
 | `internal` | `404` (`502` for VOD; see below for audio normalisation) | Any other failure. The daemon log shows how far the start got. |
+
+The VOD routes also refuse a file selector (see [Multi-file VOD](#multi-file-vod)) with the same
+JSON body and one of these codes:
+
+| `code` | Status | Meaning |
+| --- | --- | --- |
+| `file_index_required` | `400` | The content is a multi-file torrent and the request has no `index`. |
+| `invalid_file_index` | `400` | `index` isn't one plain non-negative decimal number, or appears twice. |
+| `file_index_out_of_range` | `404` | `index` is past the last file (a single-file VOD has only file `0`). |
+| `padding_file` | `404` | `index` names a padding entry, which isn't content. |
 
 When [live audio normalisation](HLS-Output#audio-normalisation) fails before a continuous
 MPEG-TS stream (`/streams/<network>/<id>` or `.ts`) is ready, so before any response headers are
@@ -188,7 +265,7 @@ The [compatibility API](#acestream-compatible-api) keeps its own error format.
 Most AceStream content is **live**: a continuous signed stream with no fixed length. Outpace
 follows the live edge and keeps only a short window.
 
-**VOD** content is a single file with a fixed length and per-piece hashes. Outpace verifies
+**VOD** content is a file with a fixed length and per-piece hashes. Outpace verifies
 every piece before sending it:
 
 | URL | Returns |
@@ -196,6 +273,9 @@ every piece before sending it:
 | `GET /vod/ace/cid:<id>` | The whole file, with `Content-Length` and `Accept-Ranges: bytes`. Single byte ranges (`206`) work, so players can seek. An unsatisfiable range gives `416`. |
 | `GET /vod/ace/cid:<id>/manifest.m3u8` | A static HLS playlist for the file. |
 | `GET /vod/ace/cid:<id>/seg/<n>.ts` | One verified HLS segment. |
+
+Each route also takes `?index=<n>` to pick one file of a multi-file torrent; see
+[Multi-file VOD](#multi-file-vod).
 
 ```bash
 mpv "http://127.0.0.1:6878/vod/ace/cid:0123456789abcdef0123456789abcdef01234567"
@@ -214,8 +294,36 @@ If the disk fills during a download anyway, the response ends early and the next
 that VOD gets the same `507` `no_space` error. The memory cache writes nothing to disk and skips
 the check.
 
-Multi-file VOD isn't supported and fails with a clear error; selected-file support (#79) is
-explicitly deferred. VOD isn't available through the compatibility API.
+VOD isn't available through the compatibility API.
+
+### Multi-file VOD
+
+A torrent metainfo descriptor (exported metainfo or the original disk envelope) can list
+several files. The native VOD routes and `outpace play --vod` play **one selected file** of it,
+named by `index`: the zero-based position in the descriptor's raw `info.files` list, counting
+padding entries. A multi-file torrent is never served as one combined file, so a request
+without `index` gets `400` `file_index_required`.
+
+```bash
+curl -o episode.mkv "http://127.0.0.1:6878/vod/ace/cid:0123456789abcdef0123456789abcdef01234567?index=2"
+mpv "http://127.0.0.1:6878/vod/ace/cid:0123456789abcdef0123456789abcdef01234567/manifest.m3u8?index=2"
+```
+
+- Lengths, `206` ranges and `416` are relative to the selected file. Its HLS playlist carries
+  the same `?index=<n>` into every segment URL.
+- Only the pieces covering the requested bytes are downloaded and verified. A piece shared by
+  two neighbouring files is downloaded once and reused from the cache. A range that needs to
+  download pieces can delay later requests for other files in the same torrent.
+- [Private Peer Mode](Private-Peer-Mode) accepts single-file VOD descriptors for local aliases.
+- A single-file VOD keeps working without `index`; `index=0` names its only file.
+- Padding entries and indexes past the end are refused. A zero-length file answers like any
+  empty VOD: an empty `200` and a playlist with no segments.
+- With the disk cache, the [free-space check](Configuration#vod-free-space-check) runs for the
+  selected file, not for the whole torrent.
+- The compatibility API, `get_media_files` and live playback don't select files. They keep
+  refusing a non-default index and don't report multi-file sizes.
+- The original engine reported the same raw file indexes for synthetic torrent metadata.
+  Multi-file playback interoperability with it remains unverified.
 
 VOD HLS segments use byte-based cuts and approximate durations. They are not keyframe-aligned,
 and PCR-based media-time seeking (#128) remains conditional on a demonstrated player failure.
@@ -234,7 +342,8 @@ outpace play https://example.com/channel.acelive | mpv -
 outpace play --peer 192.0.2.10:8621 acestream://0123456789abcdef0123456789abcdef01234567 > live.ts
 ```
 
-- `--vod` downloads and verifies a VOD file.
+- `--vod` downloads and verifies a VOD file. Add `index=<n>` to the URI for one file of a
+  multi-file torrent.
 - `--peer IP:PORT` adds a bootstrap peer. You can repeat it.
 - Infohash and magnet inputs need a verified descriptor from the catalog. A one-shot process
   has no local history, so they fail if the catalog can't help.
@@ -256,6 +365,24 @@ http://127.0.0.1:6878/ace/manifest.m3u8?id=0123456789abcdef0123456789abcdef01234
 
 Selectors are tried in this order: `content_id`, `infohash`, `id` (an alias for `content_id`),
 `url`, `magnet`. URL-encode `url=` and `magnet=` values.
+
+### Audio language
+
+From v1.4.0, both routes accept `preferred_audio_language=<code>`, a three-letter ISO 639-2 code
+such as `rus` (case-insensitive). An invalid value is ignored.
+
+- **MPEG-TS** (`getstream`, including the `playback_url` of a `format=json` session) still sends
+  every audio track. Outpace moves the matching track to the front of the stream's track list
+  for that viewer only, so players that start the first audio track, such as VLC and mpv, start
+  that one. You can still switch tracks in the player. Without a match nothing changes.
+- **HLS** (`manifest.m3u8`) can only pick among the tracks HLS would play. If the stream has
+  AAC audio, only an AAC track in that language replaces the default first AAC track: with
+  English AAC and Russian AC-3, `rus` still plays English. If the stream has no AAC, a matching
+  track is played on its own, and without a match every track passes through as before. See
+  [HLS Output](HLS-Output#choosing-an-audio-language) for the rules and limits.
+- Viewers asking for different languages share one download.
+- With [audio normalisation](HLS-Output#audio-normalisation) on, the converted track wins and
+  the parameter is ignored (for MPEG-TS, only with `OUTPACE_LIVE_AUDIO_NORMALIZE`).
 
 ### JSON sessions
 
@@ -280,9 +407,29 @@ curl "http://127.0.0.1:6878/ace/getstream?content_id=0123456789abcdef0123456789a
 - Stop with `command_url?method=stop`.
 - Always check **both** the HTTP status and the JSON `error` field. Most errors come back as HTTP
   `200` with `response: null`.
+- If opening `playback_url` fails, the response is plain text (for example `502` with
+  `stream start failed`). Send `Accept: application/json` to get the cause as JSON instead, with
+  the same status code:
+
+  ```json
+  {"error": {"code": "no_peers", "message": "no peer is sharing this stream", "category": "NoPeers"}}
+  ```
+
+  `code` is one of the [native error codes](#native-error-responses). `category` is the
+  compatibility layer's own, finer name for the failure (such as `Backend`, `NoPeers`, `Network`,
+  `ResolverBusy`, `Unresolvable` or `CapacityExhausted`). A `503` keeps `Retry-After: 1`.
 - Treat the returned URLs as opaque. Don't build URLs from `infohash` or `playback_session_id`.
-- A TS `format=json` request doesn't start the stream; opening `playback_url` does. An HLS
-  `format=json` request starts it straight away.
+- A TS `format=json` request doesn't start the stream by itself. Opening `playback_url` starts
+  it, and so does the first read of `stat_url`. `status` is `prebuf` while the stream starts and
+  `dl` once it runs, so apps that wait for `dl` before opening `playback_url` work. If the stream
+  turns out to be an HLS origin, `stat_url` reports `dl` and `playback_url` redirects to it. If the
+  start fails, `stat_url` answers with `response: null` and an `error`, and later reads don't try
+  again: make a new `format=json` request to retry. The hold that
+  reading `stat_url` places on the stream ends when you open `playback_url` (from then on your
+  playback keeps the stream running), when you stop it with `command_url`, when the session expires
+  or is evicted, or when nothing reads `stat_url` for 60 seconds. Only in that last case does
+  reading `stat_url` again start the stream again; once playback has opened, it doesn't. When the
+  hold ends and nobody else is watching, the stream stops after the usual idle delay. An HLS `format=json` request starts the stream straight away.
 
 ### Control API
 
@@ -333,15 +480,19 @@ through TLS termination or a sub-path, the returned URLs won't work. See
 | --- | --- | --- |
 | VLC | Native URL or `/ace/getstream?id=` | Used in the documented examples. |
 | mpv, ffmpeg, ffplay | Native TS or HLS URL | Plain HTTP TS/HLS consumers. Expected to work, but not separately tested. |
-| Jellyfin and other IPTV-style media servers | Native URL in an M3U playlist | Supported integration target. |
-| Dispatcharr | Native URL as the channel's media URL | Covered by local compatibility tests. |
+| [Jellyfin](Jellyfin) | Native URL in an M3U tuner playlist | Tested with Jellyfin 12.4 and Outpace 1.3.0: TS and HLS channels play. Prefer TS. |
+| [Dispatcharr](Dispatcharr) | Native URL as a stream or in an M3U account | Tested with Dispatcharr 0.34.1 and Outpace 1.3.0: TS and HLS play through its proxy with the Proxy and FFmpeg profiles. |
 | acexy | Compat JSON handshake, `playback_url`, stop command | Covered by local compatibility tests. |
 | Acestream-Manager | Compat health check, stats, TS/HLS proxy | Covered by local compatibility tests (search excluded). |
 | Apps built on the public AceStream Android SDK | Compat `/ace/*` and `/server/api` | SDK request quirks are handled: duplicated selectors, `stream_id=-1`, `api_version=2`. |
 | [Outpace for Android](Android-App) | Native URLs, `/status`, `/streams` | The companion app; hands the native URL to the player you pick. |
-| Kodi and other add-ons using `/ace/getstream` | Compat API | Likely to work if they stick to the supported routes. Not tested. |
+| [Kodi](Kodi) with PVR IPTV Simple Client, or a direct URL | Native TS or HLS URL, or `/ace/getstream?id=` | Tested with Kodi 21.2 (headless) and Outpace 1.3.0: plays. |
+| [Kodi](Kodi) with the Horus add-on | Compat `format=json` handshake and `stat_url` | Tested in Kodi with Horus 1.3.2 and Outpace 1.3.0, which played only a running stream. Cold starts now work: the first `stat_url` read starts the stream (checked with Horus's client code, not yet in Kodi). |
+| Other Kodi add-ons using `/ace/getstream` | Compat API | Not tested. |
 
-"Covered by local tests" means the client's requests were reproduced offline. It doesn't
+"Tested" means the client was run against a local Outpace build with live public streams;
+the linked page says exactly what was checked. "Covered by local tests" means the client's
+requests were reproduced offline. It doesn't
 guarantee playback quality with every stream. For a playlist entry, prefer the plain native
 URL; it needs no handshake.
 

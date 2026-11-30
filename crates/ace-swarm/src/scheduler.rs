@@ -9,7 +9,7 @@
 
 use ace_wire::extended::LivePosition;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// A peer as the scheduler sees it this tick.
 #[derive(Debug, Clone, Copy)]
@@ -36,11 +36,13 @@ impl PeerView {
 pub struct Scheduler {
     max_in_flight: usize,
     requested: BTreeSet<u64>,
-    /// Pieces completed while output was withheld (startup corroboration, #521). The
-    /// reassembler owns them at or beyond `next_needed` until output drains past them,
-    /// and they must not be requested again meanwhile. Bounded by the
-    /// reassembly window; pruned with `requested`. A sorted `Vec` rather than a set: it
-    /// is usually empty or tiny and keeps its capacity, so steady state never allocates.
+    /// Completed pieces the reassembler holds at or beyond `next_needed` until output
+    /// drains past them: during startup corroboration (#521) and whenever a piece lands
+    /// ahead of a still-missing cursor piece (#597). They must not be requested again
+    /// meanwhile. Bounded by the request window (`head - next_needed`); pruned with
+    /// `requested`. A sorted `Vec` rather than a set: completions arrive almost in order,
+    /// so inserts are appends, it is usually tiny, and it keeps its capacity, so steady
+    /// state never allocates.
     completed: Vec<u64>,
 }
 
@@ -52,6 +54,9 @@ pub struct PeerAssignment {
 
 #[derive(Debug, Clone)]
 struct ActivePeer {
+    /// The peer's host. Every connection to one host shares a single trusted-head vote
+    /// (#598), whatever port it uses.
+    host: Ipv4Addr,
     observed_bounds: Option<(u64, u64)>,
     min_piece: u64,
     max_piece: u64,
@@ -65,6 +70,23 @@ struct ActivePeer {
 #[derive(Debug, Default, Clone)]
 pub struct ActivePeers {
     peers: BTreeMap<u64, ActivePeer>,
+    /// The two highest advertised edges from two distinct hosts, highest first. Each
+    /// host votes once, with the highest edge among its connections (#598), so a second
+    /// port on one host cannot corroborate its own claim. Kept incrementally so a HAVE
+    /// stays O(1); rebuilt only when a host's best connection leaves or its edge shrinks.
+    top_edges: [Option<HostEdge>; 2],
+    /// `(piece, silent peer)` pairs for requests that timed out, sorted. The next
+    /// assignment places such a piece on another covering peer first. Usually empty;
+    /// bounded by the request window and pruned as the cursor moves.
+    reissued: Vec<(u64, u64)>,
+}
+
+/// One host's trusted-head vote: its highest advertised edge and the connection holding it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostEdge {
+    host: Ipv4Addr,
+    id: u64,
+    edge: u64,
 }
 
 impl ActivePeers {
@@ -72,10 +94,15 @@ impl ActivePeers {
         Self::default()
     }
 
-    pub fn insert(&mut self, id: u64, _addr: SocketAddrV4, window: LivePosition) {
-        self.peers.insert(
+    pub fn insert(&mut self, id: u64, addr: SocketAddrV4, window: LivePosition) {
+        let edge = window.max_piece.max(0) as u64;
+        // Peers are IPv4-only today; IPv6 support would need `to_canonical()` here so an
+        // IPv4-mapped address keys the same host.
+        let host = *addr.ip();
+        let replaced = self.peers.insert(
             id,
             ActivePeer {
+                host,
                 observed_bounds: u64::try_from(window.min_piece)
                     .ok()
                     .zip(u64::try_from(window.max_piece).ok())
@@ -86,6 +113,12 @@ impl ActivePeers {
                 in_flight: BTreeSet::new(),
             },
         );
+        if replaced.is_some() && self.holds_top_edge(id) {
+            // A re-registered id may have moved host; recompute rather than patch.
+            self.rebuild_top_edges();
+        } else {
+            self.note_edge(HostEdge { host, id, edge });
+        }
     }
 
     pub fn set_unchoked(&mut self, id: u64, unchoked: bool) {
@@ -98,7 +131,123 @@ impl ActivePeers {
         if let Some(peer) = self.peers.get_mut(&id) {
             peer.min_piece = min_piece;
             peer.max_piece = max_piece.max(min_piece);
+            let vote = HostEdge {
+                host: peer.host,
+                id,
+                edge: peer.max_piece,
+            };
+            self.note_edge(vote);
         }
+    }
+
+    /// The highest and second-highest advertised window edges across active hosts, or
+    /// `None` with no peers. Each host contributes one edge, the highest among its
+    /// connections (#598), so the second value always comes from a different host.
+    pub fn top_two_edges(&self) -> Option<(u64, Option<u64>)> {
+        let [first, second] = self.top_edges;
+        first.map(|first| (first.edge, second.map(|second| second.edge)))
+    }
+
+    fn holds_top_edge(&self, id: u64) -> bool {
+        self.top_edges.iter().flatten().any(|vote| vote.id == id)
+    }
+
+    /// Fold one connection's new edge into the per-host top two.
+    ///
+    /// Branch order follows the HAVE hot path (#598): the connection already holding a
+    /// slot (a rising best connection) is checked by id first, then the top host, and
+    /// only then the second slot, so the common case touches one or two slots.
+    fn note_edge(&mut self, vote: HostEdge) {
+        let [first, second] = &mut self.top_edges;
+        let Some(high) = first else {
+            *first = Some(vote);
+            return;
+        };
+        if high.id == vote.id {
+            // The top host's best connection moved. A slot's id keeps its host: a
+            // re-registration of a slot holder rebuilds instead (see `insert`).
+            if vote.edge < high.edge {
+                return self.rebuild_top_edges();
+            }
+            high.edge = vote.edge;
+            return;
+        }
+        if let Some(low) = second {
+            if low.id == vote.id {
+                if vote.edge < low.edge {
+                    return self.rebuild_top_edges();
+                }
+                low.edge = vote.edge;
+                if low.edge > high.edge {
+                    std::mem::swap(high, low);
+                }
+                return;
+            }
+        }
+        // `vote` holds no slot, so it can only raise its host's vote.
+        if high.host == vote.host {
+            if vote.edge > high.edge {
+                *high = vote;
+            }
+        } else if vote.edge > high.edge {
+            // A new top host. The old top becomes second, replacing either the old
+            // second or this host's own weaker vote there.
+            *second = Some(*high);
+            *high = vote;
+        } else if second.is_none_or(|low| vote.edge > low.edge) {
+            // At most the second edge: a new or raised second vote, whether or not the
+            // second slot already belonged to this host.
+            *second = Some(vote);
+        }
+    }
+
+    fn order(top: &mut [Option<HostEdge>; 2]) {
+        if let [Some(high), Some(low)] = *top {
+            if low.edge > high.edge {
+                top.swap(0, 1);
+            }
+        }
+    }
+
+    /// Offer a vote from a host that is not in `top`.
+    fn offer(top: &mut [Option<HostEdge>; 2], vote: HostEdge) {
+        match *top {
+            [None, _] => top[0] = Some(vote),
+            [Some(high), _] if vote.edge > high.edge => {
+                top[1] = top[0];
+                top[0] = Some(vote);
+            }
+            [_, None] => top[1] = Some(vote),
+            [_, Some(low)] if vote.edge > low.edge => top[1] = Some(vote),
+            _ => {}
+        }
+    }
+
+    /// Recompute the per-host top two in one pass without allocating. A host's running
+    /// maximum only grows during the scan, and a host outside the top two stays below
+    /// the second edge, so merging connections into the two held slots is exact.
+    fn rebuild_top_edges(&mut self) {
+        let mut top: [Option<HostEdge>; 2] = [None, None];
+        for (&id, peer) in &self.peers {
+            let vote = HostEdge {
+                host: peer.host,
+                id,
+                edge: peer.max_piece,
+            };
+            let slot = top
+                .iter()
+                .position(|held| held.is_some_and(|held| held.host == vote.host));
+            match slot {
+                Some(slot) => {
+                    if top[slot].is_some_and(|held| vote.edge > held.edge) {
+                        top[slot] = Some(vote);
+                        Self::order(&mut top);
+                    }
+                }
+                None => Self::offer(&mut top, vote),
+            }
+        }
+        self.top_edges = top;
     }
 
     pub fn assign(
@@ -122,6 +271,20 @@ impl ActivePeers {
     }
 
     fn assign_inner(
+        &mut self,
+        scheduler: &mut Scheduler,
+        next_needed: u64,
+        head: u64,
+        queue_slots: Option<&BTreeMap<u64, usize>>,
+    ) -> Vec<PeerAssignment> {
+        if self.reissued.is_empty() {
+            self.assign_plain(scheduler, next_needed, head, queue_slots)
+        } else {
+            self.assign_reissued(scheduler, next_needed, head, queue_slots)
+        }
+    }
+
+    fn assign_plain(
         &mut self,
         scheduler: &mut Scheduler,
         next_needed: u64,
@@ -155,6 +318,83 @@ impl ActivePeers {
         out
     }
 
+    /// Give each reissued piece to the best covering peer that has not gone silent on it,
+    /// using the scheduler's preference (most spare slots, then the earliest window end).
+    /// A piece with no such peer is left to the scheduler, which may ask a silent peer
+    /// again as a last resort. Only runs while a timed-out piece is pending, so it is
+    /// kept out of line; it copies the queue credits only when it places a piece.
+    #[cold]
+    #[inline(never)]
+    fn assign_reissued(
+        &mut self,
+        scheduler: &mut Scheduler,
+        next_needed: u64,
+        head: u64,
+        queue_slots: Option<&BTreeMap<u64, usize>>,
+    ) -> Vec<PeerAssignment> {
+        let passed = self.reissued.partition_point(|&(p, _)| p < next_needed);
+        self.reissued.drain(..passed);
+        let mut out = Vec::new();
+        let mut credited: Option<BTreeMap<u64, usize>> = None;
+        let mut at = 0;
+        while at < self.reissued.len() {
+            let piece = self.reissued[at].0;
+            let end = at + self.reissued[at..].partition_point(|&(p, _)| p == piece);
+            let placeable = piece <= head
+                && !scheduler.requested.contains(&piece)
+                && scheduler.completed.binary_search(&piece).is_err();
+            let silent = &self.reissued[at..end];
+            let slots = credited.as_ref().or(queue_slots);
+            let best = self
+                .peers
+                .iter()
+                .filter(|&(id, peer)| {
+                    placeable
+                        && peer.unchoked
+                        && peer.min_piece <= piece
+                        && piece <= peer.max_piece
+                        && peer.in_flight.len() < scheduler.max_in_flight
+                        && !silent.iter().any(|&(_, quiet)| quiet == *id)
+                        && slots.is_none_or(|slots| slots.get(id).is_some_and(|&n| n > 0))
+                })
+                .max_by_key(|(_, peer)| {
+                    (
+                        scheduler.max_in_flight - peer.in_flight.len(),
+                        std::cmp::Reverse(peer.max_piece.min(head)),
+                    )
+                })
+                .map(|(&id, _)| id);
+            let Some(id) = best else {
+                at = end;
+                continue;
+            };
+            if let Some(peer) = self.peers.get_mut(&id) {
+                peer.in_flight.insert(piece);
+            }
+            scheduler.requested.insert(piece);
+            if let Some(slots) = queue_slots {
+                let credits = credited.get_or_insert_with(|| slots.clone());
+                if let Some(n) = credits.get_mut(&id) {
+                    *n -= 1;
+                }
+            }
+            out.push(PeerAssignment { peer_id: id, piece });
+            // Placed: a later timeout records whichever peers hold it then.
+            self.reissued.drain(at..end);
+        }
+        let rest = self.assign_plain(
+            scheduler,
+            next_needed,
+            head,
+            credited.as_ref().or(queue_slots),
+        );
+        if out.is_empty() {
+            return rest;
+        }
+        out.extend(rest);
+        out
+    }
+
     /// Release only this peer's selected request when it was not enqueued.
     pub(crate) fn cancel_assignment(&mut self, id: u64, piece: u64) {
         if let Some(peer) = self.peers.get_mut(&id) {
@@ -163,10 +403,13 @@ impl ActivePeers {
     }
 
     pub fn remove(&mut self, id: u64) -> Vec<u64> {
-        self.peers
-            .remove(&id)
-            .map(|peer| peer.in_flight.into_iter().collect())
-            .unwrap_or_default()
+        let Some(peer) = self.peers.remove(&id) else {
+            return Vec::new();
+        };
+        if self.holds_top_edge(id) {
+            self.rebuild_top_edges();
+        }
+        peer.in_flight.into_iter().collect()
     }
 
     pub fn in_flight_count(&self, id: u64) -> usize {
@@ -176,13 +419,49 @@ impl ActivePeers {
             .unwrap_or(0)
     }
 
+    /// Whether peer `id` has unchoked us.
+    pub fn is_unchoked(&self, id: u64) -> bool {
+        self.peers.get(&id).is_some_and(|peer| peer.unchoked)
+    }
+
     /// A piece finished: clear it from every peer's in-flight set (it may be tracked against
     /// more than one peer after a timeout re-request). Keeps a slow peer's slot occupied until
     /// the piece it was asked for actually lands, so [`assign`](Self::assign) keeps steering
     /// new work to faster peers.
     pub fn complete_everywhere(&mut self, piece: u64) {
+        self.release_everywhere(piece);
+        if !self.reissued.is_empty() {
+            self.forget_reissued(piece);
+        }
+    }
+
+    /// Clear `piece` from every peer's in-flight set but keep the record of peers that
+    /// went silent on it, so a retry released for lack of capacity still avoids them.
+    pub fn release_everywhere(&mut self, piece: u64) {
         for peer in self.peers.values_mut() {
             peer.in_flight.remove(&piece);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn forget_reissued(&mut self, piece: u64) {
+        let start = self.reissued.partition_point(|&(p, _)| p < piece);
+        let end = self.reissued.partition_point(|&(p, _)| p <= piece);
+        self.reissued.drain(start..end);
+    }
+
+    /// A request for `piece` timed out: requeue it, and prefer a covering peer other than
+    /// the one still holding its stale slot. Without this, a peer that advertises a piece
+    /// but never sends it can win every retry on spare capacity and wedge the cursor.
+    pub fn reissue(&mut self, scheduler: &mut Scheduler, piece: u64) {
+        scheduler.on_drop(piece);
+        for (&id, peer) in &self.peers {
+            if peer.in_flight.contains(&piece) {
+                if let Err(at) = self.reissued.binary_search(&(piece, id)) {
+                    self.reissued.insert(at, (piece, id));
+                }
+            }
         }
     }
 
@@ -193,6 +472,8 @@ impl ActivePeers {
         for peer in self.peers.values_mut() {
             peer.in_flight.retain(|&p| p >= floor);
         }
+        let passed = self.reissued.partition_point(|&(p, _)| p < floor);
+        self.reissued.drain(..passed);
     }
 
     /// Whether any unchoked peer's advertised window currently covers `piece` (can serve it).
@@ -269,8 +550,19 @@ impl Scheduler {
     ) -> Vec<(u64, u64)> {
         // Drop bookkeeping for pieces we've moved past.
         self.requested.retain(|&p| p >= next_needed);
-        let passed = self.completed.partition_point(|&p| p < next_needed);
-        if passed > 0 {
+        // Usually output has drained past every remembered piece: clear without a search.
+        if self
+            .completed
+            .last()
+            .is_some_and(|&last| last < next_needed)
+        {
+            self.completed.clear();
+        } else if self
+            .completed
+            .first()
+            .is_some_and(|&first| first < next_needed)
+        {
+            let passed = self.completed.partition_point(|&p| p < next_needed);
             self.completed.drain(..passed);
         }
 
@@ -339,17 +631,20 @@ impl Scheduler {
         out
     }
 
-    /// A request completed: free its slot (the reassembler now owns the bytes).
+    /// A request finished without the reassembler holding the piece: free its slot and
+    /// leave the piece requestable.
     pub fn on_complete(&mut self, piece: u64) {
         self.requested.remove(&piece);
     }
 
-    /// A request completed while output is withheld (the startup decision, #521): the
-    /// cursor cannot pass this piece yet, so remember it rather than re-request it on
-    /// every turn. Ordinary completions keep the cheaper `on_complete`.
-    pub fn on_complete_withheld(&mut self, piece: u64) {
+    /// A request completed and the reassembler holds the piece until output drains past
+    /// it (#521, #597): remember it rather than re-request it on a later turn.
+    pub fn on_complete_held(&mut self, piece: u64) {
         self.requested.remove(&piece);
-        if let Err(at) = self.completed.binary_search(&piece) {
+        // Completions arrive almost in order: the common case is an append.
+        if self.completed.last().is_none_or(|&last| last < piece) {
+            self.completed.push(piece);
+        } else if let Err(at) = self.completed.binary_search(&piece) {
             self.completed.insert(at, piece);
         }
     }
@@ -413,7 +708,8 @@ mod tests {
                 assigned_total += got.len();
                 let mut drained = next;
                 for &(_, piece) in &got {
-                    s.on_complete(piece);
+                    // The production completion path for an assembled piece (#597).
+                    s.on_complete_held(piece);
                     drained = drained.max(piece + 1);
                 }
                 next = drained;
@@ -430,6 +726,138 @@ mod tests {
             per_turn[RUNS - 1],
             black_box(assigned_total)
         );
+    }
+
+    /// Bounded synthetic measurement of completions ahead of a stalled cursor (#597): the
+    /// cursor piece is held back for `STALL` turns while later pieces complete, then
+    /// output drains past every consecutive completed piece. Reports the turn cost and
+    /// the pieces assigned again after they completed (wasted downloads) for the plain
+    /// completion path and the held path production uses. Run with `cargo test --release
+    /// --locked -p ace-swarm scheduler_stalled_cursor_measurement -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "bounded synthetic measurement; run in release with --ignored --nocapture"]
+    fn scheduler_stalled_cursor_measurement() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const TURNS: u64 = 200_000;
+        const RUNS: usize = 7;
+        const STALL: u64 = 16;
+        let peers: Vec<PeerView> = (1..=4)
+            .map(|id| peer(id, 0, u64::MAX / 2, true, 0))
+            .collect();
+        type Complete = fn(&mut Scheduler, u64);
+        let modes: [(&str, Complete); 2] = [
+            ("plain", Scheduler::on_complete),
+            ("held", Scheduler::on_complete_held),
+        ];
+        for (name, complete) in modes {
+            let mut per_turn = Vec::with_capacity(RUNS);
+            let (mut assigned, mut wasted) = (0u64, 0u64);
+            for _ in 0..RUNS {
+                let mut s = Scheduler::new(256);
+                // Completed pieces at or past the cursor, as the reassembler holds them.
+                let mut done = std::collections::VecDeque::<bool>::new();
+                let (mut next, mut head, mut stalled) = (0u64, 64u64, 0u64);
+                let start = Instant::now();
+                for turn in 0..TURNS {
+                    for (_, piece) in s.assign(black_box(next), black_box(head), &peers) {
+                        assigned += 1;
+                        let slot = (piece - next) as usize;
+                        if done.len() <= slot {
+                            done.resize(slot + 1, false);
+                        }
+                        if done[slot] {
+                            wasted += 1;
+                        }
+                        if piece == next {
+                            // The cursor piece arrives only after the stall.
+                            continue;
+                        }
+                        done[slot] = true;
+                        complete(&mut s, piece);
+                    }
+                    stalled += 1;
+                    if stalled >= STALL {
+                        stalled = 0;
+                        // The cursor piece lands; output drains every consecutive piece.
+                        complete(&mut s, next);
+                        if done.is_empty() {
+                            done.push_back(true);
+                        }
+                        done[0] = true;
+                        while done.front() == Some(&true) {
+                            done.pop_front();
+                            next += 1;
+                        }
+                    }
+                    head += turn & 1;
+                }
+                per_turn.push(start.elapsed().as_nanos() as f64 / TURNS as f64);
+            }
+            per_turn.sort_by(f64::total_cmp);
+            eprintln!(
+                "scheduler_stalled_cursor_measurement: mode={name} turns={TURNS} runs={RUNS} stall={STALL} ns/turn min={:.1} median={:.1} max={:.1} assigned={assigned} wasted={wasted} wasted_pct={:.1}",
+                per_turn[0],
+                per_turn[RUNS / 2],
+                per_turn[RUNS - 1],
+                100.0 * wasted as f64 / assigned.max(1) as f64
+            );
+        }
+    }
+
+    /// Bounded synthetic measurement of one HAVE turn on the active-peer set (#560): a
+    /// window update, the trusted-head edge query, and assignment, at the default and at
+    /// the maximum active-upstream count, plus a #598 case with two connections per host
+    /// and an occasional shrink (one in 64 turns) that forces a rebuild. Run with `cargo
+    /// test --release --locked -p ace-swarm live_head_have_measurement -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "bounded synthetic measurement; run in release with --ignored --nocapture"]
+    fn live_head_have_measurement() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const TURNS: u64 = 200_000;
+        const RUNS: usize = 9;
+        // (peers, connections per host, shrink every n turns; 0 = never)
+        for (peer_count, per_host, shrink_every) in [(4u64, 1u64, 0u64), (256, 1, 0), (8, 2, 64)] {
+            let mut per_turn = Vec::with_capacity(RUNS);
+            let mut sink = 0u64;
+            for _ in 0..RUNS {
+                let mut peers = ActivePeers::new();
+                for id in 1..=peer_count {
+                    let host = id.div_ceil(per_host) as u32;
+                    peers.insert(id, host_addr(host, 6000 + id as u16), win(0, 8));
+                    peers.set_unchoked(id, true);
+                }
+                let mut scheduler = Scheduler::new(256);
+                let mut next = 0u64;
+                let start = Instant::now();
+                for turn in 0..TURNS {
+                    let edge = 8 + turn;
+                    let id = black_box(1 + turn % peer_count);
+                    let shrink = shrink_every != 0 && turn % shrink_every == shrink_every - 1;
+                    let advertised = if shrink { edge / 2 } else { edge };
+                    peers.update_window(id, 0, advertised);
+                    if let Some((first, second)) = peers.top_two_edges() {
+                        sink = sink.wrapping_add(first ^ second.unwrap_or(0));
+                    }
+                    for got in peers.assign(&mut scheduler, next, edge) {
+                        scheduler.on_complete(got.piece);
+                        peers.complete_everywhere(got.piece);
+                        next = next.max(got.piece + 1);
+                    }
+                }
+                per_turn.push(start.elapsed().as_nanos() as f64 / TURNS as f64);
+            }
+            per_turn.sort_by(f64::total_cmp);
+            eprintln!(
+                "live_head_have_measurement: peers={peer_count} per_host={per_host} shrink_every={shrink_every} turns={TURNS} runs={RUNS} ns/turn min={:.1} median={:.1} max={:.1} sink={}",
+                per_turn[0],
+                per_turn[RUNS / 2],
+                per_turn[RUNS - 1],
+                black_box(sink)
+            );
+        }
     }
 
     #[test]
@@ -587,21 +1015,36 @@ mod tests {
         let mut s = Scheduler::new(1);
         let peers = [peer(1, 0, 10, true, 0)];
         assert_eq!(s.assign(0, 10, &peers), vec![(1, 0)]);
-        s.on_complete_withheld(0);
+        s.on_complete_held(0);
         assert_eq!(s.assign(0, 10, &peers), vec![(1, 1)]);
         assert_eq!(s.in_flight_count(), 1, "completed pieces are not in flight");
         // A completed piece later rejected or lost is dropped and becomes requestable.
-        s.on_complete_withheld(1);
+        s.on_complete_held(1);
         s.on_drop(0);
         assert_eq!(s.assign(0, 10, &peers), vec![(1, 0)]);
         // Once the cursor passes completed pieces, their bookkeeping is pruned.
-        s.on_complete_withheld(0);
+        s.on_complete_held(0);
         assert_eq!(s.assign(2, 10, &peers), vec![(1, 2)]);
         assert!(s.completed.is_empty());
         // Retained completions survive clearing in-flight work on reconnect.
-        s.on_complete_withheld(2);
+        s.on_complete_held(2);
         s.clear_in_flight();
         assert_eq!(s.assign(2, 10, &peers), vec![(1, 3)]);
+    }
+
+    #[test]
+    fn held_completions_out_of_order_stay_sorted_and_deduplicated() {
+        // #597: completions arrive mostly in order, sometimes out of order or repeated.
+        let mut s = Scheduler::new(1);
+        for piece in [3, 5, 4, 5, 1, 3] {
+            s.on_complete_held(piece);
+        }
+        assert_eq!(s.completed, vec![1, 3, 4, 5]);
+        s.on_drop(4);
+        assert_eq!(s.completed, vec![1, 3, 5]);
+        let peers = [peer(1, 0, 10, true, 0)];
+        assert_eq!(s.assign(2, 10, &peers), vec![(1, 2)]);
+        assert_eq!(s.completed, vec![3, 5], "pruned below the cursor");
     }
 
     #[test]
@@ -623,8 +1066,12 @@ mod tests {
     }
 
     fn addr() -> SocketAddrV4 {
-        use std::net::Ipv4Addr;
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)
+    }
+
+    /// A synthetic private-range address; `host` picks the host, `port` the connection.
+    fn host_addr(host: u32, port: u16) -> SocketAddrV4 {
+        SocketAddrV4::new(Ipv4Addr::from(0x0a00_0000 | host), port)
     }
 
     fn win(min: i64, max: i64) -> LivePosition {
@@ -822,6 +1269,87 @@ mod tests {
     }
 
     #[test]
+    fn a_timed_out_piece_is_reissued_to_another_covering_peer() {
+        let mut active = ActivePeers::new();
+        // Peer 1's narrow window wins piece 10 on the tie-break; peer 2 takes 11 and 12.
+        active.insert(1, addr(), win(0, 10));
+        active.insert(2, addr(), win(0, 12));
+        active.set_unchoked(1, true);
+        active.set_unchoked(2, true);
+        let mut scheduler = Scheduler::new(4);
+        let first = active.assign(&mut scheduler, 10, 12);
+        assert!(first.contains(&PeerAssignment {
+            peer_id: 1,
+            piece: 10
+        }));
+        assert_eq!(active.in_flight_count(2), 2);
+
+        // Peer 1 never sends piece 10. It still has more spare slots than peer 2, but
+        // the retry must not go back to it while peer 2 covers the piece.
+        active.reissue(&mut scheduler, 10);
+        assert_eq!(
+            active.assign(&mut scheduler, 10, 12),
+            vec![PeerAssignment {
+                peer_id: 2,
+                piece: 10
+            }]
+        );
+
+        // With no other covering peer, the silent one is still the last resort.
+        active.remove(2);
+        active.reissue(&mut scheduler, 10);
+        assert_eq!(
+            active.assign(&mut scheduler, 10, 12),
+            vec![PeerAssignment {
+                peer_id: 1,
+                piece: 10
+            }]
+        );
+        active.complete_everywhere(10);
+        assert!(active.reissued.is_empty());
+    }
+
+    #[test]
+    fn a_released_retry_still_avoids_the_silent_peer() {
+        let mut active = ActivePeers::new();
+        active.insert(1, addr(), win(0, 10));
+        active.insert(2, addr(), win(0, 12));
+        active.set_unchoked(1, true);
+        active.set_unchoked(2, true);
+        let mut scheduler = Scheduler::new(1);
+        let first = active.assign(&mut scheduler, 10, 12);
+        assert_eq!(
+            first,
+            vec![
+                PeerAssignment {
+                    peer_id: 1,
+                    piece: 10
+                },
+                PeerAssignment {
+                    peer_id: 2,
+                    piece: 11
+                }
+            ]
+        );
+
+        // Piece 10 times out while peer 2 is full, so nothing can take it and the pool
+        // releases the stale slot. Peer 2 then frees up: the retry must go to peer 2,
+        // although the released silent peer 1 now ties with it on capacity.
+        active.reissue(&mut scheduler, 10);
+        assert!(active.assign(&mut scheduler, 10, 12).is_empty());
+        active.release_everywhere(10);
+        scheduler.on_complete(11);
+        active.complete_everywhere(11);
+        assert_eq!(
+            active.assign(&mut scheduler, 10, 12),
+            vec![PeerAssignment {
+                peer_id: 2,
+                piece: 10
+            }]
+        );
+    }
+
+    #[test]
     fn cancelling_an_unsent_retry_releases_only_the_new_peer_slot() {
         let mut active = ActivePeers::new();
         active.insert(1, addr(), win(0, 0));
@@ -871,5 +1399,124 @@ mod tests {
         assert!(scheduler
             .assign_with_queue_slots(0, 10_000, &[peer(1, 0, 10_000, true, 4)], &slots,)
             .is_empty());
+    }
+
+    /// The per-host top two by full scan: each host's highest edge, two highest hosts.
+    fn scanned_top_two(peers: &ActivePeers) -> Option<(u64, Option<u64>)> {
+        let mut best: BTreeMap<Ipv4Addr, u64> = BTreeMap::new();
+        for peer in peers.peers.values() {
+            let edge = best.entry(peer.host).or_default();
+            *edge = (*edge).max(peer.max_piece);
+        }
+        let mut edges: Vec<u64> = best.into_values().collect();
+        edges.sort_unstable_by(|a, b| b.cmp(a));
+        edges.first().map(|&first| (first, edges.get(1).copied()))
+    }
+
+    /// Every held vote is a live connection's current edge on its own host, and the two
+    /// slots name distinct hosts, highest first.
+    fn assert_top_edges_consistent(peers: &ActivePeers) {
+        for vote in peers.top_edges.iter().flatten() {
+            let peer = peers.peers.get(&vote.id).expect("held vote is a live peer");
+            assert_eq!((peer.host, peer.max_piece), (vote.host, vote.edge));
+        }
+        match peers.top_edges {
+            [Some(high), Some(low)] => {
+                assert_ne!(high.host, low.host);
+                assert!(high.edge >= low.edge);
+            }
+            [None, Some(_)] => panic!("second slot held without a first"),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn incremental_top_two_edges_match_a_full_scan() {
+        // Deterministic xorshift walks over inserts (including re-registrations on another
+        // host), raises, shrinks and removals, with several connections per host (#598).
+        for seed in [
+            0x9e37_79b9_7f4a_7c15u64,
+            0x0123_4567_89ab_cdef,
+            0xdead_beef_cafe_f00d,
+            0x5555_aaaa_3333_cccc,
+            1,
+        ] {
+            let mut state = seed;
+            let mut rand = move |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % bound
+            };
+            let mut peers = ActivePeers::new();
+            for _ in 0..50_000 {
+                let id = rand(12);
+                match rand(6) {
+                    0 => {
+                        let addr = host_addr(rand(4) as u32, 6000 + rand(3) as u16);
+                        peers.insert(id, addr, win(0, rand(64) as i64));
+                    }
+                    1 => {
+                        peers.remove(id);
+                    }
+                    2 => peers.update_window(id, 0, rand(64)),
+                    _ => {
+                        let edge = peers.peers.get(&id).map_or(0, |peer| peer.max_piece);
+                        peers.update_window(id, 0, edge + rand(4));
+                    }
+                }
+                assert_eq!(
+                    peers.top_two_edges(),
+                    scanned_top_two(&peers),
+                    "seed {seed:#x}"
+                );
+                assert_top_edges_consistent(&peers);
+            }
+        }
+    }
+
+    #[test]
+    fn top_two_edges_tracks_the_two_highest_windows_including_ties() {
+        let mut peers = ActivePeers::new();
+        assert_eq!(peers.top_two_edges(), None);
+        peers.insert(1, host_addr(1, 6000), win(0, 50));
+        assert_eq!(peers.top_two_edges(), Some((50, None)));
+        peers.insert(2, host_addr(2, 6000), win(0, 90));
+        peers.insert(3, host_addr(3, 6000), win(0, 70));
+        assert_eq!(peers.top_two_edges(), Some((90, Some(70))));
+        peers.update_window(1, 0, 90);
+        assert_eq!(peers.top_two_edges(), Some((90, Some(90))));
+        peers.remove(2);
+        assert_eq!(peers.top_two_edges(), Some((90, Some(70))));
+    }
+
+    /// #598: a second port on one host (a PEX-advertised candidate, or two outbound
+    /// candidates on one host) cannot supply the corroborating second edge.
+    #[test]
+    fn connections_from_one_host_share_one_edge_vote() {
+        let mut peers = ActivePeers::new();
+        peers.insert(1, host_addr(1, 6000), win(0, 100));
+        peers.insert(2, host_addr(2, 6000), win(0, 100));
+        // The first host dials in on another port and both its connections run ahead.
+        peers.insert(3, host_addr(1, 7000), win(0, 900));
+        assert_eq!(peers.top_two_edges(), Some((900, Some(100))));
+        peers.update_window(1, 0, 950);
+        assert_eq!(peers.top_two_edges(), Some((950, Some(100))));
+
+        // The host's weaker connection changing does not move its vote.
+        peers.update_window(3, 0, 400);
+        assert_eq!(peers.top_two_edges(), Some((950, Some(100))));
+        // When its best connection shrinks or leaves, the host's other connection votes.
+        peers.remove(1);
+        assert_eq!(peers.top_two_edges(), Some((400, Some(100))));
+
+        // A lone host, however many sockets it holds, is one vote.
+        let mut lone = ActivePeers::new();
+        lone.insert(1, host_addr(9, 6000), win(0, 100));
+        lone.insert(2, host_addr(9, 6001), win(0, 500));
+        assert_eq!(lone.top_two_edges(), Some((500, None)));
+        // A re-registered id that moved host is recounted on its new host.
+        lone.insert(2, host_addr(8, 6000), win(0, 500));
+        assert_eq!(lone.top_two_edges(), Some((500, Some(100))));
     }
 }

@@ -66,6 +66,12 @@ impl ace_engine::provider::VodContent for MemoryVod {
             self.0.slice(start as usize..=end as usize),
         ))))
     }
+    fn files(&self) -> Option<&[ace_swarm::types::VodFile]> {
+        None
+    }
+    async fn prepare_file(&self, _index: usize) -> Result<(), ace_engine::provider::ProviderError> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -496,6 +502,7 @@ fn synthetic_app(manager: Arc<StreamManager>) -> axum::Router {
         experimental_ace_compat: true,
         search: None,
         origin_hls: None,
+        hls_as_ts: None,
         broadcasts: None,
     })
 }
@@ -583,6 +590,7 @@ async fn vod_http_contract_is_identical_with_normalization_enabled_or_disabled()
             experimental_ace_compat: true,
             search: None,
             origin_hls: None,
+            hls_as_ts: None,
             broadcasts: None,
         });
         let mut observed = Vec::new();

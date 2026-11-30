@@ -96,9 +96,9 @@ Download the archive for your platform from the
 Linux x86_64:
 
 ```bash
-curl -LO https://github.com/outpace-stream/outpace-engine/releases/download/v1.2.1/outpace-1.2.1-x86_64-unknown-linux-musl.tar.gz
-tar -xzf outpace-1.2.1-x86_64-unknown-linux-musl.tar.gz
-sudo install -m 0755 outpace-1.2.1-x86_64-unknown-linux-musl/outpace /usr/local/bin/outpace
+curl -LO https://github.com/outpace-stream/outpace-engine/releases/download/v1.4.0/outpace-1.4.0-x86_64-unknown-linux-musl.tar.gz
+tar -xzf outpace-1.4.0-x86_64-unknown-linux-musl.tar.gz
+sudo install -m 0755 outpace-1.4.0-x86_64-unknown-linux-musl/outpace /usr/local/bin/outpace
 ```
 
 On Windows, unzip the archive and use `outpace.exe`. The
@@ -135,7 +135,7 @@ A cold start takes 20–60 seconds while Outpace finds peers and buffers.
 
 ```bash
 docker run -d --name outpace -p 127.0.0.1:6878:6878 -p 8621:8621/tcp \
-  -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.2.1
+  -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.4.0
 ```
 
 For a production setup, use the repository's [`compose.yml`](compose.yml) and
@@ -147,9 +147,7 @@ For a production setup, use the repository's [`compose.yml`](compose.yml) and
   No handshake is needed.
 - **Apps built for the Ace Stream engine:** point them at Outpace as they are. The supported
   `/ace/getstream?id=…`, `/ace/manifest.m3u8` and `/server/api` routes are on by default; set
-  `OUTPACE_ACE_COMPAT=0` to turn them off. For the v1.2.1 examples above, set
-  `OUTPACE_ACE_COMPAT=1` explicitly (pass `-e OUTPACE_ACE_COMPAT=1` before the image name
-  in Docker).
+  `OUTPACE_ACE_COMPAT=0` to turn them off.
 
 The HTTP API has no authentication, so keep it on `127.0.0.1` or behind a proxy. Only TCP 8621
 (the peer port) is meant to be public. See
@@ -166,7 +164,7 @@ The HTTP API has no authentication, so keep it on `127.0.0.1` or behind a proxy.
 | VOD | Single-file VOD with per-piece verification and byte-range seeking. |
 | Peer participation | Uploads and accepts inbound peers by default, like the official engine. Download-only mode is one setting away. |
 | Broadcasting | Publish your own signed swarm from HTTP, RTMP or an HTTP pull source, or from encrypted SRT in builds that include it. |
-| Timeshift and HLS origins | Per-viewer rewind of live HLS, and a guarded relay for descriptors that point at HLS servers. Available from v1.0.0 ([details](https://github.com/outpace-stream/outpace-engine/wiki/Releases-and-Versions#v100-highlights)). |
+| Timeshift and HLS origins | Per-viewer rewind of live HLS, and a guarded relay for descriptors that point at HLS servers. Available from v1.0.0 ([details](https://github.com/outpace-stream/outpace-engine/wiki/Releases-and-Versions#v100-first-stable-release)). |
 
 ## Documentation
 
@@ -183,7 +181,8 @@ The HTTP API has no authentication, so keep it on `127.0.0.1` or behind a proxy.
 | Fix a problem | [Troubleshooting](https://github.com/outpace-stream/outpace-engine/wiki/Troubleshooting) |
 | See it running on a TV, a router, a single-board computer or a home server | [Success stories](https://github.com/outpace-stream/outpace-engine/wiki/Success-Stories) |
 
-The [user wiki](https://github.com/outpace-stream/outpace-engine/wiki) is generated from
+The [user wiki](https://github.com/outpace-stream/outpace-engine/wiki) and the
+[documentation site](https://outpace-stream.github.io/outpace-engine/) are both generated from
 [`docs/wiki/`](docs/wiki); edit it there.
 
 Technical reference:

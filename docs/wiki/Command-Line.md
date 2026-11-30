@@ -45,19 +45,19 @@ outpace play --vod acestream://0123456789abcdef0123456789abcdef01234567 > movie.
 
 | Flag | Meaning |
 | --- | --- |
-| `--vod` | Treat the input as a single-file VOD. Every piece is checked against its hash before it is written, and the command exits when the file is complete. |
+| `--vod` | Treat the input as a VOD. Every piece is checked against its hash before it is written, and the command exits when the file is complete. A multi-file torrent needs `index=<n>` in the URI; see [Multi-file VOD](Playing-Streams#multi-file-vod). |
 | `--peer IP:PORT` | An extra IPv4 bootstrap peer. Repeat it for several. In [private mode](Private-Peer-Mode) it must be in the allowlist. |
 
 ### Accepted inputs
 
 | Form | Meaning |
 | --- | --- |
-| `acestream://<content-id>` | A content id (40 hex characters). The only option accepted after `?` is `index=0`. |
+| `acestream://<content-id>` | A content id (40 hex characters). The only option accepted after `?` is `index`: `index=0` for live, or any zero-based file index with `--vod`. |
 | `acestream:?content_id=<id>` | The same, in query form. |
 | `acestream:?infohash=<hash>` | An infohash. It needs a verified descriptor from the catalog. |
 | `acestream:?url=<encoded URL>` | A transport-file URL. Percent-encode its own query, e.g. `%26` for `&`. |
 | `acestream:?magnet=<encoded magnet>` | A BitTorrent v1 magnet, reduced to its infohash. |
-| `https://host/path.acelive?a=1&b=2` | A transport-file URL given directly. Use this form when the URL has its own `&` query. |
+| `https://host/path.acelive?a=1&b=2` | A transport-file URL given directly. Use this form when the URL has its own `&` query. It can't carry a file index; for one file of a multi-file torrent use `acestream:?url=<encoded URL>&index=<n>`. |
 | `magnet:?xt=urn:btih:<hash>` | A v1 magnet (40 hex or 32 base32 characters). `urn:btmh:` (v2) isn't supported. |
 | `local:<alias>` | A local descriptor in [private peer mode](Private-Peer-Mode). |
 
@@ -91,26 +91,33 @@ can feed it.
 ```bash
 outpace broadcast my-channel
 outpace broadcast my-channel --public-host stream.example.com
+outpace broadcast my-channel --register
 ```
 
 | Argument | Meaning |
 | --- | --- |
 | `<name>` | 1–64 ASCII letters, digits, `.`, `_` or `-`. Not `.` or `..`. |
-| `--public-host HOST` | Host name or address used in the printed URLs. Defaults to the bind address. |
+| `--public-host HOST` | Host name or address used in the printed URLs. Defaults to the bind address. A host name is also added to the HTTP API's [allowed host names](Configuration#allowed-host-names) for this run. |
+| `--register` | (edge) Register this broadcast with the AceStream catalog so stock AceStream clients can play it. This publishes the descriptor (trackers, public key) to the catalog operator and **cannot be undone**. The choice is saved with the broadcast and kept on later runs without the flag; only deleting the broadcast clears it. See [Registering with the AceStream catalog](Broadcasting#registering-with-the-acestream-catalog). |
 
 On standard error it prints:
 
 - the raw HTTP ingest URL, `http://<host>:<port>/broadcast/<name>`;
 - the RTMP ingest URL, `rtmp://<host>:<port>/live/<name>`;
-- the broadcast's `acestream://` link (the descriptor hash);
-- with `OUTPACE_BROADCAST_CATALOG_REGISTER=1`, a note that the catalog link follows in the log
-  once [registration](Broadcasting#registering-with-the-acestream-catalog) succeeds.
+- when the broadcast already has a saved catalog id, first its catalog `acestream://` link,
+  labelled as the link for stock AceStream clients;
+- the broadcast's descriptor-hash `acestream://` link, labelled Outpace-only when a catalog
+  link is also shown;
+- when registration is on (through `--register`, a saved choice, a profile or
+  `OUTPACE_BROADCAST_CATALOG_REGISTER=1`) but no catalog id is known yet, a note that the
+  catalog link follows in the log once
+  [registration](Broadcasting#registering-with-the-acestream-catalog) succeeds.
 
 The command:
 
 - always turns inbound peer serving on, because a broadcast needs it;
 - refuses to run in private peer mode, or with `OUTPACE_PROXY_MODE=on`
-  (see [Outbound Proxy](Outbound-Proxy));
+  (see [Outbound Proxy](Outbound-Proxy)), with or without `--register`;
 - applies the name's profile from `OUTPACE_BROADCAST_OPTIONS`, if there is one.
 
 ## `outpace service` (Windows)
@@ -146,7 +153,7 @@ It reads no other settings and doesn't start anything.
 ## `--version` and `--help`
 
 ```bash
-outpace --version      # e.g. "outpace 1.2.1"
+outpace --version      # e.g. "outpace 1.4.0"
 outpace --help
 outpace play --help
 ```
@@ -161,11 +168,11 @@ The image's entry point is `outpace` and its default command is `serve`, so argu
 the image name:
 
 ```bash
-docker run --rm ghcr.io/outpace-stream/outpace-engine:1.2.1 --version
-docker run --rm -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.2.1 \
+docker run --rm ghcr.io/outpace-stream/outpace-engine:1.4.0 --version
+docker run --rm -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.4.0 \
   play acestream://0123456789abcdef0123456789abcdef01234567 > live.ts
 docker run -d -p 127.0.0.1:6878:6878 -p 127.0.0.1:1935:1935 -p 8621:8621/tcp \
-  -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.2.1 broadcast my-channel
+  -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.4.0 broadcast my-channel
 ```
 
 ## Related pages

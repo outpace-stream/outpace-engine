@@ -2,11 +2,26 @@ use super::*;
 #[cfg(test)]
 mod activation_tests;
 #[cfg(test)]
+mod delivery_tests;
+#[cfg(test)]
 mod drain_tests;
+#[cfg(test)]
+mod inbound_tests;
+#[cfg(test)]
+mod ineligible_tests;
+#[cfg(test)]
+mod live_have_tests;
+#[cfg(test)]
+mod live_head_tests;
+#[cfg(test)]
+mod output_bench;
 #[cfg(test)]
 mod output_schedules;
 mod publication;
 mod reciprocal;
+pub(in crate::live_session) mod refresh;
+#[cfg(test)]
+mod refresh_tests;
 use publication::PublicationOperation;
 
 type OutputReservation = std::pin::Pin<
@@ -31,12 +46,23 @@ enum WakeOutcome {
     End(FollowEnd),
 }
 
+/// Drop a refill the pool does not take. A declined inbound peer goes back to the listener
+/// task, which serves it with the seeder (#589); any other transport just closes.
+fn decline(inbound: Option<inbound::InboundReturn>, upstream: ConnectedUpstream) -> WakeOutcome {
+    if let Some(back) = inbound {
+        back.decline(upstream);
+    }
+    WakeOutcome::Continue
+}
+
 // Fields owning resources follow the original locals' reverse declaration order.
 // In particular peers retire before connect tasks, channel endpoints, then stats.
 pub(super) struct PoolActor<'a> {
     pub(super) output_reservation: Option<OutputReservation>,
     pub(super) activation: Option<activation::Activation>,
     pub(super) reciprocal: reciprocal::Reciprocal,
+    /// Lagging-upstream replacement state (#601).
+    pub(super) refresh: refresh::UpstreamRefresh,
     pub(super) publication: Option<PublicationOperation>,
     pub(super) closed_peer_events: BTreeMap<u64, (SocketAddrV4, usize)>,
     pub(super) observed_retry: Instant,
@@ -50,6 +76,8 @@ pub(super) struct PoolActor<'a> {
     pub(super) learned_pending: HashSet<SocketAddrV4>,
     pub(super) learned_connects:
         tokio::task::JoinSet<(SocketAddrV4, Option<PeerConnectFailure>, bool)>,
+    /// Inbound adoption (#589): registration and the adopted peer, if any.
+    pub(super) inbound: inbound::PoolInbound,
     pub(super) pex_tx: mpsc::Sender<PoolRefill>,
     pub(super) refill_rx: mpsc::Receiver<PoolRefill>,
     pub(super) event_rx: mpsc::Receiver<PeerEvent>,
@@ -75,6 +103,12 @@ pub(super) struct PoolActor<'a> {
 impl PoolActor<'_> {
     pub(super) async fn run(mut self) -> FollowEnd {
         let result = catch_owned_panic(self.run_inner()).await;
+        // The next pool keeps the replacement pacing (#601). An open reservation ends with
+        // this pool: log its summary like any other end and release what it declined.
+        self.continuity.refresh_backoff = self.refresh.backoff();
+        if let Some(end) = self.refresh.end_with_pool() {
+            self.finish_reservation(end, Instant::now());
+        }
         self.activation.take();
         self.gossip.take();
         self.learned_connects.abort_all();
@@ -221,6 +255,9 @@ impl PoolActor<'_> {
                     lost: self.loss_count,
                 };
             }
+            // Replace a lagging upstream before this turn reschedules, so its released
+            // requests go straight to the peers that stay (#601).
+            self.replace_lagging_upstream(now);
             // Self-heal a single stuck piece well before the whole-pool stale timeout: re-request
             // pieces outstanding past the request timeout (to a faster peer where possible) and
             // skip a piece evicted from every upstream window.
@@ -238,11 +275,16 @@ impl PoolActor<'_> {
                 advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece)
                     .await;
             record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
+            self.release_departed_inbound();
+            self.retire_lone_inbound();
             if self.peers.is_empty() && !self.continuity.has_delivery_work() {
                 return FollowEnd::PeerLost(self.loss_count);
             }
             self.peer_count
                 .store(self.peers.len() as u32, Ordering::Relaxed);
+            if let Some(registration) = &self.inbound.registration {
+                registration.publish(self.admission_floor(now), self.inbound_room());
+            }
 
             // Wake at least every configured request-check interval for credit
             // admission and retransmit checks, even while no peer sends anything.
@@ -287,7 +329,7 @@ impl PoolActor<'_> {
             let event = match pending_event {
             Some(event) => PoolWake::Peer(Some(event)),
             None if reciprocal_completed => PoolWake::Reciprocal(None),
-            None if ready => PoolWake::Publication,
+            None if ready => PoolWake::Publication(None),
             None if output_completed => PoolWake::Stats,
             None => match tokio::time::timeout(wait, async {
                 tokio::select! {
@@ -305,8 +347,9 @@ impl PoolActor<'_> {
                         if !worker_cleanup_completed && self.continuity.workers.poll_retired(cx).is_ready() {
                             return std::task::Poll::Ready(PoolWake::WorkerCleanup);
                         }
+                        let before = self.publication.as_ref().map(publication::PublicationOperation::piece);
                         if publication::poll_operation(&mut self.publication, self.continuity, self.store, cx) {
-                            return std::task::Poll::Ready(PoolWake::Publication);
+                            return std::task::Poll::Ready(PoolWake::Publication(publication::stored_piece(before, &self.publication, self.continuity)));
                         }
                         std::task::Poll::Pending
                     }), if self.publication.is_some() || (!worker_cleanup_completed && self.continuity.workers.has_retired()) => event,
@@ -344,6 +387,170 @@ impl PoolActor<'_> {
                 return end;
             }
         }
+    }
+
+    /// The adopted inbound peer's id, while it is still an active upstream.
+    fn adopted_inbound(&self) -> Option<u64> {
+        self.inbound
+            .adopted
+            .map(|(id, _)| id)
+            .filter(|id| self.peers.contains_key(id))
+    }
+
+    /// Whether this pool takes an inbound peer now (#589). Only after output exists: before
+    /// the first byte a fresher window moves the head and counts as start corroboration
+    /// (#170, #521), which an unsolicited peer must never do. Then only while no inbound peer
+    /// is adopted, nothing is being activated, and a slot is free, so an inbound peer never
+    /// displaces an upstream we dialled.
+    fn inbound_room(&self) -> bool {
+        self.continuity.emitted > 0
+            && self.continuity.startup_deadline.is_none()
+            && self.activation.is_none()
+            && self.adopted_inbound().is_none()
+            && self.peers.len() < self.live_recovery.max_active_upstreams
+    }
+
+    /// The cursor and corroborated head refill holds a candidate to while the slot a
+    /// lagging-upstream replacement freed is reserved for a fresh peer (#601). `None`
+    /// admits any peer that can resume.
+    fn freshness_gate(&self, now: Instant) -> Option<refresh::Freshness> {
+        (self.refresh.holding()
+            && self.continuity.emitted > 0
+            && self.continuity.startup_deadline.is_none()
+            && self.refresh.gate_applies(
+                now,
+                self.peers.len(),
+                self.live_recovery.max_active_upstreams,
+            ))
+        .then(|| refresh::Freshness::of(self.continuity))
+    }
+
+    /// The lowest window end refill admits now: the resume floor, raised by the freshness
+    /// gate when it applies. Published for inbound adoption, so the listener only offers
+    /// peers the pool would take.
+    fn admission_floor(&self, now: Instant) -> u64 {
+        let floor = self.continuity.resume_floor();
+        self.freshness_gate(now)
+            .map_or(floor, |freshness| floor.max(freshness.admission_floor()))
+    }
+
+    /// Replace at most one lagging upstream of a full pool (#601). The freed slot goes
+    /// through the usual refill, whose freshness gate holds out for a fresher peer.
+    fn replace_lagging_upstream(&mut self, now: Instant) {
+        if let Some(end) = self.refresh.expire(now) {
+            self.finish_reservation(end, now);
+            // Fill the slot now rather than at the next candidate retry.
+            self.maybe_refill(false);
+        }
+        let max = self.live_recovery.max_active_upstreams;
+        if max < 2
+            || self.peers.len() < max
+            || self.continuity.emitted == 0
+            || self.continuity.startup_deadline.is_some()
+            || self.activation.is_some()
+            || !self
+                .refresh
+                .due(now, self.live_recovery.request_check_interval())
+        {
+            return;
+        }
+        let freshness = refresh::Freshness::of(self.continuity);
+        let views: Vec<refresh::UpstreamView> = self
+            .peers
+            .iter()
+            .map(|(&id, peer)| refresh::UpstreamView {
+                id,
+                min_piece: peer.min_piece,
+                max_piece: peer.max_piece,
+                in_flight: self.continuity.active_peers.in_flight_count(id),
+                unchoked: self.continuity.active_peers.is_unchoked(id),
+                produced_output: peer.produced_output,
+            })
+            .collect();
+        let Some(victim) = self.refresh.lagging_victim(now, freshness, &views) else {
+            return;
+        };
+        // An adopted inbound peer is closed once it is the last upstream
+        // (`retire_lone_inbound`), so evicting the only other outbound peer would end a
+        // pool that is still serving media.
+        let inbound = self.adopted_inbound();
+        if !self
+            .peers
+            .keys()
+            .any(|&id| id != victim && Some(id) != inbound)
+        {
+            return;
+        }
+        let active = self.peers.values().map(|peer| peer.addr).collect();
+        if !self
+            .candidates
+            .has_untried(now, &active, &self.learned_pending)
+        {
+            return;
+        }
+        let max_piece = self.peers.get(&victim).map_or(0, |peer| peer.max_piece);
+        let Some(addr) = drop_peer_runtime(victim, &mut self.peers, self.continuity) else {
+            return;
+        };
+        self.refresh.record_eviction(now, max_piece);
+        self.candidates
+            .cool_down(addr, now + refresh::LAGGING_PEER_COOLDOWN);
+        crate::alog!(
+            "[ace] {}: lagging upstream window max={max_piece} (next needed {}, corroborated head {}); replacing it",
+            self.seed.peer_policy.log_endpoint(addr),
+            freshness.next_needed,
+            freshness.head
+        );
+        self.peer_count
+            .store(self.peers.len() as u32, Ordering::Relaxed);
+        self.maybe_refill(false);
+    }
+
+    /// A reservation ended: make the candidates it declined dialable again and log one
+    /// summary line.
+    fn finish_reservation(&mut self, end: refresh::ReservationEnd, now: Instant) {
+        for &addr in &end.declined {
+            self.candidates.release_cool_down(addr, now);
+        }
+        crate::alog!(
+            "[ace] lagging-upstream slot reservation ended: {}; declined {} candidate(s) behind the freshness floor{}",
+            match end.outcome {
+                refresh::ReservationOutcome::Filled => "filled by a fresh peer",
+                refresh::ReservationOutcome::Unfilled => "no fresh peer, slot open to any peer",
+                refresh::ReservationOutcome::PoolEnded => "pool ended before a fresh peer arrived",
+            },
+            end.declined.len(),
+            end.best_declined
+                .map(|max| format!(" (best window max={max})"))
+                .unwrap_or_default()
+        );
+    }
+
+    /// Start the cooldown of an adopted inbound peer the pool dropped (stale, lost or
+    /// replaced) since the last turn.
+    fn release_departed_inbound(&mut self) {
+        if self.inbound.adopted.is_some() && self.adopted_inbound().is_none() {
+            self.inbound.release();
+        }
+    }
+
+    /// An adopted inbound peer never keeps a pool going on its own: alone it is the only
+    /// evidence of the live edge, which a peer that chose to dial us must not be. Close it,
+    /// so the pool reconnects through discovery as it would with no peers.
+    fn retire_lone_inbound(&mut self) {
+        let Some(id) = self.adopted_inbound() else {
+            return;
+        };
+        if self.peers.len() > 1 {
+            return;
+        }
+        if let Some(addr) = drop_peer_runtime(id, &mut self.peers, self.continuity) {
+            crate::alog!(
+                "[ace] {}: adopted inbound peer is the last upstream; closing it",
+                self.seed.peer_policy.log_endpoint(addr)
+            );
+        }
+        self.inbound.release();
     }
 
     // Retry wakes and rejected/stale refill receipts deliberately bypass active capacity.
@@ -399,7 +606,13 @@ impl PoolActor<'_> {
                 WakeOutcome::Continue
             }
             PoolWake::Stats | PoolWake::WorkerCleanup => WakeOutcome::Continue,
-            PoolWake::Publication => {
+            PoolWake::Publication(stored) => {
+                if let Some(piece) = stored {
+                    #[cfg(test)]
+                    self.reciprocal
+                        .record_announce(reciprocal::AnnouncePath::Select);
+                    self.announce_live_have(piece);
+                }
                 self.start_publication();
                 WakeOutcome::Continue
             }
@@ -451,18 +664,52 @@ impl PoolActor<'_> {
     }
 
     async fn on_refill(&mut self, upstream: PoolRefill) -> WakeOutcome {
-        let Some(upstream) =
+        let offered = matches!(upstream, PoolRefill::Inbound(_));
+        let Some((upstream, inbound)) =
             receive_pool_refill(upstream, &mut self.learned_pending, self.candidates)
         else {
-            self.maybe_refill(true);
+            // An offer the listener already took back used no refill opportunity of ours.
+            if !offered {
+                self.maybe_refill(true);
+            }
             return WakeOutcome::Continue;
         };
-        self.candidates
-            .learn(upstream.addr, CandidateKind::Discovered);
+        // An inbound peer's source port is ephemeral: never learn it as a dial candidate.
+        if inbound.is_none() {
+            self.candidates
+                .learn(upstream.addr, CandidateKind::Discovered);
+        } else if !self.candidates.policy().permits(upstream.addr)
+            || !self.inbound_room()
+            || self
+                .inbound
+                .registration
+                .as_ref()
+                .is_some_and(|registration| registration.cooling(*upstream.addr.ip()))
+            // One host, one pool connection: a second socket from a peer's address could
+            // otherwise add a vote for its own claimed edge (#560).
+            || self
+                .peers
+                .values()
+                .any(|p| p.addr.ip() == upstream.addr.ip())
+        {
+            // The listener's hint was stale; nothing has been written to the peer yet.
+            return decline(inbound, upstream);
+        }
         if self.peers.values().any(|p| p.addr == upstream.addr) {
-            return WakeOutcome::Continue;
+            return decline(inbound, upstream);
         }
         if !self.continuity.window_can_resume(&upstream.window) {
+            if inbound.is_some() {
+                // The floor moved after the listener checked it. The peer dialled us to
+                // download, so the seeder serves it rather than the connection closing (#571).
+                crate::alog!(
+                    "[ace] {}: inbound window max={} now below pool floor {}; returning to seeder",
+                    self.seed.peer_policy.log_endpoint(upstream.addr),
+                    upstream.window.max_piece,
+                    self.continuity.resume_floor()
+                );
+                return decline(inbound, upstream);
+            }
             crate::alog!(
                 "[ace] {}: background refill stale window min={} max={} cannot cover next needed piece {}; dropping",
                 self.seed.peer_policy.log_endpoint(upstream.addr),
@@ -494,6 +741,31 @@ impl PoolActor<'_> {
             ));
             return WakeOutcome::Continue;
         }
+        let now = Instant::now();
+        if let Some(freshness) = self.freshness_gate(now) {
+            let max_piece = upstream.window.max_piece.max(0) as u64;
+            // It could serve the cursor, but the slot a lagging upstream left is held for
+            // a fresher peer rather than one this far behind (#601). A declined candidate
+            // is held back only until the reservation ends, then it may take the slot;
+            // the reservation's end logs one summary line. Once the decline budget is
+            // used up, a candidate at least as fresh as the evicted upstream opens the
+            // slot and is admitted as usual (#606). An inbound peer behind the floor is
+            // declined without counting towards the budget.
+            if inbound.is_some() {
+                if max_piece < freshness.admission_floor() {
+                    return decline(inbound, upstream);
+                }
+            } else {
+                match self.refresh.screen(freshness, upstream.addr, max_piece) {
+                    refresh::Screening::Admit => (),
+                    refresh::Screening::Decline { until } => {
+                        self.candidates.cool_down(upstream.addr, until);
+                        return decline(inbound, upstream);
+                    }
+                    refresh::Screening::Opened(end) => self.finish_reservation(end, now),
+                }
+            }
+        }
         let active = self.peers.values().map(|peer| peer.addr).collect();
         if self
             .candidates
@@ -502,13 +774,15 @@ impl PoolActor<'_> {
         {
             // Preserve the opportunity of a less-explored peer still connecting
             // or queued. Dropping this older transport consumes no new opportunity.
-            return WakeOutcome::Continue;
+            return decline(inbound, upstream);
         }
-        let corroborates = self.continuity.startup_deadline.is_some()
-            && upstream.window.max_piece.max(0) as u64 >= self.continuity.head;
+        // Only a peer we dialled is independent evidence of the live edge.
+        let corroborates = inbound.is_none()
+            && self.continuity.startup_deadline.is_some()
+            && upstream.window.max_piece.max(0) as u64 >= self.continuity.request_head();
         if corroborates
             && self.peers.len() >= self.live_recovery.max_active_upstreams
-            && upstream.window.max_piece.max(0) as u64 == self.continuity.head
+            && upstream.window.max_piece.max(0) as u64 == self.continuity.request_head()
         {
             // Independent matching evidence is enough to start. Keep the sole
             // healthy provisional transport rather than churn it for capacity.
@@ -526,7 +800,7 @@ impl PoolActor<'_> {
         }
         let replacement = if self.peers.len() >= self.live_recovery.max_active_upstreams {
             if !corroborates {
-                return WakeOutcome::Continue;
+                return decline(inbound, upstream);
             }
             self.peers
                 .iter()
@@ -535,24 +809,34 @@ impl PoolActor<'_> {
         } else {
             None
         };
-        self.candidates
-            .learn(upstream.addr, CandidateKind::Discovered);
+        if inbound.is_none() {
+            self.candidates
+                .learn(upstream.addr, CandidateKind::Discovered);
+        }
         let peer_id = self.next_peer_id;
         self.next_peer_id += 1;
-        self.continuity.head = self
-            .continuity
-            .head
-            .max(upstream.window.max_piece.max(0) as u64);
-        self.continuity
-            .skip_far_behind_live(self.continuity.output_clock.now(Instant::now()));
+        // Once output exists, the claim joins the trusted head only after admission,
+        // alongside the other peers' edges (#560). An inbound claim never moves anything
+        // before then: its only vote is the one it casts once admitted.
+        if inbound.is_none() {
+            self.continuity
+                .note_candidate_claim(upstream.window.max_piece.max(0) as u64);
+            self.continuity
+                .skip_far_behind_live(self.continuity.output_clock.now(Instant::now()));
+        }
+        // The activation writes our handshake: from here the listener lets go of an inbound
+        // peer, and any later decline closes it.
+        let is_inbound = inbound.is_some();
+        drop(inbound);
         self.activation = Some(activation::Activation {
             addr: upstream.addr,
             peer_id,
             replacement,
+            inbound: is_inbound,
             write: activation::prepare_with_policy(
                 activation::Start {
                     cursor: self.continuity.reasm.next_needed(),
-                    head: self.continuity.head,
+                    head: self.continuity.trusted_head(),
                 },
                 upstream,
                 self.identity,
@@ -581,10 +865,19 @@ impl PoolActor<'_> {
         }
         let peer_id = job.peer_id;
         let replacement = job.replacement;
+        let inbound = job.inbound;
+        // The freshness gate as it stands now, not at dial receipt: the cursor and head
+        // may have moved while the handshake writes were pending (#601).
+        let now = Instant::now();
+        let gate = self.freshness_gate(now);
+        let gate_floor = gate.map(|freshness| freshness.admission_floor());
+        // A declined inbound peer has our handshake already, so it is closed, not served.
+        let mut declined = None;
         let result = result.map(|activation::Prepared { upstream, permit }| {
             let active = self.peers.values().map(|peer| peer.addr).collect();
-            let corroborates = self.continuity.startup_deadline.is_some()
-                && upstream.window.max_piece.max(0) as u64 >= self.continuity.head;
+            let corroborates = !inbound
+                && self.continuity.startup_deadline.is_some()
+                && upstream.window.max_piece.max(0) as u64 >= self.continuity.request_head();
             let eligible = self.continuity.window_can_resume(&upstream.window)
                 && !self.peers.values().any(|peer| peer.addr == upstream.addr)
                 && !self
@@ -592,13 +885,14 @@ impl PoolActor<'_> {
                     .exploration_cohort(Instant::now(), &active, &self.learned_pending)
                     .is_some_and(|cohort| self.candidates.explorations(upstream.addr) > cohort);
             if !eligible {
+                declined = Some(upstream.addr);
                 return None;
             }
             let candidate_max = upstream.window.max_piece.max(0) as u64;
             let full = self.peers.len() == self.live_recovery.max_active_upstreams;
             if full
                 && corroborates
-                && candidate_max == self.continuity.head
+                && candidate_max == self.continuity.request_head()
                 && replacement
                     .and_then(|id| self.peers.get(&id))
                     .is_some_and(|peer| peer.max_piece == candidate_max)
@@ -608,6 +902,7 @@ impl PoolActor<'_> {
                 self.continuity.startup_deadline = None;
                 self.continuity.output_budget(Instant::now());
                 self.continuity.last_progress = self.continuity.output_clock.now(Instant::now());
+                declined = Some(upstream.addr);
                 return None;
             }
             let valid = match replacement {
@@ -621,6 +916,17 @@ impl PoolActor<'_> {
                 }
             };
             if !valid {
+                declined = Some(upstream.addr);
+                return None;
+            }
+            if replacement.is_none() && gate_floor.is_some_and(|floor| candidate_max < floor) {
+                // The reserved last slot is held for a fresher peer. Held back only until
+                // the reservation ends, as at dial receipt.
+                if !inbound {
+                    self.candidates
+                        .cool_down(upstream.addr, self.refresh.reserved_until().unwrap_or(now));
+                }
+                declined = Some(upstream.addr);
                 return None;
             }
             let runtime = commit_upstream_peer(
@@ -638,6 +944,12 @@ impl PoolActor<'_> {
             );
             Some((runtime, corroborates))
         });
+        if let (true, Some(addr)) = (inbound, declined) {
+            crate::alog!(
+                "[ace] {}: inbound peer no longer eligible after activation; closing",
+                self.seed.peer_policy.log_endpoint(addr)
+            );
+        }
         match result {
             Ok(Some(((runtime, replaced), corroborates))) => {
                 let addr = runtime.addr;
@@ -662,7 +974,25 @@ impl PoolActor<'_> {
                     self.peers.len() + 1,
                     addr = self.seed.peer_policy.log_endpoint(addr)
                 );
+                if inbound {
+                    self.inbound.adopted = Some((peer_id, addr));
+                    self.inbound.last_addr = Some(addr);
+                }
+                // Only an admission into the reserved last slot ends the reservation; one
+                // that fills an ordinary vacancy leaves the slot held.
+                let gate = gate.filter(|_| replacement.is_none());
+                let max_piece = runtime.max_piece;
+                let unchoked = self.continuity.active_peers.is_unchoked(peer_id);
                 self.peers.insert(peer_id, runtime);
+                let peers = &self.peers;
+                let end =
+                    self.refresh
+                        .note_admitted(peer_id, now, gate, max_piece, unchoked, |id| {
+                            peers.contains_key(&id)
+                        });
+                if let Some(end) = end {
+                    self.finish_reservation(end, now);
+                }
                 self.peer_count
                     .store(self.peers.len() as u32, Ordering::Relaxed);
                 let newly_lost =
@@ -720,10 +1050,11 @@ impl PoolActor<'_> {
         match msg {
             PeerMessage::Unchoke => {
                 self.continuity.set_peer_unchoked(peer_id, true);
+                self.refresh.note_unchoked(peer_id);
                 crate::alog!(
                     "[ace] {addr}: UNCHOKE -> scheduling from piece {} toward head {}",
                     self.continuity.reasm.next_needed(),
-                    self.continuity.head,
+                    self.continuity.request_head(),
                     addr = self.seed.peer_policy.log_endpoint(addr)
                 );
                 let newly_lost =
@@ -736,10 +1067,10 @@ impl PoolActor<'_> {
                 self.continuity.set_peer_unchoked(peer_id, false);
             }
             PeerMessage::Have(p) => {
-                let old_head = self.continuity.head;
-                self.continuity.head = self.continuity.head.max(p as u64);
+                let old_head = self.continuity.request_head();
+                self.continuity.advertised_head = self.continuity.advertised_head.max(p as u64);
                 update_runtime_window(&mut self.peers, self.continuity, peer_id, p as u64);
-                made_activity |= self.continuity.head > old_head;
+                made_activity |= self.continuity.request_head() > old_head;
                 let newly_lost =
                     advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece)
                         .await;
@@ -751,8 +1082,9 @@ impl PoolActor<'_> {
                         .peers
                         .get(&peer_id)
                         .is_some_and(|peer| max_piece > peer.max_piece);
-                    if max_piece > self.continuity.head || window_advanced {
-                        self.continuity.head = self.continuity.head.max(max_piece);
+                    if max_piece > self.continuity.request_head() || window_advanced {
+                        self.continuity.advertised_head =
+                            self.continuity.advertised_head.max(max_piece);
                         update_runtime_window(&mut self.peers, self.continuity, peer_id, max_piece);
                         made_activity = true;
                         let newly_lost = advance_pool_requests(
@@ -765,7 +1097,7 @@ impl PoolActor<'_> {
                     }
                 }
             }
-            m @ PeerMessage::Piece { .. } => match self.on_piece(addr, m).await {
+            m @ PeerMessage::Piece { .. } => match self.on_piece(peer_id, addr, m).await {
                 PieceOutcome::Skip => return None,
                 PieceOutcome::Progress { activity, output } => {
                     made_activity = activity;
@@ -785,14 +1117,21 @@ impl PoolActor<'_> {
                 } else {
                     false
                 };
-                if should_unchoke {
-                    let _ = send_peer_command(
+                // A full queue drops the Unchoke; forget it so their next Interested
+                // retries. A closed worker's loss is accounted by its terminal event.
+                if should_unchoke
+                    && send_peer_command(
                         peer_id,
                         PeerMessage::Unchoke,
                         &mut self.peers,
                         self.continuity,
                     )
-                    .await;
+                    .await
+                        == PeerSend::Dropped
+                {
+                    if let Some(peer) = self.peers.get_mut(&peer_id) {
+                        peer.unchoked_peer = false;
+                    }
                 }
             }
             PeerMessage::Unknown { id: 6, payload } if self.seed.enabled => {
@@ -805,10 +1144,10 @@ impl PoolActor<'_> {
                     .peers
                     .get(&peer_id)
                     .is_some_and(|peer| piece > peer.max_piece);
-                if piece > self.continuity.head || window_advanced {
+                if piece > self.continuity.request_head() || window_advanced {
                     // Another upstream can advertise the shared head first. Its gossip
                     // must not suppress this producer's independently advancing window.
-                    self.continuity.head = self.continuity.head.max(piece);
+                    self.continuity.advertised_head = self.continuity.advertised_head.max(piece);
                     update_runtime_window(&mut self.peers, self.continuity, peer_id, piece);
                     made_activity = true;
                     let newly_lost = advance_pool_requests(
@@ -857,21 +1196,22 @@ impl PoolActor<'_> {
             PeerMessage::Unknown { id, ref payload } => {
                 let max_piece = read_window_max(payload);
                 let window_advanced = max_piece.is_some_and(|max_piece| {
-                    max_piece > self.continuity.head
+                    max_piece > self.continuity.request_head()
                         || self
                             .peers
                             .get(&peer_id)
                             .is_some_and(|peer| max_piece > peer.max_piece)
                 });
                 if let Some(max_piece) = max_piece.filter(|_| window_advanced) {
-                    if max_piece > self.continuity.head {
+                    if max_piece > self.continuity.request_head() {
                         crate::alog!(
                             "[ace] {addr}: live window update (msg id={id}) head {} -> {max_piece}",
-                            self.continuity.head,
+                            self.continuity.request_head(),
                             addr = self.seed.peer_policy.log_endpoint(addr)
                         );
                     }
-                    self.continuity.head = self.continuity.head.max(max_piece);
+                    self.continuity.advertised_head =
+                        self.continuity.advertised_head.max(max_piece);
                     update_runtime_window(&mut self.peers, self.continuity, peer_id, max_piece);
                     made_activity = true;
                     let newly_lost = advance_pool_requests(
@@ -916,7 +1256,7 @@ impl PoolActor<'_> {
         }
         None
     }
-    async fn on_piece(&mut self, addr: SocketAddrV4, m: PeerMessage) -> PieceOutcome {
+    async fn on_piece(&mut self, peer_id: u64, addr: SocketAddrV4, m: PeerMessage) -> PieceOutcome {
         let mut made_activity = false;
         let made_output = false;
 
@@ -932,6 +1272,13 @@ impl PoolActor<'_> {
             {
                 return PieceOutcome::Skip;
             }
+            // A piece refetched alone after a signature failure (#561) takes chunks only
+            // from its owner, so a second failure is attributable to that peer.
+            if !self.continuity.solo.is_empty()
+                && !self.continuity.solo.accepts(piece, peer_id, addr)
+            {
+                return PieceOutcome::Skip;
+            }
             let outcome = match self.continuity.reasm.add_live_chunk(
                 piece,
                 lc.chunk,
@@ -941,7 +1288,8 @@ impl PoolActor<'_> {
             ) {
                 Ok(outcome) => outcome,
                 Err(e) => {
-                    if e == ace_wire::WireError::SignatureRejected {
+                    let signature_rejected = e == ace_wire::WireError::SignatureRejected;
+                    if signature_rejected {
                         self.continuity
                             .recovery_event(RecoveryEvent::SignatureReject);
                     }
@@ -952,7 +1300,23 @@ impl PoolActor<'_> {
                         "[ace] {addr}: dropped piece {piece} block: {e:?}",
                         addr = self.seed.peer_policy.log_endpoint(addr)
                     );
+                    // Read the evidence before the piece's bookkeeping is released.
+                    let solo_owner = signature_rejected
+                        && !self.continuity.solo.is_empty()
+                        && self.continuity.solo.owned_by(piece, peer_id, addr);
+                    let single_source =
+                        signature_rejected && self.continuity.single_source(piece, addr);
                     self.continuity.release_rejected_piece(piece);
+                    if signature_rejected {
+                        self.attribute_signature_failure(
+                            peer_id,
+                            addr,
+                            piece,
+                            solo_owner,
+                            single_source,
+                        )
+                        .await;
+                    }
                     let newly_lost = advance_pool_requests(
                         &mut self.peers,
                         self.continuity,
@@ -964,6 +1328,9 @@ impl PoolActor<'_> {
                 }
             };
             if outcome.completed {
+                if !self.continuity.solo.is_empty() {
+                    self.continuity.solo.complete(piece);
+                }
                 if !self.continuity.stats_scan.pending() {
                     self.continuity.invalidate_stats();
                 }
@@ -981,6 +1348,11 @@ impl PoolActor<'_> {
                 }
             }
             if outcome.contributed {
+                if !self.continuity.solo.is_empty() {
+                    self.continuity
+                        .solo
+                        .touch(piece, self.continuity.output_clock.now(Instant::now()));
+                }
                 self.continuity
                     .piece_producers
                     .entry(piece)
@@ -996,9 +1368,12 @@ impl PoolActor<'_> {
             if outcome.contributed && !outcome.completed {
                 self.continuity
                     .note_chunk(piece, lc.chunk, self.chunks_per_piece);
-            } else if self.continuity.reasm.completed_live_piece(piece).is_some() {
+            } else if self.continuity.reasm.ready_piece(piece).is_some() {
+                // Every held piece completes in the scheduler, including one that is not
+                // eligible for publication (#602): publication rejects that one on its own,
+                // and a held piece must never be downloaded again.
                 self.continuity.received_chunks.remove(&piece);
-                self.continuity.complete_scheduled(piece);
+                self.continuity.complete_scheduled(piece, true);
                 self.continuity.active_peers.complete_everywhere(piece);
                 self.continuity.requested_at.remove(&piece);
             }
@@ -1018,6 +1393,54 @@ impl PoolActor<'_> {
             output: made_output,
         }
     }
+    /// A completed piece failed its source signature (#561). The piece goes solo, so
+    /// the next peer fetches all of it alone. Only a failed solo fetch proves its owner
+    /// bad: that peer is disconnected and kept out of selection. A first failure, from
+    /// one peer or several, penalises nobody, so a lone transiently wrong upstream is
+    /// retried rather than banned.
+    async fn attribute_signature_failure(
+        &mut self,
+        peer_id: u64,
+        addr: SocketAddrV4,
+        piece: u64,
+        solo_owner: bool,
+        single_source: bool,
+    ) {
+        let log_addr = self.seed.peer_policy.log_endpoint(addr);
+        if !self.continuity.solo.mark(piece) {
+            crate::alog!("[ace] piece {piece}: solo refetch tracker full; retrying from the pool");
+        }
+        if !solo_owner {
+            if single_source {
+                crate::alog!(
+                    "[ace] {log_addr}: piece {piece} failed source signature; penalising none on a first failure, refetching from one peer"
+                );
+            } else {
+                crate::alog!(
+                    "[ace] piece {piece}: failed source signature with blocks from several peers; penalising none, refetching from one peer"
+                );
+            }
+            return;
+        }
+        crate::alog!(
+            "[ace] {log_addr}: solo fetch of piece {piece} failed source signature; disconnecting and avoiding it for {:?}",
+            reconnect::REJECTED_PEER_COOLDOWN
+        );
+        // The ordinary loss path also refreshes stale source transports when the
+        // last producer goes; an empty pool ends after this message is handled.
+        handle_pool_peer_loss(
+            peer_id,
+            &mut self.peers,
+            self.continuity,
+            self.chunks_per_piece,
+            self.candidates,
+            &mut self.loss_count,
+            self.peer_count,
+        )
+        .await;
+        self.candidates.rejected(addr, Instant::now());
+    }
+
     fn start_output(&mut self) {
         if self.output_reservation.is_none() {
             self.continuity.settle_prefetch_floor();
@@ -1047,6 +1470,7 @@ impl PoolActor<'_> {
                 seed: self.seed,
                 downloaded: self.downloaded,
                 tx: self.tx,
+                adopted_inbound: self.inbound.last_addr,
             },
             result,
         )
@@ -1082,6 +1506,8 @@ struct OutputContext<'a> {
     seed: &'a SeedConfig,
     downloaded: &'a Arc<AtomicU64>,
     tx: &'a mpsc::Sender<LiveOutput>,
+    /// The latest adopted inbound peer's ephemeral address, kept out of the warm-peer cache.
+    adopted_inbound: Option<SocketAddrV4>,
 }
 
 fn finish_output_step(
@@ -1096,6 +1522,7 @@ fn finish_output_step(
         seed,
         downloaded,
         tx,
+        adopted_inbound,
     } = context;
     let Ok(permit) = result else {
         return Some(FollowEnd::ConsumerGone);
@@ -1126,6 +1553,7 @@ fn finish_output_step(
                 Arc::new(OutputCredit {
                     producer,
                     kind: candidates.kind(producer),
+                    inbound: adopted_inbound == Some(producer),
                     credited: std::sync::atomic::AtomicBool::new(false),
                 })
             });
@@ -1139,9 +1567,12 @@ fn finish_output_step(
         #[cfg(test)]
         output_schedules::prepared_in(preparation_start.elapsed());
         continuity.pending_output.extend(segments);
+        continuity.output_piece = Some(piece.index);
         #[cfg(test)]
         output_schedules::retained(continuity);
         if continuity.pending_output.is_empty() {
+            // Nothing of this piece is left to send.
+            continuity.note_output_sent();
             continuity.output_ceiling = None;
             continuity.output_clock.end(Instant::now());
             return None;
@@ -1150,6 +1581,7 @@ fn finish_output_step(
     if let Some(output) = continuity.pending_output.pop_front() {
         let len = output.bytes.len() as u64;
         drop(permit.send(output));
+        continuity.note_output_sent();
         #[cfg(test)]
         output_schedules::enqueue();
         for credit in continuity.pending_credit.pop_front().unwrap_or_default() {
@@ -1162,6 +1594,7 @@ fn finish_output_step(
                     peer.produced_output = true;
                 }
                 if info.sig_len > 0
+                    && !credit.inbound
                     && ace_wire::live_auth::signature_len_from_pubkey_der(&info.source_pubkey)
                         == Some(info.sig_len)
                 {
@@ -1264,11 +1697,14 @@ pub(in crate::live_session) async fn drain_retained(
                 }
             }) => {
                 if let Some(result) = result {
-                    if finish_output_step(OutputContext { continuity: c, candidates, peers: &mut peers, info, seed, downloaded, tx }, result).is_some() { return false; }
+                    if finish_output_step(OutputContext { continuity: c, candidates, peers: &mut peers, info, seed, downloaded, tx, adopted_inbound: None }, result).is_some() { return false; }
                 }
             }
         }
         tokio::task::yield_now().await;
     }
+    // The last send above ran after this turn's publication: publish the final delivery
+    // cursor now, since the reconnect wait that follows publishes nothing.
+    publish_live_stats(c, seed.metrics.as_ref(), info);
     true
 }

@@ -2,6 +2,7 @@ use super::*;
 use crate::scheduler::{ActivePeers, PeerAssignment};
 
 mod continuity;
+mod inbound_adoption;
 mod pool;
 mod private_logs;
 mod seeding;
@@ -61,6 +62,7 @@ fn single_active_peer(min_piece: i64, max_piece: i64) -> ActivePeers {
     active
 }
 
+mod attribution;
 mod authentication;
 
 mod credit;

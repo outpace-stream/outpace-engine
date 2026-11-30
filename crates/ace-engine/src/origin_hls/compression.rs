@@ -8,7 +8,7 @@ use std::io::Read;
 const MAX_MEMBERS: usize = 16;
 const DECODE_CHUNK: usize = 16 * 1024;
 
-pub(super) fn decode_gzip(
+pub(crate) fn decode_gzip(
     mut input: &[u8],
     limit: usize,
     mut check: impl FnMut() -> Result<(), OriginError>,

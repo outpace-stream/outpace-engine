@@ -102,9 +102,11 @@ PY
 
 TS JSON creation mints a lease without opening the media source. Content-id catalog
 resolution may already occur during that request, but successful JSON does **not**
-prove playback will start. A stat-only client stays idle unless another consumer
-holds the same source. In contrast, HLS manifest creation, including `format=json`,
-starts the source/packager **before** minting URLs. HLS clients must consume the
+prove playback will start. The lease's **first stat read** starts the source in the
+background, so clients that wait for `status: "dl"` before opening
+`playback_url` (Horus, for example) can start a stream that isn't running yet. A
+mint that is never read or opened starts nothing. In contrast, HLS manifest
+creation, including `format=json`, starts the source/packager **before** minting URLs. HLS clients must consume the
 returned playlist and its segment URLs, rather than treating the playlist as TS.
 
 ## Routes, envelopes and errors
@@ -123,7 +125,7 @@ need not be JSON.
 | `/ace/manifest.m3u8` | Missing/empty `format` or `format=redirect`: HTTP 302 to a stable playlist. `format=json`: HLS playback/stat/command URLs and session metadata. | Selector/format/no-network errors: HTTP 200, `response: null`. Source/packager-start failure: 404, including JSON mode. |
 | `/ace/m/<id>/<token>.m3u8` | Token-authenticated live media playlist; absolute segment URLs; `no-store`. | Invalid lease or removed packager: 404. Not ready, stalled/recovering or failed packager: 503 with `Retry-After: 1`; authorization/expiry takes precedence. After a committed timeshift transition: 410. |
 | `/ace/c/<token>/<seq>.ts` | Token-authenticated retained native HLS bytes, `video/mp2t`, `no-store`. Does not start a source. | Unknown/revoked token, missing packager, malformed/future/evicted segment: 404. After a committed timeshift transition: 410. |
-| `/ace/stat/<id>/<token>` | Stats and metadata under `response`, plus the Outpace `timeshift` status object; does not start a source. | Invalid lease: HTTP 200, `response: null`, `error: "invalid or expired playback session"`. No network also gives an in-band error. |
+| `/ace/stat/<id>/<token>` | Stats and metadata under `response`, plus the Outpace `timeshift` status object. `status` is `dl` while the source runs, `prebuf` while this lease's start is in progress, otherwise `idle`. When this lease's start resolves late to an HLS origin, `status` is `dl` with zero statistics and nothing held, since `/ace/r` redirects to that origin. On a TS lease whose playback URL hasn't been opened, the first read starts the source and later reads keep it, for 60 seconds after each (see [Lease ownership](#lease-ownership-and-live-hls)). | Invalid lease: HTTP 200, `response: null`, `error: "invalid or expired playback session"`. A failed start of this lease: HTTP 200, `response: null`, `error` naming the cause (for example `"no peer is sharing this stream"`). Later reads return the same error and don't retry; a new `format=json` request mints a lease that can start again. No network also gives an in-band error. |
 | `/ace/cmd/<id>/<token>?method=stop` | Revokes this lease; success is `response: "ok"`. Extra query parameters, such as the `api_version=2` the Android SDK appends, are ignored. Responses are `no-store`. | Invalid lease: same in-band error as stat. Unknown or absent method: HTTP 200 with `error: "unknown or missing method"`. A duplicated query parameter: `error: "duplicate command parameter"`, and nothing runs. |
 | `/ace/cmd/<id>/<token>?method=timeshift_status` | **Outpace extension.** Viewer generation/mode plus retained-history status (`retained_media_duration` coordinates; `persistent`, `peer_archive`, `utc_seek` all `false`). | Non-HLS lease: `supported: false`. |
 | `/ace/cmd/<id>/<token>?method=timeshift_seek&back=<s>` or `&position_ms=<ms>` | **Outpace extension.** Prepares a finite replay from an independently decodable retained boundary and commits it to this viewer only; returns a generation-specific `playback_url` and `reload_required: true`. Optional `generation=<n>` compare-and-swap. | History disabled, not ready or unavailable, a bad or ambiguous target, or a stale generation: in-band `error`; the current view is unchanged. |
@@ -150,7 +152,8 @@ established official-engine error matrix.
 
 A descriptor that names an HTTP(S) HLS manifest takes precedence over the requested
 output route: `/ace/getstream` does not relabel it as TS and `/ace/manifest.m3u8` does
-not repackage it. No swarm session or stat/command lease is created.
+not repackage it. No swarm session or stat/command lease is created. The one exception
+is the opt-in `OUTPACE_HLS_AS_TS` for `/ace/getstream`, below.
 
 - **Default (direct handoff).** Default and `redirect` playback answer `302` to the
   origin URL with `no-store`. Early-resolved `format=json` returns `playback_url` (the
@@ -165,6 +168,24 @@ not repackage it. No swarm session or stat/command lease is created.
   its status truthfully reports a disabled or unsupported state. Relay statuses,
   limits and the outbound fetch policy are described in
   [Origin HLS](../native-api.md#origin-hls).
+- **`OUTPACE_HLS_AS_TS=1` (HLS-as-TS, default off).** Only `/ace/getstream` changes,
+  and it takes precedence over the relay there. Direct getstream streams the origin as
+  one `video/mp2t` body. `format=json` returns `playback_url` `/ace/hlsts/<token>`,
+  `stat_url` `/ace/hlsts/<token>/stat` and `command_url` `/ace/hlsts/<token>/cmd`, with
+  `infohash`, `playback_session_id`, `is_live: 1` and no `is_direct` or `transport`.
+  Stat reports `dl` with the bytes delivered; `method=stop` is the only command, and
+  `timeshift_*` returns an error. A TS JSON lease whose source resolves late plays the
+  origin as TS and keeps its lease. See [HLS-as-TS](../native-api.md#hls-as-ts).
+- **Local engine aliases (#569).** A catalog-authenticated content-id entry whose
+  manifest URL is a strict loopback stock-engine URL is not an origin. Outpace reads its
+  single `infohash=`, `id=` or `content_id=` selector and resolves that target as a
+  normal selection, one hop only; it never fetches or returns the alias URL. The session
+  key stays the requested `cid:<id>`; an infohash target sets JSON `infohash` and
+  playback URLs as for any catalog-resolved content id. A malformed, chained or
+  self-referencing alias is an `Unresolvable` failure, reported in-band (`response:
+  null`) like other selection errors.
+  Infohash, magnet and `url=` selectors keep the rules above. See
+  [Local engine aliases](../native-api.md#local-engine-aliases).
 
 ## Selectors and provenance
 
@@ -255,6 +276,16 @@ that lease's active TS responses or HLS pin. A restart loses in-memory leases.
 
 A TS body holds a source subscription. Closing a direct response also removes its
 hidden lease; closing a leased TS body leaves its token usable until stop/expiry.
+A source started by a stat read is held by the lease, without counting as a viewer
+(`clients`), until its playback URL opens, the lease is stopped, expires or is
+evicted, or **60 seconds** pass without a stat read. Reaching that bound while the
+start is still pending cancels the start. Ordinary idle cleanup then retires an
+unused source. How the lease ends up depends on why the hold ended:
+- **60 s without a stat read:** the lease stays valid. Its next stat read starts the source again
+  (`prebuf`), and opening its playback URL still works.
+- **Playback opened:** the playback body's own subscription keeps the source, and later stat reads
+  never warm the lease again.
+- **Stopped, expired or evicted:** the lease is revoked like any other.
 HLS holds its subscription in the lease, since playlist requests are short-lived.
 Stopping one lease releases only its ownership, not other compatibility clients or
 native consumers of the same source. Sharing is by resolved manager source key;
@@ -275,6 +306,9 @@ process limits and recovery behavior. A terminal normalization failure may keep
 returning retryable 503 without restarting the worker; teardown and a fresh source
 session are required. This does not qualify any particular browser or live client.
 
+Live HLS also honors a per-request
+[`preferred_audio_language`](#preferred-audio-language) within this policy.
+
 Query hints such as `audio_normalize`, codec/playlist/transcode settings, and caller
 source options do not configure FFmpeg or enable arbitrary remuxing, video encoding,
 seek or file selection. `OUTPACE_LIVE_AUDIO_NORMALIZE=true` separately enables
@@ -285,6 +319,88 @@ error. Native stream status retains the bounded failure code. VOD lengths, range
 and bytes are unchanged. This operator policy does not add per-request conversion
 options or new compatibility response keys.
 
+### Preferred audio language
+
+`/ace/getstream` (direct, and `format=json` through its lease's `/ace/r/…` URL) and
+`/ace/manifest.m3u8` accept `preferred_audio_language=<code>`. Native routes ignore it.
+
+- **Value.** Exactly three ASCII letters (ISO 639-2), case-insensitive. The twenty
+  bibliographic codes fold to their terminology synonyms (`ger` = `deu`, `fre` = `fra`).
+  Any other value, including an empty one, is ignored as if omitted, with no error. This
+  repository has no evidence of how the original engine treats invalid values, so
+  Outpace stays lenient. A repeated key is rejected like any other repeated parameter.
+- **Matching.** The code is compared with every entry of each audio stream's
+  ISO_639_language_descriptor (tag `0x0a`) in the current single-packet PMT. Among
+  matching tracks the preference order is ADTS AAC, then MPEG audio or AC-3, then other
+  recognized audio; PMT order breaks ties. No match leaves the default behavior. A
+  track's descriptor loop must be well formed for its tags to count: an ISO 639 body
+  that is not a whole number of 4-byte entries, or a truncated descriptor anywhere in
+  the loop, means that track does not match.
+- **TS.** Every track is still delivered. Only the requesting viewer's PMT is rewritten:
+  the matched track moves to the program's first audio entry and the CRC is recomputed;
+  PIDs, descriptors, version and continuity are unchanged. Players that start the first
+  audio track (for example VLC and mpv) play it, and can still switch; players with
+  their own rules may not. Without a match, or for a fragmented or CRC-invalid PMT, a
+  PMT whose program number is not the current PAT program (for example a delayed PMT of
+  the previous program), or a PMT whose program descriptor loop is malformed, the PMT is
+  forwarded byte for byte. Viewers without the parameter are unaffected.
+- **HLS.** The preference only changes which tracks native selection keeps:
+  - With ADTS AAC in the program, the default keeps the first ADTS AAC track. A matching
+    ADTS AAC track replaces it; a match in another codec is ignored, so the delivered
+    codec never changes. For example, with English ADTS AAC and Russian AC-3, `rus` keeps
+    the English AAC track.
+  - Without ADTS AAC, the default passes every audio track through. A matching recognized
+    track is kept alone; without a match every track still passes through.
+
+  The request resolves the language to an elementary PID once, against the shared
+  source's current PMT (on a cold start it waits up to `OUTPACE_HLS_STARTUP_TIMEOUT_MS`
+  for the first PMT). Before admitting a variant, the request checks that choice again
+  under the admission lock; if the PMT moved the language while it waited, it resolves
+  again. A language that resolves to the default selection uses the default packager;
+  any other result is served by the variant for exactly that PID. Once the source has
+  ended, a request that would need a new variant gets the default packager instead (a
+  new variant would only see the end of the stream); existing variants are still shared.
+- **A variant carries exactly its PID.** It never re-resolves the language and never
+  switches tracks. If a later PMT still lists the PID, the variant keeps carrying it, even
+  if its language tag changed. If a usable PMT no longer lists the PID, or PAT/PMT
+  disables native selection (for example several programs), the variant fails. Other
+  evidence, such as a scrambled packet on another PID before the first PMT, does not
+  fail it; it waits for the PSI. A failed variant is treated as gone: its leases get the
+  unavailable response (404) and the next manifest request re-resolves and starts a fresh
+  variant.
+- **Leases are bound to their exact variant.** A lease only ever reads the variant entry
+  it pinned, never a later packager for the same PID. Stopping the stream removes all of
+  its variants, so their leases get 404 for playlists and segments until the client
+  requests a new manifest. A variant also belongs to the session it was created on: a
+  replacement session for the same stream never receives it. When the session is removed,
+  whether by source EOF or by the idle sweep, the variants its leases still pin keep serving
+  those leases until they end.
+- **One download, bounded variants.** Every viewer shares the stream's one upstream
+  session. Each distinct non-default track adds one native packager (a *variant*) on that
+  session: one more broadcast receiver and its own bounded segment window, the same
+  `OUTPACE_HLS_SEGMENT_PACKETS` × (`OUTPACE_HLS_WINDOW_SEGMENTS` + 1) ceiling as the
+  default packager, plus any retained history, charged to the one global history budget.
+  At most **four** variants run per session. After a session is removed or replaced,
+  variants of the old session that leases still pin keep serving those leases and do not
+  count toward the new session's cap. A retired variant's worker keeps counting against
+  both limits until it has actually exited; a request that needs that slot waits for the
+  exit (within `OUTPACE_HLS_STARTUP_TIMEOUT_MS`), so a limit is never exceeded, even
+  briefly. A stream never holds more than **eight**
+  variants in total across sessions, so with its default packager it runs at most nine
+  packagers; past that total, new languages get the default packager until old leases end.
+  This bounds running packagers, not memory at every instant: a retired packager is fenced
+  and cancelled at once, but its retained segments are freed only after its cleanup finishes
+  and the last in-flight segment request releases it.
+  Further tracks get the default packager, and `[hls] audio variant limit reached` is
+  logged once per stream. A variant whose last lease is stopped, expires or is evicted is
+  retired by the next idle sweep (about 30 s); stopping the stream removes all of its
+  variants. Timeshift on a variant lease uses that variant's history.
+- **Normalization wins.** With `OUTPACE_HLS_AUDIO_NORMALIZE` or
+  `OUTPACE_LIVE_AUDIO_NORMALIZE` on, HLS ignores the preference: no variant packager and
+  no extra FFmpeg child. With `OUTPACE_LIVE_AUDIO_NORMALIZE` on, TS ignores it too,
+  because the shared source has already been normalized. With only
+  `OUTPACE_HLS_AUDIO_NORMALIZE`, TS still honors it.
+
 ## Live statistics units and limits
 
 `speed_down` and `speed_up` are **KiB/s** (1024 bytes), possibly fractional.
@@ -293,8 +409,9 @@ Download speed measures contiguous reassembled media payload before output gatin
 speed follows existing `uploaded` byte accounting. The nominal five-second rate
 window is sampled once per second independently of requests and expires on inactivity.
 
-Valid idle leases report zero speeds and null `livepos`; reading stats neither
-starts nor retains a source. `livepos` is null until learned; otherwise `pos` is the
+Valid leases without a running source (`idle` or `prebuf`) report zero speeds and
+null `livepos`. Apart from reads of an unopened TS lease, described above, reading
+stats neither starts nor retains a source. `livepos` is null until learned; otherwise `pos` is the
 next reassembly piece, `last` the observed head, `live_first`/`live_last` the advertised
 window bounds (nullable), `buffer_pieces` the complete contiguous ready pieces, and
 `is_live` is 1. `first_ts`/`last_ts` remain null. This is provider observation, not a

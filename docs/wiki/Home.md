@@ -2,8 +2,9 @@
   This wiki is generated from docs/wiki/ in the main repository
   (https://github.com/outpace-stream/outpace-engine/tree/main/docs/wiki).
   Edit the files there through a pull request. Every merge to main that
-  touches docs/wiki/ republishes the wiki (.github/workflows/wiki.yml), so
-  edits made in the GitHub wiki web UI are overwritten.
+  touches docs/wiki/ republishes the wiki (.github/workflows/wiki.yml) and the
+  documentation site (.github/workflows/site.yml), so edits made in the
+  GitHub wiki web UI are overwritten.
 -->
 
 # Outpace: the open-source P2P streaming engine
@@ -64,6 +65,7 @@ New here? Start with the [FAQ](FAQ) or [Getting Started](Getting-Started).
 | Look up a setting | [Configuration](Configuration) (by topic) · [Environment Variables](Environment-Variables) (A–Z) |
 | Use `outpace play`, `broadcast` or other commands | [Command Line](Command-Line) |
 | Point a player or app at Outpace | [Playing Streams](Playing-Streams) |
+| Add Outpace channels to Jellyfin, Dispatcharr or Kodi | [Jellyfin](Jellyfin) · [Dispatcharr](Dispatcharr) · [Kodi](Kodi) |
 | Send a live stream to a smart TV or other DLNA renderer | [Casting](Casting) |
 | Tune HLS or fix audio for a player | [HLS Output](HLS-Output) |
 | Rewind a live stream | [Timeshift](Timeshift) |
@@ -86,12 +88,10 @@ New here? Start with the [FAQ](FAQ) or [Getting Started](Getting-Started).
 
 ## Release availability
 
-The latest release is **v1.2.1**. Outpace 1.0.0 was the first stable release, and everything
-in this wiki applies to 1.0.0 and later unless a page names a newer version. The earlier 0.x
-tags were development builds and aren't supported. Optional SRT ingest still requires a feature
-build. The [Configuration](Configuration) reference records which settings need a newer
-release; see [Releases and Versions](Releases-and-Versions) for release contents and remaining
-limits.
+This wiki describes the current stable release, **v1.4.0**. Outpace 1.0.0 was the first
+stable release. Optional SRT ingest requires a feature build. See the
+[Configuration](Configuration) reference for setting availability and
+[Releases and Versions](Releases-and-Versions) for changes in each release.
 
 ## Placeholder ids
 

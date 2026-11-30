@@ -46,10 +46,10 @@ pub fn listen_port() -> u16 {
     LISTEN_PORT.load(Ordering::Relaxed) as u16
 }
 
-/// Install the AceStream identity for the rest of the process. Returns the identity back
-/// when one is already installed.
-pub fn install(identity: EngineIdentity) -> Result<(), EngineIdentity> {
-    IDENTITY.set(identity)
+/// Install the AceStream identity for the rest of the process. Returns `false`, dropping
+/// `identity`, when one is already installed.
+pub fn install(identity: EngineIdentity) -> bool {
+    IDENTITY.set(identity).is_ok()
 }
 
 /// The installed AceStream identity, or `None` when outpace presents itself as outpace.
@@ -203,7 +203,8 @@ pub fn parse_asn(raw: &str) -> Result<i64, IdentityError> {
     Ok(n as i64)
 }
 
-/// The official engine's fixed User-Agent for AceStream web hosts and search.
+/// The official engine's fixed User-Agent, the camouflage value of the shared outbound
+/// User-Agent (see [`crate::user_agent`]).
 pub fn default_user_agent(platform: Platform, version_name: &str) -> String {
     format!(
         "Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.50 \
@@ -214,7 +215,7 @@ pub fn default_user_agent(platform: Platform, version_name: &str) -> String {
 
 /// Validate a User-Agent override: printable ASCII, bounded, no header injection.
 pub fn parse_user_agent(raw: &str) -> Result<String, IdentityError> {
-    if raw.is_empty() || raw.len() > 256 || !raw.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+    if raw.is_empty() || raw.len() > 256 || !crate::user_agent::is_header_safe(raw) {
         return Err(IdentityError::UserAgent);
     }
     Ok(raw.to_owned())
@@ -253,7 +254,8 @@ pub struct EngineIdentity {
     pub device_id: [u8; 20],
     /// Host-derived hardware key (`_b` in search).
     pub hardware_key: [u8; 20],
-    /// Fixed User-Agent for search and AceStream web hosts.
+    /// The User-Agent every outbound request sends under camouflage (see
+    /// [`crate::user_agent`]).
     pub user_agent: String,
     geo: OnceLock<(i64, [u8; 2])>,
 }
@@ -266,6 +268,13 @@ impl EngineIdentity {
         hardware_key: [u8; 20],
         user_agent: String,
     ) -> Self {
+        // Every outbound request sends this as a header, so it must be printable ASCII.
+        // `parse_user_agent` already rejects anything else from the environment.
+        let user_agent = if crate::user_agent::is_header_safe(&user_agent) {
+            user_agent
+        } else {
+            default_user_agent(platform, &version_name)
+        };
         Self {
             version_name,
             version_code,
@@ -296,20 +305,6 @@ impl EngineIdentity {
     /// The UPnP port-mapping description: `AS ` and the first four device-id hex digits.
     pub fn port_mapping_description(&self) -> String {
         format!("AS {}", &hex::encode(self.device_id)[..4])
-    }
-
-    /// The randomized User-Agent the engine sends to catalog servers: a Chrome string
-    /// with random version components and no `AceStream/` suffix.
-    pub fn random_catalog_user_agent(&self) -> String {
-        let mut rng = rand::rng();
-        format!(
-            "Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{}.0.{}.{} \
-             Safari/537.36",
-            self.platform.ua_token(),
-            rng.random_range(60..=117u32),
-            rng.random_range(1..=3000u32),
-            rng.random_range(1..=100u32),
-        )
     }
 }
 
@@ -575,21 +570,19 @@ mod tests {
             [0; 20],
             String::new(),
         );
-        for _ in 0..200 {
-            let ua = id.random_catalog_user_agent();
-            let chrome = ua
-                .split("Chrome/")
-                .nth(1)
-                .unwrap()
-                .split(' ')
-                .next()
-                .unwrap();
-            let parts: Vec<u32> = chrome.split('.').map(|p| p.parse().unwrap()).collect();
-            assert!((60..=117).contains(&parts[0]) && parts[1] == 0);
-            assert!((1..=3000).contains(&parts[2]) && (1..=100).contains(&parts[3]));
-            assert!(!ua.contains("AceStream"));
-        }
         assert_eq!(id.port_mapping_description(), "AS abab");
+    }
+
+    #[test]
+    fn a_user_agent_that_is_no_header_value_falls_back_to_the_default() {
+        let id = EngineIdentity::new(
+            ("3.2.11".into(), 3_021_100),
+            Platform::Linux,
+            [0; 20],
+            [0; 20],
+            "bad\r\nEvil: 1".into(),
+        );
+        assert_eq!(id.user_agent, default_user_agent(Platform::Linux, "3.2.11"));
     }
 
     #[test]

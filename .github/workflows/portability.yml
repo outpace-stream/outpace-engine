@@ -11,7 +11,9 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
+      - .cargo/config.toml
       - tools/ci/smoke_daemon.sh
+      - tools/ci/check_windows_imports.sh
   workflow_dispatch:
 
 permissions:
@@ -79,6 +81,11 @@ jobs:
       - name: Build release binary
         shell: bash
         run: cargo build --locked --release -p ace-engine --bin outpace --target "${{ matrix.target }}"
+
+      - name: Check Windows runtime imports
+        if: contains(matrix.target, 'windows')
+        shell: bash
+        run: sh tools/ci/check_windows_imports.sh "target/${{ matrix.target }}/release/outpace.exe"
 
       - name: Start daemon and check health
         shell: bash

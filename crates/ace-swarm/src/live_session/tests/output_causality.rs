@@ -151,6 +151,7 @@ fn token(port: u16) -> Arc<OutputCredit> {
     Arc::new(OutputCredit {
         producer: SocketAddrV4::new([127, 0, 0, 1].into(), port),
         kind: CandidateKind::Discovered,
+        inbound: false,
         credited: std::sync::atomic::AtomicBool::new(false),
     })
 }

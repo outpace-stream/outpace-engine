@@ -1,4 +1,4 @@
-use super::leases::AceHlsView;
+use super::leases::{AceHlsView, WarmPoll};
 use super::*;
 use crate::hls::HlsHistoryError;
 use crate::provider::ContentIdPreparation;
@@ -6,6 +6,7 @@ use ace_swarm::resolve::HlsOrigin;
 
 pub(super) async fn ace_getstream(
     State(s): State<AppState>,
+    client: ClientAddr,
     headers: HeaderMap,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
@@ -28,6 +29,21 @@ pub(super) async fn ace_getstream(
         }
     };
     if let Some(origin) = &selection.hls_origin {
+        // Opt-in: getstream is a TS route, so serve the origin as TS instead of handing off.
+        let ts = if mode == AceGetstreamMode::Json {
+            origin_ts_lease_json(
+                &s,
+                &headers,
+                origin,
+                &selection.public_id,
+                selection.content_id.as_deref(),
+            )
+        } else {
+            origin_ts_direct(&s, &origin.manifest_url, None).await
+        };
+        if let Some(response) = ts {
+            return response;
+        }
         return origin_hls_response(
             &s,
             &headers,
@@ -41,28 +57,24 @@ pub(super) async fn ace_getstream(
         return Json(json!({ "response": null, "error": "no ace network registered" }))
             .into_response();
     };
-    let token = s
-        .ace_sessions
-        .mint(selection.playback_id.clone(), selection.session_key.clone());
+    let token = s.ace_sessions.mint_with_audio(
+        selection.playback_id.clone(),
+        selection.session_key.clone(),
+        preferred_audio_language(&params),
+    );
     let base = request_base(&headers);
     let playback_id = selection.playback_id;
     let public_id = selection.public_id;
     let metadata = selection.metadata;
     if mode == AceGetstreamMode::Json {
-        return Json(json!({
-            "response": {
-                "infohash": public_id,
-                "playback_url": format!("{base}/ace/r/{playback_id}/{token}"),
-                "stat_url": format!("{base}/ace/stat/{playback_id}/{token}"),
-                "command_url": format!("{base}/ace/cmd/{playback_id}/{token}"),
-                "playback_session_id": token,
-                "client_session_id": -1,
-                "is_live": 1,
-                "is_encrypted": 0,
-                "metadata": stream_metadata_json(&metadata)
-            },
-            "error": null
-        }))
+        return Json(ts_lease_json(
+            &public_id,
+            &format!("{base}/ace/r/{playback_id}/{token}"),
+            &format!("{base}/ace/stat/{playback_id}/{token}"),
+            &format!("{base}/ace/cmd/{playback_id}/{token}"),
+            &token,
+            &metadata,
+        ))
         .into_response();
     }
 
@@ -81,8 +93,10 @@ pub(super) async fn ace_getstream(
         s.ace_sessions.remove_owned(&playback_id, &token);
         return StatusCode::NOT_FOUND.into_response();
     };
+    let language = s.ace_sessions.ts_audio_language(&token);
     match opened {
         Ok(session) => {
+            client.record(&session.1);
             ace_stream_session_response(
                 session,
                 expires_at,
@@ -93,6 +107,7 @@ pub(super) async fn ace_getstream(
                     token,
                 }),
                 s.manager.hls_startup_timeout(),
+                language,
             )
             .await
         }
@@ -103,7 +118,10 @@ pub(super) async fn ace_getstream(
         }
         Err(ProviderError::DirectHls(origin)) => {
             s.ace_sessions.revoke(&playback_id, &token);
-            resolved_origin_redirect(&s, &origin.manifest_url).await
+            match origin_ts_direct(&s, &origin.manifest_url, None).await {
+                Some(response) => response,
+                None => resolved_origin_redirect(&s, &origin.manifest_url).await,
+            }
         }
         Err(_) => {
             s.ace_sessions.revoke(&playback_id, &token);
@@ -117,6 +135,7 @@ pub(super) async fn ace_getstream(
 /// official documented control-URL shape. Both paths use the same native `HlsPackager`.
 pub(super) async fn ace_manifest(
     State(s): State<AppState>,
+    client: ClientAddr,
     headers: HeaderMap,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
@@ -153,7 +172,7 @@ pub(super) async fn ace_manifest(
             .into_response();
     };
 
-    let (_pkg, session, pin) = match s
+    let (pkg, session, pin) = match s
         .manager
         .get_or_start_compatibility_hls(&network, &selection.session_key)
         .await
@@ -178,9 +197,25 @@ pub(super) async fn ace_manifest(
         }
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
-    let token = s
-        .ace_sessions
-        .mint_hls(selection.playback_id.clone(), selection.session_key, pin);
+    // The lease's pin is its one client entry: the address of the request that opened it,
+    // recorded once here and removed with the pin when the lease ends. Playlist and
+    // segment fetches do no client bookkeeping.
+    client.record(&pin);
+    // A preference resolves once, against the shared session's tables, to a bounded variant.
+    let variant = match preferred_audio_language(&params) {
+        Some(language) => {
+            s.manager
+                .compatibility_hls_audio(&network, &selection.session_key, &pkg, &session, language)
+                .await
+        }
+        None => None,
+    };
+    let token = s.ace_sessions.mint_hls_with_audio(
+        selection.playback_id.clone(),
+        selection.session_key,
+        pin,
+        variant,
+    );
     let base = request_base(&headers);
     let playback_url = format!("{base}/ace/m/{}/{}.m3u8", selection.playback_id, token);
 
@@ -305,7 +340,7 @@ async fn ace_hls_view_playback(
     let Some(network) = ace_network(&s) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(pkg) = s.manager.get_hls(&network, &session_key).await else {
+    let Some(pkg) = lease_hls(&s, &network, &session_key, token).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     // Replay coordinates belong to the packager they were prepared on, never a replacement.
@@ -346,7 +381,7 @@ async fn ace_hls_view_playback(
     };
     // Removal/replacement and authorization take precedence over both snapshots and 503s.
     // Revalidate the lease after the asynchronous manager lookup as well.
-    let current = s.manager.get_hls(&network, &session_key).await;
+    let current = lease_hls(&s, &network, &session_key, token).await;
     if !current.is_some_and(|current| Arc::ptr_eq(&current, &pkg))
         || *cancel.borrow()
         || Instant::now() >= expires_at
@@ -412,7 +447,7 @@ async fn ace_hls_view_segment(
     let Some(network) = ace_network(&s) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(pkg) = s.manager.get_hls(&network, &session_key).await else {
+    let Some(pkg) = lease_hls(&s, &network, &session_key, token).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if s.ace_sessions
@@ -453,6 +488,28 @@ async fn ace_hls_view_segment(
     }
 }
 
+/// The packager a lease serves: the exact audio variant entry it pinned (none once that entry
+/// is removed or failed, never a later variant for the same track), else the default packager.
+async fn lease_hls(
+    s: &AppState,
+    network: &str,
+    session_key: &str,
+    token: &str,
+) -> Option<Arc<crate::hls::HlsPackager>> {
+    match s.ace_sessions.hls_audio_variant(token) {
+        Some(variant) => s.manager.get_hls_variant(network, session_key, variant),
+        None => s.manager.get_hls(network, session_key).await,
+    }
+}
+
+/// `preferred_audio_language`: exactly three ASCII letters (ISO 639-2), case-insensitive.
+/// Any other value is ignored, like an omitted parameter.
+fn preferred_audio_language(
+    params: &HashMap<String, String>,
+) -> Option<ace_media::audio::AudioLanguage> {
+    ace_media::audio::AudioLanguage::parse(params.get("preferred_audio_language")?)
+}
+
 fn history_error_response(error: HlsHistoryError) -> Response {
     let status = match error {
         HlsHistoryError::Gone => StatusCode::GONE,
@@ -486,6 +543,8 @@ async fn open_for_lease(
 
 pub(super) async fn ace_playback(
     State(s): State<AppState>,
+    client: ClientAddr,
+    headers: HeaderMap,
     Path((id, token)): Path<(String, String)>,
 ) -> Response {
     let Some(network) = ace_network(&s) else {
@@ -501,12 +560,17 @@ pub(super) async fn ace_playback(
     };
     match opened {
         Ok(session) => {
+            // This response's own subscription now keeps the source; a stat-poll warm hold
+            // has done its job.
+            s.ace_sessions.release_warm(&id, &token);
+            client.record(&session.1);
             ace_stream_session_response(
                 session,
                 expires_at,
                 cancel,
                 None,
                 s.manager.hls_startup_timeout(),
+                s.ace_sessions.ts_audio_language(&token),
             )
             .await
         }
@@ -514,9 +578,30 @@ pub(super) async fn ace_playback(
         Err(error) => {
             // Provider messages may embed identifiers or credentials. Log only the typed
             // category, and keep both logs and response bodies independent of that text.
+            let typed = StartError::from_provider(&error);
+            let json = accepts_json(&headers);
             let (status, category, reason) = match error {
+                ProviderError::CapacityExhausted if json => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "CapacityExhausted",
+                    "session capacity reached",
+                ),
                 ProviderError::CapacityExhausted => return super::streams::capacity_error(),
                 ProviderError::DirectHls(origin) => {
+                    // Opt-in HLS-as-TS keeps the lease: its stat reports the origin as
+                    // playable, and its stop command or expiry ends this body.
+                    if s.hls_as_ts.is_some() {
+                        let Some(downloaded) = s.ace_sessions.serve_origin(&id, &token) else {
+                            return StatusCode::NOT_FOUND.into_response();
+                        };
+                        return origin_ts_direct(
+                            &s,
+                            &origin.manifest_url,
+                            Some((cancel, expires_at, downloaded)),
+                        )
+                        .await
+                        .expect("HLS-as-TS is enabled");
+                    }
                     // Late resolution found an origin: this lease never owned a local source.
                     if !s.ace_sessions.revoke(&id, &token) {
                         return StatusCode::NOT_FOUND.into_response();
@@ -567,12 +652,51 @@ pub(super) async fn ace_playback(
                 "[ace-compat] playback start failed: error={category} status={}",
                 status.as_u16()
             );
+            if json {
+                return compat_start_error_json(status, category, &typed);
+            }
             if status == StatusCode::NOT_FOUND {
                 status.into_response()
             } else {
                 (status, reason).into_response()
             }
         }
+    }
+}
+
+/// Whether the client asked for a JSON error body (`Accept: application/json` with a non-zero
+/// quality). Media clients send `*/*` or nothing and keep the plain-text bodies.
+fn accepts_json(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|media| {
+            let mut parts = media.split(';');
+            let is_json = parts
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+            is_json
+                && !parts.any(|param| {
+                    let mut kv = param.splitn(2, '=');
+                    let key = kv.next().unwrap_or("").trim();
+                    let value = kv.next().unwrap_or("").trim();
+                    key.eq_ignore_ascii_case("q") && value.parse::<f32>().is_ok_and(|q| q <= 0.0)
+                })
+        })
+}
+
+/// A compat start failure as `{"error": {"code", "message", "category"}}`: the native stable
+/// `code` (see [`StartError`]) plus the compat `category` that is otherwise only logged.
+fn compat_start_error_json(status: StatusCode, category: &str, error: &StartError) -> Response {
+    let mut body = error.to_json();
+    body["category"] = json!(category);
+    let body = Json(json!({ "error": body }));
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        (status, [(header::RETRY_AFTER, "1")], body).into_response()
+    } else {
+        (status, body).into_response()
     }
 }
 
@@ -590,6 +714,58 @@ pub(super) fn live_position_json(
     }
 }
 
+/// JSON getstream for a TS lease: its playback, stat and command URLs.
+pub(super) fn ts_lease_json(
+    public_id: &str,
+    playback_url: &str,
+    stat_url: &str,
+    command_url: &str,
+    token: &str,
+    metadata: &StreamMetadata,
+) -> serde_json::Value {
+    json!({
+        "response": {
+            "infohash": public_id,
+            "playback_url": playback_url,
+            "stat_url": stat_url,
+            "command_url": command_url,
+            "playback_session_id": token,
+            "client_session_id": -1,
+            "is_live": 1,
+            "is_encrypted": 0,
+            "metadata": stream_metadata_json(metadata)
+        },
+        "error": null
+    })
+}
+
+/// The stat envelope of a lease with no local swarm session: one still starting, or an
+/// HLS origin that is redirected to or served as TS.
+pub(super) fn sourceless_stat(
+    status: &str,
+    downloaded: u64,
+    public_id: &str,
+    token: &str,
+    metadata: &StreamMetadata,
+) -> serde_json::Value {
+    json!({
+        "response": {
+            "status": status,
+            "speed_down": 0, "speed_up": 0, "livepos": null,
+            "peers": 0,
+            "downloaded": downloaded,
+            "uploaded": 0,
+            "infohash": public_id,
+            "is_live": 1,
+            "is_encrypted": 0,
+            "playback_session_id": token,
+            "client_session_id": -1,
+            "metadata": stream_metadata_json(metadata)
+        },
+        "error": null
+    })
+}
+
 pub(super) async fn ace_stat(
     State(s): State<AppState>,
     Path((id, token)): Path<(String, String)>,
@@ -597,27 +773,50 @@ pub(super) async fn ace_stat(
     let Some(network) = ace_network(&s) else {
         return Json(json!({ "response": null, "error": "no ace network registered" }));
     };
-    let Some(session_key) = s.ace_sessions.validate(&id, &token) else {
+    let Some((session_key, warm)) = s.ace_sessions.poll_for_stat(&id, &token) else {
         return Json(json!({ "response": null, "error": "invalid or expired playback session" }));
+    };
+    let mut downloaded = 0;
+    let (status, failed) = match warm {
+        WarmPoll::Begin {
+            epoch,
+            expires_at,
+            cancel,
+            idle,
+        } => {
+            spawn_warm_start(
+                &s,
+                network.clone(),
+                (&id, &token, epoch),
+                &session_key,
+                expires_at,
+                cancel,
+                idle,
+            );
+            ("prebuf", None)
+        }
+        WarmPoll::Starting => ("prebuf", None),
+        // The source is an HLS origin: playback_url redirects to it (or HLS-as-TS serves
+        // it), so a client can open it.
+        WarmPoll::Origin { downloaded: sent } => {
+            downloaded = sent;
+            ("dl", None)
+        }
+        WarmPoll::Failed(error) => ("idle", Some(error)),
+        WarmPoll::Settled => ("idle", None),
     };
     let public_id = ace_public_id(&id);
     let Some(session) = s.manager.get(&network, &session_key).await else {
-        return Json(json!({
-            "response": {
-                "status": "idle",
-                "speed_down": 0, "speed_up": 0, "livepos": null,
-                "peers": 0,
-                "downloaded": 0,
-                "uploaded": 0,
-                "infohash": public_id,
-                "is_live": 1,
-                "is_encrypted": 0,
-                "playback_session_id": token,
-                "client_session_id": -1,
-                "metadata": stream_metadata_json(&StreamMetadata::default())
-            },
-            "error": null
-        }));
+        if let Some(error) = failed {
+            return Json(json!({ "response": null, "error": error.message }));
+        }
+        return Json(sourceless_stat(
+            status,
+            downloaded,
+            public_id,
+            &token,
+            &StreamMetadata::default(),
+        ));
     };
 
     let stats = session.stats().await;
@@ -641,6 +840,55 @@ pub(super) async fn ace_stat(
         },
         "error": null
     }))
+}
+
+/// Run a lease's warm start (see `WarmPoll::Begin`) off the stat request. Stop, expiry,
+/// eviction and the poll idle bound cancel it, dropping a pending open that no other viewer
+/// is waiting on.
+fn spawn_warm_start(
+    s: &AppState,
+    network: String,
+    (id, token, epoch): (&str, &str, u64),
+    session_key: &str,
+    expires_at: Instant,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+    mut idle: tokio::sync::watch::Receiver<()>,
+) {
+    let manager = s.manager.clone();
+    let sessions = s.ace_sessions.clone();
+    let (id, token, session_key) = (id.to_owned(), token.to_owned(), session_key.to_owned());
+    tokio::spawn(async move {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        let started = tokio::select! {
+            biased;
+            _ = cancel.changed() => return,
+            // Nothing is ever sent: this completes only when the idle bound drops the sender.
+            _ = idle.changed() => return,
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(expires_at)) => return,
+            // Reuse the viewer acquisition (also used by cast warm-up) rather than a
+            // separate support-pin instantiation. The subscription fences idle retirement
+            // until it becomes a pin, so the hold never counts as a viewer.
+            started = manager.get_or_subscribe(&network, &session_key) => started,
+        };
+        let started = match started {
+            Ok((session, subscription)) => Ok(manager
+                .subscription_to_support(&session, subscription)
+                .await),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &started {
+            // Provider messages may embed identifiers; log only the stable code.
+            crate::alog!(
+                "[ace-compat] stat warm start failed: error={}",
+                crate::start_status::StartError::from_provider(error)
+                    .code
+                    .as_str()
+            );
+        }
+        sessions.settle_warm(&id, &token, epoch, started);
+    });
 }
 
 pub(super) async fn ace_command(
@@ -706,7 +954,7 @@ async fn ace_command_json(
     let Some(session_key) = s.ace_sessions.validate(id, token) else {
         return command_error(EXPIRED);
     };
-    let Some(pkg) = s.manager.get_hls(&network, &session_key).await else {
+    let Some(pkg) = lease_hls(s, &network, &session_key, token).await else {
         return command_error("playback source expired");
     };
     // Preparation never changes the current view; only a successful commit does. A seek is
@@ -793,7 +1041,7 @@ async fn timeshift_status(s: &AppState, id: &str, token: &str) -> serde_json::Va
     let Some(key) = s.ace_sessions.validate(id, token) else {
         return json!({ "supported": false, "reason": "session_expired" });
     };
-    let Some(pkg) = s.manager.get_hls(&network, &key).await else {
+    let Some(pkg) = lease_hls(s, &network, &key, token).await else {
         return json!({ "supported": false, "reason": "source_expired" });
     };
     let Some((view, _)) = s.ace_sessions.hls_view(id, token) else {

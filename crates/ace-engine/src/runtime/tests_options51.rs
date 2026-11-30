@@ -14,6 +14,7 @@ fn profile_map() -> BTreeMap<String, BroadcastOptions> {
             piece_length: Some(131_072),
             quality: Some("HD".to_owned()),
             categories: Some(vec![]),
+            register: false,
         },
     )])
 }
@@ -480,4 +481,44 @@ async fn options51_configured_invalid_reload_error_has_sanitized_boxed_debug() {
         boxed_debug, "broadcast_state_invalid",
         "configured invalid reload errors are boxed directly for runtime/CLI propagation"
     );
+}
+
+/// `build_runtime` must block catalog registration in private peer mode, including a profile's
+/// `register` opt-in; a public runtime keeps it.
+#[tokio::test]
+async fn runtime_blocks_catalog_registration_in_private_mode() {
+    for private in [false, true] {
+        let dir = temp_dir("catalog-private");
+        let mut config = Config {
+            data_dir: dir.clone(),
+            networks: vec![],
+            enable_inbound: false,
+            broadcast_options: BTreeMap::from([(
+                "synthetic-origin".to_owned(),
+                BroadcastOptions {
+                    register: true,
+                    ..Default::default()
+                },
+            )]),
+            ..Config::default()
+        };
+        if private {
+            config.peer_policy =
+                ace_swarm::peer_policy::PeerPolicy::from_private_peers(Some("127.0.0.1:1234"))
+                    .unwrap();
+        }
+        let runtime = crate::runtime::build_runtime(config, vec![]).await.unwrap();
+        assert_eq!(runtime.broadcasts.registry.catalog_allowed(), !private);
+        let minted = crate::runtime::mint_broadcast(&runtime, "synthetic-origin")
+            .await
+            .unwrap();
+        assert_eq!(
+            minted.cursor.register_intent(),
+            !private,
+            "private={private}"
+        );
+        runtime.broadcasts.shutdown().await.unwrap();
+        runtime.manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

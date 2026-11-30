@@ -17,15 +17,17 @@ tokio::task_local! {
     pub(super) static ACTIVATION_PROBE: ActivationProbe;
 }
 
+/// An inbound receipt also carries its way back to the listener (#589).
 fn receive_pool_refill(
     refill: PoolRefill,
     learned_pending: &mut HashSet<SocketAddrV4>,
     _candidates: &mut SessionCandidates,
-) -> Option<ConnectedUpstream> {
+) -> Option<(ConnectedUpstream, Option<inbound::InboundReturn>)> {
     match refill {
-        PoolRefill::Learned(upstream) | PoolRefill::ReservedDiscovered(upstream) => {
-            learned_pending.remove(&upstream.addr).then_some(upstream)
-        }
+        PoolRefill::Learned(upstream) | PoolRefill::ReservedDiscovered(upstream) => learned_pending
+            .remove(&upstream.addr)
+            .then_some((upstream, None)),
+        PoolRefill::Inbound(offer) => offer.claim().map(|(upstream, back)| (upstream, Some(back))),
     }
 }
 
@@ -63,7 +65,7 @@ pub(super) async fn activate_upstream_peer_with_policy(
     let activation::Prepared { upstream, permit } = activation::prepare_with_policy(
         activation::Start {
             cursor: start,
-            head: continuity.head,
+            head: continuity.trusted_head(),
         },
         upstream,
         identity,
@@ -106,6 +108,7 @@ fn commit_upstream_peer(
     // leaves its runtime, gossip reader, and request slots intact.
     let replaced = replacing.and_then(|(peers, id)| drop_peer_runtime(id, peers, continuity));
     continuity.register_active_peer(peer_id, upstream.addr, upstream.window);
+    continuity.refresh_trusted_head();
     continuity.set_peer_unchoked(peer_id, upstream.unchoked);
     if continuity.reconnect_pool {
         continuity.recovery_event(RecoveryEvent::UpstreamReconnect);
@@ -318,6 +321,17 @@ pub(super) async fn follow_peer_pool_with_discovery(
     // gossip can be connected and fed into the same pool-add path (keeps `refill_rx` open
     // even after the background refill task finishes).
     let pex_tx = refill_tx.clone();
+    // Inbound adoption (#589) feeds the same refill path, so admission and slot limits apply.
+    let inbound = if seed.peer_policy.is_private() {
+        None
+    } else {
+        seed.registry.inbound_ports().register(
+            info.infohash,
+            refill_tx.clone(),
+            continuity.resume_floor(),
+        )
+    };
+    let inbound = inbound::PoolInbound::new(inbound);
     let learned_connects: tokio::task::JoinSet<(SocketAddrV4, Option<PeerConnectFailure>, bool)> =
         tokio::task::JoinSet::new();
     let learned_pending = HashSet::new();
@@ -391,6 +405,10 @@ pub(super) async fn follow_peer_pool_with_discovery(
         output_reservation: None,
         activation: None,
         reciprocal: Default::default(),
+        refresh: actor::refresh::UpstreamRefresh::resuming(
+            Instant::now(),
+            continuity.refresh_backoff,
+        ),
         publication: None,
         gossip: None,
         closed_peer_events,
@@ -402,6 +420,7 @@ pub(super) async fn follow_peer_pool_with_discovery(
         peers,
         learned_pending,
         learned_connects,
+        inbound,
         pex_tx,
         refill_rx,
         event_rx,

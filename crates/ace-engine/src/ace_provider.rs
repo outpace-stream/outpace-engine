@@ -14,16 +14,22 @@ mod announce;
 mod catalog_resolution;
 #[cfg(test)]
 mod content_id_policy_tests;
+pub(crate) mod descriptor_fallback;
 #[cfg(test)]
 mod discovery_tests;
+mod engine_alias;
 #[cfg(test)]
 mod private_policy_tests;
 use announce::announce_seeder_periodically;
 pub use announce::{announce_infohash_periodically, announce_infohash_periodically_dynamic};
 use catalog_resolution::{CatalogLookupError, CatalogResolutionCache};
+use descriptor_fallback::DescriptorFallback;
 mod live;
 #[cfg(test)]
 use live::AceSource;
+mod metadata_lookup;
+#[cfg(test)]
+pub(crate) use metadata_lookup::with_metadata_discovery_for_test;
 mod resolution;
 mod vod;
 use ace_swarm::live_session::{DiscoveryRun, LiveOutput, PeerDiscovery, WarmPeerCache};
@@ -88,6 +94,7 @@ pub(crate) type CatalogFetch = Arc<
 #[cfg(test)]
 tokio::task_local! {
     static CATALOG_FETCH: CatalogFetch;
+    static INFOHASH_CATALOG_FETCH: CatalogFetch;
 }
 
 /// Fetch the authenticated live catalog descriptor. Tests can scope a task-local scripted
@@ -106,6 +113,27 @@ where
     F: Future,
 {
     CATALOG_FETCH.scope(fetch, future).await
+}
+
+/// Look a bare infohash up in the authenticated catalog; the result is bound to it. Tests can
+/// scope a scripted response; production always forwards to the signed catalog resolver.
+pub(crate) async fn catalog_infohash_info(infohash: &str) -> Result<StreamInfo, ResolveError> {
+    #[cfg(test)]
+    if let Ok(fetch) = INFOHASH_CATALOG_FETCH.try_with(Arc::clone) {
+        return fetch(infohash.to_owned()).await;
+    }
+    resolve_infohash_via_catalog(infohash).await
+}
+
+#[cfg(test)]
+pub(crate) async fn with_infohash_catalog_fetch_for_test<F>(
+    fetch: CatalogFetch,
+    future: F,
+) -> F::Output
+where
+    F: Future,
+{
+    INFOHASH_CATALOG_FETCH.scope(fetch, future).await
 }
 
 /// Preserve provenance until the caller chooses whether catalog aliases are appropriate.
@@ -138,10 +166,27 @@ const SEEDER_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(4 * 60);
 const DHT_ANNOUNCE_BUDGET: Duration = Duration::from_secs(15);
 /// Per-peer read ceiling while resolving a content-id (a silent peer shouldn't stall us).
 const RESOLVE_PEER_TIMEOUT: Duration = Duration::from_secs(6);
-/// Acestream's hardcoded public UDP tracker (see `docs/protocol/notes/03`). Used for
-/// content-id/metadata discovery and as the fallback list where a descriptor has none. DHT
-/// discovery runs alongside this tracker in `discover_peers`.
+/// Acestream's hardcoded public UDP tracker (see `docs/protocol/notes/03`). Always first in the
+/// raw-hash content-id (BEP-9 metadata) lookup list; see [`content_id_lookup_trackers`]. The DHT
+/// is queried alongside it. Playback itself uses each descriptor's own trackers.
 const DEFAULT_ACE_TRACKERS: &[&str] = &["udp://t1.torrentstream.org:2710/announce"];
+
+/// The trackers a receiver asks during a raw-hash content-id lookup: the built-in default
+/// first, then each `extra` entry (the operator's `OUTPACE_TRACKERS`) not already listed,
+/// capped at [`ace_swarm::discover::MAX_TRACKERS`] (#578). A broadcaster that announces only on
+/// custom trackers is then reachable by receivers configured with the same list.
+pub fn content_id_lookup_trackers(extra: &[String]) -> Vec<String> {
+    let mut trackers: Vec<String> = DEFAULT_ACE_TRACKERS.iter().map(|s| s.to_string()).collect();
+    for tracker in extra {
+        if trackers.len() >= ace_swarm::discover::MAX_TRACKERS {
+            break;
+        }
+        if !trackers.contains(tracker) {
+            trackers.push(tracker.clone());
+        }
+    }
+    trackers
+}
 
 /// How long a resolved content-id → `StreamInfo` stays cached.
 const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -285,11 +330,18 @@ pub struct AceProvider {
     /// Free space a disk-mode VOD start keeps on the cache filesystem (see [`crate::disk_space`]).
     vod_disk_reserve: u64,
     warm_peers: WarmPeerCache,
+    /// Last-known-good catalog descriptors, used only when the catalog is unreachable (#562).
+    /// Disabled unless configured, and always in private mode.
+    descriptor_fallback: DescriptorFallback,
     /// Records the public IP peers echo back in `yourip` on our outbound handshakes (issue #22).
     /// `None` unless inbound serving is enabled — with inbound off we can't be dialed anyway, so
     /// harvesting is inert (never wired). Shared with the inbound listener and the daemon's
     /// periodic reachability status logger.
     reachability: Option<Arc<ReachabilityMonitor>>,
+    /// Scripted content-id and infohash catalogs for opens that run on manager workers,
+    /// outside a test's task-local scope.
+    #[cfg(test)]
+    test_catalogs: Option<(CatalogFetch, CatalogFetch)>,
 }
 
 impl AceProvider {
@@ -322,8 +374,45 @@ impl AceProvider {
             vod_disk_reserve: crate::disk_space::DEFAULT_VOD_DISK_RESERVE_BYTES,
             cache_dir: PathBuf::new(),
             warm_peers: WarmPeerCache::memory(),
+            descriptor_fallback: DescriptorFallback::default(),
             reachability: None,
+            #[cfg(test)]
+            test_catalogs: None,
         }
+    }
+
+    /// Answer every live open's catalog lookups from scripted fixtures (see `test_catalogs`).
+    #[cfg(test)]
+    pub(crate) fn with_test_catalogs(
+        mut self,
+        content_ids: CatalogFetch,
+        infohashes: CatalogFetch,
+    ) -> Self {
+        self.test_catalogs = Some((content_ids, infohashes));
+        self
+    }
+
+    /// Live resolution for an open: exactly [`Self::resolve_live_info_classified`].
+    #[cfg(not(test))]
+    fn resolve_for_open<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> impl std::future::Future<Output = Result<StreamInfo, ProviderStartFailure>> + Send + 'a
+    {
+        self.resolve_live_info_classified(id)
+    }
+
+    /// Tests may scope scripted catalogs around an open's live resolution.
+    #[cfg(test)]
+    async fn resolve_for_open(&self, id: &str) -> Result<StreamInfo, ProviderStartFailure> {
+        let Some((content_ids, infohashes)) = self.test_catalogs.clone() else {
+            return Box::pin(self.resolve_live_info_classified(id)).await;
+        };
+        Box::pin(CATALOG_FETCH.scope(
+            content_ids,
+            INFOHASH_CATALOG_FETCH.scope(infohashes, self.resolve_live_info_classified(id)),
+        ))
+        .await
     }
 
     /// Install already validated operator metadata; requests cannot modify this snapshot.
@@ -343,6 +432,7 @@ impl AceProvider {
             self.announce_peer_port = tokio::sync::watch::channel(None).1;
             self.reachability = None;
             self.warm_peers = WarmPeerCache::memory();
+            self.descriptor_fallback = DescriptorFallback::default();
             self.resolve_cache = CatalogResolutionCache::new(RESOLVE_CACHE_TTL);
             self.peer_resolve_cache = ResolveCache::new(RESOLVE_CACHE_TTL);
             self.infohash_index = InfohashIndex::new(INFOHASH_INDEX_CAPACITY);
@@ -412,9 +502,11 @@ impl AceProvider {
         self.announce_peer_port.borrow().unwrap_or(0)
     }
 
-    /// Trackers used for content-id/metadata discovery and as the fallback where a descriptor
-    /// has none (a bare infohash opens only from a verified descriptor). Transport files supply
-    /// their own. Operators can extend this; DHT discovery runs alongside.
+    /// Replace the trackers asked during a raw-hash content-id (BEP-9 metadata) lookup, live and
+    /// VOD. Nothing else uses them: playback follows each descriptor's own trackers. The daemon
+    /// and `outpace play` pass [`content_id_lookup_trackers`] (the default plus
+    /// `OUTPACE_TRACKERS`). DHT discovery runs alongside. Ignored in private peer mode, which
+    /// never contacts trackers.
     pub fn with_trackers(mut self, trackers: Vec<String>) -> Self {
         if !self.peer_policy.is_private() {
             self.default_trackers = trackers;
@@ -478,6 +570,18 @@ impl AceProvider {
             WarmPeerCache::new(&cache_dir, false)
         };
         self.cache_dir = cache_dir;
+        self
+    }
+
+    /// Keep up to `entries` last-known-good live descriptors under `dir`, served only when the
+    /// catalog cannot be reached (#562). `0` entries or an empty `dir` disables the fallback;
+    /// private mode always does.
+    pub fn with_descriptor_fallback(mut self, dir: PathBuf, entries: usize) -> Self {
+        self.descriptor_fallback = if self.peer_policy.is_private() {
+            DescriptorFallback::default()
+        } else {
+            DescriptorFallback::new(&dir, entries)
+        };
         self
     }
 
@@ -679,7 +783,7 @@ impl StreamProvider for AceProvider {
         // descriptor fails closed here, before any discovery (#164).
         let opening = Instant::now();
         crate::alog!("[ace] discovery stage=open-request");
-        let info = self.resolve_live_info_classified(id).await?;
+        let info = self.resolve_for_open(id).await?;
         info.ensure_playable().map_err(ProviderStartFailure::from)?;
         crate::alog!(
             "[ace] discovery stage=resolved resolve_ms={}",
@@ -738,6 +842,10 @@ pub(crate) mod test_support {
 
     pub(crate) fn bep9_enabled(provider: &super::AceProvider) -> bool {
         provider.bep9_content_id_fallback
+    }
+
+    pub(crate) fn descriptor_fallback_enabled(provider: &super::AceProvider) -> bool {
+        provider.descriptor_fallback.is_enabled()
     }
 
     /// A synthetic live `AceStreamTransport` built with outpace's own encoder and a freshly

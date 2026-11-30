@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::{CompleteAdmission, CompleteReceipt};
+use crate::store::{CompleteAdmission, CompletePut, CompleteReceipt};
 use std::{
     future::Future,
     pin::Pin,
@@ -98,7 +98,69 @@ impl PoolActor<'_> {
         start_operation(&mut self.publication, self.continuity, self.store);
     }
     pub(super) fn poll_publication(&mut self, cx: &mut Context<'_>) -> bool {
-        poll_operation(&mut self.publication, self.continuity, self.store, cx)
+        let before = self.publication.as_ref().map(PublicationOperation::piece);
+        let progressed = poll_operation(&mut self.publication, self.continuity, self.store, cx);
+        if progressed {
+            if let Some(piece) = stored_piece(before, &self.publication, self.continuity) {
+                #[cfg(test)]
+                self.reciprocal
+                    .record_announce(super::reciprocal::AnnouncePath::Inline);
+                self.announce_live_have(piece);
+            }
+        }
+        progressed
+    }
+    /// Advertise a piece that just became servable from the store to every pool peer
+    /// (#570). Without it a peer we download from only ever sees the window from our
+    /// handshake and never asks us for anything. Only when seeding is enabled, since
+    /// that is what serves their requests. A full command queue skips the HAVE for that
+    /// peer instead of aborting it: a missed HAVE costs at most an upload opportunity.
+    /// Like the seeder and the official engine, a live HAVE only ever advances our
+    /// advertised head, so a piece at or below the last one announced is not repeated.
+    pub(super) fn announce_live_have(&mut self, piece: u64) {
+        if !self.seed.enabled {
+            return;
+        }
+        // Live HAVE carries a u32 piece; a stream past that index cannot be announced.
+        let Ok(piece) = u32::try_from(piece) else {
+            return;
+        };
+        if self
+            .reciprocal
+            .announced_max
+            .is_some_and(|max| piece <= max)
+        {
+            return;
+        }
+        self.reciprocal.announced_max = Some(piece);
+        for peer in self.peers.values() {
+            let _ = peer.commands.try_send(PeerCommand::LiveHave(piece));
+        }
+    }
+}
+/// After a publication step that made progress: the piece `before` names, if that step
+/// ended its operation with the piece in the store.
+pub(super) fn stored_piece(
+    before: Option<u64>,
+    op: &Option<PublicationOperation>,
+    c: &Continuity,
+) -> Option<u64> {
+    let piece = before.filter(|_| op.is_none())?;
+    matches!(
+        c.publication.get(&piece),
+        Some(PublicationStatus::Terminal(Ok(
+            CompletePut::Published | CompletePut::AlreadyPresent
+        )))
+    )
+    .then_some(piece)
+}
+impl PublicationOperation {
+    pub(super) fn piece(&self) -> u64 {
+        match self {
+            Self::Acquiring { piece, .. }
+            | Self::Awaiting { piece, .. }
+            | Self::Refreshing { piece, .. } => *piece,
+        }
     }
 }
 
@@ -266,5 +328,30 @@ mod tests {
                 .unwrap(),
             crate::store::CompletePut::Published
         );
+    }
+    #[test]
+    fn only_a_finished_operation_with_the_piece_in_the_store_is_announced() {
+        use crate::store::CompletePut::*;
+        let mut c = continuity();
+        for (status, announced) in [
+            (PublicationStatus::Terminal(Ok(Published)), Some(0)),
+            (PublicationStatus::Terminal(Ok(AlreadyPresent)), Some(0)),
+            (PublicationStatus::Terminal(Ok(NotRetained)), None),
+            (PublicationStatus::Terminal(Err(())), None),
+            (PublicationStatus::Needed, None),
+        ] {
+            c.publication.insert(0, status);
+            assert_eq!(stored_piece(Some(0), &None, &c), announced);
+        }
+        assert_eq!(stored_piece(None, &None, &c), None, "no operation ran");
+    }
+    #[tokio::test]
+    async fn an_operation_still_in_progress_is_not_announced() {
+        let store = Arc::new(Mutex::new(PieceStore::new(4, 2, 8)));
+        let mut c = continuity();
+        c.publication
+            .insert(0, PublicationStatus::Terminal(Ok(CompletePut::Published)));
+        let op = acquire(&store);
+        assert_eq!(stored_piece(Some(0), &op, &c), None);
     }
 }

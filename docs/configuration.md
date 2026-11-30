@@ -23,7 +23,36 @@ Other environment variables parsed by the daemon include:
   resolution after catalog failure, default off. Set to `1` on the receiving daemon or
   standalone `play` process for Outpace broadcast Ace links from another daemon. Applies to
   live and VOD; peer results do not populate the catalog-provenance infohash index.
-- `OUTPACE_BIND` - HTTP bind address, default `127.0.0.1:6878`.
+- `OUTPACE_CATALOG_HOSTS` - ordered, comma-separated `host[:port]` catalog endpoints for
+  content-id and infohash catalog lookups (DNS name, IPv4, or IPv6; bracket IPv6 to give a
+  port; default port `8081`; at most 8). Unset keeps the four built-in hosts in their order.
+  Entries are trimmed; an empty or malformed list, an empty entry or a bad port fails startup
+  without echoing the value. Lookups keep the 4-second per-host and 16-second overall limits,
+  signing and reply validation, and proxy-side name resolution. Read by the daemon and
+  standalone `play`; private mode never contacts the catalog. Search and broadcast catalog
+  registration ignore it. The first custom list installed at startup applies to the whole
+  process. Restart Outpace to change or remove it. Later runtime instances in the same
+  process share the installed list, including instances created with the default config.
+- `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` - how many live content ids keep their last good
+  catalog descriptor under `<OUTPACE_DATA_DIR>/descriptors`, default `64`, `0` disables, at
+  most `512`. A saved descriptor is used only when the catalog is unreachable or every host
+  gave an unusable reply, never after a rejection or not-found, and a fresh catalog answer
+  always replaces it. It takes precedence over the BEP-9 fallback and is off in private mode.
+- `OUTPACE_BIND` - HTTP bind address, default `127.0.0.1:6878`. The API has no
+  authentication, and `/streams` lists the IP address of every client watching each stream
+  ([stream clients](native-api.md#stream-clients)), so anyone who can reach this address can
+  see who is watching.
+- `OUTPACE_ALLOWED_HOSTS` - extra `Host` names the HTTP API answers, comma-separated: exact
+  names, `*.suffix` for subdomains, or `*` to switch the check off. IP literals, `localhost`
+  and `*.localhost` always pass, as does `outpace broadcast --public-host` (its port dropped);
+  so do single-label names and `.local`/`.lan`/`.internal`/`.home.arpa`/`.localdomain` names
+  unless `OUTPACE_HOST_CHECK=strict`. Any other DNS name gets `403` (DNS-rebinding guard, #584).
+  Set it when a reverse proxy forwards a public domain as `Host`.
+- `OUTPACE_HOST_CHECK` - `default` (unset) or `strict`. The implicit single-label and local-suffix
+  names are safe only while the local resolver is honest: a hostile network can push a DHCP
+  search domain or answer for those suffixes and rebind them. `strict` stops trusting them,
+  leaving IP literals, `localhost`, `*.localhost` and `OUTPACE_ALLOWED_HOSTS` entries. Any other
+  value stops startup.
 - `OUTPACE_RTMP_BIND` - RTMP ingest bind address, default `127.0.0.1:1935`.
 - `OUTPACE_BROADCAST_OPTIONS` - strict named startup profile JSON, default `{}`; at most
   64 names and 262144 UTF-8 bytes. Optional title, bitrate in bytes/second, piece length,
@@ -91,7 +120,8 @@ Other environment variables parsed by the daemon include:
 - `OUTPACE_REQUEST_CHECK_INTERVAL_MS` - request timeout sweep interval, default `1000`; must be
   lower than or equal to `OUTPACE_REQUEST_TIMEOUT_MS`.
 - `OUTPACE_MAX_ACTIVE_UPSTREAMS` - active upstream peer cap for one live follower, default `4`;
-  max `256`.
+  max `256`. A full pool replaces at most one upstream lagging behind the corroborated live
+  head per 10 s (backing off to 320 s), and holds the freed slot up to 15 s for a fresher peer (#601).
 - `OUTPACE_MAX_PARALLEL_CONNECT` - peer connect race batch size, default `12`; max `1024`.
 - `OUTPACE_MAX_PIECE_ADVANCE` - max pieces scheduled in one forward step, default `256`;
   max `16384`.
@@ -163,6 +193,12 @@ Other environment variables parsed by the daemon include:
   default; the exposed surface is the peer port, as with Acestream. Set
   `OUTPACE_ENABLE_INBOUND=0` for a pure-leecher deployment (no inbound listener, no seeder
   self-announce).
+- `OUTPACE_ADOPT_INBOUND` (default: off) - strict boolean. With inbound serving on, a live
+  stream that is already sending media can also download from one inbound TCP peer whose
+  `mi.max_piece` is at or past the stream's floor, while it has a free upstream slot. Peers it
+  does not take are served by the seeder unchanged. An address whose adopted connection a
+  stream dropped is served by the seeder for two minutes before it can be adopted again. See
+  the wiki's Seeding-and-Peers page.
 - `OUTPACE_ENABLE_PORT_MAPPING` - best-effort UPnP/NAT-PMP mapping for the inbound TCP peer
   listener, default off. Use only when the process owns the host/LAN-facing network address;
   normal bridge-mode containers should use a manual router-to-Docker-host TCP forward.
@@ -192,6 +228,12 @@ Other environment variables parsed by the daemon include:
   the daemon itself fetches origin playlists and media (public destinations only, with DNS
   pinning, deadlines and byte limits). With `OUTPACE_HISTORY_SECONDS` also set, qualifying TS
   origins gain bounded replay. See [origin HLS](native-api.md#origin-hls).
+- `OUTPACE_HLS_AS_TS` - serve descriptors that resolve to an HTTP(S) HLS origin from
+  `/ace/getstream` as one MPEG-TS body, default off. Accepts exactly `1`, `true`, `0`, or
+  `false`; anything else fails startup. Only `getstream` changes: there it takes precedence
+  over `OUTPACE_MANAGED_HLS`, and every other route keeps the handoff or relay. On, the daemon
+  fetches origin playlists and segments itself under the same public-destination policy as
+  the relay. See [HLS-as-TS](native-api.md#hls-as-ts).
 - `OUTPACE_ENABLE_CAST` - adds the `/cast/*` routes for DLNA/UPnP media renderers, default
   off; strict boolean. Off, those paths return `404`. Discovery runs only when
   `GET /cast/targets` asks for it and is cached for 60 seconds (`?refresh=1` searches again);
@@ -215,7 +257,7 @@ Other environment variables parsed by the daemon include:
   are errors.
 - `OUTPACE_ACESTREAM_IDENTITY_VERSION` - claimed engine version, default `3.2.11`. Exactly
   `X.Y.Z` with one- or two-digit parts, `X` 1-9 and `Y`/`Z` 0-99; the numeric code is
-  `X*1000000 + Y*10000 + Z*100`. Used by handshakes, search, catalog and the User-Agent.
+  `X*1000000 + Y*10000 + Z*100`. Used by handshakes, search, catalog and the default User-Agent.
 - `OUTPACE_ACESTREAM_IDENTITY_PLATFORM` - claimed platform, default `linux`; only `linux` is
   accepted.
 - `OUTPACE_ACESTREAM_IDENTITY_DEVICE_ID` - 40-hex device id (case-insensitive). When unset, a
@@ -233,9 +275,10 @@ Other environment variables parsed by the daemon include:
   (timeout, error status or unusable answer) leaves both unset and is not retried. It is not
   scheduled while a proxy is active, but a lookup already scheduled when `fallback` engages
   still goes direct.
-- `OUTPACE_ACESTREAM_IDENTITY_USER_AGENT` - User-Agent for search and AceStream web hosts,
-  default the engine's fixed User-Agent for the claimed version. 1-256 bytes of printable ASCII.
-  Catalog requests keep a per-request Chrome User-Agent.
+- `OUTPACE_ACESTREAM_IDENTITY_USER_AGENT` - the one User-Agent every outbound HTTP request
+  sends while camouflage is on, default the engine's fixed User-Agent for the claimed version.
+  1-256 bytes of printable ASCII. Without camouflage every outbound request sends
+  `outpace/<version>`.
 - `OUTPACE_ACE_PEERS` - comma-separated bootstrap peer list for the live path.
 - `OUTPACE_TRACKERS` - comma-separated `scheme://…` (typically `udp://host:port/announce`)
   tracker URLs minted into fresh broadcast descriptors for every producer path. Self-announce

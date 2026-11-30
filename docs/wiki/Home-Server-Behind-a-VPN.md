@@ -60,12 +60,12 @@ Download the package for the container's architecture from the
 x86_64:
 
 ```bash
-curl -LO https://github.com/outpace-stream/outpace-engine/releases/download/v1.2.1/outpace_1.2.1_amd64.deb
-sudo apt install ./outpace_1.2.1_amd64.deb
+curl -LO https://github.com/outpace-stream/outpace-engine/releases/download/v1.4.0/outpace_1.4.0_amd64.deb
+sudo apt install ./outpace_1.4.0_amd64.deb
 sudoedit /etc/outpace/outpace.env
 ```
 
-On ARM, use `outpace_1.2.1_arm64.deb` or `outpace_1.2.1_armhf.deb`. On Fedora and other RPM
+On ARM, use `outpace_1.4.0_arm64.deb` or `outpace_1.4.0_armhf.deb`. On Fedora and other RPM
 distributions, use the `.rpm` with `dnf`; see
 [Installation](Installation#debian-ubuntu-and-fedora-packages). Without systemd, run the
 [release binary](Installation#release-binaries) with the same settings.
@@ -74,11 +74,10 @@ Set at least:
 
 ```bash
 OUTPACE_BIND=192.168.1.20:6878      # reachable from the LAN
-OUTPACE_ACE_COMPAT=1               # required for the v1.2.1 example
 ```
 
-Keep the AceStream-compatible API on: the app uses it to show the engine version,
-and AceStream-API players need it.
+Leave the AceStream-compatible API at its default, which is on: the app uses it to show the
+engine version, and AceStream-API players need it.
 
 Add `OUTPACE_COMPAT_ACESTREAM_SERVICES=true` if you want [Stream Search](Stream-Search) in the
 app, and `OUTPACE_ENABLE_CAST=1` to [cast](Casting) to televisions. Then start it. With systemd:

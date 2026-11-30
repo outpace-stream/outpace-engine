@@ -38,6 +38,7 @@ mod engine_identity;
 pub mod healthcheck;
 pub mod history;
 pub mod hls;
+pub mod hls_as_ts;
 pub mod hls_audio;
 pub mod http;
 mod live_stats;
@@ -64,8 +65,11 @@ pub mod startup_buffer;
 pub mod support;
 pub mod support_config;
 pub mod support_control;
+#[cfg(test)]
+pub(crate) mod test_media;
 pub mod testprovider;
 pub mod transport_url;
+pub mod vod_select;
 #[cfg(windows)]
 mod win_acl;
 #[cfg(windows)]

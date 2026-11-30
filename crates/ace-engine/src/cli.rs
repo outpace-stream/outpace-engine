@@ -85,6 +85,12 @@ pub struct BroadcastArgs {
     /// Host advertised in printed ingest and transport URLs.
     #[arg(long = "public-host")]
     pub public_host: Option<String>,
+    /// Register this broadcast with the AceStream catalog so stock AceStream clients can play
+    /// its catalog acestream:// link. This publishes the descriptor (trackers, public key) to
+    /// the catalog operator and cannot be undone. The choice is saved with the broadcast and
+    /// kept on later runs; only deleting the broadcast clears it.
+    #[arg(long)]
+    pub register: bool,
 }
 
 fn parse_broadcast_name(value: &str) -> Result<String, String> {
@@ -108,8 +114,9 @@ pub struct PlayArgs {
     /// Bootstrap peer to try in addition to configured discovery (repeatable).
     #[arg(long = "peer")]
     pub peers: Vec<SocketAddrV4>,
-    /// Treat the target as a single-file VOD: download it, verify each piece against the
-    /// transport's SHA-1 hashes, and write the verified bytes to stdout (instead of a live TS).
+    /// Treat the target as a VOD: download it, verify each piece against the descriptor's
+    /// SHA-1 hashes, and write the verified bytes to stdout (instead of a live TS). A
+    /// multi-file torrent needs the URI `index=N` option (zero-based raw metainfo file index).
     #[arg(long)]
     pub vod: bool,
 }
@@ -117,23 +124,36 @@ pub struct PlayArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackTarget {
     pub provider_id: String,
+    /// The URI `index` option, kept only by [`Self::parse_vod`]; `None` when absent.
+    pub file_index: Option<u32>,
 }
 
 impl PlaybackTarget {
+    /// Parse a live (or default-file) playback target. A non-default URI `index` is refused.
     pub fn parse(input: &str) -> Result<Self, String> {
+        Self::parse_with(input, false)
+    }
+
+    /// Parse a native VOD target, keeping any URI `index=N` file selector.
+    pub fn parse_vod(input: &str) -> Result<Self, String> {
+        Self::parse_with(input, true)
+    }
+
+    fn parse_with(input: &str, vod: bool) -> Result<Self, String> {
         let input = input.trim();
         if let Some(alias) = input.strip_prefix("local:") {
             return crate::local_descriptors::alias_valid(alias)
                 .then(|| Self {
                     provider_id: input.to_owned(),
+                    file_index: None,
                 })
                 .ok_or_else(|| "invalid local descriptor alias".into());
         }
         if let Some(rest) = input.strip_prefix("acestream://") {
             let rest = rest.split('#').next().unwrap_or("");
             let (id, query) = rest.split_once('?').unwrap_or((rest, ""));
-            validate_uri_options(&parse_query(query)?)?;
-            return content_id_target(id);
+            let file_index = validate_uri_options(&parse_query(query)?, vod)?;
+            return content_id_target(id).map(|target| target.with_file_index(file_index));
         }
         if input.starts_with("magnet:") {
             return magnet_target(input);
@@ -148,22 +168,26 @@ impl PlaybackTarget {
             // is percent-encoded (`%26` for `&`) survives — matching the HTTP query contract. A
             // URL with literal `&` should use the bare-`http(s)://` form above instead.
             let params = parse_query(query.split('#').next().unwrap_or(""))?;
-            validate_uri_options(&params)?;
-            if let Some(id) = params.get("content_id") {
-                return content_id_target(id);
-            }
-            if let Some(id) = params.get("infohash") {
-                return infohash_target(id);
-            }
-            if let Some(url) = params.get("url") {
-                return url_target(url);
-            }
-            if let Some(magnet) = params.get("magnet") {
-                return magnet_target(magnet);
-            }
-            return Err("acestream URL must contain content_id, infohash, url, or magnet".into());
+            let file_index = validate_uri_options(&params, vod)?;
+            let target = if let Some(id) = params.get("content_id") {
+                content_id_target(id)
+            } else if let Some(id) = params.get("infohash") {
+                infohash_target(id)
+            } else if let Some(url) = params.get("url") {
+                url_target(url)
+            } else if let Some(magnet) = params.get("magnet") {
+                magnet_target(magnet)
+            } else {
+                Err("acestream URL must contain content_id, infohash, url, or magnet".into())
+            };
+            return target.map(|target| target.with_file_index(file_index));
         }
         Err("expected an acestream://, acestream:?, magnet:, or http(s):// URL".into())
+    }
+
+    fn with_file_index(mut self, file_index: Option<u32>) -> Self {
+        self.file_index = file_index;
+        self
     }
 }
 
@@ -230,9 +254,37 @@ fn broadcast_config(
     Ok(config)
 }
 
+/// The printed URLs use `--public-host`, so the HTTP API must answer that `Host` too. Its port
+/// is dropped and an IP literal needs no entry. A value that is not a host name is only warned
+/// about (the guard keeps refusing it); a full allowlist is an error.
+fn allow_public_host(
+    config: &mut crate::config::Config,
+    public_host: Option<&str>,
+) -> Result<(), &'static str> {
+    use crate::http::host_guard::AllowedHostsError;
+    let Some(host) = public_host else {
+        return Ok(());
+    };
+    match config.allowed_hosts.add_authority(host) {
+        Ok(()) => Ok(()),
+        Err(AllowedHostsError::TooMany) => Err(
+            "--public-host cannot be allowed: OUTPACE_ALLOWED_HOSTS already lists 64 hosts; remove one or add this host to it",
+        ),
+        Err(AllowedHostsError::Invalid) => {
+            eprintln!("outpace broadcast: --public-host is not a host name, so the HTTP API will refuse it as Host; add the name to OUTPACE_ALLOWED_HOSTS");
+            Ok(())
+        }
+    }
+}
+
 async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let BroadcastArgs { name, public_host } = args;
-    let config = broadcast_config(crate::runtime::config_from_env()?)?;
+    let BroadcastArgs {
+        name,
+        public_host,
+        register,
+    } = args;
+    let mut config = broadcast_config(crate::runtime::config_from_env()?)?;
+    allow_public_host(&mut config, public_host.as_deref())?;
     let peers = crate::runtime::bootstrap_peers_from_env();
     let runtime = crate::runtime::build_runtime(config, peers).await?;
     let bc = match crate::runtime::mint_broadcast(&runtime, &name).await {
@@ -243,6 +295,19 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
             return Err(Box::new(error));
         }
     };
+    if register {
+        // Saved before serving starts, so announcing registers it like a resumed opt-in.
+        if let Err(error) = runtime.broadcasts.request_registration(&name, false).await {
+            let _ = runtime.broadcasts.shutdown().await;
+            runtime.manager.shutdown().await;
+            return Err(match error {
+                crate::http::RegistrationRefused::PrivateMode => {
+                    "catalog_disabled_in_private_mode".into()
+                }
+                crate::http::RegistrationRefused::Broadcast(error) => Box::new(error),
+            });
+        }
+    }
     // The serving runtime starts the same entry-owned announcers after listener startup.
 
     let bind = runtime.config.bind;
@@ -255,6 +320,12 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
     let transport_host = public_host.unwrap_or_else(|| bind.ip().to_string());
     let content_id = infohash_hex(&bc.content_id);
     let infohash = infohash_hex(&bc.infohash);
+    let catalog_id = runtime
+        .broadcasts
+        .registry
+        .catalog_content_id(&bc.content_id)
+        .map(|id| infohash_hex(&id));
+    let registering = runtime.config.broadcast_catalog_register || bc.cursor.register_intent();
 
     eprint!(
         "{}",
@@ -266,9 +337,10 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
             &transport_host,
             bind.port(),
             runtime.config.peer_listen,
+            catalog_id.as_deref(),
         )
     );
-    if runtime.config.broadcast_catalog_register {
+    if registering && catalog_id.is_none() {
         eprintln!(
             "Catalog registration: on. The catalog acestream:// link for stock AceStream clients \
              is logged as \"[broadcast] {name}: catalog content id ...\" once registered."
@@ -278,6 +350,7 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
     crate::runtime::serve_http(runtime).await
 }
 
+#[allow(clippy::too_many_arguments)]
 fn broadcast_output(
     name: &str,
     urls: &crate::runtime::BroadcastIngestUrls,
@@ -286,14 +359,27 @@ fn broadcast_output(
     transport_host: &str,
     transport_port: u16,
     peer_listen: std::net::SocketAddr,
+    catalog_id: Option<&str>,
 ) -> String {
+    // A known catalog id is the link stock clients play, so it comes first.
+    let catalog = catalog_id.map_or_else(String::new, |id| {
+        format!(
+            "Catalog content ID: {id}\nAce link for stock AceStream clients: acestream://{id}\n"
+        )
+    });
+    let ace_label = if catalog_id.is_some() {
+        "Outpace-only Ace link"
+    } else {
+        "Ace link"
+    };
     format!(
         concat!(
             "outpace broadcast: {name}\n",
             "RAW Ingest URL: {raw} (MPEG-TS)\n",
             "RTMP Ingest URL: {rtmp}\n",
+            "{catalog}",
             "Content ID: {content_id}\n",
-            "Ace link: acestream://{content_id}\n",
+            "{ace_label}: acestream://{content_id}\n",
             "Remote Outpace consumers need OUTPACE_BEP9_CONTENT_ID_FALLBACK=1 for this raw-hash Ace link.\n",
             "The Transport URL also supports remote playback.\n",
             "Infohash: {infohash}\n",
@@ -301,6 +387,8 @@ fn broadcast_output(
             "Peer listen: {peer_listen}\n"
         ),
         name = name,
+        catalog = catalog,
+        ace_label = ace_label,
         raw = urls.raw.as_str(),
         rtmp = urls.rtmp.as_str(),
         content_id = content_id,
@@ -319,8 +407,18 @@ fn play_provider_from_config(
 ) -> crate::ace_provider::AceProvider {
     // One-shot leech to stdout: it runs no inbound listener, so it discovers on the peer port
     // (never the HTTP port — issue #21) and does not self-announce as a dial-able seeder.
+    // Content-id lookups also ask the operator's OUTPACE_TRACKERS (#578); private mode
+    // contacts no trackers, and `with_trackers` ignores the list there.
+    let lookup_trackers = if config.peer_policy.is_private() {
+        Vec::new()
+    } else {
+        crate::ace_provider::content_id_lookup_trackers(
+            &crate::runtime::broadcast_trackers_from_env(),
+        )
+    };
     crate::ace_provider::AceProvider::new(identity, config.peer_listen.port())
         .with_peer_policy(config.peer_policy.clone())
+        .with_trackers(lookup_trackers)
         .with_bootstrap_peers(peers)
         .with_seed_registry(seed_registry)
         .with_seed_store_bytes(config.seed_store_bytes)
@@ -329,6 +427,10 @@ fn play_provider_from_config(
         .with_vod_disk_reserve(config.vod_disk_reserve_bytes)
         .with_seeding_enabled(config.enable_seeding)
         .with_bep9_content_id_fallback(config.bep9_content_id_fallback)
+        .with_descriptor_fallback(
+            config.descriptor_fallback_dir(),
+            config.descriptor_fallback_entries,
+        )
         .with_prefetch_pieces(config.prefetch_pieces)
         .with_startup_buffer(config.startup_buffer)
         .with_live_recovery(config.live_recovery)
@@ -338,14 +440,21 @@ async fn run_play(args: PlayArgs) -> Result<(), Box<dyn std::error::Error>> {
     use crate::provider::StreamProvider;
     use tokio::io::AsyncWriteExt;
 
-    let target = PlaybackTarget::parse(&args.input)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let target = if args.vod {
+        PlaybackTarget::parse_vod(&args.input)
+    } else {
+        PlaybackTarget::parse(&args.input)
+    }
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let config = crate::runtime::config_from_env()?;
     let mut peers = crate::runtime::bootstrap_peers_from_env();
     peers.extend(args.peers);
     crate::private_network::validate_private_config(&config, &peers)?;
     crate::outbound_proxy::validate_proxy_config(&config)?;
     ace_swarm::proxy::install(&config.proxy);
+    if !config.peer_policy.is_private() {
+        ace_swarm::catalog_hosts::install(&config.catalog_hosts);
+    }
     let local_descriptors = config.private_descriptors.load()?;
 
     let identity = std::sync::Arc::new(crate::config::load_or_create_identity(&config.data_dir)?);
@@ -373,16 +482,8 @@ async fn run_play(args: PlayArgs) -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("outpace play: {e}");
                 std::io::Error::other(e.to_string())
             })?;
-        let total = vod.content_length();
-        if total == 0 {
-            return Ok(());
-        }
-        let mut source = vod
-            .open_range(0, total - 1)
-            .await
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
         let mut stdout = tokio::io::stdout();
-        write_vod_output(source.as_mut(), total, &mut stdout).await?;
+        write_selected_vod(vod.into(), target.file_index, &mut stdout).await?;
         return Ok(());
     }
 
@@ -396,6 +497,30 @@ async fn run_play(args: PlayArgs) -> Result<(), Box<dyn std::error::Error>> {
         stdout.flush().await?;
     }
     Ok(())
+}
+
+/// Select the requested file (or the single file) of a resolved VOD and write exactly its
+/// verified bytes. A refused selection writes nothing.
+async fn write_selected_vod(
+    vod: std::sync::Arc<dyn crate::provider::VodContent>,
+    file_index: Option<u32>,
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> std::io::Result<()> {
+    let selected = crate::vod_select::select(vod, file_index)
+        .await
+        .map_err(|e| {
+            eprintln!("outpace play: {e}");
+            std::io::Error::other(e.to_string())
+        })?;
+    let total = selected.content_length();
+    if total == 0 {
+        return Ok(());
+    }
+    let mut source = selected
+        .open_range(0, total - 1)
+        .await
+        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+    write_vod_output(source.as_mut(), total, output).await
 }
 
 async fn write_vod_output(
@@ -436,18 +561,21 @@ fn content_id_target(id: &str) -> Result<PlaybackTarget, String> {
     let id = normalize_hex40(id)?;
     Ok(PlaybackTarget {
         provider_id: format!("cid:{id}"),
+        file_index: None,
     })
 }
 
 fn infohash_target(id: &str) -> Result<PlaybackTarget, String> {
     Ok(PlaybackTarget {
         provider_id: normalize_hex40(id)?,
+        file_index: None,
     })
 }
 
 fn url_target(url: &str) -> Result<PlaybackTarget, String> {
     Ok(PlaybackTarget {
         provider_id: crate::transport_url::encode_transport_url(url)?,
+        file_index: None,
     })
 }
 
@@ -478,9 +606,18 @@ fn parse_query(query: &str) -> Result<std::collections::BTreeMap<String, String>
     Ok(params)
 }
 
-fn validate_uri_options(params: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
-    crate::source_options::validate(params.iter().map(|(k, v)| (k.as_str(), v.as_str())), true)
-        .map_err(Into::into)
+fn validate_uri_options(
+    params: &std::collections::BTreeMap<String, String>,
+    vod: bool,
+) -> Result<Option<u32>, String> {
+    let params = params.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    if vod {
+        crate::source_options::vod_uri_file_index(params).map_err(Into::into)
+    } else {
+        crate::source_options::validate(params, true)
+            .map(|()| None)
+            .map_err(Into::into)
+    }
 }
 
 /// Percent-decode a query value (`%XX` -> byte, `+` left as-is). Invalid escapes are kept
@@ -509,7 +646,8 @@ fn percent_decode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        broadcast_output, play_provider_from_config, write_vod_output, Cli, Command, PlaybackTarget,
+        allow_public_host, broadcast_output, play_provider_from_config, write_vod_output, Cli,
+        Command, PlaybackTarget,
     };
     use bytes::Bytes;
     use clap::{CommandFactory, Parser};
@@ -762,6 +900,28 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_public_host_joins_the_host_allowlist() {
+        let mut config = crate::config::Config::default();
+        for host in [
+            Some("stream.example:8443"),
+            Some("192.0.2.1"),
+            Some("not a host"),
+            None,
+        ] {
+            allow_public_host(&mut config, host).unwrap();
+        }
+        assert_eq!(
+            Vec::<String>::from(config.allowed_hosts.clone()),
+            ["stream.example"]
+        );
+        let full = (0..64).map(|i| format!("h{i}.example")).collect::<Vec<_>>();
+        config.allowed_hosts =
+            crate::http::host_guard::AllowedHosts::parse(&full.join(",")).unwrap();
+        let error = allow_public_host(&mut config, Some("new.example")).unwrap_err();
+        assert!(error.contains("64 hosts"), "{error}");
+    }
+
+    #[test]
     fn parses_broadcast_public_host() {
         let cli = Cli::parse_from([
             "outpace",
@@ -794,6 +954,7 @@ mod tests {
             "stream.example",
             6878,
             "127.0.0.1:8621".parse().unwrap(),
+            None,
         );
 
         assert!(output
@@ -802,6 +963,71 @@ mod tests {
         assert!(output.contains("(MPEG-TS)"));
         let old_label = ["OBS", " ingest URL"].concat();
         assert!(!output.contains(&old_label));
+    }
+
+    #[test]
+    fn broadcast_output_lists_a_known_catalog_link_first() {
+        let urls = crate::runtime::BroadcastIngestUrls {
+            raw: "http://stream.example:6878/broadcast/sports".to_string(),
+            rtmp: "rtmp://stream.example:1935/live/sports".to_string(),
+        };
+        let content_id = "89abcdef0123456789abcdef0123456789abcdef";
+        let catalog_id = "0123456789abcdef0123456789abcdef01234567";
+        let without = broadcast_output(
+            "sports",
+            &urls,
+            content_id,
+            content_id,
+            "stream.example",
+            6878,
+            "127.0.0.1:8621".parse().unwrap(),
+            None,
+        );
+        assert!(without.contains(&format!("\nAce link: acestream://{content_id}\n")));
+        assert!(!without.contains("Catalog"));
+        assert!(!without.contains("Outpace-only"));
+
+        let with = broadcast_output(
+            "sports",
+            &urls,
+            content_id,
+            content_id,
+            "stream.example",
+            6878,
+            "127.0.0.1:8621".parse().unwrap(),
+            Some(catalog_id),
+        );
+        let stock = format!("Ace link for stock AceStream clients: acestream://{catalog_id}\n");
+        let outpace = format!("Outpace-only Ace link: acestream://{content_id}\n");
+        let (stock_at, outpace_at) = (with.find(&stock).unwrap(), with.find(&outpace).unwrap());
+        assert!(stock_at < outpace_at, "catalog link comes first: {with}");
+        assert!(with.contains(&format!("Catalog content ID: {catalog_id}\n")));
+    }
+
+    #[test]
+    fn broadcast_register_flag_is_explicit_and_off_by_default() {
+        let parse = |args: &[&str]| match Cli::parse_from(args).command {
+            Command::Broadcast(args) => args.register,
+            other => panic!("expected broadcast command, got {other:?}"),
+        };
+        assert!(!parse(&["outpace", "broadcast", "sports"]));
+        assert!(parse(&["outpace", "broadcast", "sports", "--register"]));
+        assert!(parse(&["outpace", "broadcast", "--register", "sports"]));
+        assert!(Cli::try_parse_from(["outpace", "broadcast", "sports", "--register=no"]).is_err());
+    }
+
+    #[test]
+    fn broadcast_register_help_states_publication_is_irreversible() {
+        use clap::CommandFactory;
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("broadcast")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("--register"));
+        assert!(help.contains("catalog operator"));
+        assert!(help.contains("cannot be undone"));
     }
 
     #[test]
@@ -1005,5 +1231,129 @@ mod private_broadcast_tests {
             ..Default::default()
         };
         assert!(broadcast_config(public).unwrap().enable_inbound);
+    }
+}
+
+#[cfg(test)]
+mod vod_selection_tests {
+    use super::{write_selected_vod, PlaybackTarget};
+    use crate::provider::{ProviderError, VodByteSource, VodContent};
+    use ace_swarm::types::VodFile;
+    use bytes::Bytes;
+    use std::sync::Arc;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    struct Slice(Option<Bytes>);
+
+    #[async_trait::async_trait]
+    impl VodByteSource for Slice {
+        fn content_length(&self) -> u64 {
+            self.0.as_ref().map_or(0, |b| b.len() as u64)
+        }
+        async fn next(&mut self) -> Option<Bytes> {
+            self.0.take()
+        }
+    }
+
+    struct Torrent(Option<Vec<VodFile>>);
+
+    #[async_trait::async_trait]
+    impl VodContent for Torrent {
+        fn content_length(&self) -> u64 {
+            10
+        }
+        async fn open_range(
+            &self,
+            start: u64,
+            end: u64,
+        ) -> Result<Box<dyn VodByteSource>, ProviderError> {
+            let data: Vec<u8> = (b'a'..=b'j').collect();
+            Ok(Box::new(Slice(Some(Bytes::copy_from_slice(
+                &data[start as usize..=end as usize],
+            )))))
+        }
+        fn files(&self) -> Option<&[VodFile]> {
+            self.0.as_deref()
+        }
+        async fn prepare_file(&self, _index: usize) -> Result<(), ProviderError> {
+            Ok(())
+        }
+    }
+
+    fn multi() -> Arc<dyn VodContent> {
+        Arc::new(Torrent(Some(vec![
+            VodFile {
+                offset: 0,
+                length: 4,
+                padding: false,
+            },
+            VodFile {
+                offset: 4,
+                length: 6,
+                padding: false,
+            },
+        ])))
+    }
+
+    #[test]
+    fn vod_targets_keep_the_uri_file_index_and_live_targets_still_refuse_it() {
+        for prefix in [
+            format!("acestream://{ID}?"),
+            format!("acestream:?content_id={ID}&"),
+        ] {
+            let target = PlaybackTarget::parse_vod(&format!("{prefix}index=3")).unwrap();
+            assert_eq!(target.provider_id, format!("cid:{ID}"));
+            assert_eq!(target.file_index, Some(3));
+            assert_eq!(
+                PlaybackTarget::parse_vod(&format!("{prefix}index=0"))
+                    .unwrap()
+                    .file_index,
+                Some(0)
+            );
+            assert!(PlaybackTarget::parse(&format!("{prefix}index=3")).is_err());
+            assert_eq!(
+                PlaybackTarget::parse(&format!("{prefix}index=0"))
+                    .unwrap()
+                    .file_index,
+                None
+            );
+            for query in ["index=-1", "index=", "index=0&%69ndex=1", "_idx=1"] {
+                assert!(PlaybackTarget::parse_vod(&format!("{prefix}{query}")).is_err());
+            }
+        }
+        let url = PlaybackTarget::parse_vod(
+            "acestream:?url=https%3A%2F%2Fexample.invalid%2Fsynthetic.torrent&index=2",
+        )
+        .unwrap();
+        assert_eq!(url.file_index, Some(2));
+        assert_eq!(PlaybackTarget::parse_vod(ID).ok(), None);
+        assert_eq!(
+            PlaybackTarget::parse_vod(&format!("acestream://{ID}"))
+                .unwrap()
+                .file_index,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_file_vod_output_needs_a_selector_and_writes_only_that_file() {
+        let mut output = Vec::new();
+        assert!(write_selected_vod(multi(), None, &mut output)
+            .await
+            .is_err());
+        assert!(write_selected_vod(multi(), Some(2), &mut output)
+            .await
+            .is_err());
+        assert!(output.is_empty(), "a refused selection writes nothing");
+        write_selected_vod(multi(), Some(1), &mut output)
+            .await
+            .unwrap();
+        assert_eq!(output, b"efghij");
+        let mut single = Vec::new();
+        write_selected_vod(Arc::new(Torrent(None)), None, &mut single)
+            .await
+            .unwrap();
+        assert_eq!(single, b"abcdefghij");
     }
 }

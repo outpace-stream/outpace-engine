@@ -22,9 +22,9 @@ Search uses the fixed AceStream hosts `s5.torrentstream.net`, `s5.torrentstream.
 `s5.torrentstream.info` over **plain HTTP**. Queries and the server's IP reach the external
 service and are visible to network observers. Requests use public-address validation and
 DNS pinning; redirects and environment proxies are disabled. Outpace identifies itself as
-Outpace and sends no device or account identity. With
+Outpace (`User-Agent: outpace/<version>`) and sends no device or account identity. With
 [engine camouflage](Engine-Camouflage) on, search uses the official engine's parameter set
-and User-Agent instead. There is no automatic fallback to the
+and the shared camouflage [User-Agent](Engine-Camouflage#user-agent) instead. There is no automatic fallback to the
 public API or a user-supplied endpoint.
 
 Responses must pass the native protocol's signature and request-nonce checks. These shared
@@ -92,9 +92,11 @@ messages, keys, queries or identifiers. An upstream failure is never presented a
 ## Select and play a result
 
 Use the returned infohash explicitly: native `/streams/ace/ih:<infohash>` (or its `.m3u8`
-form), or `/ace/getstream?infohash=<infohash>` when the compatibility API is enabled (see [Configuration](Configuration#acestream-compatibility-api)). Existing catalog
-resolution and descriptor/media verification still apply. Do not pass the infohash as a bare
-content ID or invent a content ID by hashing metadata.
+form), or `/ace/getstream?infohash=<infohash>` when the compatibility API is enabled (see
+[Configuration](Configuration#acestream-compatibility-api)). Catalog resolution and media
+verification still apply. Some search results describe [HLS origins](Managed-HLS-Origins);
+opening one by its infohash hands the player off to the origin (or the managed relay) instead
+of starting a swarm.
 
 The original request in [#253](https://github.com/outpace-stream/outpace-engine/issues/253#issuecomment-6334792867)
 was for an older scraper workflow that called `/search`, then
