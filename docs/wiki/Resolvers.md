@@ -70,10 +70,13 @@ Each entry is a URL followed by optional space-separated options:
   asks the resolvers at once and waits at most 2 seconds for a fresh answer. Then it plays the
   saved descriptor and cancels the resolvers still running.
 - **Not found.** When no source gives an acceptable answer, the start fails with the
-  catalog's reason, as it would without resolvers. The id is refused only when every source
-  asked said "not found": if the catalog said so but a resolver was down or gave an unusable
-  answer, the start fails as a network error, and a bare infohash is not held back from an
-  immediate retry. A resolver's "not found" is remembered for the time it gives (at most an
+  catalog's reason, as it would without resolvers. The id is refused only when every
+  applicable source said "not found". Every resolver applies to a bare infohash. For a
+  content id, only resolvers trusted for content ids apply: a `trust=none` resolver, asked only
+  because attester keys are set, does not count, so its outage cannot change the result. If
+  the catalog said "not found" but an applicable resolver was down or gave an unusable answer,
+  the start fails as a network error, and a bare infohash is not held back from an immediate
+  retry. A resolver's "not found" is remembered for the time it gives (at most an
   hour).
 - **Down resolvers.** A resolver that times out, refuses, answers `503` or `429`, or rejects
   its token is skipped for 5 seconds, then for longer while it stays down (up to a minute), or
