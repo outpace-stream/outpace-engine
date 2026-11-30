@@ -555,39 +555,70 @@ pub async fn transport_bytes_via_peer_with_policy<S: AsyncRead + AsyncWrite + Un
 /// Resolve a content-id through the official signed transport catalog.
 ///
 /// The catalog returns encrypted `AceStreamTransport` bytes. Response signature, request
-/// nonce and checksum checks precede transport decoding. The embedded shared key matches
-/// engine verification but does not establish server-only authenticity; see protocol note 62.
+/// nonce and checksum checks precede transport decoding for each host. The embedded shared key
+/// matches engine verification but does not establish server-only authenticity; see protocol note 62.
 pub async fn resolve_via_catalog(content_id: &str) -> Result<StreamInfo, ResolveError> {
-    stream_info_from_transport(&catalog_transport_bytes(content_id).await?)
+    resolve_via_catalog_from(crate::catalog_hosts::current(), content_id).await
+}
+
+async fn resolve_via_catalog_from(
+    hosts: &[CatalogEndpoint],
+    content_id: &str,
+) -> Result<StreamInfo, ResolveError> {
+    hex20(content_id)?;
+    live_catalog_query(hosts, "pid", content_id, None).await
 }
 
 /// Resolve a swarm infohash using the engine's signed, padded-Base64 catalog query.
 /// Authentication precedes decoding; the returned descriptor must bind the requested hash.
 pub async fn resolve_infohash_via_catalog(infohash: &str) -> Result<StreamInfo, ResolveError> {
+    resolve_infohash_via_catalog_from(crate::catalog_hosts::current(), infohash).await
+}
+
+async fn resolve_infohash_via_catalog_from(
+    hosts: &[CatalogEndpoint],
+    infohash: &str,
+) -> Result<StreamInfo, ResolveError> {
     let requested = hex20(infohash)?;
     let value = Base64::encode_string(&requested);
-    let bytes = catalog_transport_bytes_query("infohash", &value).await?;
-    catalog_infohash_info(&bytes, requested)
+    live_catalog_query(hosts, "infohash", &value, Some(requested)).await
 }
 
 /// Fetch the raw (encrypted) `AceStreamTransport` bytes for `content_id` from the signed
-/// catalog, trying each catalog host in turn. The pure decode half is left to the caller
-/// ([`stream_info_from_transport`] for live, [`vod_info_from_transport`] for VOD).
+/// catalog. The first authenticated reply wins; its descriptor is decoded by the caller.
 pub async fn catalog_transport_bytes(content_id: &str) -> Result<Vec<u8>, ResolveError> {
     hex20(content_id)?;
-    catalog_transport_bytes_query("pid", content_id).await
-}
-
-async fn catalog_transport_bytes_query(
-    parameter: &str,
-    value: &str,
-) -> Result<Vec<u8>, ResolveError> {
-    catalog_transport_bytes_from(
+    catalog_lookup_from(
         crate::catalog_hosts::current(),
         CatalogTiming::PRODUCTION,
-        |endpoint| fetch_catalog_host(endpoint, parameter, value),
+        |endpoint| fetch_catalog_host(endpoint, "pid", content_id, Ok),
     )
     .await
+}
+
+async fn live_catalog_query(
+    hosts: &[CatalogEndpoint],
+    parameter: &str,
+    value: &str,
+    requested: Option<[u8; 20]>,
+) -> Result<StreamInfo, ResolveError> {
+    catalog_lookup_from(hosts, CatalogTiming::PRODUCTION, |endpoint| {
+        fetch_catalog_host(endpoint, parameter, value, |transport| {
+            let result = match requested {
+                Some(hash) => catalog_infohash_info(&transport, hash),
+                None => stream_info_from_transport(&transport),
+            };
+            // Retry an unusable descriptor or an identity mismatch. Other outcomes are
+            // decisive, including HLS, protection errors and matching protected descriptors.
+            match result {
+                Err(error @ (ResolveError::Transport(_) | ResolveError::Catalog(_))) => {
+                    Err(CatalogHostFailure::Rejected(error))
+                }
+                result => Ok(result),
+            }
+        })
+    })
+    .await?
 }
 
 /// Per-host, stagger and overall time limits for one catalog lookup.
@@ -606,7 +637,7 @@ impl CatalogTiming {
     };
 }
 
-/// Why one catalog host gave no transport.
+/// Why one catalog host gave no acceptable result.
 #[derive(Debug)]
 enum CatalogHostFailure {
     /// No usable reply: unreachable, timed out, or an HTTP reply that is not a readable `200`
@@ -625,16 +656,19 @@ impl CatalogHostFailure {
     }
 }
 
-/// The error for a lookup that every host failed (#526). A rejected reply wins: it is the only
-/// failure that is about the id. Otherwise a network failure wins over an unusable HTTP reply,
-/// so one host that answers every request with a non-`200` status cannot turn an unreachable
-/// catalog into a rejection.
+/// Report an authenticated descriptor error first: it supersedes saved content-ID metadata
+/// and ends resolution. Other rejections outrank outages, where a network failure takes
+/// precedence over an unusable HTTP reply (#526).
 fn catalog_lookup_error(failures: Vec<CatalogHostFailure>) -> ResolveError {
+    let mut invalid_descriptor = None;
     let mut rejected = None;
     let mut network = None;
     let mut unavailable = None;
     for failure in failures {
         match failure {
+            CatalogHostFailure::Rejected(error @ ResolveError::Transport(_)) => {
+                invalid_descriptor.get_or_insert(error);
+            }
             CatalogHostFailure::Rejected(error) => rejected = Some(error),
             CatalogHostFailure::Unavailable(error @ ResolveError::CatalogNetwork(_)) => {
                 network.get_or_insert(error);
@@ -645,23 +679,24 @@ fn catalog_lookup_error(failures: Vec<CatalogHostFailure>) -> ResolveError {
             CatalogHostFailure::Unavailable(error) => unavailable = Some(error),
         }
     }
-    rejected
+    invalid_descriptor
+        .or(rejected)
         .or(network)
         .or(unavailable)
         .unwrap_or(ResolveError::CatalogNetwork("catalog request failed"))
 }
 
-async fn catalog_transport_bytes_from<'h, F, Fut>(
+async fn catalog_lookup_from<'h, T, F, Fut>(
     hosts: &'h [CatalogEndpoint],
     timing: CatalogTiming,
     fetch: F,
-) -> Result<Vec<u8>, ResolveError>
+) -> Result<T, ResolveError>
 where
     F: Fn(&'h CatalogEndpoint) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<u8>, CatalogHostFailure>>,
+    Fut: std::future::Future<Output = Result<T, CatalogHostFailure>>,
 {
     let failures = match catalog_host_attempts(hosts, timing, fetch).await {
-        Ok(transport) => return Ok(transport),
+        Ok(result) => return Ok(result),
         Err(failures) => failures,
     };
     // One line per failed lookup names each host's cause. Hosts are the built-in constants or
@@ -683,17 +718,17 @@ where
 
 /// Ask the catalog hosts in order, starting each [`CatalogTiming::stagger`] after the one
 /// before it, or at once when an earlier attempt fails. Earlier attempts keep running, so at
-/// most one attempt per host is in flight. The first transport wins and drops the rest;
-/// otherwise the failures of the hosts asked, in host order. A host still in flight at the
-/// overall deadline counts as timed out; hosts never asked are left out.
-async fn catalog_host_attempts<'h, F, Fut>(
+/// most one attempt per host is in flight. The first accepted result wins and drops the
+/// rest. If every attempt fails, return the failures in host order, including timeouts for
+/// those still in flight at the deadline. Hosts never asked are left out.
+async fn catalog_host_attempts<'h, T, F, Fut>(
     hosts: &'h [CatalogEndpoint],
     timing: CatalogTiming,
     fetch: F,
-) -> Result<Vec<u8>, Vec<CatalogHostFailure>>
+) -> Result<T, Vec<CatalogHostFailure>>
 where
     F: Fn(&'h CatalogEndpoint) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<u8>, CatalogHostFailure>>,
+    Fut: std::future::Future<Output = Result<T, CatalogHostFailure>>,
 {
     use std::future::Future;
     use std::pin::Pin;
@@ -753,7 +788,7 @@ where
         };
         in_flight -= 1;
         failures[index] = Some(match result {
-            Ok(Ok(transport)) => return Ok(transport),
+            Ok(Ok(result)) => return Ok(result),
             Ok(Err(failure)) => failure,
             Err(_elapsed) => catalog_timeout(),
         });
@@ -788,16 +823,17 @@ async fn fetch_catalog_transport_query(
     value: &str,
 ) -> Result<Vec<u8>, ResolveError> {
     let endpoint = CatalogEndpoint::Ip(SocketAddr::new(host.parse().unwrap(), port));
-    fetch_catalog_host(&endpoint, parameter, value)
+    fetch_catalog_host(&endpoint, parameter, value, Ok)
         .await
         .map_err(CatalogHostFailure::into_error)
 }
 
-async fn fetch_catalog_host(
+async fn fetch_catalog_host<T>(
     endpoint: &CatalogEndpoint,
     parameter: &str,
     value: &str,
-) -> Result<Vec<u8>, CatalogHostFailure> {
+    accept: impl FnOnce(Vec<u8>) -> Result<T, CatalogHostFailure>,
+) -> Result<T, CatalogHostFailure> {
     use CatalogHostFailure::{Rejected, Unavailable};
     let request_random = {
         let mut rng = rand::rng();
@@ -857,9 +893,14 @@ async fn fetch_catalog_host(
         response.extend_from_slice(&buf[..n]);
     }
 
-    // HTTP framing and status say whether the host could answer, not what it answered.
-    let body = http_response_body(&response).map_err(Unavailable)?;
-    catalog_response_transport(&body, request_random).map_err(Rejected)
+    drop(stream);
+    let transport = {
+        // HTTP framing and status say whether the host could answer, not what it answered.
+        let body = http_response_body(&response).map_err(Unavailable)?;
+        catalog_response_transport(&body, request_random).map_err(Rejected)?
+    };
+    drop(response);
+    accept(transport)
 }
 
 /// The catalog lookup request head. It sends the shared User-Agent; camouflage also keeps
@@ -1847,7 +1888,7 @@ mod tests {
         }
     }
 
-    fn hls_transport() -> Vec<u8> {
+    pub(super) fn hls_transport() -> Vec<u8> {
         let raw = ace_wire::bencode::Bencode::parse(
             include_bytes!("../../../tests/vectors/hls-descriptor.bencode")
                 .strip_suffix(b"\n")
@@ -2109,7 +2150,7 @@ mod tests {
     }
 
     // Wrap raw bencode into a transport file under the global key/IV (mirrors transport.rs).
-    fn make_transport(plaintext: &[u8]) -> Vec<u8> {
+    pub(super) fn make_transport(plaintext: &[u8]) -> Vec<u8> {
         type Enc = cbc::Encryptor<aes::Aes128>;
         let body = Enc::new_from_slices(
             &ace_wire::transport::TRANSPORT_KEY,
@@ -2759,8 +2800,8 @@ mod failure_cause_tests {
         hosts: &[CatalogEndpoint],
         timing: CatalogTiming,
     ) -> Result<Vec<u8>, ResolveError> {
-        catalog_transport_bytes_from(hosts, timing, |endpoint| {
-            fetch_catalog_host(endpoint, "pid", ID)
+        catalog_lookup_from(hosts, timing, |endpoint| {
+            fetch_catalog_host(endpoint, "pid", ID, Ok)
         })
         .await
     }
@@ -2795,39 +2836,259 @@ mod failure_cause_tests {
         }
     }
 
-    /// A catalog host at `bind` that answers one request with a reply signed and bound to that
-    /// request's nonce, and returns the request head it read.
-    async fn signed_catalog(
+    enum CatalogReply {
+        Signed(Vec<u8>),
+        Http(&'static [u8]),
+    }
+
+    /// Each signed reply is bound to the nonce of the actual request.
+    async fn reply_to_catalog_request(
+        mut socket: tokio::net::TcpStream,
+        reply: &CatalogReply,
+    ) -> String {
+        let mut request = Vec::new();
+        let mut buf = [0; 1024];
+        while !request.ends_with(b"\r\n\r\n") {
+            let read = socket.read(&mut buf).await.unwrap();
+            assert_ne!(read, 0, "catalog request ended before its headers");
+            request.extend_from_slice(&buf[..read]);
+        }
+        let request = String::from_utf8(request).unwrap();
+        match reply {
+            CatalogReply::Signed(transport) => {
+                let random = request
+                    .split("_r=")
+                    .nth(1)
+                    .unwrap()
+                    .split('&')
+                    .next()
+                    .unwrap();
+                let torrent = Base64::encode_string(transport);
+                let checksum = hex::encode(Sha1::digest(transport));
+                let body = super::tests::signed_catalog_response(&format!(
+                    "<response r=\"{random}\"><torrent>{torrent}</torrent><checksum>{checksum}</checksum></response>",
+                ));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            CatalogReply::Http(response) => socket.write_all(response).await.unwrap(),
+        }
+        socket.shutdown().await.unwrap();
+        request
+    }
+
+    async fn one_request_catalog(
         bind: &str,
+        reply: CatalogReply,
     ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<String>)> {
         let listener = tokio::net::TcpListener::bind(bind).await?;
         let address = listener.local_addr()?;
         let task = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(socket.read_u8().await.unwrap());
-            }
-            let request = String::from_utf8(request).unwrap();
-            let random = request
-                .split("_r=")
-                .nth(1)
-                .unwrap()
-                .split('&')
-                .next()
-                .unwrap();
-            let body = super::tests::signed_catalog_response(&format!(
-                "<response r=\"{random}\"><torrent>YWJj</torrent><checksum>a9993e364706816aba3e25717850c26c9cd0d89d</checksum></response>",
-            ));
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len(),
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
-            request
+            let (socket, _) = listener.accept().await.unwrap();
+            reply_to_catalog_request(socket, &reply).await
         });
         Ok((address, task))
+    }
+
+    const HEALTHY_TRANSPORT: &[u8] =
+        include_bytes!("../../../tests/vectors/transport/synthetic-live-512k.bin");
+    const MALFORMED_TRANSPORT: &[u8] = b"malformed descriptor";
+
+    async fn two_catalogs(
+        first: CatalogReply,
+        second: CatalogReply,
+    ) -> ([CatalogEndpoint; 2], [tokio::task::JoinHandle<String>; 2]) {
+        let (first_addr, first_task) = one_request_catalog("127.0.0.1:0", first).await.unwrap();
+        let (second_addr, second_task) = one_request_catalog("127.0.0.1:0", second).await.unwrap();
+        (
+            [
+                CatalogEndpoint::Ip(first_addr),
+                CatalogEndpoint::Ip(second_addr),
+            ],
+            [first_task, second_task],
+        )
+    }
+
+    async fn assert_catalog_query(task: tokio::task::JoinHandle<String>, parameter: &str) {
+        let request = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("catalog host was contacted")
+            .unwrap();
+        assert!(
+            request.contains(parameter),
+            "catalog query used the expected parameter"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_content_id_skips_an_authenticated_malformed_descriptor() {
+        use CatalogReply::Signed;
+        let (hosts, [first, second]) = two_catalogs(
+            Signed(MALFORMED_TRANSPORT.to_vec()),
+            Signed(HEALTHY_TRANSPORT.to_vec()),
+        )
+        .await;
+        let result = resolve_via_catalog_from(&hosts, ID).await;
+        assert_eq!(result.map(|info| info.piece_length), Ok(524_288));
+        assert_catalog_query(first, "&pid=").await;
+        assert_catalog_query(second, "&pid=").await;
+    }
+
+    #[tokio::test]
+    async fn live_infohash_skips_an_authenticated_descriptor_for_another_swarm() {
+        use CatalogReply::Signed;
+        // A syntactically valid descriptor with protection set. Its identity must be checked
+        // before any playability decision for the requested swarm.
+        let other_swarm = super::tests::make_transport(
+            b"d10:authmethod3:RSA7:bitratei100e12:chunk_lengthi16384e4:name9:synthetic12:piece_lengthi65536e6:pubkey3:abc7:premiumi1ee",
+        );
+        let other = stream_info_from_transport(&other_swarm).unwrap();
+        assert_eq!(other.ensure_playable(), Err(ResolveError::ProtectedContent));
+        let requested = stream_info_from_transport(HEALTHY_TRANSPORT)
+            .unwrap()
+            .infohash;
+        assert_ne!(other.infohash, requested);
+        let (hosts, [first, second]) =
+            two_catalogs(Signed(other_swarm), Signed(HEALTHY_TRANSPORT.to_vec())).await;
+        let result = resolve_infohash_via_catalog_from(&hosts, &hex::encode(requested)).await;
+        assert_eq!(result.map(|info| info.infohash), Ok(requested));
+        assert_catalog_query(first, "&infohash=").await;
+        assert_catalog_query(second, "&infohash=").await;
+    }
+
+    #[tokio::test]
+    async fn exhausted_live_content_id_reports_malformed_descriptor_over_catalog_rejection() {
+        use CatalogReply::{Http, Signed};
+        // A rejected envelope would otherwise classify the whole lookup as ordinary not-found.
+        // Keep the authenticated descriptor failure so playback evicts a saved copy and stops.
+        for (first, second) in [
+            (Signed(MALFORMED_TRANSPORT.to_vec()), Http(BAD_XML)),
+            (Http(BAD_XML), Signed(MALFORMED_TRANSPORT.to_vec())),
+            (Signed(MALFORMED_TRANSPORT.to_vec()), Http(NOT_FOUND)),
+        ] {
+            let (hosts, tasks) = two_catalogs(first, second).await;
+            let error = resolve_via_catalog_from(&hosts, ID).await.unwrap_err();
+            assert!(matches!(error, ResolveError::Transport(_)), "{error:?}");
+            assert!(!error.is_catalog_outage());
+            for task in tasks {
+                assert_catalog_query(task, "&pid=").await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_live_infohash_preserves_mismatch_over_outage() {
+        use CatalogReply::{Http, Signed};
+        let requested = hex20(ID).unwrap();
+        assert_ne!(
+            stream_info_from_transport(HEALTHY_TRANSPORT)
+                .unwrap()
+                .infohash,
+            requested
+        );
+        let (hosts, tasks) =
+            two_catalogs(Signed(HEALTHY_TRANSPORT.to_vec()), Http(NOT_FOUND)).await;
+        let error = resolve_infohash_via_catalog_from(&hosts, ID)
+            .await
+            .unwrap_err();
+        assert_eq!(error, ResolveError::Catalog("catalog infohash mismatch"));
+        assert!(!error.is_catalog_outage());
+        for task in tasks {
+            assert_catalog_query(task, "&infohash=").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn live_catalog_keeps_hls_and_protection_results_terminal() {
+        use CatalogReply::Signed;
+        let hls = super::tests::hls_transport();
+        let invalid_hls = super::tests::make_transport(b"d4:type3:hlse");
+        let invalid_protection = super::tests::make_transport(
+            b"d12:chunk_lengthi16384e12:piece_lengthi65536e7:premiumi2ee",
+        );
+        let protected = super::tests::make_transport(
+            b"d10:authmethod3:RSA7:bitratei100e12:chunk_lengthi16384e4:name9:synthetic12:piece_lengthi65536e6:pubkey3:abc7:premiumi1ee",
+        );
+        let responses = [
+            (hls, None),
+            (
+                invalid_hls,
+                Some(ResolveError::Hls("missing or invalid HLS manifest_url")),
+            ),
+            (invalid_protection, Some(ResolveError::InvalidProtection)),
+            (protected, Some(ResolveError::ProtectedContent)),
+        ];
+        for (transport, expected) in responses {
+            let (hosts, [first, second]) =
+                two_catalogs(Signed(transport), Signed(HEALTHY_TRANSPORT.to_vec())).await;
+            let error = resolve_via_catalog_from(&hosts, ID)
+                .await
+                .and_then(|info| info.ensure_playable())
+                .unwrap_err();
+            if let Some(expected) = expected {
+                assert_eq!(error, expected);
+            } else {
+                assert!(matches!(error, ResolveError::HlsOrigin(_)), "{error:?}");
+            }
+            assert_catalog_query(first, "&pid=").await;
+            assert!(
+                !second.is_finished(),
+                "a terminal first reply beat the stagger"
+            );
+            second.abort();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "bounded release-mode benchmark with signed loopback catalog replies"]
+    async fn healthy_catalog_lookup_measurement() {
+        const WARMUP: usize = 256;
+        const SAMPLES: usize = 4096;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy = CatalogEndpoint::Ip(listener.local_addr().unwrap());
+        let backups = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup = CatalogEndpoint::Ip(backups.local_addr().unwrap());
+        let hosts = [healthy, backup.clone(), backup.clone(), backup];
+        let server = tokio::spawn(async move {
+            let reply = CatalogReply::Signed(HEALTHY_TRANSPORT.to_vec());
+            for _ in 0..2 * (SAMPLES + WARMUP) {
+                let (socket, _) = listener.accept().await.unwrap();
+                reply_to_catalog_request(socket, &reply).await;
+            }
+        });
+        let infohash = stream_info_from_transport(HEALTHY_TRANSPORT)
+            .unwrap()
+            .infohash;
+        let hash = hex::encode(infohash);
+        for by_hash in [false, true] {
+            let mut timings = Vec::with_capacity(SAMPLES);
+            for index in 0..WARMUP + SAMPLES {
+                let started = std::time::Instant::now();
+                let info = if by_hash {
+                    resolve_infohash_via_catalog_from(&hosts, &hash).await
+                } else {
+                    resolve_via_catalog_from(&hosts, ID).await
+                }
+                .unwrap();
+                let elapsed = started.elapsed();
+                assert_eq!(info.infohash, infohash);
+                if index >= WARMUP {
+                    timings.push(elapsed);
+                }
+            }
+            let mean = timings.iter().sum::<Duration>() / SAMPLES as u32;
+            timings.sort_unstable();
+            let label = if by_hash { "infohash" } else { "content-id" };
+            println!(
+                "{label}: {SAMPLES} lookups, mean {mean:?}, p50 {:?}, p95 {:?}",
+                timings[SAMPLES / 2],
+                timings[SAMPLES * 95 / 100]
+            );
+        }
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -2838,7 +3099,10 @@ mod failure_cause_tests {
         let closed_port = closed.local_addr().unwrap().port();
         drop(closed);
         let (rejecting, rejecting_task) = local_catalog(Some(BAD_XML)).await;
-        let (valid, valid_task) = signed_catalog("127.0.0.1:0").await.unwrap();
+        let (valid, valid_task) =
+            one_request_catalog("127.0.0.1:0", CatalogReply::Signed(b"abc".to_vec()))
+                .await
+                .unwrap();
         let hosts = [
             local(closed_port),
             local(rejecting),
@@ -2856,7 +3120,9 @@ mod failure_cause_tests {
 
     #[tokio::test]
     async fn ipv6_endpoints_send_a_bracketed_host_authority() {
-        let Ok((address, task)) = signed_catalog("[::1]:0").await else {
+        let Ok((address, task)) =
+            one_request_catalog("[::1]:0", CatalogReply::Signed(b"abc".to_vec())).await
+        else {
             eprintln!("skipping ipv6_endpoints_send_a_bracketed_host_authority: no IPv6 loopback");
             return;
         };
