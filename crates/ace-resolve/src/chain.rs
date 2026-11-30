@@ -342,7 +342,10 @@ where
                 let Some((_, start)) = &waiting[index] else {
                     continue;
                 };
-                let earlier_done = (0..index).all(|j| waiting[j].is_none() && !is_running[j]);
+                // While a saved copy is held, every staggered entry starts at once: the hold
+                // is short, and a later entry must not lose its turn to a hung earlier one.
+                let earlier_done = held_until.is_some()
+                    || (0..index).all(|j| waiting[j].is_none() && !is_running[j]);
                 let due = match *start {
                     Start::Now => true,
                     Start::After(delay) => {

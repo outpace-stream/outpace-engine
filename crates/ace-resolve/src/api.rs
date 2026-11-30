@@ -227,7 +227,8 @@ pub fn valid_token(token: &str) -> bool {
 /// What `GET /v1/info` says about a resolver (spec §5.6).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Info {
-    /// The namespaces it answers, as tokens. Unknown tokens are kept and never matched.
+    /// The namespaces it answers, as tokens: the first [`MAX_INFO_NAMESPACES`] listed.
+    /// Unknown tokens are kept and never matched.
     pub namespaces: Vec<String>,
     /// How many attestation keys it lists. A listed key is never trusted on that basis.
     pub attestation_keys: usize,
@@ -242,6 +243,69 @@ impl Info {
     }
 }
 
+/// How many `/v1/info` namespace tokens are kept; the rest are skipped unread. The spec
+/// defines four namespaces.
+pub const MAX_INFO_NAMESPACES: usize = 16;
+
+/// The first [`MAX_INFO_NAMESPACES`] strings of an array; later elements are skipped
+/// without being kept, so a long array costs no memory.
+#[derive(Default)]
+struct FirstTokens(Vec<String>);
+
+impl<'de> Deserialize<'de> for FirstTokens {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = FirstTokens;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an array of strings")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<FirstTokens, A::Error> {
+                let mut kept = Vec::new();
+                while kept.len() < MAX_INFO_NAMESPACES {
+                    match seq.next_element::<String>()? {
+                        Some(token) => kept.push(token),
+                        None => return Ok(FirstTokens(kept)),
+                    }
+                }
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(FirstTokens(kept))
+            }
+        }
+        de.deserialize_seq(Visit)
+    }
+}
+
+/// The length of an array, counted without keeping its elements.
+#[derive(Default)]
+struct Count(usize);
+
+impl<'de> Deserialize<'de> for Count {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Count;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Count, A::Error> {
+                let mut n = 0;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    n += 1;
+                }
+                Ok(Count(n))
+            }
+        }
+        de.deserialize_seq(Visit)
+    }
+}
+
 /// Decode a `/v1/info` body. `None` when it is not an open resolver v1 document.
 pub fn info(body: &[u8]) -> Option<Info> {
     #[derive(Deserialize)]
@@ -249,14 +313,14 @@ pub fn info(body: &[u8]) -> Option<Info> {
         protocol: String,
         version: u64,
         #[serde(default)]
-        namespaces: Vec<String>,
+        namespaces: FirstTokens,
         #[serde(default)]
-        attestation_keys: Vec<String>,
+        attestation_keys: Count,
     }
     let wire: WireInfo = json::decode(body).ok()?;
     (wire.protocol == "open-resolver" && wire.version == 1).then_some(Info {
-        namespaces: wire.namespaces,
-        attestation_keys: wire.attestation_keys.len(),
+        namespaces: wire.namespaces.0,
+        attestation_keys: wire.attestation_keys.0,
     })
 }
 
@@ -449,6 +513,29 @@ mod tests {
         assert_eq!(info.attestation_keys, 1);
         assert_eq!(
             super::info(br#"{"protocol":"open-resolver","version":2}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn info_keeps_a_bounded_number_of_tokens() {
+        let mut body =
+            String::from(r#"{"protocol":"open-resolver","version":1,"namespaces":["acestream""#);
+        for _ in 1..1000 {
+            body.push_str(r#","x""#);
+        }
+        body.push_str(r#"],"attestation_keys":["""#);
+        for _ in 1..1000 {
+            body.push_str(r#","""#);
+        }
+        body.push_str("]}");
+        let info = info(body.as_bytes()).unwrap();
+        assert_eq!(info.namespaces.len(), MAX_INFO_NAMESPACES);
+        assert!(info.serves(crate::Namespace::AceStream));
+        assert_eq!(info.attestation_keys, 1000);
+        // Kept elements must still be strings.
+        assert_eq!(
+            super::info(br#"{"protocol":"open-resolver","version":1,"namespaces":[1]}"#),
             None
         );
     }

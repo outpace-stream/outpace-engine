@@ -281,6 +281,8 @@ and bundle lines.
 
 - UTF-8 without a byte order mark. Duplicate member names make the document invalid.
 - Nesting depth is at most 8.
+- An object has at most 256 members. Decoders reject a larger object, so unknown
+  members cost a client a bounded amount of work.
 - Integers are JSON numbers without fraction or exponent, in the range
   `0 ..= 2^53 - 1`. Other numbers make the document invalid.
 - **base64** means RFC 4648 §4 (standard alphabet, `=` padding), with no whitespace or
@@ -1424,6 +1426,7 @@ contain nothing but these synthetic values.
 | payload | 1 MiB decoded |
 | live source key (`pubkey`) | 2048 bytes; RSA modulus 512–8192 bits |
 | JSON nesting | 8 |
+| JSON object members | 256 |
 | single response body | 2 MiB |
 | batch request | 32 names, 16 KiB |
 | batch response | 4 MiB (only a resolver that serves `sha256` may elide content via `content_ref`) |

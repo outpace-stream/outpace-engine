@@ -679,13 +679,16 @@ async fn untrusted_sources_do_not_count_toward_a_vouched_outcome() {
 async fn a_held_copy_waits_for_other_sources_only_for_its_hold() {
     let name = acestream();
     let copies = Copies::holding(9);
-    for (resolver_delay, retry_due, expect, elapsed) in [
-        // Another source slower than the hold: the copy answers at the hold and cancels it.
-        (Duration::from_secs(8), false, (9, false), SAVED_COPY_HOLD),
+    let slow = Duration::from_secs(8);
+    for (resolver_delay, late_delay, retry_due, expect, elapsed) in [
+        // Other sources slower than the hold: the copy answers at the hold and cancels them.
+        (slow, slow, false, (9, false), SAVED_COPY_HOLD),
         // Also after a retry of the down source that does not answer within its budget.
-        (Duration::from_secs(8), true, (9, false), SAVED_COPY_HOLD),
+        (slow, slow, true, (9, false), SAVED_COPY_HOLD),
         // A fresh answer inside the hold wins over the copy.
-        (500 * MS, false, (5, true), 500 * MS),
+        (500 * MS, slow, false, (5, true), 500 * MS),
+        // A later source is asked at once too, so a hung earlier one cannot cost it its turn.
+        (slow, 100 * MS, false, (6, true), 100 * MS),
     ] {
         let log = log();
         let down = DownMemory::default();
@@ -704,7 +707,7 @@ async fn a_held_copy_waits_for_other_sources_only_for_its_hold() {
                     Start::After(Duration::from_secs(1)),
                 )),
                 Some(Entry::new(
-                    Scripted::new("late", Duration::from_secs(8), Script::Found(6), &log),
+                    Scripted::new("late", late_delay, Script::Found(6), &log),
                     Start::After(Duration::from_secs(4)),
                 )),
             ],
@@ -723,11 +726,11 @@ async fn a_held_copy_waits_for_other_sources_only_for_its_hold() {
         );
         assert_eq!(began.elapsed(), elapsed);
         assert!(
-            !log.lock()
+            log.lock()
                 .unwrap()
                 .iter()
                 .any(|line| line == "late started"),
-            "a source due after the hold is never asked"
+            "every staggered source is asked while the copy is held"
         );
     }
 }
