@@ -44,7 +44,9 @@ Other environment variables parsed by the daemon include:
   *i* starts *i* seconds after the catalog, or at once if the catalog has failed. Unset keeps
   catalog-only resolution. Setting it in private mode fails startup. See the Resolvers wiki page.
 - `OUTPACE_RESOLVER_ATTESTERS` - trusted resolver attestation keys, comma-separated 64-hex
-  ed25519 public keys, used for resolvers listed with `trust=none`. Unset trusts no attester.
+  ed25519 public keys. A content-id answer from any configured resolver carrying a valid
+  attestation by one of them is accepted, whatever that resolver's `trust=` or `attesters=`.
+  Unset trusts no attester, and a `trust=none` resolver is then asked for infohashes only.
 - `OUTPACE_BIND` - HTTP bind address, default `127.0.0.1:6878`. The API has no
   authentication, and `/streams` lists the IP address of every client watching each stream
   ([stream clients](native-api.md#stream-clients)), so anyone who can reach this address can

@@ -29,12 +29,14 @@ Each entry is a URL followed by optional space-separated options:
 | `token-file=PATH` | Send the token in this file (trailing newline ignored) as `Authorization: Bearer …`. Works with Docker and systemd secrets. |
 | `token-env=NAME` | Send the token in the environment variable `NAME`. Use one of `token-file` and `token-env`. |
 | `trust=acestream` | The default. Trust this resolver to say which stream a content id is. |
-| `trust=none` | Use it only for answers that check themselves (infohashes), or that carry an attestation by a key in `OUTPACE_RESOLVER_ATTESTERS`. For relays you don't fully trust. |
-| `attesters=KEY[+KEY…]` | With the default trust: also require each content-id answer to carry an attestation by one of these 64-hex ed25519 keys. |
+| `trust=none` | Use it only for answers that check themselves (infohashes), or that carry an attestation by a key in `OUTPACE_RESOLVER_ATTESTERS`. For relays you don't fully trust. Without `OUTPACE_RESOLVER_ATTESTERS`, it is never asked for content ids, since none of its answers could be used. |
+| `attesters=KEY[+KEY…]` | With the default trust: also require each content-id answer to carry an attestation by one of these 64-hex ed25519 keys, or by a key in `OUTPACE_RESOLVER_ATTESTERS`. |
 
 - **URLs.** `https://` with a host name or address, an optional port and an optional base path
   (requests go to `<URL>/v1/...`). No user name, query or fragment.
 - **Plain `http://`** is accepted only to this machine: `localhost`, `127.0.0.0/8` or `[::1]`.
+  A resolver on this machine, over `http://` or `https://`, is always reached directly, never
+  through the [outbound proxy](Outbound-Proxy).
   Anything else must use HTTPS, so a token never crosses a network in clear text. Resolvers on
   your LAN need HTTPS with a certificate from a public authority; Outpace uses its bundled
   root certificates.
@@ -42,8 +44,10 @@ Each entry is a URL followed by optional space-separated options:
   only to the resolver it is listed with, never to another one or across a redirect (Outpace
   follows no redirects). Tokens never appear in logs, errors or `/server/api` output.
 - `OUTPACE_RESOLVER_ATTESTERS` lists trusted attestation keys for all resolvers,
-  comma-separated 64-hex ed25519 public keys. A key a resolver advertises in its `/v1/info`
-  is **not** trusted unless you list it here or in `attesters=`.
+  comma-separated 64-hex ed25519 public keys. An answer carrying a valid attestation by one of
+  them is accepted from any resolver you list, whatever its `trust=` or `attesters=`. A key a
+  resolver advertises in its `/v1/info` is **not** trusted unless you list it here or in
+  `attesters=`.
 - A malformed entry, an unreadable token file or more than four resolvers stops the daemon at
   startup with a message naming the entry's position. Resolvers can't be used in
   [private peer mode](Private-Peer-Mode).
@@ -58,11 +62,16 @@ Each entry is a URL followed by optional space-separated options:
   in well under a second, so resolvers normally aren't asked at all. If the catalog fails at
   once (connection refused, name not resolvable), the resolvers are asked at once. The first
   acceptable answer wins and the others are cancelled.
+- **Catalog outage with a saved descriptor.** While the catalog is remembered as down, a start
+  whose id has a [last-known-good descriptor](Configuration#last-known-good-descriptors)
+  asks the resolvers at once and waits at most 2 seconds for a fresh answer. Then it plays the
+  saved descriptor and cancels the resolvers still running.
 - **Not found.** A start fails as before when the catalog fails, with the catalog's reason.
   A resolver's "not found" is remembered for the time it gives (at most an hour).
 - **Down resolvers.** A resolver that times out, refuses, answers `503` or `429`, or rejects
   its token is skipped for 5 seconds, then for longer while it stays down (up to a minute), or
-  for as long as its `Retry-After` asks (up to 10 minutes).
+  for as long as its `Retry-After` asks (up to 10 minutes). The first request after that wait
+  gets 2 seconds instead of the usual 8, so a resolver that is still down costs little.
 - **Caching.** An answer is reused for the `ttl` the resolver gives (at most a day), then
   revalidated with its `ETag`. Answers are kept in memory only, at most 64 per resolver.
 
@@ -79,8 +88,11 @@ Every answer is checked before use, whatever the resolver:
   never older than one already seen for the same id and key.
 
 A content id can't be checked from the descriptor alone: the answer is as good as whoever
-vouches for it. With the default `trust=acestream`, that is the resolver. With `trust=none`
-or pinned `attesters`, it must carry an attestation by a key you trust.
+vouches for it. With the default `trust=acestream`, that is the resolver. With pinned
+`attesters`, it must carry an attestation by one of those keys or by a key in
+`OUTPACE_RESOLVER_ATTESTERS`. With `trust=none`, it must carry an attestation by a key in
+`OUTPACE_RESOLVER_ATTESTERS`; with none listed, the resolver isn't asked for content ids at
+all, so it never learns which streams you start.
 
 An answer that fails a check is ignored and logged as `[resolver] resolver=N gave an answer
 that failed its checks: …`.
@@ -94,7 +106,8 @@ the stores that hold only catalog answers: it isn't saved as a
 the stream's infohash playable on its own.
 
 With the [outbound proxy](Outbound-Proxy) active, resolver requests go through it, with host
-names resolved by the proxy. Loopback resolvers are always reached directly.
+names resolved by the proxy. Resolvers on `localhost` or a loopback address, over `http://`
+or `https://`, are always reached directly.
 
 ## Logs
 
@@ -105,8 +118,12 @@ never show ids or tokens:
 [resolver] resolver=1 transport=https token=yes acestream_trust=source pinned_attesters=0
 [resolver] resolver=1 info: namespaces=acestream+btih attestation_keys=1 (listed keys are not trusted unless configured)
 [resolver] resolver=1 answered: vouched_by=resolver claimed_origin=catalog hops=0
+[resolver] resolver=2 has trust=none and OUTPACE_RESOLVER_ATTESTERS is unset: no content-id answer from it could be accepted, so it is asked for infohashes only
 [resolver] resolver=1 unavailable: unauthorized (token missing, invalid or not permitted: check its token); skipping it for a while
 ```
+
+The startup line's `transport` is `https`, `https-loopback` or `http-loopback`; the loopback
+ones are reached directly, never through the proxy.
 
 ## Related pages
 
