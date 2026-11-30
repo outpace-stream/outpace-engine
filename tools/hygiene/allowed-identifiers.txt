@@ -51,3 +51,9 @@ f746d294bbe937dda3df6205e340700d81334f9f  signature/checksum of synthetic catalo
 # catalog. Pinned in crates/ace-swarm/src/catalog_register.rs.
 dedeceffc1902ac983948baa1fc8423fb0ba8c4c  engine checktorrent signature, synthetic-live-512k, nonce 7076687882475883716
 9e6723acd51b0cab316bd870799c1e81c71b609f  engine puttorrent signature, synthetic-live-512k, nonce 2458234888495302710
+
+# --- Open resolver protocol v1 vectors (docs/protocol/open-resolver-v1.md §11) ---
+# Derived from the synthetic transport in tests/vectors/catalog/response.xml and
+# from a synthetic ed25519 key (seed 01 x 32); no real stream is involved.
+3fcaa32b32a75d1b1524bdd5bb9120a0f48e534f  synthetic catalog-fixture transport btih (resolver spec vector)
+23c824b3a4531d0f2fe8910063fa37ab741a93b1  BEP 44 DHT target of a synthetic key: name (resolver spec vector)

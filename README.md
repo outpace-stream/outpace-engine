@@ -202,7 +202,8 @@ Technical reference:
   - [Linux portability](docs/linux-portability.md)
   - [engine migration](docs/engine-migration.md)
 - **Protocol:** [wire protocol](docs/protocol/wire-protocol.md),
-  [transport file](docs/protocol/transport-file.md) and the
+  [transport file](docs/protocol/transport-file.md), the
+  [open resolver protocol](docs/protocol/open-resolver-v1.md) and the
   [reverse-engineering notes](docs/protocol/notes/).
 - **Releases:** [GitHub Releases](https://github.com/outpace-stream/outpace-engine/releases),
   [release notes](docs/releases/) and [milestones](https://github.com/outpace-stream/outpace-engine/milestones).
