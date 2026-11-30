@@ -126,6 +126,11 @@ pub(super) async fn stream_status(
                 "uploaded": stats.uploaded,
                 "peers_served": stats.peers_served,
                 "metadata": stream_metadata_json(session.metadata()),
+                "resolution": session.resolution().map(|resolution| json!({
+                    "source": resolution.source,
+                    "namespace": resolution.namespace,
+                    "saved_age_s": resolution.saved_age_secs,
+                })),
             }))
             .into_response()
         }

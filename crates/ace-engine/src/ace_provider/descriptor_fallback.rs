@@ -14,7 +14,9 @@
 //! file on any malformed row, and restored rows are validated again exactly as on record. File
 //! names are constants: no path is derived from request input. Loading is lazy, so startup does
 //! no extra I/O, and every disk step runs on a blocking thread.
-use super::catalog_outage::{CatalogOutage, Epoch, Remembered};
+#[cfg(test)]
+use ace_resolve::down::Remembered;
+use ace_resolve::down::{DownMemory, Epoch};
 use ace_swarm::private_dir::{resolve_ancestors, FailureKey, PrivateDir};
 use ace_swarm::types::{StreamInfo, StreamMetadata};
 use ace_wire::protection::Protection;
@@ -112,7 +114,7 @@ struct Inner {
     io: Mutex<Io>,
     /// Whether the catalog is down for every id (#611). Only a store has something to serve
     /// instead, so a disabled store remembers nothing.
-    outage: CatalogOutage,
+    outage: DownMemory,
     tasks: Arc<Tasks>,
 }
 
@@ -139,7 +141,7 @@ impl DescriptorFallback {
             capacity: capacity.min(MAX_ENTRIES),
             state: Mutex::default(),
             io: Mutex::new(Io::Unopened),
-            outage: CatalogOutage::default(),
+            outage: DownMemory::default(),
             tasks: Arc::default(),
         })))
     }
@@ -257,14 +259,8 @@ impl DescriptorFallback {
         (age <= MAX_AGE_SECS).then(|| (stored.info.clone(), Duration::from_secs(age)))
     }
 
-    /// Whether an outage is remembered, without claiming a retry. Cheap: no store access.
-    pub(crate) fn catalog_outage_remembered(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|inner| inner.outage.is_remembered())
-    }
-
-    /// Whether the catalog is remembered as down; see [`CatalogOutage::remembered`].
+    /// Whether the catalog is remembered as down; see [`DownMemory::remembered`].
+    #[cfg(test)]
     pub(crate) fn catalog_outage(&self) -> Remembered {
         self.0
             .as_ref()
@@ -317,8 +313,13 @@ impl DescriptorFallback {
         tokio::spawn(task);
     }
 
+    /// The catalog's down-memory, kept only by an enabled store.
+    pub(crate) fn down_memory(&self) -> Option<&DownMemory> {
+        self.0.as_ref().map(|inner| &inner.outage)
+    }
+
     #[cfg(test)]
-    pub(crate) fn outage_for_test(&self) -> &CatalogOutage {
+    pub(crate) fn outage_for_test(&self) -> &DownMemory {
         &self.0.as_ref().expect("enabled store").outage
     }
 

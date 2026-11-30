@@ -34,6 +34,8 @@ pub struct StreamSession {
     stats: Arc<Mutex<SourceStats>>,
     live_stats: Option<StatsHandle>,
     metadata: StreamMetadata,
+    /// Where the descriptor came from, captured from the source like `metadata`.
+    resolution: Option<crate::provider::ResolutionProvenance>,
     playback_state: Option<crate::audio_normalize::PlaybackStateHandle>,
     control: std::sync::Mutex<Option<crate::manager::WorkerControl>>,
     cancel: watch::Sender<bool>,
@@ -234,6 +236,7 @@ impl StreamSession {
         let (tx, _rx) = broadcast::channel(buffer);
         let stats = Arc::new(Mutex::new(SourceStats::default()));
         let metadata = source.metadata();
+        let resolution = source.resolution();
         let live_stats = source.stats_handle();
         let playback_state = source.playback_state();
         // Media handles must not keep a completed source's output channel alive.
@@ -335,6 +338,7 @@ impl StreamSession {
             stats,
             live_stats,
             metadata,
+            resolution,
             playback_state,
             control: std::sync::Mutex::new(Some(control)),
             cancel,
@@ -459,6 +463,11 @@ impl StreamSession {
 
     pub fn metadata(&self) -> &StreamMetadata {
         &self.metadata
+    }
+
+    /// Where the stream's descriptor came from, when the provider recorded it.
+    pub fn resolution(&self) -> Option<crate::provider::ResolutionProvenance> {
+        self.resolution
     }
 }
 

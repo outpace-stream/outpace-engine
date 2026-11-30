@@ -22,6 +22,7 @@ ace-log = { path = "../ace-log" }
 ace-wire = { path = "../ace-wire" }
 ace-media = { path = "../ace-media" }
 ace-swarm = { path = "../ace-swarm" }
+ace-resolve = { path = "../ace-resolve" }
 tokio = { version = "1", features = ["full"] }
 bytes = "1"
 async-trait = "0.1"
@@ -79,6 +80,8 @@ tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_support
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+# Tests age and inspect the catalog's down-memory.
+ace-resolve = { path = "../ace-resolve", features = ["test-support"] }
 ace-peer = { path = "../ace-peer" }
 ace-tracker = { path = "../ace-tracker" }
 # `ServiceExt::oneshot` drives the router in tests.

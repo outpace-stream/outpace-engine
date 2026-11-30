@@ -326,6 +326,8 @@ pub struct StartupBufferedSource {
     reservoir: StartupReservoir,
     pending_discontinuity: bool,
     released_chunk_discontinuity: bool,
+    /// Where the live descriptor came from, recorded by the provider after the open.
+    resolution: Option<crate::provider::ResolutionProvenance>,
 }
 
 impl StartupBufferedSource {
@@ -348,6 +350,7 @@ impl StartupBufferedSource {
             reservoir: StartupReservoir::new(config, bitrate),
             pending_discontinuity: false,
             released_chunk_discontinuity: false,
+            resolution: None,
         })
     }
 
@@ -508,6 +511,12 @@ impl TsSource for StartupBufferedSource {
 
     fn metadata(&self) -> StreamMetadata {
         self.inner.metadata()
+    }
+    fn set_resolution(&mut self, resolution: crate::provider::ResolutionProvenance) {
+        self.resolution = Some(resolution);
+    }
+    fn resolution(&self) -> Option<crate::provider::ResolutionProvenance> {
+        self.resolution.or_else(|| self.inner.resolution())
     }
 }
 

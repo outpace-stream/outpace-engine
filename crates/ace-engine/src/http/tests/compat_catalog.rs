@@ -2172,3 +2172,71 @@ async fn bare_infohash_hls_origin_is_handed_off_on_compat_routes() {
     assert_eq!(response.headers()[header::LOCATION], URL);
     assert_eq!(polls.load(Ordering::SeqCst), 2);
 }
+
+/// A native start through the manager reports which source resolved its descriptor (#612).
+#[tokio::test]
+async fn native_status_reports_the_catalog_as_the_resolution_source() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+        unreachable!("loopback listener must be IPv4");
+    };
+    let (transport, auth) = synthetic_transport_with_auth(524_288);
+    let info = stream_info_from_transport(&transport).unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let server = tokio::spawn(serve_media_peer(
+        listener,
+        super::FIXTURE.to_vec(),
+        auth,
+        accepted.clone(),
+    ));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let fetch = counting_catalog(info, polls.clone());
+    let no_infohash: CatalogFetch = Arc::new(|_| panic!("a content id needs no infohash lookup"));
+    // Sessions open on manager workers, outside the request's task-local catalog scope.
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0)
+        .with_test_catalogs(fetch.clone(), no_infohash)
+        .with_bootstrap_peers(vec![addr])
+        .with_live_recovery(LiveRecoveryConfig {
+            max_active_upstreams: 1,
+            max_parallel_connect: 1,
+            ..LiveRecoveryConfig::default()
+        })
+        .with_startup_buffer(StartupBufferConfig {
+            target_ms: 0,
+            ..StartupBufferConfig::default()
+        });
+    let app = router(ace_state(provider, true));
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut body = direct_media_stream_request(
+            app.clone(),
+            fetch.clone(),
+            format!("/streams/ace/{SYNTHETIC_CID}"),
+        )
+        .await?;
+        body.next()
+            .await
+            .ok_or_else(|| "direct response ended before media".to_string())?
+            .map_err(|error| error.to_string())?;
+        // The body stays open, so the session is live while its status is read.
+        let status = json_request(
+            app.clone(),
+            fetch.clone(),
+            format!("/streams/ace/{SYNTHETIC_CID}/status"),
+        )
+        .await;
+        drop(body);
+        status
+    })
+    .await;
+    server.abort();
+    let (status, json) = outcome
+        .expect("native start exceeded its 5-second watchdog")
+        .expect("native start failed");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        json["resolution"],
+        serde_json::json!({"source": "catalog", "namespace": "acestream", "saved_age_s": null}),
+        "{json}"
+    );
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+}

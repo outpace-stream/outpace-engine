@@ -27,6 +27,16 @@ pub struct SourceStats {
     pub peers_served: u32,
 }
 
+/// Where a stream's descriptor came from: the source that answered, the namespace of the name
+/// it answered, and, for a saved copy served after the source failed, the copy's age. Labels
+/// only: never a name, host or URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolutionProvenance {
+    pub source: &'static str,
+    pub namespace: Option<&'static str>,
+    pub saved_age_secs: Option<u64>,
+}
+
 /// Historical recovery occurrences and the current admitted transport gauge.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct LiveRecoveryStats {
@@ -95,6 +105,13 @@ pub trait TsSource: Send {
     /// Descriptor metadata resolved alongside this exact source, if any.
     fn metadata(&self) -> StreamMetadata {
         StreamMetadata::default()
+    }
+    /// Record where this source's descriptor came from. Sources that report it override
+    /// this and [`Self::resolution`]; owning decorators forward both.
+    fn set_resolution(&mut self, _resolution: ResolutionProvenance) {}
+    /// Where this source's descriptor came from, if recorded.
+    fn resolution(&self) -> Option<ResolutionProvenance> {
+        None
     }
 }
 

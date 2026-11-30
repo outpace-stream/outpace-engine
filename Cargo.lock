@@ -9,6 +9,7 @@ dependencies = [
  "ace-log",
  "ace-media",
  "ace-peer",
+ "ace-resolve",
  "ace-swarm",
  "ace-tracker",
  "ace-wire",
@@ -65,6 +66,15 @@ dependencies = [
  "ace-wire",
  "bytes",
  "hex",
+ "tokio",
+]
+
+[[package]]
+name = "ace-resolve"
+version = "1.4.0"
+dependencies = [
+ "futures-util",
+ "sha2",
  "tokio",
 ]
 

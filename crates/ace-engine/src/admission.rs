@@ -77,6 +77,12 @@ impl TsSource for Source {
     fn metadata(&self) -> ace_swarm::types::StreamMetadata {
         self.inner.metadata()
     }
+    fn set_resolution(&mut self, resolution: crate::provider::ResolutionProvenance) {
+        self.inner.set_resolution(resolution);
+    }
+    fn resolution(&self) -> Option<crate::provider::ResolutionProvenance> {
+        self.inner.resolution()
+    }
 }
 pub(crate) struct ContentOwner {
     pub(crate) inner: Box<dyn VodContent>,

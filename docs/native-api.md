@@ -381,9 +381,26 @@ An active stream status response has stable field names and numeric counters:
     "title": "Example Sports",
     "bitrate": 2450000,
     "categories": ["sports"]
+  },
+  "resolution": {
+    "source": "catalog",
+    "namespace": "acestream",
+    "saved_age_s": null
   }
 }
 ```
+
+`resolution` says which source answered the descriptor lookup when the stream started:
+`source` is one of `catalog`, `peer` (opt-in raw-hash BEP-9 fallback), `broadcast` (this
+daemon's own broadcast), `local` (`local:` descriptors) or `transport-url`; `namespace` is
+`acestream` (content id), `btih` (bare infohash) or `null` for selectors that are not names.
+`saved_age_s` is non-null only when the catalog was unreachable and the saved
+last-known-good descriptor was used; it is that descriptor's age in seconds. Labels never
+carry an id, host or URL. `resolution` appears only in responses from a running session, where it
+is present from the start (also while connecting or buffering) and `null` for providers that
+do not report it. It is absent from record responses: the attempt record given before a
+session exists (while resolving or connecting, or after a failed start) and the retained
+`ended` record after a session is removed.
 
 `normalization` is `null` on raw sources, including when only HLS-only conversion
 is enabled. Shared live-TS normalization exposes one latest snapshot, for example
