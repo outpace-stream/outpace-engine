@@ -492,7 +492,7 @@ impl PoolActor<'_> {
         let Some(addr) = drop_peer_runtime(victim, &mut self.peers, self.continuity) else {
             return;
         };
-        self.refresh.record_eviction(now);
+        self.refresh.record_eviction(now, max_piece);
         self.candidates
             .cool_down(addr, now + refresh::LAGGING_PEER_COOLDOWN);
         crate::alog!(
@@ -744,22 +744,26 @@ impl PoolActor<'_> {
         let now = Instant::now();
         if let Some(freshness) = self.freshness_gate(now) {
             let max_piece = upstream.window.max_piece.max(0) as u64;
-            if max_piece < freshness.admission_floor() {
-                // It could serve the cursor, but the slot a lagging upstream left is
-                // held for a fresher peer rather than one this far behind (#601). Hold
-                // the candidate back only until the reservation ends, then it may take
-                // the slot; the reservation's end logs one summary line. The decline
-                // that uses up the reservation's budget opens the slot, so that
-                // candidate is admitted as usual instead.
-                if inbound.is_some() {
+            // It could serve the cursor, but the slot a lagging upstream left is held for
+            // a fresher peer rather than one this far behind (#601). A declined candidate
+            // is held back only until the reservation ends, then it may take the slot;
+            // the reservation's end logs one summary line. Once the decline budget is
+            // used up, a candidate at least as fresh as the evicted upstream opens the
+            // slot and is admitted as usual (#606). An inbound peer behind the floor is
+            // declined without counting towards the budget.
+            if inbound.is_some() {
+                if max_piece < freshness.admission_floor() {
                     return decline(inbound, upstream);
                 }
-                self.candidates
-                    .cool_down(upstream.addr, self.refresh.reserved_until().unwrap_or(now));
-                let Some(end) = self.refresh.note_declined(upstream.addr, max_piece) else {
-                    return decline(inbound, upstream);
-                };
-                self.finish_reservation(end, now);
+            } else {
+                match self.refresh.screen(freshness, upstream.addr, max_piece) {
+                    refresh::Screening::Admit => (),
+                    refresh::Screening::Decline { until } => {
+                        self.candidates.cool_down(upstream.addr, until);
+                        return decline(inbound, upstream);
+                    }
+                    refresh::Screening::Opened(end) => self.finish_reservation(end, now),
+                }
             }
         }
         let active = self.peers.values().map(|peer| peer.addr).collect();
@@ -865,9 +869,8 @@ impl PoolActor<'_> {
         // The freshness gate as it stands now, not at dial receipt: the cursor and head
         // may have moved while the handshake writes were pending (#601).
         let now = Instant::now();
-        let gate_floor = self
-            .freshness_gate(now)
-            .map(|freshness| freshness.admission_floor());
+        let gate = self.freshness_gate(now);
+        let gate_floor = gate.map(|freshness| freshness.admission_floor());
         // A declined inbound peer has our handshake already, so it is closed, not served.
         let mut declined = None;
         let result = result.map(|activation::Prepared { upstream, permit }| {
@@ -977,14 +980,16 @@ impl PoolActor<'_> {
                 }
                 // Only an admission into the reserved last slot ends the reservation; one
                 // that fills an ordinary vacancy leaves the slot held.
-                let fresh = replacement.is_none()
-                    && gate_floor.is_some_and(|floor| runtime.max_piece >= floor);
+                let gate = gate.filter(|_| replacement.is_none());
+                let max_piece = runtime.max_piece;
                 let unchoked = self.continuity.active_peers.is_unchoked(peer_id);
                 self.peers.insert(peer_id, runtime);
                 let peers = &self.peers;
-                let end = self
-                    .refresh
-                    .note_admitted(peer_id, now, fresh, unchoked, |id| peers.contains_key(&id));
+                let end =
+                    self.refresh
+                        .note_admitted(peer_id, now, gate, max_piece, unchoked, |id| {
+                            peers.contains_key(&id)
+                        });
                 if let Some(end) = end {
                     self.finish_reservation(end, now);
                 }

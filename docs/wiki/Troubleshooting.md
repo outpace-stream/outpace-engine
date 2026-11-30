@@ -122,14 +122,21 @@ Check the stream's `/status` while it stalls:
   the swarm is losing peers. Outpace reconnects on its own.
 - `lagging upstream ... replacing it` in the log: a full pool dropped a peer whose pieces end
   just past what Outpace needs next, while another peer that is well ahead was already
-  sending pieces. Outpace then keeps that slot for a fresher peer for up to 15 seconds.
-  Peers it turns down in that time can be dialled again as soon as the wait ends, and it
-  stops waiting early after turning down 15 peers: the 16th usable peer takes the slot.
+  sending pieces. "Ahead" is measured against the live edge other peers agree on, but never
+  past the newest piece Outpace has actually received, so peers that only claim a far edge
+  cannot get the others dropped. Outpace then keeps that slot for a fresher peer for up to
+  15 seconds. Peers it turns down in that time can be dialled again as soon as the wait
+  ends. After turning down 15 peers it stops waiting early: the next usable peer whose
+  pieces reach at least as far as the dropped peer's takes the slot. A peer further behind
+  than the dropped one is still turned down until the 15 seconds are up.
   Each wait ends with one `lagging-upstream slot reservation ended` line that says whether
   a fresh peer took the slot, or the pool was rebuilt first, and how many peers were turned
   down. Outpace replaces at most one peer every 10 seconds, and backs off to one every few
-  minutes when no fresher peer turns up, also across pool rebuilds. A few of these lines are normal on busy channels.
-  From `edge` (not yet in a numbered release).
+  minutes when no fresher peer turns up, also across pool rebuilds. When two waits in a row
+  only turned down peers that were themselves lagging, the swarm has nothing fresher to
+  offer, and Outpace waits about 11 minutes, then 16 minutes, between replacements, until a
+  fresh peer takes a held slot and starts sending. A few of these lines are normal on busy
+  channels. From `edge` (not yet in a numbered release).
 - `recovery.skipped_evicted_gaps` climbing: peers no longer had the pieces Outpace needed, so
   it skipped ahead. That shows up as a jump or glitch in the picture.
 - `bitrate` far below `metadata.bitrate`: not enough upload capacity in the swarm.
