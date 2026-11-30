@@ -119,7 +119,11 @@ Check the stream's `/status` while it stalls:
 - `phase` is `ended` with `reason: "source_ended"`: Outpace gave up on the source, or it ended.
   Open the stream again.
 - `peers` dropping, or `recovery.upstream_reconnects` and `recovery.stale_teardowns` climbing:
-  the swarm is losing peers. Outpace reconnects on its own.
+  Outpace is rebuilding the pool after peers disconnected or stopped delivering contiguous media.
+- `sole-upstream rediscovery` marks a stall after a public stream has delivered media. The only
+  upstream went stale, any earlier discovery pass had finished, and the same peer is the only
+  known candidate. Outpace starts one discovery pass during that peer's retry cooldown so a
+  new peer can resume playback sooner.
 - `lagging upstream ... replacing it` in the log: a full pool dropped a peer whose pieces end
   just past what Outpace needs next, while another peer that is well ahead was already
   sending pieces. "Ahead" is measured against the live edge other peers agree on, but never
@@ -159,6 +163,7 @@ Matching log lines:
 [ace] ...: lagging upstream window max=... (next needed ..., corroborated head ...); replacing it
 [ace] lagging-upstream slot reservation ended: ...; declined ... candidate(s) behind the freshness floor ...
 [ace] rebuilding upstream pool: reason=PoolStale ...
+[ace] sole-upstream rediscovery: target=... dht_budget=...
 [ace] next needed piece evicted from all upstream windows; skipping ahead to ...
 [ace] cursor fell too far behind live edge ...; re-syncing forward to piece ...
 [ace] ...: solo fetch of piece ... failed source signature; disconnecting and avoiding it for 120s

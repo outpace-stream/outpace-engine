@@ -312,6 +312,10 @@ impl SessionCandidates {
             .unwrap_or(Duration::from_secs(1))
     }
 
+    pub(super) fn is_only_cooling(&self, addr: SocketAddrV4, now: Instant) -> bool {
+        matches!(self.entries.as_slice(), [c] if c.addr == addr && c.retry_at > now)
+    }
+
     /// The next eligibility transition not yet observed by the active scheduler.
     /// Keeping an observation watermark instead of filtering against `now` preserves
     /// a deadline that passed during another event, without repeatedly waking for it.
