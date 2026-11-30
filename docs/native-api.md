@@ -720,9 +720,12 @@ as it omits `livepos`. All values are piece indexes or piece counts from the sna
 - `head_pieces`: `head - cursor`, saturating at 0. 0 means only the head piece (or
   nothing) is outstanding.
 - `request_pieces`: `request_head - cursor`, saturating at 0.
-- `head_ms`: `head_pieces` scaled by the measured ready buffer's duration per piece
-  (`buffer_ms / livepos.buffer_pieces`). Null unless `livepos.buffer_complete` is true
-  and both are nonzero. It is an estimate, not a playback-clock measurement.
+- `head_ms`: `head_pieces` scaled by the pool's measured duration per ready piece (the
+  duration of the `livepos.buffer_pieces` complete pieces at the cursor, divided by their
+  count). Null unless `livepos.buffer_complete` is true and both are nonzero. It uses the
+  pool's own measurement, so it is not `buffer_ms / livepos.buffer_pieces` while the
+  startup reservoir is collecting or draining, when top-level `buffer_ms` reports the
+  reservoir instead. It is an estimate, not a playback-clock measurement.
 
 A `head_pieces` that grows over successive polls means the pool is falling behind the
 live edge. Compatibility `/ace/stat` does not expose `lag` or `livepos.head`.

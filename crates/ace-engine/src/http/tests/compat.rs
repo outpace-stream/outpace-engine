@@ -1195,6 +1195,9 @@ fn measured_state(position: bool) -> AppState {
         bitrate: 12288,
         download_rate: 1536,
         upload_rate: 512,
+        // A startup reservoir replaces top-level `buffer_ms` with its own duration; the lag
+        // estimate must keep using the pool's measurement of `buffer_pieces`.
+        buffer_ms: 30_000,
         livepos: position.then_some(crate::provider::LivePositionStats {
             pos: Some(5),
             delivered: Some(5),
@@ -1203,6 +1206,7 @@ fn measured_state(position: bool) -> AppState {
             live_first: Some(2),
             live_last: Some(9),
             buffer_pieces: 1,
+            buffer_pieces_ms: 1_500,
             buffer_complete: true,
         }),
         recovery: Some(crate::provider::LiveRecoveryStats {
@@ -1247,6 +1251,7 @@ async fn measured_stats_schema_reports_units_positions_and_null_timestamps() {
     assert_eq!(native["lag"]["cursor"], 5);
     assert_eq!(native["lag"]["head_pieces"], 3);
     assert_eq!(native["lag"]["request_pieces"], 4);
+    assert_eq!(native["lag"]["head_ms"], 4_500);
     assert!(json["response"].get("lag").is_none());
     assert_eq!(native["recovery"]["upstream_reconnects"], 2);
     assert_eq!(native["recovery"]["stale_teardowns"], 3);
