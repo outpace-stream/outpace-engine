@@ -167,6 +167,63 @@ fn limits_are_enforced_when_signing_and_verifying() {
     assert_eq!(item.verify(), Err(ItemError::ValueTooLarge));
 }
 
+/// `depth` nested lists around an integer.
+fn nested_lists(depth: usize) -> Vec<u8> {
+    let mut v = vec![b'l'; depth];
+    v.extend_from_slice(b"i0e");
+    v.resize(v.len() + depth, b'e');
+    v
+}
+
+#[test]
+fn values_must_be_canonical_bencode() {
+    // Unsorted keys, a duplicate key, a leading zero and a non-minimal string length all
+    // parse, but are not the bencoding a storing node expects.
+    for raw in [
+        &b"d1:bi1e1:ai2ee"[..],
+        b"d1:ai1e1:ai2ee",
+        b"i01e",
+        b"i-0e",
+        b"02:ab",
+    ] {
+        if Bencode::parse(raw).is_err() {
+            continue;
+        }
+        assert_eq!(
+            MutableItem::sign(&SEED, b"", 1, raw),
+            Err(ItemError::ValueNotBencode),
+            "{}",
+            String::from_utf8_lossy(raw)
+        );
+    }
+    assert!(MutableItem::sign(&SEED, b"", 1, b"d1:ai2e1:bi1ee").is_ok());
+}
+
+#[test]
+fn value_depth_fits_inside_a_krpc_message() {
+    // The value travels inside the message dict and its `a` (or `r`) dict, and the bencode
+    // parser refuses a container at depth 32: 30 nested lists fit, 31 do not.
+    let fits = MutableItem::sign(&SEED, b"", 1, &nested_lists(MAX_VALUE_DEPTH)).unwrap();
+    let put = build_put_mutable(&fits, None, b"tok", b"tx");
+    assert!(Bencode::parse(&put).is_ok());
+
+    let deep = nested_lists(MAX_VALUE_DEPTH + 1);
+    assert!(
+        Bencode::parse(&deep).is_ok(),
+        "the value alone still parses"
+    );
+    assert_eq!(
+        MutableItem::sign(&SEED, b"", 1, &deep),
+        Err(ItemError::ValueNotBencode)
+    );
+    // Built by hand, past `sign`: the put it would make is unreadable.
+    let unsendable = MutableItem {
+        value: deep,
+        ..fits
+    };
+    assert!(Bencode::parse(&build_put_mutable(&unsendable, None, b"tok", b"tx")).is_err());
+}
+
 #[test]
 fn replacement_follows_the_sequence_number() {
     let one = MutableItem::sign(&SEED, SALT, 1, &value(1)).unwrap();
@@ -243,10 +300,13 @@ fn get_query_has_the_bep44_shape() {
 
 #[test]
 fn put_carries_the_value_byte_for_byte() {
-    // Dict keys out of order: valid bencode, but a re-encoding would sort them and break the
-    // signature. The put must carry the signed bytes unchanged.
+    // Dict keys out of order: `sign` refuses them, but the builder must still carry `v` as
+    // given, since a re-encoding would sort them and break the signature.
     let raw = b"d1:bi1e1:ai2ee".to_vec();
-    let item = MutableItem::sign(&SEED, SALT, 5, &raw).unwrap();
+    let item = MutableItem {
+        value: raw.clone(),
+        ..MutableItem::sign(&SEED, SALT, 5, &value(1)).unwrap()
+    };
     let buf = build_put_mutable(&item, Some(4), b"tok", b"tx");
     let q = Bencode::parse(&buf).unwrap();
     assert_eq!(q.get(b"q").and_then(Bencode::as_bytes), Some(&b"put"[..]));
@@ -281,15 +341,34 @@ fn put_carries_the_value_byte_for_byte() {
 
 #[test]
 fn response_item_keeps_the_raw_value() {
-    let raw = b"d1:bi1e1:ai2ee".to_vec();
-    let item = MutableItem::sign(&SEED, SALT, 9, &raw).unwrap();
+    let item = MutableItem::sign(&SEED, SALT, 9, &value(4)).unwrap();
     let buf = get_reply(b"tx", &[3; 20], Some(&stored_from(&item)), None);
     let resp = super::super::parse_response(&buf).unwrap();
     assert_eq!(resp.id, Some([3; 20]));
     assert_eq!(resp.token.as_deref(), Some(&b"tok"[..]));
     let reply = resp.item.unwrap();
+    assert_eq!(reply.v, item.value);
+    assert_eq!(
+        MutableItem::from_reply(&reply, &item.key, SALT),
+        Ok(item.clone())
+    );
+
+    // Unsorted keys reach `ItemReply` byte for byte, then fail the canonical check, even
+    // under a signature that covers exactly those bytes.
+    let raw = b"d1:bi1e1:ai2ee".to_vec();
+    let seed_key = SigningKey::from_bytes(&SEED);
+    let unsorted = MutableItem {
+        value: raw.clone(),
+        sig: seed_key.sign(&signing_input(SALT, 9, &raw)).to_bytes(),
+        ..item
+    };
+    let buf = get_reply(b"tx", &[3; 20], Some(&stored_from(&unsorted)), None);
+    let reply = super::super::parse_response(&buf).unwrap().item.unwrap();
     assert_eq!(reply.v, raw);
-    assert_eq!(MutableItem::from_reply(&reply, &item.key, SALT), Ok(item));
+    assert_eq!(
+        MutableItem::from_reply(&reply, &unsorted.key, SALT),
+        Err(ItemError::ValueNotBencode)
+    );
 }
 
 #[test]
@@ -303,10 +382,47 @@ fn put_answers_are_correlated() {
         Some(PutAnswer::Error(302))
     ));
     assert!(put_answer(b"d1:eli302ee1:t2:p01:y1:ee", b"p0").is_none());
+    // A success must name the node with a 20-byte `r.id`.
+    assert!(put_answer(b"d1:rde1:t2:p01:y1:re", b"p0").is_none());
+    assert!(put_answer(b"d1:rd2:id3:abce1:t2:p01:y1:re", b"p0").is_none());
     assert!(put_answer(b"garbage", b"p0").is_none());
 }
 
 // --- In-process DHT storage nodes --------------------------------------------------------
+
+/// Parse a `put` built by the client the way [`spawn_node`] does: its `a` dict and raw `v`.
+fn put_args(item: &MutableItem, cas: Option<i64>) -> (Bencode, Vec<u8>) {
+    let buf = build_put_mutable(item, cas, b"tok", b"tx");
+    let a = Bencode::parse(&buf).unwrap().get(b"a").unwrap().clone();
+    let raw_v = dict_value_span(dict_value_span(&buf, b"a").unwrap(), b"v")
+        .unwrap()
+        .to_vec();
+    (a, raw_v)
+}
+
+#[test]
+fn storage_fixture_never_overwrites_a_held_sequence_number() {
+    let held = MutableItem::sign(&SEED, SALT, 2, &value(2)).unwrap();
+    let mut items = HashMap::new();
+    items.insert(held.target(), stored_from(&held));
+    let accept = |item: &MutableItem, cas| {
+        let (a, raw_v) = put_args(item, cas);
+        accept_put(&a, &raw_v, &items).map(|(_, stored)| stored.v)
+    };
+    let rival = MutableItem::sign(&SEED, SALT, 2, &value(9)).unwrap();
+    assert_eq!(accept(&rival, None), Err(302));
+    assert_eq!(accept(&held, None), Ok(held.value.clone()));
+    let older = MutableItem::sign(&SEED, SALT, 1, &value(1)).unwrap();
+    assert_eq!(accept(&older, None), Err(302));
+    let newer = MutableItem::sign(&SEED, SALT, 3, &value(3)).unwrap();
+    assert_eq!(accept(&newer, Some(1)), Err(301));
+    assert_eq!(accept(&newer, Some(2)), Ok(newer.value.clone()));
+    // An empty slot ignores `cas`.
+    assert_eq!(
+        accept_put(&put_args(&newer, Some(7)).0, &newer.value, &HashMap::new()).map(|_| ()),
+        Ok(())
+    );
+}
 
 /// What a test node returns for a target: the raw fields, so a test can plant forged items.
 #[derive(Clone)]
@@ -440,14 +556,20 @@ fn accept_put(
     let mut target_input = k.to_vec();
     target_input.extend_from_slice(salt);
     let target = immutable_target(&target_input);
-    let held = items.get(&target).and_then(|s| s.seq);
-    if let Some(cas) = a.get(b"cas").and_then(Bencode::as_int) {
-        if held != Some(cas) {
+    let held = items.get(&target).filter(|s| s.seq.is_some());
+    if let (Some(held), Some(cas)) = (held, a.get(b"cas").and_then(Bencode::as_int)) {
+        // BEP-44: with no current value, `cas` is ignored.
+        if held.seq != Some(cas) {
             return Err(301);
         }
     }
-    if held.is_some_and(|held| seq < held) {
-        return Err(302);
+    if let Some(held) = held {
+        let held_seq = held.seq.unwrap_or_default();
+        // A lower `seq`, or another value under the held `seq`, never overwrites; the same
+        // value again is a refresh.
+        if seq < held_seq || (seq == held_seq && held.v != raw_v) {
+            return Err(302);
+        }
     }
     Ok((
         target,
@@ -582,9 +704,8 @@ const BUDGET: Duration = Duration::from_secs(5);
 #[tokio::test]
 async fn put_then_get_round_trips_through_the_dht() {
     let swarm = Swarm::new(3).await;
-    let sock = client().await;
     let item = MutableItem::sign(&SEED, SALT, 1, &value(1)).unwrap();
-    let report = put_mutable_on(&sock, swarm.start(), &item, None, BUDGET)
+    let report = put_mutable_on(&client().await, swarm.start(), &item, None, BUDGET)
         .await
         .unwrap();
     assert_eq!(report.sent, 3);
@@ -593,7 +714,15 @@ async fn put_then_get_round_trips_through_the_dht() {
     for node in 0..3 {
         assert_eq!(swarm.held_seq(node, &item.target()), Some(1));
     }
-    let got = get_mutable_on(&sock, swarm.start(), &item.key, SALT, None, BUDGET).await;
+    let got = get_mutable_on(
+        &client().await,
+        swarm.start(),
+        &item.key,
+        SALT,
+        None,
+        BUDGET,
+    )
+    .await;
     assert_eq!(got.item, Some(item));
     assert_eq!(got.verified, 3);
     assert_eq!(got.rejected, 0);
@@ -602,13 +731,12 @@ async fn put_then_get_round_trips_through_the_dht() {
 #[tokio::test]
 async fn a_higher_sequence_number_replaces_and_a_lower_one_is_refused() {
     let swarm = Swarm::new(3).await;
-    let sock = client().await;
     let first = MutableItem::sign(&SEED, SALT, 1, &value(1)).unwrap();
     let second = MutableItem::sign(&SEED, SALT, 2, &value(2)).unwrap();
-    put_mutable_on(&sock, swarm.start(), &first, None, BUDGET)
+    put_mutable_on(&client().await, swarm.start(), &first, None, BUDGET)
         .await
         .unwrap();
-    let report = put_mutable_on(&sock, swarm.start(), &second, None, BUDGET)
+    let report = put_mutable_on(&client().await, swarm.start(), &second, None, BUDGET)
         .await
         .unwrap();
     assert_eq!(report.acknowledged, 3);
@@ -617,16 +745,16 @@ async fn a_higher_sequence_number_replaces_and_a_lower_one_is_refused() {
     }
     let puts = swarm.puts();
     // Republishing the older item is refused before anything is written.
-    let refused = put_mutable_on(&sock, swarm.start(), &first, None, BUDGET).await;
+    let refused = put_mutable_on(&client().await, swarm.start(), &first, None, BUDGET).await;
     assert_eq!(refused, Err(ItemError::StaleSeq { held: 2 }));
     assert_eq!(swarm.puts(), puts);
     // A different value at the held sequence number is refused too.
     let rival = MutableItem::sign(&SEED, SALT, 2, &value(9)).unwrap();
-    let refused = put_mutable_on(&sock, swarm.start(), &rival, None, BUDGET).await;
+    let refused = put_mutable_on(&client().await, swarm.start(), &rival, None, BUDGET).await;
     assert_eq!(refused, Err(ItemError::SeqConflict));
     assert_eq!(swarm.puts(), puts);
     // Re-putting the same item (the periodic refresh) is fine.
-    let report = put_mutable_on(&sock, swarm.start(), &second, None, BUDGET)
+    let report = put_mutable_on(&client().await, swarm.start(), &second, None, BUDGET)
         .await
         .unwrap();
     assert_eq!(report.acknowledged, 3);
@@ -635,7 +763,6 @@ async fn a_higher_sequence_number_replaces_and_a_lower_one_is_refused() {
 #[tokio::test]
 async fn get_keeps_the_highest_sequence_number_and_counts_conflicts() {
     let swarm = Swarm::new(4).await;
-    let sock = client().await;
     let old = MutableItem::sign(&SEED, SALT, 1, &value(1)).unwrap();
     let new = MutableItem::sign(&SEED, SALT, 2, &value(2)).unwrap();
     let rival = MutableItem::sign(&SEED, SALT, 2, &value(3)).unwrap();
@@ -644,23 +771,56 @@ async fn get_keeps_the_highest_sequence_number_and_counts_conflicts() {
     swarm.plant(1, target, stored_from(&new));
     swarm.plant(2, target, stored_from(&old));
     swarm.plant(3, target, stored_from(&rival));
-    let got = get_mutable_on(&sock, swarm.start(), &old.key, SALT, None, BUDGET).await;
+    let got = get_mutable_on(&client().await, swarm.start(), &old.key, SALT, None, BUDGET).await;
     let kept = got.item.unwrap();
     assert_eq!(kept.seq, 2);
     assert_eq!(got.verified, 4);
     assert_eq!(got.conflicts, 1);
 
     // With sequence memory at 2, nothing newer exists.
-    let got = get_mutable_on(&sock, swarm.start(), &old.key, SALT, Some(2), BUDGET).await;
+    let got = get_mutable_on(
+        &client().await,
+        swarm.start(),
+        &old.key,
+        SALT,
+        Some(2),
+        BUDGET,
+    )
+    .await;
     assert_eq!(got.item, None);
-    let got = get_mutable_on(&sock, swarm.start(), &old.key, SALT, Some(1), BUDGET).await;
+    let got = get_mutable_on(
+        &client().await,
+        swarm.start(),
+        &old.key,
+        SALT,
+        Some(1),
+        BUDGET,
+    )
+    .await;
     assert_eq!(got.item.map(|i| i.seq), Some(2));
+}
+
+#[tokio::test]
+async fn conflicts_only_count_at_the_returned_sequence_number() {
+    // Two values conflict at seq 1, but seq 2 wins: whatever order the replies arrive in,
+    // no conflict is reported for the returned item.
+    let swarm = Swarm::new(3).await;
+    let one = MutableItem::sign(&SEED, SALT, 1, &value(1)).unwrap();
+    let one_rival = MutableItem::sign(&SEED, SALT, 1, &value(5)).unwrap();
+    let two = MutableItem::sign(&SEED, SALT, 2, &value(2)).unwrap();
+    let target = one.target();
+    swarm.plant(0, target, stored_from(&one));
+    swarm.plant(1, target, stored_from(&one_rival));
+    swarm.plant(2, target, stored_from(&two));
+    let got = get_mutable_on(&client().await, swarm.start(), &one.key, SALT, None, BUDGET).await;
+    assert_eq!(got.item.map(|i| i.seq), Some(2));
+    assert_eq!(got.verified, 3);
+    assert_eq!(got.conflicts, 0);
 }
 
 #[tokio::test]
 async fn get_rejects_forged_foreign_and_oversized_items() {
     let swarm = Swarm::new(4).await;
-    let sock = client().await;
     let item = MutableItem::sign(&SEED, SALT, 5, &value(1)).unwrap();
     let target = item.target();
     // Bad signature.
@@ -681,27 +841,49 @@ async fn get_rejects_forged_foreign_and_oversized_items() {
     unsigned.sig = None;
     swarm.plant(3, target, unsigned);
 
-    let got = get_mutable_on(&sock, swarm.start(), &item.key, SALT, None, BUDGET).await;
+    let got = get_mutable_on(
+        &client().await,
+        swarm.start(),
+        &item.key,
+        SALT,
+        None,
+        BUDGET,
+    )
+    .await;
     assert_eq!(got.item, None);
     assert_eq!(got.verified, 0);
     assert_eq!(got.rejected, 4);
 }
 
 #[tokio::test]
+async fn cas_is_ignored_by_nodes_with_an_empty_slot() {
+    // `cas` checks an overwrite; a node holding nothing stores the item regardless.
+    let swarm = Swarm::new(2).await;
+    let item = MutableItem::sign(&SEED, b"", 2, &value(2)).unwrap();
+    let report = put_mutable_on(&client().await, swarm.start(), &item, Some(7), BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(report.acknowledged, 2);
+    assert!(report.errors.is_empty());
+    for node in 0..2 {
+        assert_eq!(swarm.held_seq(node, &item.target()), Some(2));
+    }
+}
+
+#[tokio::test]
 async fn cas_mismatch_is_reported_by_the_nodes() {
     let swarm = Swarm::new(2).await;
-    let sock = client().await;
     let first = MutableItem::sign(&SEED, b"", 1, &value(1)).unwrap();
-    put_mutable_on(&sock, swarm.start(), &first, None, BUDGET)
+    put_mutable_on(&client().await, swarm.start(), &first, None, BUDGET)
         .await
         .unwrap();
     let second = MutableItem::sign(&SEED, b"", 2, &value(2)).unwrap();
-    let report = put_mutable_on(&sock, swarm.start(), &second, Some(7), BUDGET)
+    let report = put_mutable_on(&client().await, swarm.start(), &second, Some(7), BUDGET)
         .await
         .unwrap();
     assert_eq!(report.acknowledged, 0);
     assert_eq!(report.errors, vec![301, 301]);
-    let report = put_mutable_on(&sock, swarm.start(), &second, Some(1), BUDGET)
+    let report = put_mutable_on(&client().await, swarm.start(), &second, Some(1), BUDGET)
         .await
         .unwrap();
     assert_eq!(report.acknowledged, 2);
@@ -710,12 +892,11 @@ async fn cas_mismatch_is_reported_by_the_nodes() {
 #[tokio::test]
 async fn immutable_items_round_trip_and_are_checked_against_their_hash() {
     let swarm = Swarm::new(2).await;
-    let sock = client().await;
-    let report = put_immutable_on(&sock, swarm.start(), BEP44_VALUE, BUDGET).await;
+    let report = put_immutable_on(&client().await, swarm.start(), BEP44_VALUE, BUDGET).await;
     assert_eq!(report.acknowledged, 2);
     let target = immutable_target(BEP44_VALUE);
     assert_eq!(
-        get_immutable_on(&sock, swarm.start(), &target, BUDGET).await,
+        get_immutable_on(&client().await, swarm.start(), &target, BUDGET).await,
         Some(BEP44_VALUE.to_vec())
     );
 
@@ -732,7 +913,7 @@ async fn immutable_items_round_trip_and_are_checked_against_their_hash() {
         },
     );
     assert_eq!(
-        get_immutable_on(&sock, wrong.start(), &target, BUDGET).await,
+        get_immutable_on(&client().await, wrong.start(), &target, BUDGET).await,
         None
     );
 }
@@ -741,9 +922,8 @@ async fn immutable_items_round_trip_and_are_checked_against_their_hash() {
 async fn put_writes_only_to_the_closest_token_holders() {
     // More token holders than the fanout: only the PUT_FANOUT closest are written.
     let swarm = Swarm::new(PUT_FANOUT + 2).await;
-    let sock = client().await;
     let item = MutableItem::sign(&SEED, b"", 1, &value(1)).unwrap();
-    let report = put_mutable_on(&sock, swarm.start(), &item, None, BUDGET)
+    let report = put_mutable_on(&client().await, swarm.start(), &item, None, BUDGET)
         .await
         .unwrap();
     assert_eq!(report.sent, PUT_FANOUT);

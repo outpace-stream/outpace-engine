@@ -5,7 +5,8 @@
 //! puts inside `v` (the open resolver spec, §3.4) is decoded and checked by the record
 //! codec, not here.
 //!
-//! Every item a node returns is checked before it is used: its size, its signature over the
+//! Every item a node returns is checked before it is used: its size, that `v` is canonical
+//! bencoding nested no deeper than a KRPC message can carry, its signature over the
 //! exact BEP-44 signing input (strict ed25519, rejecting small-order keys and non-canonical
 //! signatures), and that it belongs to the requested target. A mutable item is only taken
 //! over a held one when its `seq` is higher.
@@ -20,7 +21,7 @@
 
 use super::{
     dht_query_walk_with_bootstraps, distance, session_node_id, GetPeersResponse, LookupQuery,
-    NodeCache, BOOTSTRAP, CLIENT_VERSION,
+    NodeCache, WalkStep, BOOTSTRAP, CLIENT_VERSION,
 };
 use crate::resolver::Resolver;
 use ace_wire::bencode::Bencode;
@@ -50,7 +51,7 @@ const PUT_CANDIDATES: usize = 2 * PUT_FANOUT;
 pub enum ItemError {
     /// `v` is larger than [`MAX_VALUE_LEN`].
     ValueTooLarge,
-    /// `v` is not exactly one bencoded value.
+    /// `v` is not exactly one canonically bencoded value, or nests too deeply to send.
     ValueNotBencode,
     /// `salt` is longer than [`MAX_SALT_LEN`].
     SaltTooLarge,
@@ -74,7 +75,9 @@ impl std::fmt::Display for ItemError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ItemError::ValueTooLarge => write!(f, "value larger than {MAX_VALUE_LEN} bytes"),
-            ItemError::ValueNotBencode => f.write_str("value is not one bencoded value"),
+            ItemError::ValueNotBencode => {
+                f.write_str("value is not one canonical bencoded value of sendable depth")
+            }
             ItemError::SaltTooLarge => write!(f, "salt longer than {MAX_SALT_LEN} bytes"),
             ItemError::NegativeSeq => f.write_str("negative sequence number"),
             ItemError::Malformed => f.write_str("malformed item"),
@@ -127,13 +130,33 @@ pub fn signing_input(salt: &[u8], seq: i64, value: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `v` must be one bencoded value of at most [`MAX_VALUE_LEN`] bytes.
+/// How deeply `v`'s own lists and dicts may nest. `v` travels inside two dicts (the KRPC
+/// message and its `a` or `r`), and the bencode parser refuses a container at depth 32 or
+/// more, so a value nested more than 30 deep could be signed here but never sent or read.
+pub const MAX_VALUE_DEPTH: usize = 30;
+
+/// `v` must be one canonically bencoded value (sorted, unique dict keys; no leading zeros)
+/// of at most [`MAX_VALUE_LEN`] bytes, nested at most [`MAX_VALUE_DEPTH`] deep. The value is
+/// never rewritten, since the signature covers its exact bytes: a non-canonical one is
+/// refused, whether it is about to be signed or arrived from a node.
 fn check_value(value: &[u8]) -> Result<(), ItemError> {
     if value.len() > MAX_VALUE_LEN {
         return Err(ItemError::ValueTooLarge);
     }
-    Bencode::parse(value).map_err(|_| ItemError::ValueNotBencode)?;
+    let parsed = Bencode::parse(value).map_err(|_| ItemError::ValueNotBencode)?;
+    if container_depth(&parsed) > MAX_VALUE_DEPTH || parsed.encode() != value {
+        return Err(ItemError::ValueNotBencode);
+    }
     Ok(())
+}
+
+/// How many lists and dicts nest in `value`, counting `value` itself.
+fn container_depth(value: &Bencode) -> usize {
+    match value {
+        Bencode::List(items) => 1 + items.iter().map(container_depth).max().unwrap_or(0),
+        Bencode::Dict(entries) => 1 + entries.values().map(container_depth).max().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// A signed BEP-44 mutable item.
@@ -346,8 +369,8 @@ pub fn build_get(node_id: &[u8; 20], target: &[u8; 20], seq: Option<i64>, txid: 
     Bencode::Dict(d).encode()
 }
 
-/// Build a BEP-44 `put` for a mutable item, echoing a node's write `token`. With `cas`, the
-/// node only stores it if its current `seq` equals `cas`.
+/// Build a BEP-44 `put` for a mutable item, echoing a node's write `token`. With `cas`, a
+/// node already holding the item only overwrites it if its current `seq` equals `cas`.
 pub fn build_put_mutable(
     item: &MutableItem,
     cas: Option<i64>,
@@ -384,7 +407,8 @@ pub struct MutableGet {
     pub verified: usize,
     /// Replies whose item failed a check (bad signature, wrong key, oversized, malformed).
     pub rejected: usize,
-    /// Verified replies with the same `seq` as the kept item but a different value.
+    /// Verified replies with the same `seq` as the kept item but a different value. A newer
+    /// item resets it, so it only counts conflicts at the returned item's `seq`.
     pub conflicts: usize,
 }
 
@@ -414,7 +438,7 @@ async fn walk(
     target: &[u8; 20],
     budget: Duration,
     sock: &UdpSocket,
-    on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> bool,
+    on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> WalkStep,
 ) {
     match start {
         Start::Bootstrap => {
@@ -494,26 +518,32 @@ async fn get_mutable_on(
     let query = LookupQuery::GetItem { seq: newer_than };
     walk(start, query, &target, budget, sock, |_src, resp| {
         let Some(reply) = &resp.item else {
-            return false;
+            return WalkStep::default();
         };
         let item = match MutableItem::from_reply(reply, key, salt) {
             Ok(item) => item,
             Err(_) => {
                 out.rejected += 1;
-                return false;
+                return WalkStep::default();
             }
         };
         if newer_than.is_some_and(|floor| item.seq <= floor) {
             // Verified but not newer than what the caller holds: ignored, not counted.
-            return false;
+            return WalkStep::default();
         }
         out.verified += 1;
         match out.item.as_ref().map(|held| item.replaces(held)) {
-            None | Some(Replacement::Newer) => out.item = Some(item),
+            None | Some(Replacement::Newer) => {
+                out.item = Some(item);
+                out.conflicts = 0;
+            }
             Some(Replacement::Conflict) => out.conflicts += 1,
             Some(Replacement::Same | Replacement::Older) => {}
         }
-        out.verified >= GET_ENOUGH_REPLIES
+        WalkStep {
+            stop: out.verified >= GET_ENOUGH_REPLIES,
+            accepted: true,
+        }
     })
     .await;
     if out.conflicts > 0 {
@@ -547,13 +577,16 @@ async fn get_immutable_on(
         sock,
         |_src, resp| {
             let Some(reply) = &resp.item else {
-                return false;
+                return WalkStep::default();
             };
             if check_value(&reply.v).is_ok() && immutable_target(&reply.v) == *target {
                 found = Some(reply.v.clone());
-                return true;
+                return WalkStep {
+                    stop: true,
+                    accepted: true,
+                };
             }
-            false
+            WalkStep::default()
         },
     )
     .await;
@@ -562,8 +595,10 @@ async fn get_immutable_on(
 
 /// Store a signed mutable item on the nodes closest to its target, within `budget` plus at
 /// most [`PUT_ACK_WAIT`]. The item is verified first. If the walk finds a verified item with
-/// a higher `seq`, or a different value under the same `seq`, nothing is written. With
-/// `cas`, nodes only store it if their current `seq` equals `cas`.
+/// a higher `seq`, or a different value under the same `seq`, nothing is written. `cas` is a
+/// per-node overwrite check: a node holding the item stores the new one only if its current
+/// `seq` equals `cas` and answers 301 otherwise, but a node with no item for the target
+/// ignores `cas` (BEP-44) and stores it.
 pub async fn dht_put_mutable(
     item: &MutableItem,
     cas: Option<i64>,
@@ -586,28 +621,32 @@ async fn put_mutable_on(
     let target = item.target();
     let mut candidates = Candidates::default();
     let mut refusal = None;
-    // Ask with our own `seq`, so nodes return an item only when theirs is newer.
-    let query = LookupQuery::GetItem {
-        seq: Some(item.seq),
-    };
+    // Ask without a `seq` floor: a node holding our `seq` would otherwise omit `v` (BEP-44),
+    // hiding a different value signed under the same `seq`.
+    let query = LookupQuery::GetItem { seq: None };
     walk(start, query, &target, budget, sock, |src, resp| {
         candidates.note(src, resp, &target);
-        if let Some(reply) = &resp.item {
-            if let Ok(held) = MutableItem::from_reply(reply, &item.key, &item.salt) {
-                match item.replaces(&held) {
-                    Replacement::Older => {
-                        refusal = Some(ItemError::StaleSeq { held: held.seq });
-                        return true;
-                    }
-                    Replacement::Conflict => {
-                        refusal = Some(ItemError::SeqConflict);
-                        return true;
-                    }
-                    Replacement::Newer | Replacement::Same => {}
-                }
+        let Some(reply) = &resp.item else {
+            return WalkStep::default();
+        };
+        let Ok(held) = MutableItem::from_reply(reply, &item.key, &item.salt) else {
+            return WalkStep::default();
+        };
+        let stop = match item.replaces(&held) {
+            Replacement::Older => {
+                refusal = Some(ItemError::StaleSeq { held: held.seq });
+                true
             }
+            Replacement::Conflict => {
+                refusal = Some(ItemError::SeqConflict);
+                true
+            }
+            Replacement::Newer | Replacement::Same => false,
+        };
+        WalkStep {
+            stop,
+            accepted: true,
         }
-        false
     })
     .await;
     if let Some(refusal) = refusal {
@@ -645,7 +684,7 @@ async fn put_immutable_on(
         sock,
         |src, resp| {
             candidates.note(src, resp, &target);
-            false
+            WalkStep::default()
         },
     )
     .await;
@@ -693,6 +732,10 @@ async fn send_puts(
         .take(PUT_FANOUT)
         .enumerate()
     {
+        // Proxy fallback can engage while the puts go out; stop before the next direct send.
+        if crate::proxy::active().is_some() {
+            break;
+        }
         let txid = [b'p', i as u8];
         if sock
             .send_to(&build(&token, &txid), SocketAddr::V4(addr))
@@ -709,6 +752,10 @@ async fn send_puts(
         let Ok(received) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await else {
             break;
         };
+        // `timeout_at` can still hand back a datagram that was ready after the deadline.
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
         let Ok((n, SocketAddr::V4(src))) = received else {
             continue;
         };
@@ -743,7 +790,15 @@ fn put_answer(buf: &[u8], txid: &[u8]) -> Option<PutAnswer> {
         return None;
     }
     match msg.get(b"y").and_then(Bencode::as_bytes)? {
-        b"r" if matches!(msg.get(b"r"), Some(Bencode::Dict(_))) => Some(PutAnswer::Ok),
+        // A success names the answering node: `r.id`, 20 bytes.
+        b"r" if msg
+            .get(b"r")
+            .and_then(|r| r.get(b"id"))
+            .and_then(Bencode::as_bytes)
+            .is_some_and(|id| id.len() == 20) =>
+        {
+            Some(PutAnswer::Ok)
+        }
         b"e" => match msg.get(b"e") {
             Some(Bencode::List(e)) => match e.as_slice() {
                 [Bencode::Int(code), Bencode::Bytes(_)] => Some(PutAnswer::Error(*code)),

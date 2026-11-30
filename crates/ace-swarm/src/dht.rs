@@ -247,7 +247,11 @@ struct DhtWalkMetrics {
     /// Compact node records harvested from accepted responses (`r.nodes`).
     nodes_discovered: usize,
     /// Accepted responses that carried a BEP-44 item (`r.v`), before it is verified.
+    /// Diagnostic only: an unverified item is no progress.
     items_discovered: usize,
+    /// Items the walk's callback accepted ([`WalkStep::accepted`]). An item walk counts
+    /// only these as progress when deciding on the dead-end recovery round.
+    items_accepted: usize,
     /// Datagrams that failed to parse as a well-formed `get_peers` response and were not
     /// recognizable KRPC errors.
     malformed_responses: usize,
@@ -302,6 +306,25 @@ enum LookupQuery {
     GetPeers,
     /// BEP-44 `get` for the target item; `seq` asks nodes to omit an item that is not newer.
     GetItem { seq: Option<i64> },
+}
+
+/// What a walk callback reports about one correlated reply. A callback returning `bool`
+/// reports only whether to stop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WalkStep {
+    /// End the walk now.
+    stop: bool,
+    /// The reply carried an item the operation verified and kept.
+    accepted: bool,
+}
+
+impl From<bool> for WalkStep {
+    fn from(stop: bool) -> Self {
+        WalkStep {
+            stop,
+            accepted: false,
+        }
+    }
 }
 
 impl LookupQuery {
@@ -359,7 +382,7 @@ async fn dht_walk_with_bootstraps(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn dht_query_walk_with_bootstraps(
+async fn dht_query_walk_with_bootstraps<R: Into<WalkStep>>(
     query: LookupQuery,
     infohash: &[u8; 20],
     budget: Duration,
@@ -367,7 +390,7 @@ async fn dht_query_walk_with_bootstraps(
     bootstraps: &[&str],
     resolver: Resolver,
     cache: Option<&NodeCache>,
-    on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> bool,
+    on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> R,
 ) -> DhtWalkMetrics {
     let deadline = tokio::time::Instant::now() + budget;
     let mut lookups = tokio::task::JoinSet::new();
@@ -707,7 +730,7 @@ enum RecoveryQuery {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn dht_walk_owned(
+async fn dht_walk_owned<R: Into<WalkStep>>(
     infohash: &[u8; 20],
     deadline: Instant,
     sock: &UdpSocket,
@@ -717,7 +740,7 @@ async fn dht_walk_owned(
     cache: Option<&NodeCache>,
     max_queries: usize,
     lookup: LookupQuery,
-    mut on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> bool,
+    mut on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> R,
 ) -> DhtWalkMetrics {
     let node_id = session_node_id();
     let mut answered = Answered::default();
@@ -810,8 +833,10 @@ async fn dht_walk_owned(
             && lookups.is_empty()
             && !metrics.query_cap_reached
             && recovery_started_at.is_none()
-            && metrics.peers_discovered == 0
-            && metrics.items_discovered == 0
+            && match lookup {
+                LookupQuery::GetPeers => metrics.peers_discovered == 0,
+                LookupQuery::GetItem { .. } => metrics.items_accepted == 0,
+            }
         {
             // The frontier ran dry inside the budget without a single peer, usually because
             // the routers' first referrals were all silent (#494). Once per walk, ask every
@@ -821,7 +846,9 @@ async fn dht_walk_owned(
             // round found nothing new and only made the walk longer. `peers_discovered` only
             // counts correlated replies, so spoofed traffic can neither start nor suppress
             // the round. `dht_announce_peer` walks follow the same rule; they run in the
-            // background, so the extra round costs them nothing visible.
+            // background, so the extra round costs them nothing visible. A BEP-44 item walk
+            // counts items its callback verified and kept instead of peers: an unverified
+            // `r.v` is no progress, so it cannot suppress the round either.
             //
             // Nodes that answered earlier walks (#522) join the round, so a network where
             // the routers are slow or unreachable still has somewhere live to restart from.
@@ -980,7 +1007,9 @@ async fn dht_walk_owned(
             let last = *frontier.keys().next_back().unwrap();
             frontier.remove(&last);
         }
-        if on_response(src, &resp) {
+        let step: WalkStep = on_response(src, &resp).into();
+        metrics.items_accepted += usize::from(step.accepted);
+        if step.stop {
             break 'walk;
         }
     }
@@ -2900,6 +2929,62 @@ mod tests {
         assert_eq!(metrics.recovery_queries, 0);
         assert!(metrics.frontier_exhausted);
         assert!(elapsed < Duration::from_millis(300), "took {elapsed:?}");
+    }
+
+    /// A reply carrying a BEP-44 item (`r.v`) and neither peers nor nodes.
+    fn item_only_response(txid: &[u8]) -> Vec<u8> {
+        let mut r: BTreeMap<Vec<u8>, Bencode> = BTreeMap::new();
+        r.insert(b"id".to_vec(), Bencode::Bytes(vec![7; 20]));
+        r.insert(b"v".to_vec(), Bencode::Int(1));
+        let mut top: BTreeMap<Vec<u8>, Bencode> = BTreeMap::new();
+        top.insert(b"r".to_vec(), Bencode::Dict(r));
+        top.insert(b"t".to_vec(), Bencode::Bytes(txid.to_vec()));
+        top.insert(b"y".to_vec(), Bencode::Bytes(b"r".to_vec()));
+        Bencode::Dict(top).encode()
+    }
+
+    #[tokio::test]
+    async fn only_accepted_progress_suppresses_the_recovery_round() {
+        // The router answers everything with an `r.v` item and nothing else. A `get_peers`
+        // walk holds no peers and an item walk whose callback refuses the item holds nothing,
+        // so both still run the recovery round, as `get_peers` does on main. Only an item walk
+        // that accepted the item has progress and skips it.
+        for (lookup, accept, rounds) in [
+            (LookupQuery::GetPeers, false, 1),
+            (LookupQuery::GetItem { seq: None }, false, 1),
+            (LookupQuery::GetItem { seq: None }, true, 0),
+        ] {
+            let router_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let router = v4_addr(&router_sock);
+            let (router_task, _asked) =
+                scripted_router(router_sock, |_, _, txid| Some(item_only_response(txid)));
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let metrics = dht_walk_owned(
+                &[0; 20],
+                Instant::now() + Duration::from_secs(2),
+                &client,
+                BTreeMap::from([([0xff; 20], router)]),
+                vec![BootstrapNode {
+                    addr: router,
+                    answered: false,
+                }],
+                tokio::task::JoinSet::new(),
+                None,
+                MAX_QUERIES,
+                lookup,
+                |_, resp| WalkStep {
+                    stop: false,
+                    accepted: accept && resp.item.is_some(),
+                },
+            )
+            .await;
+            router_task.abort();
+            assert!(metrics.items_discovered > 0, "{lookup:?}: {metrics:?}");
+            assert_eq!(
+                metrics.recovery_queries, rounds,
+                "{lookup:?} accept={accept}: {metrics:?}"
+            );
+        }
     }
 
     #[tokio::test]
