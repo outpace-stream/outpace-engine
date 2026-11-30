@@ -4,8 +4,13 @@
 //! or a negative number where an integer is expected. This pass adds what they cannot see:
 //! duplicate members anywhere (including ignored ones), nesting deeper than [`MAX_DEPTH`], and
 //! integers outside `0 ..= 2^53 - 1` or written with a fraction or exponent in any member.
+//!
+//! The pass allocates only for the member names of the objects it is inside, borrowed from the
+//! document unless they contain escapes, and an object may have at most [`MAX_MEMBERS`]
+//! members, so a hostile document cannot make the duplicate check large.
 
 use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -13,6 +18,9 @@ use std::fmt;
 pub const MAX_DEPTH: usize = 8;
 /// Largest JSON integer (spec §3.2).
 pub const MAX_INTEGER: u64 = (1 << 53) - 1;
+/// Most members one object may have. A local limit, far above any object the protocol defines
+/// (the largest has seven members); it bounds the duplicate check.
+pub const MAX_MEMBERS: usize = 256;
 
 /// Why a document breaks the common rules.
 #[derive(Debug)]
@@ -113,13 +121,44 @@ impl<'de> Visitor<'de> for Walk {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let inner = self.nested()?;
         let mut seen = HashSet::new();
-        while let Some(key) = map.next_key::<String>()? {
+        while let Some(key) = map.next_key_seed(Key)? {
+            if seen.len() >= MAX_MEMBERS {
+                return Err(A::Error::custom("too many members"));
+            }
             if !seen.insert(key) {
                 return Err(A::Error::custom("duplicate member"));
             }
             map.next_value_seed(inner)?;
         }
         Ok(())
+    }
+}
+
+/// A member name, borrowed from the document when it has no escapes. (serde's own `Cow`
+/// decoder always copies.)
+struct Key;
+
+impl<'de> DeserializeSeed<'de> for Key {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Key {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a member name")
+    }
+
+    fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+        Ok(Cow::Borrowed(value))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(value.to_owned()))
     }
 }
 
@@ -148,5 +187,20 @@ mod tests {
             assert!(check(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
         check(br#"[[[[[[[[]]]]]]]]"#).unwrap();
+    }
+
+    #[test]
+    fn objects_have_a_bounded_number_of_members() {
+        let object = |members: usize| {
+            let body = (0..members)
+                .map(|index| format!("\"{index}\":0"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{\"a\":{{{body}}}}}")
+        };
+        check(object(MAX_MEMBERS).as_bytes()).unwrap();
+        assert!(check(object(MAX_MEMBERS + 1).as_bytes()).is_err());
+        // Escaped and plain spellings of one name are the same member.
+        assert!(check(br#"{"a":1,"\u0061":2}"#).is_err());
     }
 }

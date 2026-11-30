@@ -237,7 +237,7 @@ impl std::error::Error for DecodeError {}
 #[derive(Deserialize)]
 pub(crate) struct WireSet {
     pub(crate) name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded_chain")]
     pub(crate) chain: Vec<WireRecord>,
     pub(crate) content: Option<WireContent>,
     pub(crate) provenance: Option<WireProvenance>,
@@ -267,6 +267,40 @@ pub(crate) struct WireContent {
 pub(crate) struct WireProvenance {
     origin: Option<String>,
     hops: Option<u64>,
+}
+
+/// Decode at most one record more than any valid chain holds (spec §3.6) and skip the rest
+/// without decoding them, so a long chain costs no memory; the extra record still makes
+/// [`verify_set`] reject the chain's shape.
+pub(crate) fn bounded_chain<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<WireRecord>, D::Error> {
+    struct Bounded;
+
+    impl<'de> serde::de::Visitor<'de> for Bounded {
+        type Value = Vec<WireRecord>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a chain of records")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut chain = Vec::new();
+            while chain.len() <= MAX_ATTESTATIONS {
+                match seq.next_element()? {
+                    Some(record) => chain.push(record),
+                    None => return Ok(chain),
+                }
+            }
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(chain)
+        }
+    }
+
+    deserializer.deserialize_seq(Bounded)
 }
 
 impl RecordSet {

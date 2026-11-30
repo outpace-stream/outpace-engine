@@ -7,7 +7,7 @@
 
 use crate::json;
 use crate::name::Name;
-use crate::record::{DecodeError, RecordSet, WireSet};
+use crate::record::{DecodeError, RecordSet, WireContent, WireProvenance, WireRecord, WireSet};
 use serde::Deserialize;
 use std::fmt;
 use std::time::Duration;
@@ -146,11 +146,16 @@ pub fn classify(requested: &Name, reply: Reply<'_>) -> Outcome {
 }
 
 fn found(requested: &Name, reply: Reply<'_>) -> Result<Found, DecodeError> {
+    // The record set's members are listed here rather than flattened in: a flattened struct
+    // buffers every unknown member before decoding, while a plain one skips them in place.
     #[derive(Deserialize)]
     struct WireFound {
         status: String,
-        #[serde(flatten)]
-        set: WireSet,
+        name: String,
+        #[serde(default, deserialize_with = "crate::record::bounded_chain")]
+        chain: Vec<WireRecord>,
+        content: Option<WireContent>,
+        provenance: Option<WireProvenance>,
         ttl: u64,
         stale: Option<bool>,
     }
@@ -158,7 +163,12 @@ fn found(requested: &Name, reply: Reply<'_>) -> Result<Found, DecodeError> {
     if wire.status != "found" {
         return Err(DecodeError::Json);
     }
-    let set = RecordSet::from_wire(wire.set)?;
+    let set = RecordSet::from_wire(WireSet {
+        name: wire.name,
+        chain: wire.chain,
+        content: wire.content,
+        provenance: wire.provenance,
+    })?;
     if set.name != *requested {
         // Checked again by the verifier; rejecting here keeps the outcome a misbehaviour.
         return Err(DecodeError::Name);
