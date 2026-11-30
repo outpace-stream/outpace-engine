@@ -43,10 +43,17 @@ pub struct LivePositionStats {
     pub pos: Option<u64>,
     /// Next piece whose media has not been fully handed to the source channel.
     pub delivered: Option<u64>,
+    /// Pool request head: the highest piece any request may target.
     pub last: Option<u64>,
+    /// Trusted (corroborated) live head.
+    pub head: Option<u64>,
     pub live_first: Option<u64>,
     pub live_last: Option<u64>,
     pub buffer_pieces: u64,
+    /// Measured duration of `buffer_pieces`, in milliseconds. Unlike `SourceStats::buffer_ms`
+    /// it is never replaced by a decorator's own buffer (the startup reservoir), so it stays
+    /// in the same units as `buffer_pieces`. Meaningful only when `buffer_complete`.
+    pub buffer_pieces_ms: u64,
     pub buffer_complete: bool,
 }
 

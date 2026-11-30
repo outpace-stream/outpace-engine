@@ -11,7 +11,12 @@ pub struct LivePosition {
     /// ahead of `pos`; lags it while a taken piece's segments wait for channel capacity,
     /// and after an evicted-gap skip until the next piece is sent.
     pub delivered: Option<u64>,
+    /// Request head: the highest piece any request may target (`max` of the trusted head
+    /// and the highest advertised claim).
     pub last: Option<u64>,
+    /// Trusted live head: the corroborated live edge (one vote per host), never behind the
+    /// piece before `pos`.
+    pub head: Option<u64>,
     pub live_first: Option<u64>,
     pub live_last: Option<u64>,
     pub buffer_pieces: u64,

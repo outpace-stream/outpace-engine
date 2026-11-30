@@ -60,6 +60,7 @@ impl Continuity {
                     pos: Some(self.reasm.next_needed()),
                     delivered: self.delivered_cursor(),
                     last: Some(self.request_head()),
+                    head: Some(self.trusted_head()),
                     live_first: bounds.map(|b| b.0),
                     live_last: bounds.map(|b| b.1),
                     buffer_pieces: 0,

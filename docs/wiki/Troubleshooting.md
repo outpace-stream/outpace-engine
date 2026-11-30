@@ -137,6 +137,11 @@ Check the stream's `/status` while it stalls:
   offer, and Outpace waits about 11 minutes, then 16 minutes, between replacements, until a
   fresh peer takes a held slot and starts sending. A few of these lines are normal on busy
   channels. From `edge` (not yet in a numbered release).
+- `lag.head_pieces` climbing steadily: Outpace is falling further behind the live edge.
+  Its peers may be slow to deliver, or the cursor may be stuck waiting for a missing piece
+  while the edge moves on. A small, steady value is normal. Treat a growing value as a reason
+  to look at `bitrate` and `recovery` alongside it; it often comes before a drained buffer
+  and a stall. From `edge` (not yet in a numbered release).
 - `recovery.skipped_evicted_gaps` climbing: peers no longer had the pieces Outpace needed, so
   it skipped ahead. That shows up as a jump or glitch in the picture.
 - `bitrate` far below `metadata.bitrate`: not enough upload capacity in the swarm.

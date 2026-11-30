@@ -484,6 +484,7 @@ pub(super) fn publish_live_stats(
             pos: Some(c.reasm.next_needed()),
             delivered: c.delivered_cursor(),
             last: Some(c.request_head()),
+            head: Some(c.trusted_head()),
             live_first: bounds.map(|(first, _)| first),
             live_last: bounds.map(|(_, last)| last),
             buffer_pieces,

@@ -369,6 +369,14 @@ An active stream status response has stable field names and numeric counters:
     "signature_rejects": 0,
     "active_upstreams": 4
   },
+  "lag": {
+    "head": 1206,
+    "request_head": 1208,
+    "cursor": 1203,
+    "head_pieces": 3,
+    "request_pieces": 5,
+    "head_ms": 4500
+  },
   "metadata": {
     "title": "Example Sports",
     "bitrate": 2450000,
@@ -653,7 +661,8 @@ session broadcast backlog, HLS retention and all client buffers. It can correctl
 approach zero after draining and must not be interpreted as player lead.
 
 `livepos` is null until a position is known. Otherwise `pos` is the next piece
-needed by reassembly, `last` the last observed provider head, `live_first` and
+needed by reassembly, `last` the pool's request head (the highest piece any request
+may target), native-only `head` the trusted live head described under `lag`, `live_first` and
 `live_last` the advertised active-window bounds (null when unavailable), and
 `buffer_pieces` the complete contiguous pieces ready at that cursor. `is_live` is
 1; `first_ts` and `last_ts` are null because no verified mapping to engine
@@ -695,6 +704,35 @@ retained snapshots preserve historical counters.
 
 Compatibility `/ace/stat` keeps its established fields and mappings unchanged;
 these recovery observations are exposed only by native status.
+
+`lag` reports how far the live pool's cursor trails the live edge (#601). It is null
+for sources that publish no live position (VOD and non-pool providers) and until the
+pool has placed its cursor; the attempt-only response (no running session) omits it,
+as it omits `livepos`. All values are piece indexes or piece counts from the snapshot
+`livepos` already reads, so it adds no sampling:
+
+- `head`: the trusted live head. Once output has started it is the corroborated live
+  edge, with one vote per host: with two or more hosts it follows the second-highest
+  advertised edge, and a lone host can lift it at most one request horizon past the
+  highest piece received, so it can run ahead of what has been received or delivered.
+  Before the first byte is emitted, the startup policy applies instead and a single
+  candidate's claim can move it, so a pre-output `head` does not mean peers agree. It
+  never moves backward and is never behind `cursor - 1`.
+- `request_head`: the highest piece any request may target (the trusted head or the
+  highest claim a candidate advertised, whichever is higher); equal to `livepos.last`.
+- `cursor`: the next piece reassembly needs; equal to `livepos.pos`.
+- `head_pieces`: `head - cursor`, saturating at 0. 0 means only the head piece (or
+  nothing) is outstanding.
+- `request_pieces`: `request_head - cursor`, saturating at 0.
+- `head_ms`: `head_pieces` scaled by the pool's measured duration per ready piece (the
+  duration of the `livepos.buffer_pieces` complete pieces at the cursor, divided by their
+  count). Null unless `livepos.buffer_complete` is true and both are nonzero. It uses the
+  pool's own measurement, so it is not `buffer_ms / livepos.buffer_pieces` while the
+  startup reservoir is collecting or draining, when top-level `buffer_ms` reports the
+  reservoir instead. It is an estimate, not a playback-clock measurement.
+
+A `head_pieces` that grows over successive polls means the pool is falling behind the
+live edge. Compatibility `/ace/stat` does not expose `lag` or `livepos.head`.
 
 ## Live startup buffering
 

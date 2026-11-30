@@ -74,6 +74,8 @@ A status response looks like this:
   "peers_served": 2,
   "recovery": {"upstream_reconnects": 0, "stale_teardowns": 0,
                "skipped_evicted_gaps": 0, "signature_rejects": 0, "active_upstreams": 4},
+  "lag": {"head": 1206, "request_head": 1208, "cursor": 1203,
+          "head_pieces": 3, "request_pieces": 5, "head_ms": 4500},
   "metadata": {"title": "My Channel", "bitrate": 2450000, "categories": ["other"]}
 }
 ```
@@ -92,6 +94,7 @@ A status response looks like this:
 | `buffer_ms` | Media queued on the **server**. It isn't the player's buffer and can correctly be near zero. |
 | `uploaded`, `peers_served` | What you have uploaded to other peers. |
 | `recovery` | Counters for reconnects, pool rebuilds, skipped gaps and rejected pieces. Rising numbers mean a struggling swarm. |
+| `lag` | How far behind the live edge the stream is, for live streams. `head_pieces` counts pieces between what Outpace needs next (`cursor`) and the live edge its peers agree on (`head`; before playback starts a single peer's claim can set it); `request_pieces` does the same for the furthest piece it may ask for (`request_head`). `head_ms` turns `head_pieces` into an estimated duration, or is `null` until one can be measured. `lag` is `null` until the stream has a live position. From `edge` (not yet in a numbered release). |
 | `metadata` | Title, advertised bitrate (bits/s) and categories from the descriptor, or `null`, `null` and `[]`. |
 | `normalization` | Audio-conversion state when [live audio normalisation](HLS-Output#audio-normalisation) is on, otherwise `null`. |
 
