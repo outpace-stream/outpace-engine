@@ -291,6 +291,12 @@ and bundle lines.
   an ignorable member: it makes the chain invalid ([§3.6](#36-record-sets-and-chains)).
 - Times are integer Unix seconds (UTC). Checks allow a clock skew of **S = 300
   seconds**.
+- **Expiry.** A pointer or attestation with expiry `x` is **valid** while
+  `now <= x`. It is in the **skew window** while `x < now <= x + S`: it is still
+  accepted, but any answer relying on it has `ttl` 0 and is never stored
+  ([§5.3](#53-get-v1resolvename)). It has **expired** once `now > x + S`, and is then
+  never accepted, served or used, from any source or cache. Every expiry rule in this
+  document uses these three terms.
 
 ### 3.3 Content record
 
@@ -505,6 +511,7 @@ limits.
 |---|---|
 | `type` is the byte string `hls` | **rejected**. An HLS origin descriptor carries a `manifest_url` and no piece geometry. It has no integrity anchor, and accepting it would redirect players to an arbitrary URL. |
 | a `files` key is present (any value) | **rejected**: multi-file descriptors are not supported. |
+| an `info` key is present (any value) | **rejected**: ordinary metainfo geometry is not carried by this media type (see the VOD note below). |
 | no `pieces` key | **live** |
 | `pieces` is a non-empty byte string whose length is a multiple of 20 | **VOD** |
 | `pieces` is anything else | **invalid** |
@@ -519,11 +526,15 @@ For every descriptor:
 2. **Geometry.** `piece_length` and `chunk_length` are present positive integers.
    `chunk_length` is exactly 16,384 (the AceStream wire constant). `piece_length` is a
    multiple of it and at most 8 MiB (8,388,608).
+3. **Swarm identity fields.** `name` is present as a byte string and `bitrate` as an
+   integer, and `authmethod` and `pubkey` are present. Together with the geometry these
+   are the six fields every swarm identity hashes, live or VOD; a payload without them
+   has no infohash and cannot join a swarm, so it is rejected.
 
 For a **live** descriptor, it must carry a **source public key that can verify pieces**:
 
-3. `authmethod` is the byte string `RSA`.
-4. `pubkey` is at most 2048 bytes and is a DER-encoded (not BER) X.509
+4. `authmethod` is the byte string `RSA`.
+5. `pubkey` is at most 2048 bytes and is a DER-encoded (not BER) X.509
    `SubjectPublicKeyInfo` with no trailing bytes, where:
    - the algorithm OID is `rsaEncryption` (1.2.840.113549.1.1.1);
    - the `subjectPublicKey` bit string holds a DER PKCS#1 `RSAPublicKey`;
@@ -539,8 +550,16 @@ For a **live** descriptor, it must carry a **source public key that can verify p
 
 For a **VOD** descriptor:
 
-5. `length` is a positive integer, and the number of 20-byte piece hashes in `pieces`
+6. `length` is a positive integer, and the number of 20-byte piece hashes in `pieces`
    equals `ceil(length / piece_length)`.
+
+This root-level `pieces`/`length` layout is the historical synthetic compatibility
+schema that Outpace's decoder accepts (`ace-wire/src/transport.rs`); it is not a
+verified original-engine schema. Real engine VOD keeps its geometry in an ordinary
+`info` dictionary (`info.length`, `info.pieces`, exported metainfo or the disk envelope
+in [transport file](transport-file.md)). This media type does not carry that form: a
+descriptor with an `info` key is rejected, so real engine VOD currently fails closed.
+A later revision may register exported metainfo as its own media type.
 
 The tracker list and other metadata outside the infohash selector are hints
 ([§2.4](#24-content-hash-namespaces)).
@@ -639,7 +658,8 @@ For a `key:` name, `ttl` MUST NOT exceed `max(0, x - now)` for the pointer's `x`
 an attested answer, it MUST NOT exceed `max(0, x - now)` for the earliest attestation
 `x`. An answer inside the clock-skew window (`x < now <= x + S`) is still acceptable
 ([§7.1](#71-checking-an-answer)) but carries `ttl` 0: it may be used for the request
-that fetched it and is not cached. Past `x + S` it is not served at all.
+that fetched it and is not cached. Every answer with `ttl` 0 or `"stale": true` follows
+the same rule ([§7.2](#72-source-chain)). Past `x + S` it is not served at all.
 
 **Not found (`404`):**
 
@@ -786,9 +806,11 @@ How a client maps responses:
 |---|---|
 | `200` `found` that passes [§7.1](#71-checking-an-answer) | found |
 | `200` `found` that fails a check | **rejected**: unavailable for the outcome, and reported as a misbehaving source |
+| `200` `found` for a vouched name from a source that does not apply ([§7.2](#72-source-chain)) | ignored; not reported as misbehaviour |
 | `304` | the cached answer, re-checked for expiry |
 | `404` with a valid `not_found` body | not found |
 | `400` `unsupported_namespace` | this source does not apply to the name |
+| any answer for a vouched name from a source that does not apply | does not count toward the combined outcome |
 | `401`, `403` | unavailable; reported as a configuration error |
 | `429`, `503`, any other status, timeouts, TLS or parse errors | unavailable |
 
@@ -912,9 +934,10 @@ entries are evaluated independently of the bundle signature ([§7.2](#72-source-
   whole file in one streaming pass when it opens the file and whenever the file changes.
   It keeps at most an index of entry offsets in memory, and parses only the matching
   entry for each lookup.
-- An entry that is well-formed but no longer usable, such as a pointer past its expiry
-  or an attestation past `x`, does not invalidate the bundle. That entry simply does
-  not answer.
+- An entry that is well-formed but no longer usable, such as one whose pointer or
+  attestation has expired ([§3.2](#32-common-json-rules)), does not invalidate the
+  bundle. That entry simply does not answer. An entry in the skew window still answers,
+  with `ttl` 0, and is not copied into any cache.
 - Each entry is checked exactly as an API answer for its namespace would be
   ([§7.1](#71-checking-an-answer)), at import time and again when it answers.
 - Unsigned bundles, and signed bundles read without an expected key, MAY be accepted.
@@ -976,7 +999,8 @@ equals `d`.
    trust. The client decodes `a` (at most 1024 bytes, canonical bencode, the required
    keys present) and checks:
    - `n` equals the name, `h` equals the content hash and `t` equals `media_type`;
-   - `i <= now + S`, `now <= x + S` and `i < x <= i + 2,592,000`;
+   - `i <= now + S`, `now <= x + S` (in the skew window the answer is accepted with
+     `ttl` 0, as for pointers) and `i < x <= i + 2,592,000`;
    - `key` is a canonical encoding of a point that is not of small order, and the
      signature verifies strictly over `"open-resolver-v1 attestation" 0x00 a` under it.
 
@@ -985,11 +1009,13 @@ equals `d`.
    [§7.2](#72-source-chain): it comes from a source trusted for `acestream:` (meeting
    that source's pinned keys, if any), or it carries a valid attestation by a key in the
    client's trusted attester set.
-3. **Replay.** For each attestation by a trusted key, the client remembers the highest
-   `i` it has accepted for the pair (name, attester key). It keeps this at least for the
-   life of the process, in a bounded store, and rejects an attestation by that key for
-   that name with a lower `i`. When several acceptable answers for a name are at hand at
-   once, the client prefers the one whose trusted attestation has the highest `i`.
+3. **Replay.** For each attestation by a trusted key, whether in the client-wide set
+   `K` or in a source's pinned set `K_S`, the client remembers the highest `i` it has
+   accepted for the pair (name, attester key). It keeps this at least for the life of
+   the process, in a bounded store. An attestation by that key for that name with a
+   lower `i` is a replay, and like an invalid attestation (step 1) it rejects the whole
+   answer. When several acceptable answers for a name are at hand at once, the client
+   prefers the one whose trusted attestation has the highest `i`.
 
 ### 7.2 Source chain
 
@@ -1015,24 +1041,34 @@ choices.
   source and, when an attestation made the answer acceptable, the attester key.
 - **Parallel and staggered.** Clients MAY ask sources in parallel with staggered starts,
   in their configured order. The first **acceptable** answer wins: one that passes
-  [§7.1](#71-checking-an-answer) and comes from a source trusted for the namespace.
+  [§7.1](#71-checking-an-answer) and is acceptable under one of the trust modes above.
   For `key:` names, a client that already holds a pointer with a higher `seq` keeps
   using it.
+- **Applicable sources.** For a vouched name, a source that is neither trusted for the
+  namespace nor delivering an answer with a valid attestation by a trusted key does not
+  apply. Its found answer is ignored, not reported as misbehaviour, and its not-found or
+  unavailable answer does not count toward the combined outcome. A source that answers
+  `400 unsupported_namespace` does not apply either.
 - **Combined outcome.** Found if any source gives an acceptable answer. Not found only
-  if every applicable source gave a definitive not-found (or does not apply to the
-  name). Otherwise unavailable. The combined negative TTL is the smallest negative TTL
-  among the sources.
+  if every applicable source gave a definitive not-found. Otherwise unavailable. With no
+  applicable source at all, the outcome is unavailable. The combined negative TTL is the
+  smallest negative TTL among the applicable sources.
 - **Outage memory.** A client remembers, for the whole process, that a source is down
   and for how long (honouring `Retry-After`). It skips or delays that source instead of
   waiting through its timeout on every lookup.
 - **Saved copies only after errors.** Cached answers past their `ttl` may be used only
   when every fresh attempt is unavailable ("stale-if-error"). Every cached answer
-  records when it was fetched. A stale answer never outlives its pointer's or
-  attestation's `x`. A stale vouched answer (`acestream:`) is also limited to the
+  records when it was fetched. A stale answer is never used once its pointer or
+  attestation has expired ([§3.2](#32-common-json-rules)). A stale vouched answer (`acestream:`) is also limited to the
   smaller of the source's `stale-if-error` value and **7 days** (604,800 seconds) after
   its `ttl` ran out, counted from the fetch time; with no `stale-if-error` value, the
   limit is 7 days. Content records are immutable, so they may be kept longer in a
   bounded cache, but they answer a name only through a valid chain.
+- **Never re-store an uncacheable answer.** An answer with `ttl` 0 or `"stale": true` is
+  never stored, and never later used as a stale copy, by a client or a relay. Otherwise
+  each hop of a relay chain could restart the stale clock. Only a fresh answer with a
+  positive `ttl` starts a cache entry, and its fetch time is when that fresh answer
+  arrived.
 
 ### 7.3 Provenance
 
@@ -1060,7 +1096,8 @@ Registered origin tokens:
 Clients ignore unknown tokens and treat them as `unknown`.
 
 **Provenance is never promoted.** An answer is stored and used only with the trust of
-the source that delivered it. A claimed origin is a label, not a credential. In
+the source that delivered it, or of a trusted attester whose valid attestation it
+carries. A claimed origin is a label, not a credential. In
 particular:
 
 - an `acestream:` answer from a resolver, relay or bundle never enters a store that
@@ -1096,7 +1133,8 @@ other relays.
   every upstream answered definitively (its `negative_ttl` is at most the smallest
   upstream one). Otherwise unavailable, unless a stale cached answer is still within
   every expiry and the stale limits of [§7.2](#72-source-chain); it is then served with
-  `"stale": true` and `ttl` 0.
+  `"stale": true` and `ttl` 0. A relay never caches such an answer from its own
+  upstream ([§7.2](#72-source-chain)), so a relay chain cannot extend the stale limit.
 - **Fetch times.** A relay records when it fetched each cached answer and measures its
   stale limits from that time, never from when it last served the answer.
 - **Bounded.** The cache is bounded in entries and bytes, and batch fan-out to
@@ -1235,8 +1273,8 @@ these.
 [`tests/vectors/catalog/response.xml`](../../tests/vectors/catalog/response.xml) has the
 same shape, but its `pubkey` is the 13-byte string `synthetic-key`. Its content hash is
 `sha256:3dbd6d475f06c759de54db58dacd7952f96cdc29287b11367c4a60784e32a079`. It **fails**
-acceptance rule 4 and is rejected for every name, including that `sha256:` name. A
-player that ignored rule 4 would treat the stream as unsigned: Outpace's decoder reports
+acceptance rule 5 and is rejected for every name, including that `sha256:` name. A
+player that ignored rule 5 would treat the stream as unsigned: Outpace's decoder reports
 no signature length for it.
 
 ### 11.3 Pointer record
@@ -1314,7 +1352,8 @@ Other checks:
   from a source it trusts for `acestream:` (source trust), and rejects it from an
   untrusted relay;
 - the attestation presented for any other name fails the `n` check;
-- at `now` = 1796169901 (`x + S + 1`) it has expired.
+- at `now` = 1796169601 (`x + 1`, inside the skew window) the answer is accepted with
+  `ttl` 0; at `now` = 1796169901 (`x + S + 1`) it has expired.
 
 ### 11.5 Outcomes
 
@@ -1385,7 +1424,7 @@ contain nothing but these synthetic values.
 | batch response | 4 MiB (only a resolver that serves `sha256` may elide content via `content_ref`) |
 | `ttl` | `0 ..= 86,400` s, and at most `max(0, x - now)` for pointers and attestations |
 | `negative_ttl` | `0 ..= 3600` s |
-| stale use of an `acestream:` answer | the smaller of `stale-if-error` and 7 days after `ttl` ran out, never past `x` |
+| stale use of an `acestream:` answer | the smaller of `stale-if-error` and 7 days after `ttl` ran out, never once expired (`now > x + S`) |
 | client wait on `Retry-After` | at most 600 s |
 | clock skew `S` | 300 s |
 | bundle header line | 4 KiB |
