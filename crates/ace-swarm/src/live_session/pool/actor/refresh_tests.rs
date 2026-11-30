@@ -171,7 +171,7 @@ fn replacements_are_rate_limited_and_back_off_when_no_fresh_peer_arrives() {
     let at = |s| base + Duration::from_secs(s);
     assert!(!refresh.due(at(9), check));
     // The reservation ends unfilled: the slot opens and the interval doubles.
-    let end = refresh.expire(at(30), || 85).expect("expired");
+    let end = refresh.expire(at(30)).expect("expired");
     assert_eq!(end.outcome, ReservationOutcome::Unfilled);
     assert!(!refresh.reserved(at(30)));
     assert!(!refresh.gate_applies(at(30), 3, 4));
@@ -196,7 +196,7 @@ fn a_fresh_peer_that_keeps_choking_us_does_not_reset_the_backoff() {
     let at = |s| base + Duration::from_secs(s);
     let mut refresh = UpstreamRefresh::starting(base);
     refresh.record_eviction(at(0), 82);
-    refresh.expire(at(15), || 85).expect("expired");
+    refresh.expire(at(15)).expect("expired");
     assert_eq!(refresh.interval(), 2 * EVICTION_INTERVAL);
     refresh.record_eviction(at(20), 82);
     // The slot is taken, but the peer has not unchoked us.
@@ -237,9 +237,7 @@ fn declined_candidates_are_released_when_the_reservation_ends_or_its_budget_runs
             Screening::Decline { until }
         );
     }
-    let end = refresh
-        .expire(at(15), || f.eviction_floor())
-        .expect("expired");
+    let end = refresh.expire(at(15)).expect("expired");
     assert_eq!(
         end,
         ReservationEnd {
@@ -309,9 +307,7 @@ fn a_used_up_budget_never_hands_the_slot_to_a_peer_worse_than_the_evicted_one() 
             Screening::Decline { .. }
         ));
     }
-    let end = refresh
-        .expire(at(100) + SLOT_RESERVATION, || f.eviction_floor())
-        .expect("expired");
+    let end = refresh.expire(at(100) + SLOT_RESERVATION).expect("expired");
     assert_eq!(end.outcome, ReservationOutcome::Unfilled);
     assert!(!refresh.gate_applies(at(100) + SLOT_RESERVATION, 3, 4));
 }
@@ -322,14 +318,13 @@ fn reservations_that_only_find_lagging_candidates_stretch_the_interval_until_a_f
     let base = Instant::now();
     let at = |s| base + Duration::from_secs(s);
     let f = freshness(80, 100);
-    let floor = || f.eviction_floor();
     let mut refresh = UpstreamRefresh::starting(base);
     let unfilled = |refresh: &mut UpstreamRefresh, t: u64, best: Option<u64>| {
         refresh.record_eviction(at(t), 82);
         if let Some(best) = best {
             refresh.screen(f, candidate(0), best);
         }
-        refresh.expire(at(t) + SLOT_RESERVATION, floor).unwrap();
+        refresh.expire(at(t) + SLOT_RESERVATION).unwrap();
         refresh.interval()
     };
     // The best declined candidate is itself lagging (below 85): the first such
@@ -372,6 +367,31 @@ fn reservations_that_only_find_lagging_candidates_stretch_the_interval_until_a_f
         unfilled(&mut refresh, 400, Some(84)),
         STRETCHED_EVICTION_INTERVALS[0]
     );
+}
+
+#[test]
+fn a_candidate_is_judged_lagging_against_the_floor_when_it_was_declined() {
+    // The cursor moves about two lags during one reservation. A candidate declined at
+    // its start, past the eviction floor then (85) but short of the admission floor
+    // (90), is not lagging, even though its window end is below the floor once the
+    // reservation expires (97). Two such reservations must not stretch the interval.
+    let base = Instant::now();
+    let at = |s| base + Duration::from_secs(s);
+    let then = freshness(80, 100);
+    let later = freshness(92, 112);
+    assert!(87 >= then.eviction_floor() && 87 < then.admission_floor());
+    assert!(87 < later.eviction_floor());
+    let mut refresh = UpstreamRefresh::starting(base);
+    for (i, t) in [0, 100].into_iter().enumerate() {
+        refresh.record_eviction(at(t), 82);
+        assert!(matches!(
+            refresh.screen(then, candidate(0), 87),
+            Screening::Decline { .. }
+        ));
+        let end = refresh.expire(at(t) + SLOT_RESERVATION).expect("expired");
+        assert_eq!(end.best_declined, Some(87));
+        assert_eq!(refresh.interval(), (2 << i) * EVICTION_INTERVAL, "{i}");
+    }
 }
 
 #[test]
@@ -538,7 +558,7 @@ fn simulate(swarm: &[SimPeer], initial: &[usize], replace: bool, secs: u64) -> S
         let f = Freshness::new(next, head, received, PREFETCH);
         let in_pool = |pool: &[SimSlot], c: usize| pool.iter().any(|s| s.peer == c);
         if replace {
-            if let Some(end) = refresh.expire(now, || f.eviction_floor()) {
+            if let Some(end) = refresh.expire(now) {
                 release(&mut cooldown, end, now);
             }
             if pool.len() >= SIM_MAX_ACTIVE && refresh.due(now, Duration::from_secs(1)) {
@@ -1264,10 +1284,7 @@ async fn a_fresh_admission_resets_the_backoff_only_once_it_unchokes_us() {
     actor
         .refresh
         .record_eviction(now - Duration::from_secs(40), 82);
-    actor
-        .refresh
-        .expire(now - Duration::from_secs(25), || 85)
-        .unwrap();
+    actor.refresh.expire(now - Duration::from_secs(25)).unwrap();
     assert_eq!(actor.refresh.interval(), 2 * EVICTION_INTERVAL);
     actor.replace_lagging_upstream(now);
     assert_eq!(actor.peers.len(), 3);
@@ -1453,7 +1470,7 @@ fn upstream_refresh_measurement() {
             refresh.due(now, Duration::from_secs(3600));
             let start = Instant::now();
             for _ in 0..ITERS {
-                refresh.expire(black_box(now), || 0);
+                refresh.expire(black_box(now));
                 black_box(refresh.due(black_box(now), check));
             }
             let idle = start.elapsed().as_nanos() as f64 / f64::from(ITERS);

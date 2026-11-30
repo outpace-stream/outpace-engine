@@ -37,16 +37,16 @@
 //!   one slot short, refill admits only candidates at or above
 //!   [`Freshness::admission_floor`], which is stricter than the eviction floor, so a peer
 //!   admitted there is not lagging on the next turn (hysteresis). A declined candidate is
-//!   only held back until the reservation ends. Once [`MAX_DECLINES_PER_RESERVATION`]
-//!   candidates behind the floor were declined, the next one whose window ends at least
-//!   where the evicted upstream's did ends the reservation early and takes the slot; one
-//!   further behind than the evicted upstream is still declined (#606).
+//!   only held back until the reservation ends. The [`MAX_DECLINES_PER_RESERVATION`]th
+//!   candidate behind the floor, or any later one, whose window ends at least where the
+//!   evicted upstream's did ends the reservation early and takes the slot; one further
+//!   behind than the evicted upstream is still declined (#606).
 //! - If the reservation ends without a fresh peer, the declined candidates become
 //!   dialable again, refill runs at once, the slot is open to any peer that can resume,
 //!   as before, and the eviction interval doubles (up to [`MAX_EVICTION_INTERVAL`]): a
 //!   swarm without fresher peers sees a handful of replacements, not a steady churn.
-//!   When [`NOTHING_FRESHER_STREAK`] reservations in a row end unfilled and the best
-//!   candidate either declined was itself lagging, the interval is stretched past the cap
+//!   When [`NOTHING_FRESHER_STREAK`] reservations in a row end unfilled and every
+//!   candidate either declined was itself lagging when declined, the interval is stretched past the cap
 //!   to [`STRETCHED_EVICTION_INTERVALS`] (640 s, then 960 s): the swarm has shown it has
 //!   nothing fresher to offer (#606). A
 //!   fresh peer filling the slot resets the interval once it unchokes us; one that keeps
@@ -83,8 +83,8 @@ pub(super) const MAX_EVICTION_INTERVAL: Duration = Duration::from_secs(320);
 /// a fresh peer that takes a reserved slot unchokes us (#606).
 pub(super) const STRETCHED_EVICTION_INTERVALS: [Duration; 2] =
     [Duration::from_secs(640), Duration::from_secs(960)];
-/// Unfilled reservations in a row, each whose best declined candidate was itself
-/// lagging, after which the interval is stretched.
+/// Unfilled reservations in a row, each of which declined only candidates that were
+/// themselves lagging when declined, after which the interval is stretched.
 pub(super) const NOTHING_FRESHER_STREAK: u8 = 2;
 /// How long a freed slot waits for a fresh peer before any peer may take it.
 pub(super) const SLOT_RESERVATION: Duration = Duration::from_secs(15);
@@ -183,7 +183,8 @@ pub(super) struct UpstreamView {
 pub(crate) struct RefreshBackoff {
     last_eviction: Option<Instant>,
     interval: Duration,
-    /// Unfilled reservations in a row whose best declined candidate was itself lagging.
+    /// Unfilled reservations in a row that declined only candidates that were themselves
+    /// lagging when declined.
     nothing_fresher: u8,
 }
 
@@ -199,7 +200,7 @@ impl Default for RefreshBackoff {
 
 impl RefreshBackoff {
     /// A reservation found no fresh peer: double the interval up to the cap. `lagging`
-    /// says whether the best candidate it declined was itself lagging (`None`: it
+    /// says whether every candidate it declined was itself lagging (`None`: it
     /// declined nobody, or the pool ended). After [`NOTHING_FRESHER_STREAK`] such
     /// reservations in a row the interval is stretched past the cap. It never shrinks
     /// here; only a fresh peer that unchokes us resets it.
@@ -272,6 +273,10 @@ pub(in crate::live_session) struct UpstreamRefresh {
     /// [`MAX_DECLINES_PER_RESERVATION`].
     declined: Vec<SocketAddrV4>,
     best_declined: Option<u64>,
+    /// Some candidate this reservation declined was not lagging when it was declined: at
+    /// or past the eviction floor of that moment. Judged then, not when the reservation
+    /// ends, because the floor moves with the cursor while a stale window end does not.
+    declined_fresher: bool,
     /// The window end of the upstream the current reservation replaced. Once the decline
     /// budget is used up, a candidate behind it is still declined.
     victim_max: u64,
@@ -303,6 +308,7 @@ impl UpstreamRefresh {
             reserved_until: None,
             declined: Vec::new(),
             best_declined: None,
+            declined_fresher: false,
             victim_max: 0,
             probation: None,
             next_check: now,
@@ -328,6 +334,7 @@ impl UpstreamRefresh {
 
     fn end_reservation(&mut self, outcome: ReservationOutcome) -> ReservationEnd {
         self.reserved_until = None;
+        self.declined_fresher = false;
         ReservationEnd {
             declined: std::mem::take(&mut self.declined),
             best_declined: self.best_declined.take(),
@@ -393,21 +400,17 @@ impl UpstreamRefresh {
     }
 
     /// End a reservation that found no fresh peer, and wait longer before the next one.
-    /// `eviction_floor` is read only when it does end, to tell whether the best candidate
-    /// it declined was itself lagging.
-    pub(super) fn expire(
-        &mut self,
-        now: Instant,
-        eviction_floor: impl FnOnce() -> u64,
-    ) -> Option<ReservationEnd> {
+    pub(super) fn expire(&mut self, now: Instant) -> Option<ReservationEnd> {
         if !self.reserved_until.is_some_and(|until| now >= until) {
             return None;
         }
-        Some(self.give_up(eviction_floor()))
+        Some(self.give_up())
     }
 
-    fn give_up(&mut self, eviction_floor: u64) -> ReservationEnd {
-        let lagging = self.best_declined.map(|best| best < eviction_floor);
+    /// Whether every candidate it declined was itself lagging when declined (`None`: it
+    /// declined nobody) decides whether this reservation extends the stretch streak.
+    fn give_up(&mut self) -> ReservationEnd {
+        let lagging = self.best_declined.map(|_| !self.declined_fresher);
         self.backoff.back_off(lagging);
         self.end_reservation(ReservationOutcome::Unfilled)
     }
@@ -417,9 +420,9 @@ impl UpstreamRefresh {
     /// reserved slot at dial receipt.
     ///
     /// A candidate behind the admission floor is declined until the reservation ends.
-    /// Once [`MAX_DECLINES_PER_RESERVATION`] were declined, the next whose window ends at
-    /// least where the evicted upstream's did ends the reservation, as if it expired, and
-    /// is admitted. One further behind is still declined, so the slot never goes to a peer
+    /// From the [`MAX_DECLINES_PER_RESERVATION`]th such candidate on, one whose window ends
+    /// at least where the evicted upstream's did ends the reservation, as if it expired,
+    /// and is admitted. One further behind is still declined, so the slot never goes to a peer
     /// worse than the one it replaced; the reservation's expiry still opens it.
     pub(super) fn screen(
         &mut self,
@@ -437,10 +440,11 @@ impl UpstreamRefresh {
             self.declined.push(addr);
         }
         self.best_declined = self.best_declined.max(Some(max_piece));
+        self.declined_fresher |= max_piece >= freshness.eviction_floor();
         if self.declined.len() < MAX_DECLINES_PER_RESERVATION || max_piece < self.victim_max {
             return Screening::Decline { until };
         }
-        Screening::Opened(self.give_up(freshness.eviction_floor()))
+        Screening::Opened(self.give_up())
     }
 
     /// Whether this turn may evaluate a replacement: the scan runs at most once per
@@ -511,6 +515,7 @@ impl UpstreamRefresh {
         self.reserved_until = Some(now + SLOT_RESERVATION);
         self.declined.clear();
         self.best_declined = None;
+        self.declined_fresher = false;
         self.victim_max = victim_max;
         self.probation = None;
         #[cfg(test)]

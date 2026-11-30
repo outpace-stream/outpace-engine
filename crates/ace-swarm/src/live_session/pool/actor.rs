@@ -435,11 +435,7 @@ impl PoolActor<'_> {
     /// Replace at most one lagging upstream of a full pool (#601). The freed slot goes
     /// through the usual refill, whose freshness gate holds out for a fresher peer.
     fn replace_lagging_upstream(&mut self, now: Instant) {
-        let continuity = &*self.continuity;
-        let end = self
-            .refresh
-            .expire(now, || refresh::Freshness::of(continuity).eviction_floor());
-        if let Some(end) = end {
+        if let Some(end) = self.refresh.expire(now) {
             self.finish_reservation(end, now);
             // Fill the slot now rather than at the next candidate retry.
             self.maybe_refill(false);
