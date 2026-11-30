@@ -48,6 +48,10 @@ pub fn validate_private_config(
         if config.enable_port_mapping {
             return Err(PrivateConfigError("private_mode_conflict_port_mapping"));
         }
+        // Open resolvers are outbound HTTP lookups beyond the allowed peers.
+        if !config.resolvers.is_empty() {
+            return Err(PrivateConfigError("private_mode_conflict_resolvers"));
+        }
         if bootstrap
             .iter()
             .any(|peer| !config.peer_policy.permits(*peer))

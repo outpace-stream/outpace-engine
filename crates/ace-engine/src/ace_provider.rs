@@ -141,12 +141,18 @@ where
 enum ResolvedContentId {
     Catalog(StreamInfo),
     Provider(StreamInfo),
+    /// From an open resolver (#613). `attested`: a trusted attestation vouched for it, rather
+    /// than the resolver itself.
+    Resolver {
+        info: StreamInfo,
+        attested: bool,
+    },
 }
 
 impl ResolvedContentId {
     fn into_info(self) -> StreamInfo {
         match self {
-            Self::Catalog(info) | Self::Provider(info) => info,
+            Self::Catalog(info) | Self::Provider(info) | Self::Resolver { info, .. } => info,
         }
     }
 }
@@ -333,6 +339,9 @@ pub struct AceProvider {
     /// Last-known-good catalog descriptors, used only when the catalog is unreachable (#562).
     /// Disabled unless configured, and always in private mode.
     descriptor_fallback: DescriptorFallback,
+    /// The user's open resolvers (`OUTPACE_RESOLVERS`, #613). Empty unless configured; their
+    /// answers never enter the catalog-only stores above.
+    resolvers: Arc<crate::resolvers::Resolvers>,
     /// Records the public IP peers echo back in `yourip` on our outbound handshakes (issue #22).
     /// `None` unless inbound serving is enabled — with inbound off we can't be dialed anyway, so
     /// harvesting is inert (never wired). Shared with the inbound listener and the daemon's
@@ -375,6 +384,7 @@ impl AceProvider {
             cache_dir: PathBuf::new(),
             warm_peers: WarmPeerCache::memory(),
             descriptor_fallback: DescriptorFallback::default(),
+            resolvers: Arc::default(),
             reachability: None,
             #[cfg(test)]
             test_catalogs: None,
@@ -444,6 +454,13 @@ impl AceProvider {
             self.infohash_failures.lock().unwrap().clear();
         }
         self.peer_policy = policy;
+        self
+    }
+
+    /// Ask these open resolvers for content ids and infohashes (#613). Private mode never
+    /// uses them: startup refuses that combination.
+    pub fn with_resolvers(mut self, resolvers: Arc<crate::resolvers::Resolvers>) -> Self {
+        self.resolvers = resolvers;
         self
     }
 
@@ -715,7 +732,9 @@ impl StreamProvider for AceProvider {
             .await
             .map(|resolved| match resolved {
                 ResolvedContentId::Catalog(info) => ContentIdPreparation::Catalog(info),
-                ResolvedContentId::Provider(_) => ContentIdPreparation::ProviderResolved,
+                ResolvedContentId::Provider(_) | ResolvedContentId::Resolver { .. } => {
+                    ContentIdPreparation::ProviderResolved
+                }
             })
     }
 

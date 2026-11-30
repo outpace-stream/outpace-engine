@@ -16,6 +16,8 @@ mod resource;
 pub use resource::{open_playlist_resource, open_resource, ResourceEncoding, ResourceResponse};
 mod pool;
 pub use pool::ResourceClientPool;
+mod api;
+pub use api::{api_get, ApiRequest, ApiResponse};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const SOURCE_HEADERS_TIMEOUT: Duration = Duration::from_secs(15);
@@ -175,6 +177,8 @@ pub enum FetchError {
     BodyFailed,
     BodyTimeout,
     BodyFrameTooLarge,
+    /// A finite body longer than its caller's bound.
+    BodyTooLarge,
     Cancelled,
 }
 
@@ -201,6 +205,7 @@ impl FetchError {
             Self::BodyFailed => "body_failed",
             Self::BodyTimeout => "body_timeout",
             Self::BodyFrameTooLarge => "body_frame_too_large",
+            Self::BodyTooLarge => "body_too_large",
             Self::Cancelled => "cancelled",
         }
     }

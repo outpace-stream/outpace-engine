@@ -1,0 +1,281 @@
+//! Open resolvers in the resolution chain (#613): a blocked catalog no longer costs its whole
+//! deadline when a resolver answers, a healthy catalog still answers first, and resolver
+//! answers never enter the catalog-only stores.
+
+use super::*;
+use crate::resolvers::tests::{bare, found, not_found, Fake, Reply, PLACEHOLDER_ID, VECTOR_BTIH};
+use crate::resolvers::Resolvers;
+use std::time::Instant as StdInstant;
+
+fn provider(fake: &Fake) -> AceProvider {
+    AceProvider::new(Arc::new(Identity::generate()), 0)
+        .with_resolvers(Arc::new(Resolvers::new(&fake.settings(""))))
+}
+
+/// A catalog that never answers within the test: a blocked one, from the start's point of view.
+async fn blocked_catalog() -> Result<StreamInfo, ResolveError> {
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    Err(ResolveError::CatalogNetwork("catalog timeout"))
+}
+
+fn content_id_answer() -> Reply {
+    found(&bare(&format!("acestream:{PLACEHOLDER_ID}")), 300)
+}
+
+#[tokio::test]
+async fn a_blocked_catalog_costs_the_stagger_not_its_deadline() {
+    let fake = Fake::start(|_| content_id_answer()).await;
+    let provider = provider(&fake);
+    let began = StdInstant::now();
+    let (resolved, provenance) = provider
+        .resolve_content_id_traced(PLACEHOLDER_ID, blocked_catalog())
+        .await
+        .unwrap();
+    let elapsed = began.elapsed();
+    assert!(
+        elapsed >= RESOLVER_STAGGER && elapsed < RESOLVER_STAGGER + Duration::from_secs(2),
+        "{elapsed:?}"
+    );
+    assert_eq!(provenance.source, "resolver");
+    assert_eq!(provenance.namespace, Some("acestream"));
+    let ResolvedContentId::Resolver { info, attested } = resolved else {
+        panic!("expected a resolver answer");
+    };
+    assert!(!attested);
+    assert_eq!(hex::encode(info.infohash), VECTOR_BTIH);
+    // Never promoted into the catalog-only stores: the infohash stays unopenable by itself.
+    assert!(provider.resolve_cache.get(PLACEHOLDER_ID).is_none());
+    assert!(provider.verified_info_for_infohash(VECTOR_BTIH).is_err());
+}
+
+#[tokio::test]
+async fn a_catalog_that_fails_at_once_lets_the_resolver_start_at_once() {
+    let fake = Fake::start(|_| content_id_answer()).await;
+    let provider = provider(&fake);
+    let began = StdInstant::now();
+    let resolved = provider
+        .resolve_content_id_with_catalog(PLACEHOLDER_ID, async {
+            Err(ResolveError::CatalogNetwork("catalog connect failed"))
+        })
+        .await
+        .unwrap();
+    assert!(began.elapsed() < RESOLVER_STAGGER, "{:?}", began.elapsed());
+    assert_eq!(hex::encode(resolved.infohash), VECTOR_BTIH);
+}
+
+#[tokio::test]
+async fn a_healthy_catalog_answers_before_any_resolver_is_asked() {
+    let fake = Fake::start(|_| content_id_answer()).await;
+    let provider = provider(&fake);
+    let catalog = crate::ace_provider::descriptor_fallback::tests::info(7);
+    let (resolved, provenance) = provider
+        .resolve_content_id_traced(PLACEHOLDER_ID, async move { Ok(catalog) })
+        .await
+        .unwrap();
+    assert!(matches!(resolved, ResolvedContentId::Catalog(_)));
+    assert_eq!(provenance.source, "catalog");
+    assert!(fake.hits().is_empty(), "the resolver was never asked");
+}
+
+#[tokio::test]
+async fn a_down_resolver_leaves_the_catalog_answer() {
+    let fake = Fake::start(|_| {
+        Reply::json(503, serde_json::json!({"status": "unavailable"})).header("retry-after", "30")
+    })
+    .await;
+    let provider = provider(&fake);
+    let catalog = crate::ace_provider::descriptor_fallback::tests::info(7);
+    let (resolved, provenance) = provider
+        .resolve_content_id_traced(PLACEHOLDER_ID, async move {
+            // Slower than the stagger, so the resolver is asked and fails first.
+            tokio::time::sleep(RESOLVER_STAGGER + Duration::from_millis(500)).await;
+            Ok(catalog)
+        })
+        .await
+        .unwrap();
+    assert!(matches!(resolved, ResolvedContentId::Catalog(_)));
+    assert_eq!(provenance.source, "catalog");
+    assert_eq!(fake.hits().len(), 1);
+    // The catalog's answer is indexed as before.
+    assert!(provider
+        .verified_info_for_infohash(&"07".repeat(20))
+        .is_ok());
+}
+
+#[tokio::test]
+async fn when_everything_fails_the_catalog_reason_is_reported_as_before() {
+    let fake = Fake::start(|_| not_found(&format!("acestream:{PLACEHOLDER_ID}"), 60)).await;
+    let with = provider(&fake);
+    let without = AceProvider::new(Arc::new(Identity::generate()), 0);
+    let catalog = || async { Err(ResolveError::Catalog("catalog has no such id")) };
+    let with = with
+        .resolve_content_id_prepared_with_catalog_classified(PLACEHOLDER_ID, catalog())
+        .await
+        .err()
+        .unwrap();
+    let without = without
+        .resolve_content_id_prepared_with_catalog_classified(PLACEHOLDER_ID, catalog())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(with.kind, without.kind);
+    assert_eq!(with.error.to_string(), without.error.to_string());
+}
+
+#[tokio::test]
+async fn a_bare_infohash_resolves_through_a_resolver_when_the_catalog_cannot() {
+    let fake = Fake::start(|_| found(&bare(&format!("btih:{VECTOR_BTIH}")), 300)).await;
+    let provider = provider(&fake);
+    let info = provider
+        .resolve_infohash_with_catalog(VECTOR_BTIH, async {
+            Err(ResolveError::Catalog("catalog has no such infohash"))
+        })
+        .await
+        .unwrap();
+    assert_eq!(hex::encode(info.infohash), VECTOR_BTIH);
+    assert_eq!(
+        fake.hits()[0].path,
+        format!("/v1/resolve/btih:{VECTOR_BTIH}")
+    );
+    // Still not in the catalog-only index.
+    assert!(provider.infohash_index.get(&info.infohash).is_none());
+}
+
+#[tokio::test]
+async fn a_resolver_answer_with_an_unusable_key_never_plays() {
+    let junk = crate::resolvers::tests::junk_key_transport();
+    let fake = Fake::start(move |_| {
+        let set = ace_resolve::record::RecordSet {
+            content: ace_resolve::record::ContentRecord::new(
+                ace_resolve::record::ACESTREAM_TRANSPORT,
+                junk.clone(),
+            ),
+            ..bare(&format!("acestream:{PLACEHOLDER_ID}"))
+        };
+        found(&set, 300)
+    })
+    .await;
+    let provider = provider(&fake);
+    let failure = provider
+        .resolve_content_id_prepared_with_catalog_classified(PLACEHOLDER_ID, async {
+            Err(ResolveError::CatalogNetwork("catalog connect failed"))
+        })
+        .await
+        .err()
+        .unwrap();
+    // The catalog's own failure: the rejected answer is unavailable, not a stream.
+    assert!(matches!(failure.error, ProviderError::Network(_)));
+}
+
+#[tokio::test]
+async fn vod_content_ids_resolve_through_a_resolver() {
+    use ace_wire::bencode::Bencode;
+    let descriptor: std::collections::BTreeMap<Vec<u8>, Bencode> = [
+        ("authmethod", Bencode::Bytes(b"none".to_vec())),
+        ("bitrate", Bencode::Int(1_000_000)),
+        ("chunk_length", Bencode::Int(16_384)),
+        ("length", Bencode::Int(65_537)),
+        ("name", Bencode::Bytes(b"Synthetic VOD".to_vec())),
+        ("piece_length", Bencode::Int(65_536)),
+        ("pieces", Bencode::Bytes(vec![7; 40])),
+        ("pubkey", Bencode::Bytes(Vec::new())),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.as_bytes().to_vec(), value))
+    .collect();
+    let payload = ace_wire::transport::encode_transport(&Bencode::Dict(descriptor));
+    let fake = Fake::start(move |_| {
+        let set = ace_resolve::record::RecordSet {
+            content: ace_resolve::record::ContentRecord::new(
+                ace_resolve::record::ACESTREAM_TRANSPORT,
+                payload.clone(),
+            ),
+            ..bare(&format!("acestream:{PLACEHOLDER_ID}"))
+        };
+        found(&set, 300)
+    })
+    .await;
+    let provider = provider(&fake);
+    let info = provider
+        .resolve_vod_info_with_catalog(&format!("cid:{PLACEHOLDER_ID}"), async {
+            Err(ResolveError::CatalogNetwork("catalog connect failed"))
+        })
+        .await
+        .unwrap();
+    assert_eq!(info.total_length, 65_537);
+}
+
+// The saved-descriptor store is Unix-only.
+#[cfg(unix)]
+#[tokio::test]
+async fn resolver_answers_never_enter_the_saved_descriptors() {
+    let fake = Fake::start(|_| content_id_answer()).await;
+    let dir = crate::ace_provider::descriptor_fallback::tests::temp_dir();
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0)
+        .with_descriptor_fallback(dir.clone(), 8)
+        .with_resolvers(Arc::new(Resolvers::new(&fake.settings(""))));
+    provider
+        .resolve_content_id_with_catalog(PLACEHOLDER_ID, async {
+            Err(ResolveError::CatalogNetwork("catalog connect failed"))
+        })
+        .await
+        .unwrap();
+    provider.descriptor_fallback.settled().await;
+    assert_eq!(provider.descriptor_fallback.len_for_test(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Startup with the catalog blocked: how long a content-id start waits for a descriptor, with
+/// and without a resolver. Bounded, local, release mode:
+/// `cargo test --release -p ace-engine resolver_startup_measurement -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn resolver_startup_measurement() {
+    const RUNS: u32 = 20;
+    let fake = Fake::start(|_| content_id_answer()).await;
+    let mut with = Duration::ZERO;
+    for _ in 0..RUNS {
+        // A fresh provider each run: no answer cache.
+        let provider = provider(&fake);
+        let began = StdInstant::now();
+        provider
+            .resolve_content_id_with_catalog(PLACEHOLDER_ID, blocked_catalog())
+            .await
+            .unwrap();
+        with += began.elapsed();
+    }
+    // Without a resolver the start waits for the catalog's own deadline (16 s in production),
+    // then fails unless a saved descriptor exists. Measure one bounded run with a 16 s
+    // catalog timeout stand-in.
+    let without = AceProvider::new(Arc::new(Identity::generate()), 0);
+    let began = StdInstant::now();
+    let failed = without
+        .resolve_content_id_with_catalog(PLACEHOLDER_ID, async {
+            tokio::time::sleep(Duration::from_secs(16)).await;
+            Err(ResolveError::CatalogNetwork("catalog timeout"))
+        })
+        .await;
+    let without = began.elapsed();
+    assert!(failed.is_err());
+    eprintln!(
+        "catalog blocked: with resolver mean {:?} over {RUNS} runs (stagger {:?}); without resolver {:?} then failure",
+        with / RUNS,
+        RESOLVER_STAGGER,
+        without
+    );
+}
+
+#[test]
+#[ignore]
+fn resolution_future_size_measurement() {
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0);
+    let step = provider.resolve_content_id_step(PLACEHOLDER_ID, catalog_lookup(String::new()));
+    let traced = provider.resolve_content_id_traced(PLACEHOLDER_ID, catalog_lookup(String::new()));
+    let infohash = provider.resolve_infohash_step(VECTOR_BTIH, catalog_infohash_info(VECTOR_BTIH));
+    eprintln!(
+        "future sizes: content-id step {} B, content-id traced {} B, infohash step {} B",
+        std::mem::size_of_val(&step),
+        std::mem::size_of_val(&traced),
+        std::mem::size_of_val(&infohash)
+    );
+}

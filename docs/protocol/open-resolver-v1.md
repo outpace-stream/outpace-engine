@@ -1,8 +1,9 @@
 # Open Resolver Protocol, version 1 (spec)
 
-Status: **draft specification**, issue #613 (epic #610). No implementation ships with
-this document. Outpace's client source (#613), relay mode (#614), bundles (#615) and
-`key:` names (#616) are built on it.
+Status: **draft specification**, issue #613 (epic #610). Outpace implements the client
+side of the HTTP API (`GET /v1/resolve/{name}`, `GET /v1/info`), the record codec and the
+checks of §7.1 in its `ace-resolve` crate (#613). Relay mode (#614), bundles (#615) and
+`key:` names (#616) are built on the same code.
 
 The protocol turns a **name** into a **descriptor** that the client can check. It is
 designed by Outpace but does not depend on it: any project can run a resolver, write a
@@ -650,7 +651,8 @@ unknown ones.
 This is a record set ([§3.6](#36-record-sets-and-chains)) plus:
 
 - `status`;
-- `ttl`, in `0 ..= 86,400`, how long the answer may be reused;
+- `ttl`, in `0 ..= 86,400`, how long the answer may be reused. Clients clamp a larger
+  value to 86,400;
 - `stale` (optional, default `false`): `true` when a relay serves a cached answer because
   its upstream sources failed ([§8](#8-relay-behaviour)).
 
@@ -1056,8 +1058,11 @@ choices.
 - **Outage memory.** A client remembers, for the whole process, that a source is down
   and for how long (honouring `Retry-After`). It skips or delays that source instead of
   waiting through its timeout on every lookup.
-- **Saved copies only after errors.** Cached answers past their `ttl` may be used only
-  when every fresh attempt is unavailable ("stale-if-error"). Every cached answer
+- **Saved copies only after errors.** A source's cached answers past their `ttl` may be
+  used only when no fresh attempt gave an acceptable answer and that source's own fresh
+  attempt was unavailable ("stale-if-error"). A definitive not-found from a *different*
+  source does not withhold them: it speaks only for that source, and letting it would let
+  any one source deny a name that another source vouched for ([§10](#10-security-considerations)). Every cached answer
   records when it was fetched. A stale answer is never used once its pointer or
   attestation has expired ([§3.2](#32-common-json-rules)). A stale vouched answer (`acestream:`) is also limited to the
   smaller of the source's `stale-if-error` value and **7 days** (604,800 seconds) after

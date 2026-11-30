@@ -13,6 +13,7 @@ pub mod live_auth;
 pub mod live_codec;
 pub mod message;
 pub mod metainfo;
+pub mod open_payload;
 pub mod peer_exchange;
 pub mod protection;
 pub mod reassembly;

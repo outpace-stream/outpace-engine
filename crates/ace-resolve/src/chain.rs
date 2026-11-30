@@ -5,11 +5,14 @@
 //!   concurrently.
 //! - The first **acceptable** answer wins and cancels the rest: it passes the caller's check
 //!   for the namespace, and for a vouched namespace (`acestream:`) it comes from a source
-//!   trusted for it. An unacceptable answer is ignored, not fatal.
+//!   trusted for it or carries an attestation by a trusted key ([`Source::attested`]). An
+//!   unacceptable answer is ignored, not fatal.
 //! - A source remembered as down ([`DownMemory`]) is skipped when a saved copy can answer
 //!   instead, and retried at most once per backoff window within [`RETRY_BUDGET`].
-//! - Saved copies answer only after errors: once their source was unavailable, never after a
-//!   definitive not-found, and before any fallback source starts.
+//! - Saved copies answer only after errors: once their source was unavailable (an outage or a
+//!   retry that timed out), never after a definitive not-found or refusal, and before any
+//!   fallback source starts. They belong to one entry: another entry's not-found does not
+//!   withhold them, because it speaks only for that source.
 //! - Every answer carries its [`Provenance`]. A saved copy keeps the provenance of the source
 //!   that delivered it, marked [`Freshness::Saved`]; callers store an answer only in stores of
 //!   the same or lower trust, never a more trusted one ([`Provenance::is_fresh_from`]).
@@ -219,7 +222,8 @@ impl<'a, S: Source, const N: usize> Chain<'a, S, NoSavedCopies<S::Answer, S::Err
 /// What a started entry produced.
 enum Done<A, E> {
     Answer(Outcome<A, E>),
-    Retried(Option<A>),
+    /// `None`: the retry gave no outcome within its budget.
+    Retried(Option<Outcome<A, E>>),
 }
 
 impl<'a, S, C, const N: usize> Chain<'a, S, C, N>
@@ -268,7 +272,9 @@ where
             !vouched || trust >= Trust::Trusted
         };
         let accept = |index: usize, answer: &S::Answer| -> Result<(), Ended<S::Error>> {
-            if !applies(index) {
+            // A source not trusted for a vouched name still applies to an answer that a
+            // trusted attester vouches for (spec §7.2).
+            if !applies(index) && !S::attested(answer) {
                 return Err(Ended::NotApplicable);
             }
             check(name, answer).map_err(Ended::Rejected)
@@ -444,8 +450,7 @@ where
             };
             is_running[index] = false;
             let outcome = match done {
-                Done::Answer(outcome) => outcome,
-                Done::Retried(Some(answer)) => Outcome::Found(answer),
+                Done::Answer(outcome) | Done::Retried(Some(outcome)) => outcome,
                 Done::Retried(None) => {
                     ended[index] = if applies(index) {
                         Ended::Unavailable(None)
@@ -466,6 +471,7 @@ where
                     Err(ended) => ended,
                 },
                 _ if !applies(index) => Ended::NotApplicable,
+                Outcome::NotApplicable => Ended::NotApplicable,
                 Outcome::NotFound { ttl, reason } => Ended::NotFound { ttl, reason },
                 Outcome::Unavailable(reason) => Ended::Unavailable(Some(reason)),
             };

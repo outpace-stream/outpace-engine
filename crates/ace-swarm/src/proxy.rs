@@ -167,6 +167,25 @@ impl ProxyEndpoint {
         self.credentials.is_some()
     }
 
+    /// This endpoint as a `reqwest` proxy, for HTTPS requests that cannot go through
+    /// [`connect_host`] (open resolvers). Target names are resolved by the proxy (`socks5h`).
+    pub(crate) fn reqwest_proxy(&self) -> Option<reqwest::Proxy> {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let userinfo = match &self.credentials {
+            Some(credentials) => format!(
+                "{}:{}@",
+                percent_encode(&credentials.username),
+                percent_encode(&credentials.password)
+            ),
+            None => String::new(),
+        };
+        reqwest::Proxy::all(format!("socks5h://{userinfo}{host}:{}", self.port)).ok()
+    }
+
     /// Whether the proxy is on this host, so RFC 1929 credentials never cross a network.
     fn is_loopback(&self) -> bool {
         self.host.eq_ignore_ascii_case("localhost")
@@ -198,6 +217,20 @@ impl ProxyEndpoint {
         )
         .await
     }
+}
+
+/// Percent-encode everything but RFC 3986 unreserved characters.
+fn percent_encode(raw: &str) -> String {
+    use std::fmt::Write;
+    raw.bytes()
+        .fold(String::with_capacity(raw.len()), |mut out, byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                out.push(byte as char);
+            } else {
+                let _ = write!(out, "%{byte:02X}");
+            }
+            out
+        })
 }
 
 fn percent_decode(raw: &str) -> Option<String> {

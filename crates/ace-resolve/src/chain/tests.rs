@@ -18,8 +18,8 @@ struct Scripted {
     trust: Trust,
     delay: Duration,
     script: Script,
-    /// What a retry yields, and after how long.
-    retry: Option<(Duration, Option<u32>)>,
+    /// What a retry yields, and after how long. `None` yields no outcome.
+    retry: Option<(Duration, Option<Script>)>,
     log: Arc<Mutex<Vec<String>>>,
 }
 
@@ -63,25 +63,34 @@ impl Source for Scripted {
             .unwrap()
             .push(format!("{} started", self.id));
         tokio::time::sleep(self.delay).await;
-        match self.script {
-            Script::Found(answer) => Outcome::Found(answer),
-            Script::NotFound(ttl) => Outcome::NotFound {
-                ttl,
-                reason: "not found",
-            },
-            Script::Unavailable => Outcome::Unavailable("unavailable"),
-            Script::Never => panic!("{} must not be asked", self.id),
-        }
+        play(self.id, self.script)
     }
 
-    async fn retry(self, _name: &Name) -> Option<u32> {
+    async fn retry(self, _name: &Name) -> Option<Outcome<u32, &'static str>> {
         self.log
             .lock()
             .unwrap()
             .push(format!("{} retried", self.id));
-        let (delay, answer) = self.retry.expect("this source has a retry script");
+        let (delay, script) = self.retry.expect("this source has a retry script");
         tokio::time::sleep(delay).await;
-        answer
+        script.map(|script| play(self.id, script))
+    }
+
+    fn attested(answer: &u32) -> bool {
+        // Scripted answers of 100 and above carry a trusted attestation.
+        *answer >= 100
+    }
+}
+
+fn play(id: &str, script: Script) -> Outcome<u32, &'static str> {
+    match script {
+        Script::Found(answer) => Outcome::Found(answer),
+        Script::NotFound(ttl) => Outcome::NotFound {
+            ttl,
+            reason: "not found",
+        },
+        Script::Unavailable => Outcome::Unavailable("unavailable"),
+        Script::Never => panic!("{id} must not be asked"),
     }
 }
 
@@ -483,7 +492,7 @@ async fn a_due_retry_serves_fresh_answers_within_its_budget_and_saved_copies_oth
     let copies = Copies::holding(9);
     let log = log();
     let mut source = Scripted::new("catalog", Duration::ZERO, Script::Never, &log);
-    source.retry = Some((200 * MS, Some(5)));
+    source.retry = Some((200 * MS, Some(Script::Found(5))));
     let chain = Chain::new(&name, [Some(Entry::new(source, Start::Now))]).with_saved(Stale {
         entry: 0,
         copies: &copies,
@@ -496,7 +505,7 @@ async fn a_due_retry_serves_fresh_answers_within_its_budget_and_saved_copies_oth
     down.note(down.epoch());
     down.age_for_test(down.backoff_for_test().unwrap());
     let mut source = Scripted::new("catalog", Duration::ZERO, Script::Never, &log);
-    source.retry = Some((Duration::from_secs(10), Some(5)));
+    source.retry = Some((Duration::from_secs(10), Some(Script::Found(5))));
     let began = Instant::now();
     let chain = Chain::new(&name, [Some(Entry::new(source, Start::Now))]).with_saved(Stale {
         entry: 0,
@@ -507,6 +516,58 @@ async fn a_due_retry_serves_fresh_answers_within_its_budget_and_saved_copies_oth
     assert_eq!(answer, 9);
     assert_eq!(began.elapsed(), RETRY_BUDGET);
     assert_eq!(*log.lock().unwrap(), ["catalog retried", "catalog retried"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_that_gets_a_definitive_answer_never_serves_the_saved_copy() {
+    let name = acestream();
+    let copies = Copies::holding(9);
+    let log = log();
+    for (script, ended_as) in [
+        (Script::NotFound(None), "not found"),
+        (Script::Unavailable, "unavailable"),
+    ] {
+        let down = DownMemory::default();
+        down.note(down.epoch());
+        down.age_for_test(down.backoff_for_test().unwrap());
+        let mut source = Scripted::new("catalog", Duration::ZERO, Script::Never, &log);
+        source.retry = Some((10 * MS, Some(script)));
+        let chain = Chain::new(&name, [Some(Entry::new(source, Start::Now))]).with_saved(Stale {
+            entry: 0,
+            copies: &copies,
+            down: Some(&down),
+        });
+        let resolution = chain.resolve(accept_all).await;
+        match ended_as {
+            // A definitive refusal ends the entry like a foreground one.
+            "not found" => assert!(matches!(failed(resolution).ended, [Ended::NotFound { .. }])),
+            // Only an outage lets the held copy answer.
+            _ => assert_eq!(found(resolution).0, 9),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_trusted_attestation_makes_an_untrusted_source_apply() {
+    let log = log();
+    let name = acestream();
+    let mut relay = Scripted::new("relay", Duration::ZERO, Script::Found(100), &log);
+    relay.trust = Trust::Untrusted;
+    let (answer, provenance) = found(
+        Chain::new(&name, [Some(Entry::new(relay, Start::Now))])
+            .resolve(accept_all)
+            .await,
+    );
+    assert_eq!((answer, provenance.source), (100, SourceId("relay")));
+    // An unattested answer from it is still ignored, not reported.
+    let mut relay = Scripted::new("relay", Duration::ZERO, Script::Found(1), &log);
+    relay.trust = Trust::Untrusted;
+    let failure = failed(
+        Chain::new(&name, [Some(Entry::new(relay, Start::Now))])
+            .resolve(accept_all)
+            .await,
+    );
+    assert!(matches!(failure.ended, [Ended::NotApplicable]));
 }
 
 #[tokio::test(start_paused = true)]

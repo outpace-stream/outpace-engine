@@ -14,6 +14,7 @@
 - [Playing Streams](Playing-Streams)
 - [Casting](Casting)
 - [Stream Search](Stream-Search)
+- [Resolvers](Resolvers)
 - [HLS Output](HLS-Output)
 - [Timeshift](Timeshift)
 - [Managed HLS Origins](Managed-HLS-Origins)

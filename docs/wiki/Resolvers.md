@@ -1,0 +1,116 @@
+# Resolvers
+
+From `edge` (not yet in a numbered release), Outpace can ask **open resolvers** that you
+configure for a stream's descriptor, alongside the AceStream catalog. A resolver is an HTTP
+service speaking the
+[open resolver protocol](https://github.com/outpace-stream/outpace-engine/blob/main/docs/protocol/open-resolver-v1.md):
+you give it a content id or an infohash and it answers with a descriptor that Outpace checks
+before playing.
+
+This helps when the catalog is blocked or down on your network: a resolver you can reach
+answers instead, about a second after the start.
+
+**The Outpace project runs no resolver and publishes no catalog of names.** Nothing is asked
+unless you list a resolver. Run your own, or use one run by someone you trust: every lookup
+tells the resolver which stream you are starting.
+
+## Turning it on
+
+List up to four resolvers in `OUTPACE_RESOLVERS`, comma-separated, in the order to ask them:
+
+```dotenv
+OUTPACE_RESOLVERS=https://resolver.example.net token-file=/run/secrets/resolver-token
+```
+
+Each entry is a URL followed by optional space-separated options:
+
+| Option | Meaning |
+| --- | --- |
+| `token-file=PATH` | Send the token in this file (trailing newline ignored) as `Authorization: Bearer …`. Works with Docker and systemd secrets. |
+| `token-env=NAME` | Send the token in the environment variable `NAME`. Use one of `token-file` and `token-env`. |
+| `trust=acestream` | The default. Trust this resolver to say which stream a content id is. |
+| `trust=none` | Use it only for answers that check themselves (infohashes), or that carry an attestation by a key in `OUTPACE_RESOLVER_ATTESTERS`. For relays you don't fully trust. |
+| `attesters=KEY[+KEY…]` | With the default trust: also require each content-id answer to carry an attestation by one of these 64-hex ed25519 keys. |
+
+- **URLs.** `https://` with a host name or address, an optional port and an optional base path
+  (requests go to `<URL>/v1/...`). No user name, query or fragment.
+- **Plain `http://`** is accepted only to this machine: `localhost`, `127.0.0.0/8` or `[::1]`.
+  Anything else must use HTTPS, so a token never crosses a network in clear text. Resolvers on
+  your LAN need HTTPS with a certificate from a public authority; Outpace uses its bundled
+  root certificates.
+- **Tokens** are 16 to 512 characters of the RFC 6750 bearer-token alphabet. Each token goes
+  only to the resolver it is listed with, never to another one or across a redirect (Outpace
+  follows no redirects). Tokens never appear in logs, errors or `/server/api` output.
+- `OUTPACE_RESOLVER_ATTESTERS` lists trusted attestation keys for all resolvers,
+  comma-separated 64-hex ed25519 public keys. A key a resolver advertises in its `/v1/info`
+  is **not** trusted unless you list it here or in `attesters=`.
+- A malformed entry, an unreadable token file or more than four resolvers stops the daemon at
+  startup with a message naming the entry's position. Resolvers can't be used in
+  [private peer mode](Private-Peer-Mode).
+
+## What is asked, and when
+
+- **Content ids and infohashes.** `cid:<id>` / `acestream://<id>` starts (live and VOD) and
+  bare-infohash starts. A resolver's `/v1/info` is read once in the background; a resolver
+  that says it doesn't serve content ids or infohashes isn't asked for them.
+- **The catalog first.** Each start asks the catalog at once and the first resolver one
+  second later, the next resolver a second after that, and so on. A healthy catalog answers
+  in well under a second, so resolvers normally aren't asked at all. If the catalog fails at
+  once (connection refused, name not resolvable), the resolvers are asked at once. The first
+  acceptable answer wins and the others are cancelled.
+- **Not found.** A start fails as before when the catalog fails, with the catalog's reason.
+  A resolver's "not found" is remembered for the time it gives (at most an hour).
+- **Down resolvers.** A resolver that times out, refuses, answers `503` or `429`, or rejects
+  its token is skipped for 5 seconds, then for longer while it stays down (up to a minute), or
+  for as long as its `Retry-After` asks (up to 10 minutes).
+- **Caching.** An answer is reused for the `ttl` the resolver gives (at most a day), then
+  revalidated with its `ETag`. Answers are kept in memory only, at most 64 per resolver.
+
+## What is checked
+
+Every answer is checked before use, whatever the resolver:
+
+- the descriptor's SHA-256 matches its content hash, and it is for the name that was asked;
+- it is a live or VOD AceStream transport that passes the protocol's acceptance rules. A live
+  descriptor must carry an RSA source key that parses, so every piece is signature-checked.
+  HLS-origin, multi-file and protected descriptors are rejected;
+- an infohash answer must derive that infohash;
+- attestations, when present, must be valid and unexpired (with 5 minutes of clock skew), and
+  never older than one already seen for the same id and key.
+
+A content id can't be checked from the descriptor alone: the answer is as good as whoever
+vouches for it. With the default `trust=acestream`, that is the resolver. With `trust=none`
+or pinned `attesters`, it must carry an attestation by a key you trust.
+
+An answer that fails a check is ignored and logged as `[resolver] resolver=N gave an answer
+that failed its checks: …`.
+
+## Where answers go
+
+A resolver's answer plays like any other, and the session's
+[`resolution`](Playing-Streams#watching-a-streams-status) reports `source: "resolver"`. It never enters
+the stores that hold only catalog answers: it isn't saved as a
+[last-known-good descriptor](Configuration#last-known-good-descriptors), and it doesn't make
+the stream's infohash playable on its own.
+
+With the [outbound proxy](Outbound-Proxy) active, resolver requests go through it, with host
+names resolved by the proxy. Loopback resolvers are always reached directly.
+
+## Logs
+
+Logs name a resolver by its position in `OUTPACE_RESOLVERS` (`resolver=1`), never by URL, and
+never show ids or tokens:
+
+```text
+[resolver] resolver=1 transport=https token=yes acestream_trust=source pinned_attesters=0
+[resolver] resolver=1 info: namespaces=acestream+btih attestation_keys=1 (listed keys are not trusted unless configured)
+[resolver] resolver=1 answered: vouched_by=resolver claimed_origin=catalog hops=0
+[resolver] resolver=1 unavailable: unauthorized (token missing, invalid or not permitted: check its token); skipping it for a while
+```
+
+## Related pages
+
+- [Configuration](Configuration#discovery-trackers-and-resolution)
+- [Playing Streams](Playing-Streams)
+- [Outbound Proxy](Outbound-Proxy)
+- [Private Peer Mode](Private-Peer-Mode)

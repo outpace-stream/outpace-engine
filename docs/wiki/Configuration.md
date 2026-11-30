@@ -23,8 +23,8 @@ reads.
 - **Units** are in the setting name: `_MS` is milliseconds, `_SECS`/`_SECONDS` is seconds and
   `_BYTES` is bytes. Byte values are plain integers: write `134217728`, not `128MiB`.
 - **Addresses** are numeric socket addresses: `127.0.0.1:6878`, `0.0.0.0:8621`,
-  `[::1]:6878`. Hostnames aren't accepted. The exceptions are the host in `OUTPACE_PROXY` and
-  the entries in `OUTPACE_CATALOG_HOSTS`.
+  `[::1]:6878`. Hostnames aren't accepted. The exceptions are the host in `OUTPACE_PROXY`,
+  the entries in `OUTPACE_CATALOG_HOSTS` and the URLs in `OUTPACE_RESOLVERS`.
 
 ### Exposed defaults
 
@@ -314,6 +314,8 @@ See [Private Peer Mode](Private-Peer-Mode).
 | --- | --- | --- | --- | --- |
 | `OUTPACE_ACE_PEERS` | unset | comma-separated `IPv4:port` | all | Extra bootstrap peers tried on every live stream. In public mode malformed entries are skipped silently; in private mode they must be in the allowlist. For a content-id lookup through `OUTPACE_BEP9_CONTENT_ID_FALLBACK` they are not extra: when set, only they are asked, instead of trackers and the DHT. |
 | `OUTPACE_CATALOG_HOSTS` | the built-in hosts | comma-separated `host[:port]`, at most 8 entries | edge | Catalog endpoints tried in order for content-id and infohash lookups. See [Catalog hosts](#catalog-hosts). |
+| `OUTPACE_RESOLVERS` | unset | comma-separated entries, at most 4: `https://` URL (plain `http://` only to loopback) then optional `token-file=PATH`, `token-env=NAME`, `trust=acestream\|none`, `attesters=KEY[+KEY]` | edge | Open resolvers you run or trust, asked for content ids and infohashes one second after the catalog, so a blocked catalog no longer fails the start. The project runs none and sends nothing unless you set this. Fails startup in private mode. See [Resolvers](Resolvers). |
+| `OUTPACE_RESOLVER_ATTESTERS` | unset | comma-separated 64-hex ed25519 public keys | edge | Attestation keys trusted for content-id answers from any configured resolver, including ones set `trust=none`. Keys a resolver lists in its `/v1/info` are never trusted on their own. Needs `OUTPACE_RESOLVERS`. |
 | `OUTPACE_BEP9_CONTENT_ID_FALLBACK` | `false` | boolean | all | If the catalog can't resolve a content id, ask peers for its metadata. Needed to play an Outpace broadcast's `acestream://` link from a **different** daemon. Peers come from the built-in tracker, the `udp://` entries of `OUTPACE_TRACKERS` and the DHT, or only from `OUTPACE_ACE_PEERS` when that is set (only from the allowed peers in private mode). Up to four are tried at once. See [Broadcasting](Broadcasting#watching-a-broadcast). |
 | `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` | `64` | integer `0`–`512`, `0` = off | 1.4.0 | How many content ids keep their last good catalog descriptor, so they still play while the catalog is unreachable. See [Last-known-good descriptors](#last-known-good-descriptors). |
 | `OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT` | off | exact `1` | all | Allow transport-file URLs on private, loopback or CGNAT hosts. Link-local, multicast and documentation ranges stay blocked. For self-hosted LAN swarms. |
@@ -330,7 +332,11 @@ catalog isn't.
 
 - The saved copy is used **only** when the catalog can't be reached: a timeout, a refused or
   failed connection, or every catalog host answering with an error status such as `503`. A
-  reply that rejects the id, including "not found", never falls back.
+  reply that rejects the id, including "not found", never falls back. (edge) With
+  [resolvers](Resolvers) configured, a fresh resolver answer wins over the saved copy; a
+  resolver's "not found" doesn't withhold it.
+- (edge) A catalog retry that gets a definitive answer (the id is unknown, protected or not a
+  swarm) ends that start with the catalog's answer instead of the saved copy.
 - A fresh catalog answer always wins and replaces the saved copy, because live infohashes
   change.
 - The first start that falls back still waits for every catalog host to fail. Hosts that

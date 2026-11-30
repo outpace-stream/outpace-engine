@@ -1,10 +1,19 @@
-//! Content and pointer records (spec §3), and the one verification function each namespace has
-//! (spec §7.1).
+//! Records (spec §3) and the one verification path every source shares (spec §7.1).
+//!
+//! A [`RecordSet`] is the unit an API answer, a relay cache entry and a bundle line all carry:
+//! a name, the chain of pointer or attestation records binding it to a content hash, and the
+//! content record. [`RecordSet::decode`] reads one from its JSON form under the protocol's
+//! common JSON rules, and [`verify_set`] runs every check a namespace defines. Bundles (#615)
+//! and relays (#614) reuse both unchanged.
 //!
 //! Payload formats stay outside this crate: a caller describes the media types it accepts
 //! through [`PayloadRules`], so AceStream transport decoding never leaks in here.
 
-use crate::name::{Name, Namespace};
+use crate::bencode::{self, Value};
+use crate::name::Name;
+use base64ct::{Base64, Encoding};
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fmt;
 
@@ -12,6 +21,22 @@ use std::fmt;
 pub const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// The AceStream transport descriptor media type (spec §4.2).
 pub const ACESTREAM_TRANSPORT: &str = "application/x-acestream-transport";
+/// Largest bencoded pointer value `v` (spec §3.4, the BEP 44 limit).
+pub const MAX_POINTER_VALUE_BYTES: usize = 1000;
+/// Largest bencoded attestation `a` (spec §3.5).
+pub const MAX_ATTESTATION_BYTES: usize = 1024;
+/// Most attestations an `acestream:` chain may hold (spec §3.6).
+pub const MAX_ATTESTATIONS: usize = 4;
+/// Largest pointer `seq` (spec §3.4).
+pub const MAX_SEQ: u64 = (1 << 53) - 1;
+/// The clock skew every expiry check allows, in seconds (spec §3.2).
+pub const CLOCK_SKEW: u64 = 300;
+/// The longest validity of a pointer or attestation, in seconds (30 days).
+pub const MAX_VALIDITY: u64 = 2_592_000;
+/// The attestation signing domain (spec §3.5).
+pub const ATTESTATION_DOMAIN: &[u8] = b"open-resolver-v1 attestation\0";
+/// Longest media type token in a pointer's `t` (spec §3.4).
+const MAX_MEDIA_TYPE_BYTES: usize = 64;
 
 /// A `sha256:` content hash: the SHA-256 of a payload's bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,7 +72,7 @@ impl ContentRecord {
         }
     }
 
-    /// A record as received, with the hash it claims. [`verify`] recomputes it.
+    /// A record as received, with the hash it claims. [`verify_set`] recomputes it.
     pub fn from_parts(hash: ContentHash, media_type: &str, payload: Vec<u8>) -> Self {
         Self {
             hash,
@@ -74,21 +99,320 @@ impl ContentRecord {
 }
 
 /// A signed "name → content hash" statement by the owner of a `key:` name (spec §3.4), with
-/// BEP 44 mutable-item semantics. Its signature, sequence and expiry rules are checked by the
-/// `key:` source (#616).
+/// BEP 44 mutable-item semantics. The key and salt come from the name.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PointerRecord {
-    pub name: Name,
-    /// The content the pointer names (`h`).
-    pub target: ContentHash,
-    /// The target's media type (`t`).
-    pub media_type: Box<str>,
-    /// The BEP 44 sequence number.
+pub struct Pointer {
     pub seq: u64,
-    /// Expiry, in Unix seconds (`x`).
-    pub expires_at: u64,
-    /// The ed25519 signature over the BEP 44 signing input.
+    /// The canonical bencoded value `v`, as signed.
+    pub value: Vec<u8>,
     pub signature: [u8; 64],
+}
+
+impl Pointer {
+    /// The BEP 44 signing input for this pointer under `label` (the salt).
+    pub fn signing_input(&self, label: Option<&str>) -> Vec<u8> {
+        let mut input = Vec::with_capacity(self.value.len() + 96);
+        if let Some(salt) = label {
+            input.extend_from_slice(b"4:salt");
+            bencode::put_bytes(&mut input, salt.as_bytes());
+        }
+        input.extend_from_slice(b"3:seq");
+        bencode::put_int(&mut input, self.seq as i64);
+        input.extend_from_slice(b"1:v");
+        input.extend_from_slice(&self.value);
+        input
+    }
+}
+
+/// A resolver's signed statement vouching that a vouched-for name refers to some content
+/// (spec §3.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attestation {
+    /// The attester's ed25519 public key.
+    pub key: [u8; 32],
+    /// The canonical bencoded attestation `a`, as signed.
+    pub body: Vec<u8>,
+    pub signature: [u8; 64],
+}
+
+/// A record in a chain (spec §3.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChainRecord {
+    Pointer(Pointer),
+    Attestation(Attestation),
+}
+
+/// The origin a source claims for a mapping (spec §7.3). A label, never a credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Catalog,
+    Publisher,
+    Operator,
+    Bundle,
+    Dht,
+    Peer,
+    Unknown,
+}
+
+impl Origin {
+    /// Unknown tokens read as [`Origin::Unknown`].
+    pub fn from_token(token: &str) -> Self {
+        match token {
+            "catalog" => Self::Catalog,
+            "publisher" => Self::Publisher,
+            "operator" => Self::Operator,
+            "bundle" => Self::Bundle,
+            "dht" => Self::Dht,
+            "peer" => Self::Peer,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Catalog => "catalog",
+            Self::Publisher => "publisher",
+            Self::Operator => "operator",
+            Self::Bundle => "bundle",
+            Self::Dht => "dht",
+            Self::Peer => "peer",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// The unsigned provenance a record set claims (spec §3.6): it never raises trust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Claim {
+    pub origin: Origin,
+    pub hops: u64,
+}
+
+impl Default for Claim {
+    fn default() -> Self {
+        Self {
+            origin: Origin::Unknown,
+            hops: 0,
+        }
+    }
+}
+
+/// A name, the chain binding it to a content hash, and the content record (spec §3.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordSet {
+    pub name: Name,
+    pub chain: Vec<ChainRecord>,
+    pub content: ContentRecord,
+    pub claim: Claim,
+}
+
+/// Why a record set could not be decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// The document breaks the common JSON rules or lacks a required member.
+    Json,
+    /// The name is invalid or in a namespace this client does not know.
+    Name,
+    /// A record has an unknown `type`, or a member of the wrong form.
+    Record,
+    /// A base64 member is not canonical base64.
+    Base64,
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Json => "invalid record set JSON",
+            Self::Name => "invalid name",
+            Self::Record => "invalid record",
+            Self::Base64 => "invalid base64",
+        })
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// The JSON members of a record set, shared with API answers (which add `status` and the
+/// rest) and bundle lines.
+#[derive(Deserialize)]
+pub(crate) struct WireSet {
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) chain: Vec<WireRecord>,
+    pub(crate) content: Option<WireContent>,
+    pub(crate) provenance: Option<WireProvenance>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireRecord {
+    #[serde(rename = "type")]
+    kind: String,
+    seq: Option<u64>,
+    v: Option<String>,
+    sig: Option<String>,
+    key: Option<String>,
+    a: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireContent {
+    #[serde(rename = "type")]
+    kind: String,
+    hash: String,
+    media_type: String,
+    payload: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireProvenance {
+    origin: Option<String>,
+    hops: Option<u64>,
+}
+
+impl RecordSet {
+    /// Decode one record set from its JSON form (a bundle line, for example).
+    pub fn decode(document: &[u8]) -> Result<Self, DecodeError> {
+        let wire: WireSet = crate::json::decode(document).map_err(|_| DecodeError::Json)?;
+        Self::from_wire(wire)
+    }
+
+    pub(crate) fn from_wire(wire: WireSet) -> Result<Self, DecodeError> {
+        let name = Name::parse(&wire.name).map_err(|_| DecodeError::Name)?;
+        let content = wire.content.ok_or(DecodeError::Json)?;
+        if content.kind != "content" {
+            return Err(DecodeError::Record);
+        }
+        let hash = content
+            .hash
+            .strip_prefix("sha256:")
+            .and_then(|hex| match Name::parse(&format!("sha256:{hex}")) {
+                // The hash member is already normalised: lowercase hex only.
+                Ok(Name::Sha256(hash)) if hex.bytes().all(|b| !b.is_ascii_uppercase()) => {
+                    Some(hash)
+                }
+                _ => None,
+            })
+            .ok_or(DecodeError::Record)?;
+        if content.payload.len() > MAX_PAYLOAD_BYTES.div_ceil(3) * 4 {
+            return Err(DecodeError::Record);
+        }
+        let payload = base64(&content.payload)?;
+        let chain = wire
+            .chain
+            .into_iter()
+            .map(chain_record)
+            .collect::<Result<Vec<_>, _>>()?;
+        let claim = wire
+            .provenance
+            .map(|provenance| Claim {
+                origin: provenance
+                    .origin
+                    .as_deref()
+                    .map_or(Origin::Unknown, Origin::from_token),
+                hops: provenance.hops.unwrap_or(0),
+            })
+            .unwrap_or_default();
+        Ok(Self {
+            name,
+            chain,
+            content: ContentRecord::from_parts(ContentHash(hash), &content.media_type, payload),
+            claim,
+        })
+    }
+
+    /// The JSON form, as an API answer or a bundle line carries it.
+    pub fn to_json(&self) -> serde_json::Value {
+        let chain = self
+            .chain
+            .iter()
+            .map(|record| match record {
+                ChainRecord::Pointer(pointer) => serde_json::json!({
+                    "type": "pointer",
+                    "seq": pointer.seq,
+                    "v": Base64::encode_string(&pointer.value),
+                    "sig": Base64::encode_string(&pointer.signature),
+                }),
+                ChainRecord::Attestation(attestation) => serde_json::json!({
+                    "type": "attestation",
+                    "key": hex(&attestation.key),
+                    "a": Base64::encode_string(&attestation.body),
+                    "sig": Base64::encode_string(&attestation.signature),
+                }),
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "name": self.name.to_string(),
+            "chain": chain,
+            "content": {
+                "type": "content",
+                "hash": format!("sha256:{}", hex(&self.content.hash.0)),
+                "media_type": self.content.media_type(),
+                "payload": Base64::encode_string(self.content.payload()),
+            },
+            "provenance": { "origin": self.claim.origin.token(), "hops": self.claim.hops },
+        })
+    }
+}
+
+fn chain_record(wire: WireRecord) -> Result<ChainRecord, DecodeError> {
+    let signature = |sig: Option<String>| -> Result<[u8; 64], DecodeError> {
+        let sig = sig.ok_or(DecodeError::Record)?;
+        if sig.len() != 88 {
+            return Err(DecodeError::Record);
+        }
+        base64(&sig)?.try_into().map_err(|_| DecodeError::Record)
+    };
+    let bounded = |text: Option<String>, max: usize| -> Result<Vec<u8>, DecodeError> {
+        let text = text.ok_or(DecodeError::Record)?;
+        if text.len() > max.div_ceil(3) * 4 {
+            return Err(DecodeError::Record);
+        }
+        base64(&text)
+    };
+    match wire.kind.as_str() {
+        "pointer" => Ok(ChainRecord::Pointer(Pointer {
+            seq: wire.seq.ok_or(DecodeError::Record)?,
+            value: bounded(wire.v, MAX_POINTER_VALUE_BYTES)?,
+            signature: signature(wire.sig)?,
+        })),
+        "attestation" => {
+            let key = wire.key.ok_or(DecodeError::Record)?;
+            let key = match Name::parse(&format!("key:{key}")) {
+                Ok(Name::Key {
+                    key: bytes,
+                    label: None,
+                }) if key.bytes().all(|b| !b.is_ascii_uppercase()) => bytes,
+                _ => return Err(DecodeError::Record),
+            };
+            Ok(ChainRecord::Attestation(Attestation {
+                key,
+                body: bounded(wire.a, MAX_ATTESTATION_BYTES)?,
+                signature: signature(wire.sig)?,
+            }))
+        }
+        // An unknown record type makes the chain invalid (spec §3.2).
+        _ => Err(DecodeError::Record),
+    }
+}
+
+/// Canonical standard base64 with padding (spec §3.2).
+fn base64(text: &str) -> Result<Vec<u8>, DecodeError> {
+    let bytes = Base64::decode_vec(text).map_err(|_| DecodeError::Base64)?;
+    // base64ct is strict, but re-encoding also pins the canonical form against any leniency.
+    if Base64::encode_string(&bytes) != text {
+        return Err(DecodeError::Base64);
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
 }
 
 /// What a caller knows about the payload formats it accepts.
@@ -98,6 +422,12 @@ pub trait PayloadRules {
     /// The `btih` infohash `payload` derives, for media types and payloads that define one
     /// (live AceStream transports only, spec §2.4).
     fn btih(&self, media_type: &str, payload: &[u8]) -> Option<[u8; 20]>;
+    /// The peer locator `payload` has, for media types with a peer retrieval convention (for
+    /// AceStream transports, SHA-1 of the payload, spec §4.2).
+    fn locator(&self, media_type: &str, payload: &[u8]) -> Option<[u8; 20]> {
+        let _ = (media_type, payload);
+        None
+    }
 }
 
 /// Why an answer failed its namespace's check.
@@ -108,53 +438,160 @@ pub enum VerifyError {
     HashMismatch,
     /// The media type is unknown, or the payload fails its acceptance rules.
     Unacceptable,
-    /// The answer is for a different name.
+    /// The answer is for a different name, or names different content.
     WrongName,
     /// The payload defines no `btih` derivation (for example, a VOD transport).
     NoDerivation,
-    /// The namespace's check is not implemented yet (`key:`, #616).
-    Unsupported(Namespace),
+    /// The chain does not have the shape the namespace allows.
+    ChainShape,
+    /// A pointer or attestation is malformed (its bencoded body, `seq` or key).
+    Malformed,
+    /// A signature does not verify strictly.
+    BadSignature,
+    /// A pointer or attestation has expired, or its times are out of range.
+    Expired,
+    /// A pointer hint (`b`, `i`) does not match the payload.
+    HintMismatch,
 }
 
 impl fmt::Display for VerifyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooLarge => f.write_str("payload too large"),
-            Self::HashMismatch => f.write_str("payload does not match its content hash"),
-            Self::Unacceptable => f.write_str("payload is not acceptable for its media type"),
-            Self::WrongName => f.write_str("answer is for a different name"),
-            Self::NoDerivation => f.write_str("payload defines no infohash"),
-            Self::Unsupported(namespace) => write!(f, "{namespace}: names are not supported yet"),
-        }
+        f.write_str(match self {
+            Self::TooLarge => "payload too large",
+            Self::HashMismatch => "payload does not match its content hash",
+            Self::Unacceptable => "payload is not acceptable for its media type",
+            Self::WrongName => "answer is for a different name",
+            Self::NoDerivation => "payload defines no infohash",
+            Self::ChainShape => "chain has the wrong shape for the namespace",
+            Self::Malformed => "malformed pointer or attestation",
+            Self::BadSignature => "signature does not verify",
+            Self::Expired => "pointer or attestation expired or out of range",
+            Self::HintMismatch => "pointer hint does not match the payload",
+        })
     }
 }
 
 impl std::error::Error for VerifyError {}
 
-/// Check a content record answering `name`: the checks every namespace shares, then that
-/// namespace's own. This is the namespace's one verification function; trust in a vouched
-/// (`acestream:`) answer comes from its source, which the chain checks.
-pub fn verify(
-    name: &Name,
-    record: &ContentRecord,
+/// A valid attestation in a checked chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attested {
+    pub key: [u8; 32],
+    /// Issue time (`i`), for replay memory.
+    pub issued: u64,
+}
+
+/// What a successful check established, beyond "valid".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checked {
+    /// The earliest pointer or attestation expiry (`x`), if the chain has any.
+    pub expires_at: Option<u64>,
+    /// The valid attestations, by key.
+    pub attested: Vec<Attested>,
+    /// A `key:` answer's pointer `seq` and the SHA-256 of its `v`, for sequence memory.
+    pub pointer: Option<(u64, [u8; 32])>,
+}
+
+impl Checked {
+    /// Whether the answer relies on a pointer or attestation in its skew window: it may be
+    /// used for the request that fetched it, never stored.
+    pub fn in_skew_window(&self, now: u64) -> bool {
+        self.expires_at.is_some_and(|x| now > x)
+    }
+
+    /// The reuse time to grant an answer that claims `ttl` seconds (spec §5.3): never past the
+    /// earliest expiry, and 0 in the skew window.
+    pub fn cap_ttl(&self, ttl: u64, now: u64) -> u64 {
+        match self.expires_at {
+            Some(x) => ttl.min(x.saturating_sub(now)),
+            None => ttl,
+        }
+    }
+}
+
+/// Run every check `requested`'s namespace defines on `set` at Unix time `now` (spec §7.1).
+/// Trust in a vouched (`acestream:`) answer is decided separately, from its source or a
+/// trusted attestation ([`crate::trust`]).
+pub fn verify_set(
+    requested: &Name,
+    set: &RecordSet,
     rules: &impl PayloadRules,
-) -> Result<(), VerifyError> {
-    if record.payload.len() > MAX_PAYLOAD_BYTES {
+    now: u64,
+) -> Result<Checked, VerifyError> {
+    if set.name != *requested {
+        return Err(VerifyError::WrongName);
+    }
+    let content = &set.content;
+    if content.payload.len() > MAX_PAYLOAD_BYTES {
         return Err(VerifyError::TooLarge);
     }
-    if ContentHash::of(&record.payload) != record.hash {
+    if ContentHash::of(&content.payload) != content.hash {
         return Err(VerifyError::HashMismatch);
     }
-    if !rules.accepts(&record.media_type, &record.payload) {
+    if !rules.accepts(&content.media_type, &content.payload) {
         return Err(VerifyError::Unacceptable);
     }
-    match name {
-        Name::Sha256(hash) if *hash == record.hash.0 => Ok(()),
-        Name::Sha256(_) => Err(VerifyError::WrongName),
-        Name::Btih(_) => check_btih(name, rules.btih(&record.media_type, &record.payload)),
-        Name::AceStream(_) if &*record.media_type == ACESTREAM_TRANSPORT => Ok(()),
-        Name::AceStream(_) => Err(VerifyError::Unacceptable),
-        Name::Key { .. } => Err(VerifyError::Unsupported(Namespace::Key)),
+    let mut checked = Checked {
+        expires_at: None,
+        attested: Vec::new(),
+        pointer: None,
+    };
+    match requested {
+        Name::Sha256(hash) => {
+            expect_empty(&set.chain)?;
+            if *hash != content.hash.0 {
+                return Err(VerifyError::WrongName);
+            }
+        }
+        Name::Btih(_) => {
+            expect_empty(&set.chain)?;
+            check_btih(requested, rules.btih(&content.media_type, &content.payload))?;
+        }
+        Name::Key { key, label } => {
+            let [ChainRecord::Pointer(pointer)] = set.chain.as_slice() else {
+                return Err(VerifyError::ChainShape);
+            };
+            let expires = check_pointer(key, label.as_deref(), pointer, content, rules, now)?;
+            checked.expires_at = Some(expires);
+            checked.pointer = Some((pointer.seq, Sha256::digest(&pointer.value).into()));
+        }
+        Name::AceStream(_) => {
+            if &*content.media_type != ACESTREAM_TRANSPORT || set.chain.len() > MAX_ATTESTATIONS {
+                return Err(if set.chain.len() > MAX_ATTESTATIONS {
+                    VerifyError::ChainShape
+                } else {
+                    VerifyError::Unacceptable
+                });
+            }
+            let name = requested.to_string();
+            for record in &set.chain {
+                let ChainRecord::Attestation(attestation) = record else {
+                    return Err(VerifyError::ChainShape);
+                };
+                if checked
+                    .attested
+                    .iter()
+                    .any(|seen| seen.key == attestation.key)
+                {
+                    return Err(VerifyError::ChainShape);
+                }
+                let (issued, expires) = check_attestation(&name, attestation, content, now)?;
+                checked.expires_at = Some(checked.expires_at.map_or(expires, |x| x.min(expires)));
+                checked.attested.push(Attested {
+                    key: attestation.key,
+                    issued,
+                });
+            }
+        }
+    }
+    Ok(checked)
+}
+
+fn expect_empty(chain: &[ChainRecord]) -> Result<(), VerifyError> {
+    if chain.is_empty() {
+        Ok(())
+    } else {
+        Err(VerifyError::ChainShape)
     }
 }
 
@@ -171,95 +608,140 @@ pub fn check_btih(name: &Name, derived: Option<[u8; 20]>) -> Result<(), VerifyEr
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Accepts everything; a payload's first 20 bytes are its "infohash" when it starts with
-    /// `L` (a synthetic live payload).
-    struct Rules;
-
-    impl PayloadRules for Rules {
-        fn accepts(&self, media_type: &str, _payload: &[u8]) -> bool {
-            media_type == ACESTREAM_TRANSPORT
-        }
-        fn btih(&self, _media_type: &str, payload: &[u8]) -> Option<[u8; 20]> {
-            (payload.first() == Some(&b'L') && payload.len() >= 20)
-                .then(|| payload[..20].try_into().unwrap())
-        }
-    }
-
-    fn live() -> ContentRecord {
-        ContentRecord::new(
-            ACESTREAM_TRANSPORT,
-            b"L-synthetic-live-payload-bytes".to_vec(),
-        )
-    }
-
-    #[test]
-    fn sha256_names_check_the_payload_hash() {
-        let record = live();
-        assert_eq!(verify(&record.hash().name(), &record, &Rules), Ok(()));
-        assert_eq!(
-            verify(&Name::Sha256([0; 32]), &record, &Rules),
-            Err(VerifyError::WrongName)
-        );
-        let forged = ContentRecord::from_parts(
-            ContentHash([0; 32]),
-            ACESTREAM_TRANSPORT,
-            record.payload().to_vec(),
-        );
-        assert_eq!(
-            verify(&Name::Sha256([0; 32]), &forged, &Rules),
-            Err(VerifyError::HashMismatch)
-        );
-    }
-
-    #[test]
-    fn btih_names_check_the_derived_identity() {
-        let record = live();
-        let derived: [u8; 20] = record.payload()[..20].try_into().unwrap();
-        assert_eq!(verify(&Name::Btih(derived), &record, &Rules), Ok(()));
-        assert_eq!(
-            verify(&Name::Btih([1; 20]), &record, &Rules),
-            Err(VerifyError::WrongName)
-        );
-        let vod = ContentRecord::new(ACESTREAM_TRANSPORT, b"V-synthetic-vod".to_vec());
-        assert_eq!(
-            verify(&Name::Btih([1; 20]), &vod, &Rules),
-            Err(VerifyError::NoDerivation)
-        );
-        assert_eq!(
-            check_btih(&Name::AceStream(derived), Some(derived)),
-            Err(VerifyError::WrongName)
-        );
-    }
-
-    #[test]
-    fn acestream_names_need_a_transport_and_key_names_are_reserved() {
-        let record = live();
-        assert_eq!(verify(&Name::AceStream([2; 20]), &record, &Rules), Ok(()));
-        let other = ContentRecord::new("text/plain", b"x".to_vec());
-        assert_eq!(
-            verify(&Name::AceStream([2; 20]), &other, &Rules),
-            Err(VerifyError::Unacceptable)
-        );
-        let key = Name::Key {
-            key: [3; 32],
-            label: None,
-        };
-        assert_eq!(
-            verify(&key, &record, &Rules),
-            Err(VerifyError::Unsupported(Namespace::Key))
-        );
-    }
-
-    #[test]
-    fn oversized_payloads_are_rejected_before_hashing() {
-        let record = ContentRecord::new(ACESTREAM_TRANSPORT, vec![0; MAX_PAYLOAD_BYTES + 1]);
-        assert_eq!(
-            verify(&record.hash().name(), &record, &Rules),
-            Err(VerifyError::TooLarge)
-        );
-    }
+/// Whether `key` is usable as an ed25519 public key under the protocol's strict rules: a
+/// canonical encoding of a curve point that is not of small order. For checking configured
+/// keys up front.
+pub fn is_strict_key(key: &[u8; 32]) -> bool {
+    strict_key(key).is_ok()
 }
+
+/// A strictly checked ed25519 key: a canonical encoding of a point not of small order.
+fn strict_key(key: &[u8; 32]) -> Result<VerifyingKey, VerifyError> {
+    let verifying = VerifyingKey::from_bytes(key).map_err(|_| VerifyError::Malformed)?;
+    if verifying.is_weak() || verifying.to_edwards().compress().to_bytes() != *key {
+        return Err(VerifyError::Malformed);
+    }
+    Ok(verifying)
+}
+
+fn verify_strict(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Result<(), VerifyError> {
+    strict_key(key)?
+        .verify_strict(message, &Signature::from_bytes(signature))
+        .map_err(|_| VerifyError::BadSignature)
+}
+
+fn time(value: Option<&Value<'_>>) -> Result<u64, VerifyError> {
+    value
+        .and_then(Value::as_int)
+        .and_then(|value| u64::try_from(value).ok())
+        .ok_or(VerifyError::Malformed)
+}
+
+fn fixed<const N: usize>(value: Option<&Value<'_>>) -> Result<Option<[u8; N]>, VerifyError> {
+    value
+        .map(|value| {
+            value
+                .as_bytes()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or(VerifyError::Malformed)
+        })
+        .transpose()
+}
+
+/// The `key:` checks 1 to 6 (spec §7.1). Returns the pointer's expiry.
+fn check_pointer(
+    key: &[u8; 32],
+    label: Option<&str>,
+    pointer: &Pointer,
+    content: &ContentRecord,
+    rules: &impl PayloadRules,
+    now: u64,
+) -> Result<u64, VerifyError> {
+    if pointer.value.len() > MAX_POINTER_VALUE_BYTES || pointer.seq > MAX_SEQ {
+        return Err(VerifyError::Malformed);
+    }
+    let value = bencode::parse(&pointer.value).map_err(|_| VerifyError::Malformed)?;
+    if !matches!(value, Value::Dict(_)) {
+        return Err(VerifyError::Malformed);
+    }
+    let target: [u8; 32] = fixed(value.get(b"h"))?.ok_or(VerifyError::Malformed)?;
+    let media_type = value
+        .get(b"t")
+        .and_then(Value::as_bytes)
+        .filter(|t| (1..=MAX_MEDIA_TYPE_BYTES).contains(&t.len()))
+        .ok_or(VerifyError::Malformed)?;
+    let expires = time(value.get(b"x"))?;
+    let locator: Option<[u8; 20]> = fixed(value.get(b"b"))?;
+    let swarm: Option<[u8; 20]> = fixed(value.get(b"i"))?;
+    verify_strict(key, &pointer.signing_input(label), &pointer.signature)?;
+    if now > expires.saturating_add(CLOCK_SKEW)
+        || expires > now.saturating_add(MAX_VALIDITY + CLOCK_SKEW)
+    {
+        return Err(VerifyError::Expired);
+    }
+    if content.hash.0 != target || content.media_type.as_bytes() != media_type {
+        return Err(VerifyError::WrongName);
+    }
+    if let Some(locator) = locator {
+        if rules.locator(&content.media_type, &content.payload) != Some(locator) {
+            return Err(VerifyError::HintMismatch);
+        }
+    }
+    if let Some(swarm) = swarm {
+        if rules.btih(&content.media_type, &content.payload) != Some(swarm) {
+            return Err(VerifyError::HintMismatch);
+        }
+    }
+    Ok(expires)
+}
+
+/// The `acestream:` check 1 for one attestation (spec §7.1). Returns `(i, x)`.
+fn check_attestation(
+    name: &str,
+    attestation: &Attestation,
+    content: &ContentRecord,
+    now: u64,
+) -> Result<(u64, u64), VerifyError> {
+    if attestation.body.len() > MAX_ATTESTATION_BYTES {
+        return Err(VerifyError::Malformed);
+    }
+    let body = bencode::parse(&attestation.body).map_err(|_| VerifyError::Malformed)?;
+    if !matches!(body, Value::Dict(_)) {
+        return Err(VerifyError::Malformed);
+    }
+    let named = body
+        .get(b"n")
+        .and_then(Value::as_bytes)
+        .ok_or(VerifyError::Malformed)?;
+    let target: [u8; 32] = fixed(body.get(b"h"))?.ok_or(VerifyError::Malformed)?;
+    let media_type = body
+        .get(b"t")
+        .and_then(Value::as_bytes)
+        .ok_or(VerifyError::Malformed)?;
+    let issued = time(body.get(b"i"))?;
+    let expires = time(body.get(b"x"))?;
+    if body.get(b"o").is_some_and(|o| o.as_bytes().is_none()) {
+        return Err(VerifyError::Malformed);
+    }
+    let mut message = Vec::with_capacity(ATTESTATION_DOMAIN.len() + attestation.body.len());
+    message.extend_from_slice(ATTESTATION_DOMAIN);
+    message.extend_from_slice(&attestation.body);
+    verify_strict(&attestation.key, &message, &attestation.signature)?;
+    if named != name.as_bytes()
+        || target != content.hash.0
+        || media_type != content.media_type.as_bytes()
+    {
+        return Err(VerifyError::WrongName);
+    }
+    if issued > now.saturating_add(CLOCK_SKEW)
+        || now > expires.saturating_add(CLOCK_SKEW)
+        || issued >= expires
+        || expires > issued.saturating_add(MAX_VALIDITY)
+    {
+        return Err(VerifyError::Expired);
+    }
+    Ok((issued, expires))
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

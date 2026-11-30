@@ -162,9 +162,9 @@ impl ResolveError {
                 | FetchError::AddressBlocked
                 | FetchError::RedirectRejected => Kind::SafetyRefusal,
                 FetchError::Cancelled => Kind::Cancelled,
-                FetchError::UnsupportedResponse | FetchError::BodyFrameTooLarge => {
-                    Kind::RejectedMetadata
-                }
+                FetchError::UnsupportedResponse
+                | FetchError::BodyFrameTooLarge
+                | FetchError::BodyTooLarge => Kind::RejectedMetadata,
                 FetchError::DnsTimeout
                 | FetchError::DnsFailed
                 | FetchError::ClientBuildFailed

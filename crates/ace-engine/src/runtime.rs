@@ -347,6 +347,7 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     }
     config.proxy = crate::outbound_proxy::settings_from_env()?;
     config.catalog_hosts = catalog_hosts_from_env(std::env::var("OUTPACE_CATALOG_HOSTS"))?;
+    config.resolvers = crate::resolvers::ResolverSettings::from_env()?;
     crate::outbound_proxy::normalize_proxy_env(
         &mut config,
         bool_from_env("OUTPACE_ENABLE_INBOUND")?,
@@ -812,7 +813,10 @@ fn url_host_from_ip(ip: IpAddr) -> String {
 }
 
 fn ace_provider_from_config(provider: AceProvider, config: &Config) -> AceProvider {
+    let resolvers = Arc::new(crate::resolvers::Resolvers::new(&config.resolvers));
+    resolvers.log_configuration();
     provider
+        .with_resolvers(resolvers)
         .with_bep9_content_id_fallback(config.bep9_content_id_fallback)
         .with_descriptor_fallback(
             config.descriptor_fallback_dir(),
@@ -2102,6 +2106,35 @@ mod tests {
             assert!(error.starts_with(name), "{error}");
             assert!(!error.contains("secret"), "{error}");
         }
+    }
+
+    #[test]
+    fn resolvers_env_is_empty_by_default_and_conflicts_with_private_mode() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let names = [
+            "OUTPACE_RESOLVERS",
+            "OUTPACE_RESOLVER_ATTESTERS",
+            "OUTPACE_RESOLVER_TEST_TOKEN",
+            "OUTPACE_PRIVATE_PEERS",
+        ];
+        let _restore = EnvRestore::clear(&names);
+        assert!(config_from_env().unwrap().resolvers.is_empty());
+        std::env::set_var("OUTPACE_RESOLVER_TEST_TOKEN", "synthetic-token-0123456789");
+        std::env::set_var(
+            "OUTPACE_RESOLVERS",
+            "https://resolver.example.invalid token-env=OUTPACE_RESOLVER_TEST_TOKEN",
+        );
+        let config = config_from_env().unwrap();
+        assert_eq!(config.resolvers.resolvers.len(), 1);
+        assert!(!format!("{config:?}").contains("synthetic-token"));
+        std::env::set_var("OUTPACE_RESOLVERS", "http://resolver.example.invalid");
+        let error = config_from_env().unwrap_err().to_string();
+        assert!(error.starts_with("OUTPACE_RESOLVERS entry 1"), "{error}");
+        assert!(!error.contains("example.invalid"), "{error}");
+        std::env::set_var("OUTPACE_RESOLVERS", "https://resolver.example.invalid");
+        std::env::set_var("OUTPACE_PRIVATE_PEERS", "127.0.0.1:8621");
+        let error = config_from_env().unwrap_err().to_string();
+        assert!(error.contains("private_mode_conflict_resolvers"), "{error}");
     }
 
     #[test]

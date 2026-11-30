@@ -16,6 +16,10 @@ pub enum Outcome<A, E> {
     NotFound { ttl: Option<Duration>, reason: E },
     /// The source cannot answer definitively now (unreachable, timed out, overloaded).
     Unavailable(E),
+    /// The source does not apply to this name after all, for example a resolver answering
+    /// `400 unsupported_namespace` (spec §7.2): its answer does not count toward the combined
+    /// outcome.
+    NotApplicable,
 }
 
 /// A short, stable label for a source, used in logs, provenance and status output. It never
@@ -28,6 +32,8 @@ impl SourceId {
     pub const CATALOG: Self = Self("catalog");
     /// Payloads fetched from swarm peers (the opt-in BEP-9 raw-hash convention).
     pub const PEER: Self = Self("peer");
+    /// An open resolver configured by the user (spec §5).
+    pub const RESOLVER: Self = Self("resolver");
 
     pub const fn as_str(self) -> &'static str {
         self.0
@@ -80,11 +86,26 @@ pub trait Source: Sized {
 
     /// Retry a source remembered as down, for the chain's down-memory. The source runs the
     /// retry to completion in the background, whatever the chain does meanwhile, so the retry
-    /// can update the memory and the saved copies; the returned future yields a fresh answer
-    /// when the retry found one. Sources without a down-memory never retry.
-    fn retry(self, name: &Name) -> impl Future<Output = Option<Self::Answer>> + Send {
+    /// can update the memory and the saved copies; the returned future yields the retry's
+    /// outcome, or `None` when it gave none (it timed out, or the source has no down-memory
+    /// and never retries). Only an outage counts as unavailable: a definitive refusal or
+    /// not-found the retry gets ends the entry like a foreground answer, so it never lets a
+    /// saved copy answer.
+    fn retry(
+        self,
+        name: &Name,
+    ) -> impl Future<Output = Option<Outcome<Self::Answer, Self::Error>>> + Send {
         let _ = name;
         std::future::ready(None)
+    }
+
+    /// Whether `answer` carries a valid attestation by a key the user trusts (spec §7.2
+    /// attester trust), which makes it acceptable from a source not trusted for its vouched
+    /// namespace. The chain asks only for such answers; sources without attestations keep
+    /// the default.
+    fn attested(answer: &Self::Answer) -> bool {
+        let _ = answer;
+        false
     }
 }
 
