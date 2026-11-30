@@ -142,6 +142,37 @@ async fn a_bare_infohash_resolves_through_a_resolver_when_the_catalog_cannot() {
 }
 
 #[tokio::test]
+async fn an_untrusted_resolver_without_attester_keys_is_never_told_content_ids() {
+    // Spec §9: with trust=none and no client-wide attester keys, no content-id answer from
+    // the resolver could be accepted, so it is asked for infohashes only.
+    let fake = Fake::start(|hit| {
+        if hit.path.contains("btih:") {
+            found(&bare(&format!("btih:{VECTOR_BTIH}")), 300)
+        } else {
+            content_id_answer()
+        }
+    })
+    .await;
+    let provider = AceProvider::new(Arc::new(Identity::generate()), 0)
+        .with_resolvers(Arc::new(Resolvers::new(&fake.settings("trust=none"))));
+    let failed = provider
+        .resolve_content_id_with_catalog(PLACEHOLDER_ID, async {
+            Err(ResolveError::CatalogNetwork("catalog connect failed"))
+        })
+        .await;
+    assert!(failed.is_err());
+    assert!(fake.hits().is_empty(), "the content id was never sent");
+    let info = provider
+        .resolve_infohash_with_catalog(VECTOR_BTIH, async {
+            Err(ResolveError::Catalog("catalog has no such infohash"))
+        })
+        .await
+        .unwrap();
+    assert_eq!(hex::encode(info.infohash), VECTOR_BTIH);
+    assert_eq!(fake.hits().len(), 1);
+}
+
+#[tokio::test]
 async fn a_resolver_answer_with_an_unusable_key_never_plays() {
     let junk = crate::resolvers::tests::junk_key_transport();
     let fake = Fake::start(move |_| {

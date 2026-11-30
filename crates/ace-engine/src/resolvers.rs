@@ -38,6 +38,10 @@ pub const RESOLVER_STAGGER: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 /// The whole exchange for one request, half the catalog's lookup deadline.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(8);
+/// The whole exchange for the retry of a resolver remembered down, like the catalog's short
+/// retry: a resolver still down costs this, not [`REQUEST_DEADLINE`]. At most the chain's hold
+/// on a saved descriptor, which would cancel a longer retry anyway.
+const RETRY_DEADLINE: Duration = ace_resolve::chain::SAVED_COPY_HOLD;
 /// A resolver that failed is skipped for 5 s, doubling up to a minute while it stays down, or
 /// for as long as its `Retry-After` asks (at most 600 s).
 const DOWN_TIMINGS: Timings = Timings {
@@ -65,8 +69,11 @@ impl fmt::Debug for Secret {
 pub struct ResolverConfig {
     /// The base URL, ending in `/`; requests go to `<base>v1/...`.
     base: String,
-    /// Plain HTTP to this host: loopback only, never proxied.
+    /// The host is `localhost` or a loopback literal, whatever the scheme: never proxied, and
+    /// every address it resolves to must be loopback.
     loopback: bool,
+    /// Plain `http://`, allowed only to a loopback host.
+    plain_http: bool,
     token: Option<Secret>,
     trust: SourceTrust,
 }
@@ -75,6 +82,7 @@ impl fmt::Debug for ResolverConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolverConfig")
             .field("loopback", &self.loopback)
+            .field("plain_http", &self.plain_http)
             .field("token", &self.token.is_some())
             .field("vouches", &self.trust.vouches)
             .field("pinned", &self.trust.pinned.as_ref().map(|keys| keys.len()))
@@ -177,7 +185,7 @@ fn parse_entry(
     let mut words = entry.split_ascii_whitespace();
     let url = words.next().ok_or("empty entry")?;
     let (scheme, rest) = url.split_once("://").ok_or("expected an https:// URL")?;
-    let loopback = match scheme.to_ascii_lowercase().as_str() {
+    let plain_http = match scheme.to_ascii_lowercase().as_str() {
         "https" => false,
         "http" => true,
         _ => return Err("expected an https:// URL"),
@@ -185,7 +193,9 @@ fn parse_entry(
     if rest.contains(['?', '#']) {
         return Err("the URL must not have a query or a fragment");
     }
-    if loopback && !is_loopback_host(rest) {
+    // Loopback follows the host, not the scheme: `https://localhost` is never proxied either.
+    let loopback = is_loopback_host(rest);
+    if plain_http && !loopback {
         return Err("plain http:// is allowed only to a loopback address; use https://");
     }
     FetchUrl::parse_source(
@@ -246,6 +256,7 @@ fn parse_entry(
     Ok(ResolverConfig {
         base,
         loopback,
+        plain_http,
         token,
         trust: SourceTrust { vouches, pinned },
     })
@@ -350,6 +361,9 @@ impl Resolvers {
                     cache: Mutex::default(),
                     info: Arc::default(),
                     info_requested: AtomicBool::new(false),
+                    // Spec §9: a resolver whose content-id answers nothing can vouch for is
+                    // never told which content ids the user starts.
+                    asks_content_ids: config.trust.vouches || !settings.attesters.is_empty(),
                 })
                 .collect(),
             checker: Checker::new(settings.attesters.clone()),
@@ -383,11 +397,21 @@ impl Resolvers {
             crate::alog!(
                 "[resolver] resolver={} transport={} token={} acestream_trust={} pinned_attesters={}",
                 resolver.label,
-                if config.loopback { "http-loopback" } else { "https" },
+                match (config.plain_http, config.loopback) {
+                    (true, _) => "http-loopback",
+                    (false, true) => "https-loopback",
+                    (false, false) => "https",
+                },
                 if config.token.is_some() { "yes" } else { "no" },
                 if config.trust.vouches { "source" } else { "attested-only" },
                 config.trust.pinned.as_ref().map_or(0, |keys| keys.len()),
             );
+            if !resolver.asks_content_ids {
+                crate::alog!(
+                    "[resolver] resolver={} has trust=none and OUTPACE_RESOLVER_ATTESTERS is unset: no content-id answer from it could be accepted, so it is asked for infohashes only",
+                    resolver.label
+                );
+            }
         }
         crate::alog!(
             "[resolver] {} trusted attester key(s); resolvers start {}s after the catalog",
@@ -451,6 +475,27 @@ impl Cache {
     }
 }
 
+/// A retry claimed from a resolver's down-memory, released if dropped before it reports.
+struct RetryClaim<'a> {
+    down: &'a DownMemory,
+    epoch: ace_resolve::down::Epoch,
+    held: bool,
+}
+
+impl RetryClaim<'_> {
+    fn reported(mut self) {
+        self.held = false;
+    }
+}
+
+impl Drop for RetryClaim<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            self.down.abandon_retry(self.epoch);
+        }
+    }
+}
+
 /// One configured resolver.
 pub struct Resolver {
     /// Its 1-based position in `OUTPACE_RESOLVERS`, the only way logs name it.
@@ -460,13 +505,22 @@ pub struct Resolver {
     cache: Mutex<Cache>,
     info: Arc<Mutex<Option<api::Info>>>,
     info_requested: AtomicBool,
+    /// Whether any content-id answer from it could be accepted: it is trusted for them, or a
+    /// client-wide attester key could vouch for one.
+    asks_content_ids: bool,
 }
 
 impl Resolver {
     /// Whether to ask this resolver for names in `namespace`: content ids and infohashes, minus
-    /// what its `/v1/info` says it does not answer.
+    /// what its `/v1/info` says it does not answer, and minus content ids when nothing could
+    /// vouch for its answers to them.
     pub fn serves(&self, namespace: Namespace) -> bool {
-        matches!(namespace, Namespace::AceStream | Namespace::Btih)
+        let wanted = match namespace {
+            Namespace::AceStream => self.asks_content_ids,
+            Namespace::Btih => true,
+            _ => false,
+        };
+        wanted
             && self
                 .info
                 .lock()
@@ -499,14 +553,15 @@ impl Resolver {
         url: &'a FetchUrl,
         if_none_match: Option<&'a str>,
         max_body: usize,
+        deadline: Duration,
     ) -> ApiRequest<'a> {
         ApiRequest {
             url,
             bearer: self.config.token.as_ref().map(|token| &*token.0),
             if_none_match,
             max_body,
-            connect_timeout: CONNECT_TIMEOUT,
-            deadline: REQUEST_DEADLINE,
+            connect_timeout: CONNECT_TIMEOUT.min(deadline),
+            deadline,
             loopback_only: self.config.loopback,
         }
     }
@@ -591,27 +646,42 @@ impl Resolver {
             }
             Some(Cached::NotFound { .. }) | None => None,
         };
-        if self.down.remembered() == Remembered::Outage {
+        let remembered = self.down.remembered();
+        if remembered == Remembered::Outage {
             return Outcome::Unavailable(Miss("remembered down"));
         }
         let epoch = self.down.epoch();
+        // A claimed retry is released if this lookup is cancelled before it reports.
+        let claim = RetryClaim {
+            down: &self.down,
+            epoch,
+            held: remembered == Remembered::RetryDue,
+        };
+        let deadline = if claim.held {
+            RETRY_DEADLINE
+        } else {
+            REQUEST_DEADLINE
+        };
         let Some(url) = self.url(&format!("v1/resolve/{name}")) else {
             return Outcome::Unavailable(Miss("invalid request URL"));
         };
         let etag = revalidate.as_ref().map(|(_, etag, _)| etag.as_str());
-        let reply =
-            match http_fetch::api_get(self.request(&url, etag, api::MAX_RESPONSE_BYTES)).await {
-                Ok(reply) => reply,
-                Err(error) => {
-                    if self.down.note(epoch) {
-                        crate::alog!(
-                            "[resolver] resolver={} unreachable: {error}; skipping it for a while",
-                            self.label
-                        );
-                    }
-                    return Outcome::Unavailable(Miss("unreachable"));
+        let fetched =
+            http_fetch::api_get(self.request(&url, etag, api::MAX_RESPONSE_BYTES, deadline)).await;
+        // Every path from here reports to the down-memory, which ends the claim.
+        claim.reported();
+        let reply = match fetched {
+            Ok(reply) => reply,
+            Err(error) => {
+                if self.down.note(epoch) {
+                    crate::alog!(
+                        "[resolver] resolver={} unreachable: {error}; skipping it for a while",
+                        self.label
+                    );
                 }
-            };
+                return Outcome::Unavailable(Miss("unreachable"));
+            }
+        };
         let outcome = api::classify(
             name,
             api::Reply {

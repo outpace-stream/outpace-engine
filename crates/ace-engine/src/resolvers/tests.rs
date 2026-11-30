@@ -245,6 +245,48 @@ async fn an_unavailable_resolver_is_skipped_for_its_retry_after() {
 }
 
 #[tokio::test]
+async fn a_retry_after_the_down_window_is_short_and_a_cancelled_one_releases_its_claim() {
+    use ace_resolve::down::Remembered;
+    use std::sync::atomic::AtomicUsize;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let fake = Fake::start(move |_| {
+        let mut reply = Reply::json(503, serde_json::json!({"status": "unavailable"}));
+        if counted.fetch_add(1, Ordering::SeqCst) > 0 {
+            // Every later request hangs past the full request deadline.
+            reply.delay = Duration::from_secs(30);
+        }
+        reply
+    })
+    .await;
+    let resolvers = Resolvers::new(&fake.settings(""));
+    let resolver = resolvers.iter().next().unwrap();
+    assert!(is_unavailable(&resolve(&resolvers, &content_id()).await));
+    // The window passes: the retry gets the short deadline, not the full one.
+    resolver
+        .down
+        .age_for_test(resolver.down.backoff_for_test().unwrap());
+    let began = std::time::Instant::now();
+    assert!(is_unavailable(&resolve(&resolvers, &content_id()).await));
+    let elapsed = began.elapsed();
+    assert!(
+        elapsed >= RETRY_DEADLINE && elapsed < REQUEST_DEADLINE,
+        "{elapsed:?}"
+    );
+    // A retry cancelled mid-flight (another source won) releases its claim at once.
+    resolver
+        .down
+        .age_for_test(resolver.down.backoff_for_test().unwrap());
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(200),
+        resolve(&resolvers, &content_id()),
+    )
+    .await;
+    assert!(cancelled.is_err());
+    assert_eq!(resolver.down.remembered(), Remembered::RetryDue);
+}
+
+#[tokio::test]
 async fn an_unreachable_resolver_is_unavailable() {
     // A port nothing listens on.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -368,10 +410,11 @@ async fn an_untrusted_resolver_needs_a_trusted_attestation() {
     // Not trusted for content ids, and no trusted attester: no voucher.
     let untrusted = Resolvers::new(&fake.settings("trust=none")).with_clock(|| NOW);
     assert!(is_unavailable(&resolve(&untrusted, &content_id()).await));
-    assert_eq!(
-        untrusted.iter().next().unwrap().trust(Namespace::AceStream),
-        Trust::Untrusted
-    );
+    let resolver = untrusted.iter().next().unwrap();
+    assert_eq!(resolver.trust(Namespace::AceStream), Trust::Untrusted);
+    // So the chain never asks it for content ids (spec §9), only infohashes.
+    assert!(!resolver.serves(Namespace::AceStream));
+    assert!(resolver.serves(Namespace::Btih));
     // With the resolver's key trusted client-wide, its attestation vouches.
     let settings = ResolverSettings::parse(
         Some(&format!("http://{} trust=none", fake.addr)),
@@ -381,12 +424,25 @@ async fn an_untrusted_resolver_needs_a_trusted_attestation() {
     )
     .unwrap();
     let attested = Resolvers::new(&settings).with_clock(|| NOW);
+    assert!(attested.iter().next().unwrap().serves(Namespace::AceStream));
     let answer = payload_of(resolve(&attested, &content_id()).await);
     assert!(answer.vouch.is_attested());
     // A trusted resolver pinned to another key rejects the answer.
     let other = "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1";
     let pinned = Resolvers::new(&fake.settings(&format!("attesters={other}"))).with_clock(|| NOW);
     assert!(is_unavailable(&resolve(&pinned, &content_id()).await));
+    // Unless a client-wide key vouches: attester trust applies to any source (spec §7.2).
+    let settings = ResolverSettings::parse(
+        Some(&format!("http://{} attesters={other}", fake.addr)),
+        Some(RESOLVER_KEY),
+        &|_| None,
+        &|_| None,
+    )
+    .unwrap();
+    let both = Resolvers::new(&settings).with_clock(|| NOW);
+    assert!(payload_of(resolve(&both, &content_id()).await)
+        .vouch
+        .is_attested());
 }
 
 #[tokio::test]
@@ -468,7 +524,17 @@ fn settings_parse_and_reject_unsafe_entries() {
         "the file's trailing newline is dropped"
     );
     assert!(!settings.resolvers[1].trust.vouches);
-    assert!(settings.resolvers[2].loopback);
+    assert!(settings.resolvers[2].loopback && settings.resolvers[2].plain_http);
+    assert!(!settings.resolvers[0].loopback && !settings.resolvers[0].plain_http);
+    // Loopback follows the host, not the scheme: https://localhost is never proxied either.
+    for raw in [
+        "https://localhost:8443",
+        "https://127.0.0.1",
+        "https://[::1]:9/base",
+    ] {
+        let resolver = &parse(raw).unwrap().resolvers[0];
+        assert!(resolver.loopback && !resolver.plain_http, "{raw}");
+    }
     assert!(
         !format!("{settings:?}").contains(TOKEN),
         "Debug never shows a token"
