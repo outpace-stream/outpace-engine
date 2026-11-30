@@ -8,7 +8,8 @@ you give it a content id or an infohash and it answers with a descriptor that Ou
 before playing.
 
 This helps when the catalog is blocked or down on your network: a resolver you can reach
-answers instead, about a second after the start.
+answers instead, about a second after the start. [Bundles](#bundles) do the same without any
+server: a file of descriptors copied from a machine that played the channels before.
 
 **The Outpace project runs no resolver and publishes no catalog of names.** Nothing is asked
 unless you list a resolver. Run your own, or use one run by someone you trust: every lookup
@@ -16,7 +17,8 @@ tells the resolver which stream you are starting.
 
 ## Turning it on
 
-List up to four resolvers in `OUTPACE_RESOLVERS`, comma-separated, in the order to ask them:
+List up to four resolvers (or [bundle files](#bundle-files-as-sources)) in `OUTPACE_RESOLVERS`,
+comma-separated, in the order to ask them:
 
 ```dotenv
 OUTPACE_RESOLVERS=https://resolver.example.net token-file=/run/secrets/resolver-token
@@ -111,7 +113,8 @@ that failed its checks: …`.
 ## Where answers go
 
 A resolver's answer plays like any other, and the session's
-[`resolution`](Playing-Streams#watching-a-streams-status) reports `source: "resolver"`. It never enters
+[`resolution`](Playing-Streams#watching-a-streams-status) reports `source: "resolver"`
+(`"bundle"` for a [bundle](#bundles)). It never enters
 the stores that hold only catalog answers: it isn't saved as a
 [last-known-good descriptor](Configuration#last-known-good-descriptors), and it doesn't make
 the stream's infohash playable on its own.
@@ -121,6 +124,89 @@ names resolved by the proxy. Resolvers on `localhost` or a loopback address, ove
 or `https://`, are always reached directly. A proxy URL the HTTP client can't use as given
 (for example one with a non-ASCII host name) makes resolver requests fail; they never fall
 back to a direct connection.
+
+## Bundles
+
+(edge) A **bundle** is a file of the same signed or self-checking records a resolver answers
+with, for sharing descriptors offline. For example, copy a bundle from a machine that played
+your channels yesterday to one whose network blocks the catalog today. The format is
+[§6 of the protocol](https://github.com/outpace-stream/outpace-engine/blob/main/docs/protocol/open-resolver-v1.md#6-bundle-files);
+files use the `.resolver-bundle` extension.
+
+**A bundle shows what its creator watched.** Treat it as personal data: share it only with
+people you would tell that, and never commit one to a repository.
+
+### Making one
+
+```bash
+head -c 32 /dev/urandom > ~/.config/outpace-bundle.key && chmod 600 ~/.config/outpace-bundle.key
+outpace descriptors export --sign-key ~/.config/outpace-bundle.key --out channels.resolver-bundle
+```
+
+`export` writes, with their provenance:
+
+- the [last-known-good descriptors](Configuration#last-known-good-descriptors) this machine
+  saved from the catalog, marked `"origin": "catalog"`. Only descriptors saved by an edge
+  build carry what a bundle needs; older ones are exported once the catalog answers for them
+  again;
+- the entries of the bundles you imported as trusted, marked `"origin": "bundle"`. Entries of
+  bundles imported with `--trust none` aren't re-exported, except self-checking ones.
+
+Expired entries are left out, and the result is checked exactly as an import will check it.
+With `--sign-key`, `export` prints the signing key's public half: give it to whoever imports
+the bundle, by a channel other than the bundle itself. See [Command Line](Command-Line#outpace-descriptors).
+
+### Importing one
+
+```bash
+outpace descriptors import channels.resolver-bundle --signer <64-hex public key>
+```
+
+`import` checks the whole file first, every entry exactly as if a resolver had sent it, and
+stores nothing if any part fails: a bad header, a line or file over its limit, an invalid or
+duplicate entry, anything after the signature, or a signature that doesn't verify. It then
+copies the file into `<data dir>/bundles/`, which holds at most 8 bundles. Restart
+`outpace serve` to use a newly imported bundle; `outpace play` reads them at each start.
+
+- **With `--signer`**, the bundle must be signed by that key, and its content-id entries are
+  vouched for by that signer. Importing a newer bundle from the same signer replaces the
+  older one.
+- **Without `--signer`**, a signature only proves the file is intact, since anyone can sign
+  with a key of their own. The import warns: whoever made the file decides what its content
+  ids play.
+- **`--trust none`** keeps the bundle for entries that check themselves (infohashes), or that
+  carry an attestation by a key in `OUTPACE_RESOLVER_ATTESTERS`.
+
+To remove an imported bundle, delete its file from `<data dir>/bundles/` and restart.
+
+### Bundle files as sources
+
+A `file://` entry in `OUTPACE_RESOLVERS` reads a bundle in place instead of importing it,
+for example one that another tool keeps up to date:
+
+```dotenv
+OUTPACE_RESOLVERS=file:///srv/outpace/channels.resolver-bundle signer=<64-hex public key>
+```
+
+| Option | Meaning |
+| --- | --- |
+| `signer=KEY` | The bundle must be signed by this 64-hex ed25519 public key. Without it, its content-id entries are trusted as an unsigned bundle, and the startup log warns. |
+| `trust=acestream` / `trust=none` | As for resolvers. |
+| `attesters=KEY[+KEY…]` | As for resolvers. |
+
+The path must be absolute (`file:///C:/…` on Windows). Outpace checks the whole file when it
+is first used and again whenever it changes, keeps only an index of where each entry is,
+and reads just the matching entry for each lookup. A file that fails a check answers
+nothing until it is fixed (`[bundle] source=N file=1 is rejected as a whole: …`).
+
+### When bundles are asked
+
+Bundles take part in starts exactly like resolvers: a `file://` entry at its place in
+`OUTPACE_RESOLVERS`, and the imported bundles as one more source after the listed entries,
+each starting a second after the previous one, or at once when the catalog has already
+failed. A healthy catalog still answers first. A name missing from a bundle doesn't stop the
+catalog's saved copy from being used. Expired entries don't answer. Bundles aren't used in
+[private peer mode](Private-Peer-Mode).
 
 ## Logs
 
@@ -133,10 +219,15 @@ never show ids or tokens:
 [resolver] resolver=1 answered: vouched_by=resolver claimed_origin=catalog hops=0
 [resolver] resolver=2 has trust=none and OUTPACE_RESOLVER_ATTESTERS is unset: no content-id answer from it could be accepted, so it is asked for infohashes only
 [resolver] resolver=1 unavailable: unauthorized (token missing, invalid or not permitted: check its token); skipping it for a while
+[bundle] source=2 file=1 kind=imported signer=ed4928c6 acestream_trust=source pinned_attesters=0
+[bundle] source=2 file=1 validated: entries=2 signature=signer:ed4928c6
+[bundle] source=2 file=1 answered: vouched_by=bundle-signer:ed4928c6 claimed_origin=catalog hops=0
 ```
 
 The startup line's `transport` is `https`, `https-loopback` or `http-loopback`; the loopback
 ones are reached directly, never through the proxy.
+
+Bundle lines name the source by its position, and each of its files by number.
 
 ## Related pages
 

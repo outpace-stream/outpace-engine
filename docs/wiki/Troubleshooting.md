@@ -237,6 +237,23 @@ played before can still start:
 - Keep the data directory on persistent storage (the container's `/var/lib/outpace` volume),
   or the saved descriptors are lost at each restart.
 
+(edge) To prepare a machine before a block, or to help one already behind it, share
+descriptors with a [bundle](Resolvers#bundles):
+
+1. On a machine that played the channels recently with a working catalog, run
+   `outpace descriptors export --sign-key bundle.key --out channels.resolver-bundle`.
+   Note the public key it prints.
+2. Copy the file to the blocked machine and run
+   `outpace descriptors import channels.resolver-bundle --signer <that key>`, then restart
+   `outpace serve`.
+3. Start the channel. `[bundle] source=N file=1 answered:` in the log and
+   `resolution.source` `"bundle"` show the bundle answered.
+
+If the import is rejected, the message names the first problem and its line, for example
+`the bundle is rejected as a whole: the bundle is signed by a different key`. A bundle only
+helps while its swarms keep the same infohash; export a fresh one when channels stop
+connecting.
+
 ## No peers, or discovery fails
 
 `status` shows `peers: 0` for a long time, `phase` stays `connecting`, or the start fails

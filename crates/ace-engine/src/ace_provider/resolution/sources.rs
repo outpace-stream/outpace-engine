@@ -88,7 +88,7 @@ where
     fn id(&self) -> SourceId {
         match self {
             Self::Catalog(_) => SourceId::CATALOG,
-            Self::Resolver(_) => SourceId::RESOLVER,
+            Self::Resolver(lookup) => lookup.resolver.source_id(),
             Self::Peers(_) => SourceId::PEER,
         }
     }
@@ -412,7 +412,7 @@ where
     fn id(&self) -> SourceId {
         match self {
             Self::Catalog(_) => SourceId::CATALOG,
-            Self::Resolver(_) => SourceId::RESOLVER,
+            Self::Resolver(lookup) => lookup.resolver.source_id(),
         }
     }
 
@@ -545,7 +545,7 @@ where
     fn id(&self) -> SourceId {
         match self {
             Self::Catalog(_) => SourceId::CATALOG,
-            Self::Resolver(_) => SourceId::RESOLVER,
+            Self::Resolver(lookup) => lookup.resolver.source_id(),
             Self::Peers { .. } => SourceId::PEER,
         }
     }

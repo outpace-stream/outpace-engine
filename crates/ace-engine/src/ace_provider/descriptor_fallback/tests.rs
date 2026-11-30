@@ -39,6 +39,7 @@ fn row(stored_at: u64) -> String {
         &Stored {
             at: stored_at,
             info: info(7),
+            transport: None,
         },
     )
 }
@@ -63,7 +64,11 @@ fn private_file(path: &Path, bytes: &[u8]) {
 fn rows_round_trip_including_a_real_source_key() {
     let time = now();
     for info in [info(7), signed_info()] {
-        let stored = Stored { at: time, info };
+        let stored = Stored {
+            at: time,
+            info,
+            transport: None,
+        };
         let row = encode_row(&KEY, &stored);
         assert!(row.len() < 2048, "typical rows stay small: {}", row.len());
         let (key, restored) = parse_row(&row, time).unwrap().unwrap();
@@ -109,6 +114,7 @@ fn bounded_parser_rejects_corrupt_hostile_and_oversized_files() {
                 let mut stored = Stored {
                     at: time,
                     info: info(7),
+                    transport: None,
                 };
                 stored.info.trackers = vec!["u".into(); MAX_LIST_ITEMS + 1];
                 encode_row(&KEY, &stored)
@@ -124,6 +130,7 @@ fn bounded_parser_rejects_corrupt_hostile_and_oversized_files() {
             &Stored {
                 at: time,
                 info: info(7),
+                transport: None,
             },
         ));
     }
@@ -155,6 +162,7 @@ fn trim_keeps_the_most_recently_stored_entries() {
             Stored {
                 at,
                 info: info(marker),
+                transport: None,
             },
         );
     }
@@ -601,4 +609,54 @@ async fn a_cancelled_reopening_lookup_still_writes_what_it_owes() {
     assert!(store.lookup(KEY).await.is_none(), "evicted on disk");
     drop(store);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_kept_transport_round_trips_and_a_mismatched_one_is_dropped_with_the_row_kept() {
+    let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(1_048_576);
+    let signed = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
+    let time = now();
+    let stored = Stored {
+        at: time,
+        info: signed.clone(),
+        transport: Some(transport.clone().into()),
+    };
+    let encoded = encode_row(&KEY, &stored);
+    let (_, restored) = parse_row(&encoded, time).unwrap().unwrap();
+    assert_eq!(restored.transport.as_deref(), Some(transport.as_slice()));
+    assert_eq!(restored.info, signed);
+    // A transport that decodes to another descriptor: the row stays, the transport goes.
+    let other = Stored {
+        info: info(7),
+        ..stored
+    };
+    let (_, restored) = parse_row(&encode_row(&KEY, &other), time).unwrap().unwrap();
+    assert_eq!(restored.info, info(7));
+    assert!(restored.transport.is_none());
+    // Larger than the transport limit: the whole file is rejected, as any oversized field.
+    let huge = format!("{} {}", row(time), "00".repeat(MAX_TRANSPORT_BYTES + 1));
+    assert!(parse(&file(&[huge]), time).is_err());
+}
+
+#[test]
+fn only_a_noted_transport_that_decodes_to_the_recorded_descriptor_is_kept() {
+    let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(1_048_576);
+    let key = [0x5a; 20];
+    let signed = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
+    note_catalog_transport(key, &transport);
+    assert!(catalog_transport(&key, &signed).is_some());
+    assert!(
+        catalog_transport(&key, &info(7)).is_none(),
+        "another descriptor"
+    );
+    assert!(
+        catalog_transport(&[0x5b; 20], &signed).is_none(),
+        "another id"
+    );
+    note_catalog_transport([0x5c; 20], &vec![0; MAX_TRANSPORT_BYTES + 1]);
+    assert!(RECENT_TRANSPORTS
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(seen, _)| *seen != [0x5c; 20]));
 }

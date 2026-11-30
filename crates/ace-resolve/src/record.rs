@@ -674,7 +674,11 @@ fn strict_key(key: &[u8; 32]) -> Result<VerifyingKey, VerifyError> {
     Ok(verifying)
 }
 
-fn verify_strict(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Result<(), VerifyError> {
+pub(crate) fn verify_strict(
+    key: &[u8; 32],
+    message: &[u8],
+    signature: &[u8; 64],
+) -> Result<(), VerifyError> {
     strict_key(key)?
         .verify_strict(message, &Signature::from_bytes(signature))
         .map_err(|_| VerifyError::BadSignature)

@@ -42,9 +42,12 @@ Other environment variables parsed by the daemon include:
   the catalog: comma-separated `https://` URLs (plain `http://` only to loopback), each with
   optional `token-file=`, `token-env=`, `trust=` and `attesters=` options, at most 4. Resolver
   *i* starts *i* seconds after the catalog, or at once if the catalog has failed. Unset keeps
-  catalog-only resolution. Setting it in private mode fails startup. See the Resolvers wiki page.
+  catalog-only resolution. Setting it in private mode fails startup. Entries may also be
+  `file:///path` bundle files with optional `signer=`, `trust=` and `attesters=`; bundles
+  imported with `outpace descriptors import` (under `<OUTPACE_DATA_DIR>/bundles`) answer as
+  one more source after the listed ones. See the Resolvers wiki page.
 - `OUTPACE_RESOLVER_ATTESTERS` - trusted resolver attestation keys, comma-separated 64-hex
-  ed25519 public keys. A content-id answer from any configured resolver carrying a valid
+  ed25519 public keys. A content-id answer from any configured resolver or bundle carrying a valid
   attestation by one of them is accepted, whatever that resolver's `trust=` or `attesters=`.
   Unset trusts no attester, and a `trust=none` resolver is then asked for infohashes only.
 - `OUTPACE_BIND` - HTTP bind address, default `127.0.0.1:6878`. The API has no

@@ -347,7 +347,8 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     }
     config.proxy = crate::outbound_proxy::settings_from_env()?;
     config.catalog_hosts = catalog_hosts_from_env(std::env::var("OUTPACE_CATALOG_HOSTS"))?;
-    config.resolvers = crate::resolvers::ResolverSettings::from_env()?;
+    config.resolvers =
+        crate::resolvers::ResolverSettings::from_env()?.with_imported(&config.data_dir)?;
     crate::outbound_proxy::normalize_proxy_env(
         &mut config,
         bool_from_env("OUTPACE_ENABLE_INBOUND")?,

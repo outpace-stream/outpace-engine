@@ -2,8 +2,9 @@
 
 Status: **draft specification**, issue #613 (epic #610). Outpace implements the client
 side of the HTTP API (`GET /v1/resolve/{name}`, `GET /v1/info`), the record codec and the
-checks of §7.1 in its `ace-resolve` crate (#613). Relay mode (#614), bundles (#615) and
-`key:` names (#616) are built on the same code.
+checks of §7.1 in its `ace-resolve` crate (#613), and bundle files (§6) as a streaming
+validator, an index and a writer (#615), with `outpace descriptors export|import` and
+`file://` sources. Relay mode (#614) and `key:` names (#616) are built on the same code.
 
 The protocol turns a **name** into a **descriptor** that the client can check. It is
 designed by Outpace but does not depend on it: any project can run a resolver, write a

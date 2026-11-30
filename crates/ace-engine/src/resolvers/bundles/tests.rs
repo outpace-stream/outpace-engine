@@ -1,0 +1,331 @@
+//! Bundle sources and the imported store, against the specification's synthetic signed bundle
+//! (`tests/vectors/open-resolver/signed.resolver-bundle`, §11.6).
+
+use super::*;
+use crate::resolvers::tests::PLACEHOLDER_ID;
+use crate::resolvers::{ResolverSettings, BUNDLE_SOURCE};
+use ace_resolve::Namespace;
+
+const SIGNED: &[u8] =
+    include_bytes!("../../../../../tests/vectors/open-resolver/signed.resolver-bundle");
+const UNSIGNED: &[u8] =
+    include_bytes!("../../../../../tests/vectors/open-resolver/unsigned.resolver-bundle");
+/// The §11.1 bundle signer and resolver (attester) keys.
+const SIGNER: &str = "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1";
+const RESOLVER_KEY: &str = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
+/// `now` for the vectors (§11).
+const NOW: u64 = 1_796_083_200;
+
+fn temp_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "outpace-bundles-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn content_id() -> Name {
+    Name::parse(&format!("acestream:{PLACEHOLDER_ID}")).unwrap()
+}
+
+fn signer() -> [u8; 32] {
+    bundle::parse_key(SIGNER).unwrap()
+}
+
+/// Settings with one `file://` entry for `path` and `options`.
+fn settings(path: &Path, options: &str, attesters: Option<&str>) -> ResolverSettings {
+    ResolverSettings::parse(
+        Some(&format!("file://{} {options}", path.display())),
+        attesters,
+        &|_| None,
+        &|_| None,
+    )
+    .unwrap()
+}
+
+async fn resolve_at(resolvers: &Resolvers, name: &Name) -> Outcome<Answer, Miss> {
+    resolvers
+        .iter()
+        .last()
+        .unwrap()
+        .resolve(resolvers, name)
+        .await
+}
+
+fn found(outcome: Outcome<Answer, Miss>) -> Answer {
+    match outcome {
+        Outcome::Found(answer) => answer,
+        Outcome::NotFound { reason, .. } => panic!("expected found, got not found: {reason}"),
+        Outcome::Unavailable(miss) => panic!("expected found, got unavailable: {miss}"),
+        Outcome::NotApplicable => panic!("expected found, got not applicable"),
+    }
+}
+
+fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn a_signed_file_source_answers_with_bundle_provenance() {
+    let dir = temp_dir();
+    let path = write(&dir, "a.resolver-bundle", SIGNED);
+    let resolvers =
+        Resolvers::new(&settings(&path, &format!("signer={SIGNER}"), None)).with_clock(|| NOW);
+    let source = resolvers.iter().next().unwrap();
+    assert!(source.is_bundle());
+    assert_eq!(source.source_id(), BUNDLE_SOURCE);
+    assert!(source.serves(Namespace::AceStream) && source.serves(Namespace::Btih));
+    assert_eq!(
+        source.trust(Namespace::AceStream),
+        ace_resolve::Trust::Trusted
+    );
+    let answer = found(resolve_at(&resolvers, &content_id()).await);
+    assert_eq!(answer.vouch, Vouch::Source);
+    assert_eq!(answer.claim.origin, ace_resolve::record::Origin::Catalog);
+    // A name the bundle lacks is a definitive not-found from this source.
+    let other = Name::parse("acestream:1111111111111111111111111111111111111111").unwrap();
+    assert!(matches!(
+        resolve_at(&resolvers, &other).await,
+        Outcome::NotFound { .. }
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_expected_signer_refuses_unsigned_and_foreign_bundles() {
+    let dir = temp_dir();
+    let unsigned = write(&dir, "u.resolver-bundle", UNSIGNED);
+    let resolvers =
+        Resolvers::new(&settings(&unsigned, &format!("signer={SIGNER}"), None)).with_clock(|| NOW);
+    assert!(matches!(
+        resolve_at(&resolvers, &content_id()).await,
+        Outcome::Unavailable(_)
+    ));
+    let signed = write(&dir, "s.resolver-bundle", SIGNED);
+    let resolvers = Resolvers::new(&settings(&signed, &format!("signer={RESOLVER_KEY}"), None))
+        .with_clock(|| NOW);
+    assert!(matches!(
+        resolve_at(&resolvers, &content_id()).await,
+        Outcome::Unavailable(_)
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn trust_modes_apply_to_bundles_as_to_resolvers() {
+    let dir = temp_dir();
+    let path = write(&dir, "u.resolver-bundle", UNSIGNED);
+    // Unsigned but trusted: the user's explicit choice.
+    let trusted = Resolvers::new(&settings(&path, "", None)).with_clock(|| NOW);
+    assert_eq!(
+        found(resolve_at(&trusted, &content_id()).await).vouch,
+        Vouch::Source
+    );
+    // Not trusted, no attester: no voucher.
+    let untrusted = Resolvers::new(&settings(&path, "trust=none", None)).with_clock(|| NOW);
+    assert!(matches!(
+        resolve_at(&untrusted, &content_id()).await,
+        Outcome::Unavailable(Miss("no trusted voucher"))
+    ));
+    // Not trusted, but the entry's attestation is by a trusted key.
+    let attested =
+        Resolvers::new(&settings(&path, "trust=none", Some(RESOLVER_KEY))).with_clock(|| NOW);
+    assert_eq!(
+        found(resolve_at(&attested, &content_id()).await).vouch,
+        Vouch::Attester(bundle::parse_key(RESOLVER_KEY).unwrap())
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_changed_file_is_validated_again_and_a_broken_one_answers_nothing() {
+    let dir = temp_dir();
+    let path = write(&dir, "s.resolver-bundle", SIGNED);
+    let resolvers =
+        Resolvers::new(&settings(&path, &format!("signer={SIGNER}"), None)).with_clock(|| NOW);
+    found(resolve_at(&resolvers, &content_id()).await);
+    // A byte after the signature line rejects the whole file.
+    let mut broken = SIGNED.to_vec();
+    broken.extend_from_slice(b"{}\n");
+    std::fs::write(&path, &broken).unwrap();
+    assert!(matches!(
+        resolve_at(&resolvers, &content_id()).await,
+        Outcome::Unavailable(Miss("bundle unavailable"))
+    ));
+    // Repaired, it answers again; removed, it is unavailable.
+    std::fs::write(&path, SIGNED).unwrap();
+    found(resolve_at(&resolvers, &content_id()).await);
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(
+        resolve_at(&resolvers, &content_id()).await,
+        Outcome::Unavailable(_)
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_expired_entry_does_not_answer_from_a_valid_file() {
+    let dir = temp_dir();
+    let path = write(&dir, "s.resolver-bundle", SIGNED);
+    // 60 days on: the attestation expired, the file itself is still valid.
+    let resolvers = Resolvers::new(&settings(&path, &format!("signer={SIGNER}"), None))
+        .with_clock(|| NOW + 60 * 86_400);
+    assert!(matches!(
+        resolve_at(&resolvers, &content_id()).await,
+        Outcome::Unavailable(Miss("entry failed its checks"))
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn file_entries_parse_and_reject_bad_options() {
+    let parse = |raw: &str| ResolverSettings::parse(Some(raw), None, &|_| None, &|_| None);
+    let settings = parse(&format!(
+        "file:///srv/a.resolver-bundle signer={}, file:///srv/b.resolver-bundle trust=none",
+        SIGNER.to_uppercase()
+    ))
+    .unwrap();
+    assert_eq!(settings.resolvers.len(), 2);
+    let first = &settings.resolvers[0].bundles[0];
+    assert_eq!(first.path, PathBuf::from("/srv/a.resolver-bundle"));
+    assert_eq!(first.signer, Some(signer()));
+    assert!(!settings.resolvers[1].bundles[0].trust.vouches);
+    for (raw, reason) in [
+        ("file://host/a", "no host"),
+        ("file:///a?x=1", "no query"),
+        ("file:///a token-env=T", "takes no token"),
+        ("file:///a signer=00", "signer is a 64-hex"),
+        ("file:///a bogus=1", "unknown bundle option"),
+        ("file:///a trust=none attesters=8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394", "drop trust=none"),
+        ("file:///a, file:///a", "listed twice"),
+        ("https://r.example.invalid signer=00", "signer is for file://"),
+    ] {
+        let error = parse(raw).unwrap_err();
+        assert!(error.contains(reason), "{raw}: {error}");
+    }
+}
+
+#[test]
+fn imports_are_validated_named_by_signer_and_bounded() {
+    let store = temp_dir().join("bundles");
+    let sources = temp_dir();
+    let signed = write(&sources, "s", SIGNED);
+    let unsigned = write(&sources, "u", UNSIGNED);
+    // A signed import under its expected key.
+    let first = import(&store, &signed, Some(signer()), true, NOW).unwrap();
+    assert_eq!(
+        (first.entries, first.replaced, first.signed_by),
+        (2, 0, None)
+    );
+    assert_eq!(
+        first.path.file_name().unwrap().to_str().unwrap(),
+        format!("signed-{SIGNER}.resolver-bundle")
+    );
+    // The same signer again, now attested-only: it replaces the first.
+    let second = import(&store, &signed, Some(signer()), false, NOW).unwrap();
+    assert_eq!(second.replaced, 1);
+    assert!(!first.path.exists());
+    // Unsigned, and signed without an expected key: integrity only.
+    let third = import(&store, &unsigned, None, true, NOW).unwrap();
+    assert!(third
+        .path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("unsigned-"));
+    let fourth = import(&store, &signed, None, true, NOW).unwrap();
+    assert_eq!(fourth.signed_by, Some(signer()));
+    let listed = list_imported(&store).unwrap();
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0].signer, Some(signer()));
+    assert!(!listed[0].trust.vouches);
+    assert!(listed[1..]
+        .iter()
+        .all(|config| config.signer.is_none() && config.trust.vouches));
+    // Files with other names are ignored.
+    write(&store, "notes.txt", b"x");
+    assert_eq!(list_imported(&store).unwrap().len(), 3);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&store), 0o700);
+        assert_eq!(mode(&second.path), 0o600);
+    }
+    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(sources).unwrap();
+}
+
+#[test]
+fn a_rejected_import_stores_nothing_and_a_full_store_refuses_more() {
+    let store = temp_dir().join("bundles");
+    let sources = temp_dir();
+    let unsigned = write(&sources, "u", UNSIGNED);
+    // Expecting a signer, an unsigned bundle is rejected as a whole.
+    let error = import(&store, &unsigned, Some(signer()), true, NOW).unwrap_err();
+    assert!(
+        matches!(error, ImportError::Bundle(BundleError::Unsigned)),
+        "{error}"
+    );
+    let mut broken = SIGNED.to_vec();
+    broken.push(b'x');
+    let broken = write(&sources, "b", &broken);
+    assert!(import(&store, &broken, None, true, NOW).is_err());
+    assert!(list_imported(&store).unwrap().is_empty());
+    // Fill the store with distinct unsigned bundles: each differs in its header's `created`.
+    let body = &UNSIGNED[UNSIGNED.iter().position(|b| *b == b'\n').unwrap() + 1..];
+    for index in 0..=MAX_IMPORTED {
+        let mut bytes =
+            format!("{{\"format\":\"open-resolver-bundle\",\"version\":1,\"created\":{index}}}\n")
+                .into_bytes();
+        bytes.extend_from_slice(body);
+        let path = write(&sources, &format!("n{index}"), &bytes);
+        let result = import(&store, &path, None, true, NOW);
+        if index < MAX_IMPORTED {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(ImportError::Full)));
+        }
+    }
+    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(sources).unwrap();
+}
+
+#[tokio::test]
+async fn imported_bundles_answer_as_one_more_source_after_the_listed_ones() {
+    let data = temp_dir();
+    let sources = temp_dir();
+    let signed = write(&sources, "s", SIGNED);
+    import(&imported_dir(&data), &signed, Some(signer()), true, NOW).unwrap();
+    let settings = ResolverSettings::parse(
+        Some("https://resolver.example.invalid"),
+        None,
+        &|_| None,
+        &|_| None,
+    )
+    .unwrap()
+    .with_imported(&data)
+    .unwrap();
+    assert_eq!(settings.imported.len(), 1);
+    assert!(settings.has_sources() && !settings.is_empty());
+    let resolvers = Resolvers::new(&settings).with_clock(|| NOW);
+    let sources_list: Vec<_> = resolvers.iter().map(Resolver::source_id).collect();
+    assert_eq!(
+        sources_list,
+        [ace_resolve::SourceId::RESOLVER, BUNDLE_SOURCE]
+    );
+    let answer = found(resolve_at(&resolvers, &content_id()).await);
+    assert_eq!(answer.vouch, Vouch::Source);
+    // Attesters with only imported bundles are allowed; with nothing at all they are not.
+    let attesters_only =
+        ResolverSettings::parse(None, Some(RESOLVER_KEY), &|_| None, &|_| None).unwrap();
+    assert!(attesters_only.clone().with_imported(&data).is_ok());
+    assert!(attesters_only.with_imported(&sources).is_err());
+    std::fs::remove_dir_all(data).unwrap();
+    std::fs::remove_dir_all(sources).unwrap();
+}

@@ -44,10 +44,45 @@ pub enum Command {
     Play(PlayArgs),
     /// Check that a running daemon answers /healthz; exit 0 if healthy, 1 otherwise.
     Healthcheck(HealthcheckArgs),
+    /// Export or import descriptor bundles, to share resolved descriptors offline.
+    #[command(subcommand)]
+    Descriptors(DescriptorsCommand),
     /// Install, remove, or run outpace as a Windows service.
     #[cfg(windows)]
     #[command(subcommand)]
     Service(ServiceCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DescriptorsCommand {
+    /// Write the saved catalog descriptors and the imported bundles' entries as one bundle.
+    Export(ExportArgs),
+    /// Check a bundle file as a whole and add it to the imported bundles.
+    Import(ImportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Write the bundle to this file (owner-private) instead of standard output.
+    #[arg(long)]
+    pub out: Option<std::path::PathBuf>,
+    /// Sign the bundle with the ed25519 seed in this file (32 bytes, raw or 64 hex).
+    #[arg(long)]
+    pub sign_key: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct ImportArgs {
+    /// The bundle file.
+    pub file: std::path::PathBuf,
+    /// Require a valid signature by this ed25519 public key (64 hex). Without it the bundle's
+    /// content-id mappings carry "unsigned bundle" provenance.
+    #[arg(long)]
+    pub signer: Option<String>,
+    /// Whether the bundle vouches for content ids on its own (acestream), or only through
+    /// attestations by keys in OUTPACE_RESOLVER_ATTESTERS (none).
+    #[arg(long, default_value = "acestream", value_parser = ["acestream", "none"])]
+    pub trust: String,
 }
 
 #[derive(Debug, Args)]
@@ -197,12 +232,120 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Broadcast(args) => run_broadcast(args).await,
         Command::Play(args) => run_play(args).await,
         Command::Healthcheck(args) => run_healthcheck(args),
+        Command::Descriptors(command) => tokio::task::block_in_place(|| run_descriptors(command)),
         #[cfg(windows)]
         Command::Service(command) => tokio::task::block_in_place(|| match command {
             ServiceCommand::Install => crate::win_service::install(),
             ServiceCommand::Uninstall => crate::win_service::uninstall(),
             ServiceCommand::Run => crate::win_service::run(),
         }),
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+fn run_descriptors(command: DescriptorsCommand) -> Result<(), Box<dyn std::error::Error>> {
+    let config = crate::runtime::config_from_env()?;
+    let imported_dir = crate::resolvers::bundles::imported_dir(&config.data_dir);
+    match command {
+        DescriptorsCommand::Export(args) => {
+            let seed = args
+                .sign_key
+                .as_deref()
+                .map(crate::descriptor_bundles::read_signing_seed)
+                .transpose()?;
+            let (bytes, summary) = crate::descriptor_bundles::export(
+                &config.descriptor_fallback_dir(),
+                &imported_dir,
+                seed.as_ref(),
+                unix_now(),
+            )?;
+            match &args.out {
+                Some(path) => crate::descriptor_bundles::write_private_file(path, &bytes)?,
+                None => {
+                    use std::io::Write;
+                    let mut stdout = std::io::stdout().lock();
+                    stdout.write_all(&bytes)?;
+                    stdout.flush()?;
+                }
+            }
+            eprintln!(
+                "outpace descriptors: exported {} saved catalog descriptor(s) and {} imported entr{}",
+                summary.catalog,
+                summary.imported,
+                if summary.imported == 1 { "y" } else { "ies" }
+            );
+            match seed {
+                Some(seed) => eprintln!(
+                    "outpace descriptors: signed by {}; import it with --signer set to that key",
+                    hex::encode(ace_resolve::bundle::public_key(&seed))
+                ),
+                None => eprintln!(
+                    "outpace descriptors: unsigned; sign it with --sign-key so an importer can check who made it"
+                ),
+            }
+            if summary.without_transport > 0 {
+                eprintln!(
+                    "outpace descriptors: {} saved descriptor(s) were stored by an older version without their transport; they are exported after the catalog answers for them again",
+                    summary.without_transport
+                );
+            }
+            if summary.unusable + summary.skipped + summary.unreadable_bundles > 0 {
+                eprintln!(
+                    "outpace descriptors: left out {} expired or unusable, {} duplicate or untrusted entr{}, {} unreadable bundle(s)",
+                    summary.unusable,
+                    summary.skipped,
+                    if summary.skipped == 1 { "y" } else { "ies" },
+                    summary.unreadable_bundles
+                );
+            }
+            Ok(())
+        }
+        DescriptorsCommand::Import(args) => {
+            let signer = args
+                .signer
+                .as_deref()
+                .map(|key| {
+                    ace_resolve::bundle::parse_key(&key.trim().to_ascii_lowercase())
+                        .filter(ace_resolve::record::is_strict_key)
+                        .ok_or("--signer must be a 64-hex ed25519 public key")
+                })
+                .transpose()?;
+            let imported = crate::resolvers::bundles::import(
+                &imported_dir,
+                &args.file,
+                signer,
+                args.trust == "acestream",
+                unix_now(),
+            )?;
+            eprintln!(
+                "outpace descriptors: imported {} entr{} into {}",
+                imported.entries,
+                if imported.entries == 1 { "y" } else { "ies" },
+                imported.path.display()
+            );
+            if imported.replaced > 0 {
+                eprintln!("outpace descriptors: replaced the earlier bundle from the same signer");
+            }
+            if signer.is_none() {
+                if imported.signed_by.is_some() {
+                    eprintln!(
+                        "outpace descriptors: warning: the bundle is signed, but without --signer the signature only proves the file is intact"
+                    );
+                }
+                if args.trust == "acestream" {
+                    eprintln!(
+                        "outpace descriptors: warning: unsigned import trusted for content ids: whoever made this file decides what those ids play; pass --signer to check who made it"
+                    );
+                }
+            }
+            eprintln!("outpace descriptors: restart outpace serve to use a newly imported bundle");
+            Ok(())
+        }
     }
 }
 
