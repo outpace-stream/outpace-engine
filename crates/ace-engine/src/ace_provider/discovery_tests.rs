@@ -4,6 +4,8 @@ use ace_swarm::discover::discover_peers_from_sources_incremental;
 use ace_swarm::discover::MAX_DISCOVERY_PEERS;
 use std::sync::atomic::AtomicBool;
 
+mod sparse_recovery;
+
 fn info() -> StreamInfo {
     StreamInfo {
         protection: None,

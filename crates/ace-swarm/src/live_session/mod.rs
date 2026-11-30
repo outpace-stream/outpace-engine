@@ -405,6 +405,7 @@ async fn follow_live_session_inner(
         candidates.learn(addr, kind);
     }
     let mut continuity: Option<Continuity> = None;
+    let mut last_sparse_rediscovery_output = 0;
     // One owned discovery attempt can finish while learned candidates are retried.
     // Acquire the leech producer lease once for the whole session. `store` is created here and
     // reused across every reconnect (preserving buffered pieces, exactly like the old idempotent
@@ -592,7 +593,7 @@ async fn follow_live_session_inner(
             }
             FollowEnd::PoolStale { stalled, lost } => {
                 peer_count.store(0, Ordering::Relaxed);
-                for addr in stalled {
+                for &addr in &stalled {
                     candidates.failed(addr, Instant::now());
                 }
                 crate::alog!(
@@ -600,6 +601,25 @@ async fn follow_live_session_inner(
                     candidates.learned_counts().0,
                     candidates.learned_counts().1
                 );
+                let output = continuity.as_ref().map_or(0, |c| c.emitted);
+                // The only known peer can keep reconnecting with a valid window
+                // while withholding the next piece. Let discovery wake its cooldown
+                // wait once per outage. Known alternatives use the usual retry path.
+                if output > last_sparse_rediscovery_output
+                    && rediscovery.is_none()
+                    && !seed.peer_policy.is_private()
+                    && !tx.is_closed()
+                    && matches!(stalled.as_slice(), [addr] if candidates.is_only_cooling(*addr, Instant::now()))
+                {
+                    last_sparse_rediscovery_output = output;
+                    let options = background_discovery_options();
+                    crate::alog!(
+                        "[ace] sole-upstream rediscovery: target={} dht_budget={:?}",
+                        options.peer_target,
+                        options.dht_budget
+                    );
+                    *rediscovery = Some(DiscoveryRun::start(&discovery, options));
+                }
             }
         }
     }
