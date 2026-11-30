@@ -38,6 +38,13 @@ Other environment variables parsed by the daemon include:
   most `512`. A saved descriptor is used only when the catalog is unreachable or every host
   gave an unusable reply, never after a rejection or not-found, and a fresh catalog answer
   always replaces it. It takes precedence over the BEP-9 fallback and is off in private mode.
+- `OUTPACE_RESOLVERS` - optional open resolvers asked for content ids and infohashes after
+  the catalog: comma-separated `https://` URLs (plain `http://` only to loopback), each with
+  optional `token-file=`, `token-env=`, `trust=` and `attesters=` options, at most 4. Resolver
+  *i* starts *i* seconds after the catalog, or at once if the catalog has failed. Unset keeps
+  catalog-only resolution. Setting it in private mode fails startup. See the Resolvers wiki page.
+- `OUTPACE_RESOLVER_ATTESTERS` - trusted resolver attestation keys, comma-separated 64-hex
+  ed25519 public keys, used for resolvers listed with `trust=none`. Unset trusts no attester.
 - `OUTPACE_BIND` - HTTP bind address, default `127.0.0.1:6878`. The API has no
   authentication, and `/streams` lists the IP address of every client watching each stream
   ([stream clients](native-api.md#stream-clients)), so anyone who can reach this address can
