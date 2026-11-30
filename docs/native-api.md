@@ -396,8 +396,10 @@ daemon's own broadcast), `local` (`local:` descriptors) or `transport-url`; `nam
 `acestream` (content id), `btih` (bare infohash) or `null` for selectors that are not names.
 `saved_age_s` is non-null only when the catalog was unreachable and the saved
 last-known-good descriptor was used; it is that descriptor's age in seconds. Labels never
-carry an id, host or URL. `resolution` is absent while a stream is still starting, and `null`
-for providers that do not report it.
+carry an id, host or URL. `resolution` is absent only from the attempt-record response given
+before a session exists (while resolving, or after a failed start); once a session exists it
+is present, also while connecting or buffering, and `null` for providers that do not report
+it.
 
 `normalization` is `null` on raw sources, including when only HLS-only conversion
 is enabled. Shared live-TS normalization exposes one latest snapshot, for example

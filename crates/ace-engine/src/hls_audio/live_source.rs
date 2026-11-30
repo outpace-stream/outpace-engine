@@ -93,6 +93,8 @@ struct LiveSource {
     state: PlaybackStateHandle,
     stats: StatsHandle,
     metadata: ace_swarm::types::StreamMetadata,
+    /// Where the upstream descriptor came from, captured with `metadata`.
+    resolution: Option<crate::provider::ResolutionProvenance>,
     gap: bool,
 }
 #[async_trait]
@@ -121,6 +123,9 @@ impl TsSource for LiveSource {
     fn metadata(&self) -> ace_swarm::types::StreamMetadata {
         self.metadata.clone()
     }
+    fn resolution(&self) -> Option<crate::provider::ResolutionProvenance> {
+        self.resolution
+    }
     fn chunk_generation(&self) -> Option<u64> {
         self.receiver.delivered_generation()
     }
@@ -138,6 +143,7 @@ pub(crate) fn spawn(
     tracker: &CleanupTracker,
 ) -> Box<dyn TsSource> {
     let metadata = source.metadata();
+    let resolution = source.resolution();
     let cached = Arc::new(Mutex::new(source.stats()));
     let stats = source
         .stats_handle()
@@ -199,6 +205,7 @@ pub(crate) fn spawn(
         state,
         stats,
         metadata,
+        resolution,
         gap: false,
     })
 }
@@ -754,5 +761,47 @@ mod tests {
             state.snapshot().phase,
             PlaybackPhase::Failed(Failure::Unsupported)
         );
+    }
+
+    /// Provenance recorded on the provider's source survives the admission and normalising
+    /// wrappers, which the session reads it through (#612).
+    #[tokio::test]
+    async fn normalised_output_reports_the_upstream_resolution() {
+        struct Resolved;
+        #[async_trait]
+        impl TsSource for Resolved {
+            async fn next(&mut self) -> Option<Bytes> {
+                std::future::pending().await
+            }
+            fn stats(&self) -> SourceStats {
+                SourceStats::default()
+            }
+            fn resolution(&self) -> Option<crate::provider::ResolutionProvenance> {
+                Some(crate::provider::ResolutionProvenance {
+                    source: "catalog",
+                    namespace: Some("acestream"),
+                    saved_age_secs: None,
+                })
+            }
+        }
+        let tracker = crate::manager::CleanupTracker::default();
+        let admission = crate::admission::Admission::new(1);
+        let source = Box::new(crate::admission::Source {
+            inner: Box::new(Resolved),
+            _reservation: admission.reserve().unwrap(),
+        });
+        let expected = source.resolution();
+        assert!(expected.is_some(), "the admission wrapper forwards it");
+        let mut output = spawn(
+            source,
+            crate::hls_audio::PreparedNormalizer {
+                executable: "/not/an/executable".into(),
+            },
+            Duration::from_secs(5),
+            &tracker,
+        );
+        assert_eq!(output.resolution(), expected);
+        output.shutdown().await;
+        assert!(tracker.drain().await);
     }
 }

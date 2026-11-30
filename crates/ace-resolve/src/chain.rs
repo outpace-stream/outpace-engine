@@ -119,10 +119,12 @@ pub struct Stale<'a, C> {
 pub enum Ended<E> {
     /// No source in this slot, or it does not serve the namespace.
     Absent,
-    /// Never started. Only seen while the lookup runs.
+    /// Never started: a fallback still waiting when the lookup had nothing else left to run.
     NotStarted,
-    /// It found an answer, but is not trusted for this vouched namespace.
-    Untrusted,
+    /// The source is not trusted for this vouched namespace, so it does not apply (spec
+    /// §7.2): a found answer from it is ignored, and its not-found or unavailable answer does
+    /// not count toward the combined outcome.
+    NotApplicable,
     /// It found an answer that failed the check.
     Rejected(E),
     NotFound {
@@ -166,7 +168,7 @@ impl<E, const N: usize> Failed<E, N> {
         let mut applicable = false;
         for ended in &self.ended {
             match ended {
-                Ended::Absent | Ended::Untrusted => {}
+                Ended::Absent | Ended::NotApplicable => {}
                 Ended::NotFound { ttl: given, .. } => {
                     applicable = true;
                     ttl = match (ttl, *given) {
@@ -260,10 +262,14 @@ where
                 ended[index] = Ended::NotStarted;
             }
         }
-        let accept = |index: usize, answer: &S::Answer| -> Result<(), Ended<S::Error>> {
+        // Whether an entry's answers can count for this name at all.
+        let applies = |index: usize| {
             let (_, trust) = labels[index].expect("a started entry has a label");
-            if vouched && trust < Trust::Trusted {
-                return Err(Ended::Untrusted);
+            !vouched || trust >= Trust::Trusted
+        };
+        let accept = |index: usize, answer: &S::Answer| -> Result<(), Ended<S::Error>> {
+            if !applies(index) {
+                return Err(Ended::NotApplicable);
             }
             check(name, answer).map_err(Ended::Rejected)
         };
@@ -275,9 +281,13 @@ where
         let resolve_entry = |index: usize, source: S| async move {
             (index, Done::Answer(source.resolve(name).await))
         };
-        let retry_entry = |index: usize, source: S| async move {
-            let fresh = tokio::time::timeout(RETRY_BUDGET, source.retry(name)).await;
-            (index, Done::Retried(fresh.ok().flatten()))
+        // The retry starts here, as soon as it is claimed: only its wait is a future.
+        let retry_entry = |index: usize, source: S| {
+            let retry = source.retry(name);
+            async move {
+                let fresh = tokio::time::timeout(RETRY_BUDGET, retry).await;
+                (index, Done::Retried(fresh.ok().flatten()))
+            }
         };
 
         let began = Instant::now();
@@ -331,7 +341,11 @@ where
                                 // Forgotten meanwhile: ask in the foreground.
                                 Remembered::No => {}
                                 Remembered::Outage => {
-                                    ended[index] = Ended::Unavailable(None);
+                                    ended[index] = if applies(index) {
+                                        Ended::Unavailable(None)
+                                    } else {
+                                        Ended::NotApplicable
+                                    };
                                     held = Some(copy);
                                     continue;
                                 }
@@ -433,7 +447,11 @@ where
                 Done::Answer(outcome) => outcome,
                 Done::Retried(Some(answer)) => Outcome::Found(answer),
                 Done::Retried(None) => {
-                    ended[index] = Ended::Unavailable(None);
+                    ended[index] = if applies(index) {
+                        Ended::Unavailable(None)
+                    } else {
+                        Ended::NotApplicable
+                    };
                     continue;
                 }
             };
@@ -447,6 +465,7 @@ where
                     }
                     Err(ended) => ended,
                 },
+                _ if !applies(index) => Ended::NotApplicable,
                 Outcome::NotFound { ttl, reason } => Ended::NotFound { ttl, reason },
                 Outcome::Unavailable(reason) => Ended::Unavailable(Some(reason)),
             };

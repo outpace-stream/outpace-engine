@@ -62,8 +62,10 @@ where
         namespace == Namespace::AceStream
     }
 
-    /// The catalog vouches for content ids; peers only by the user's opt-in, which is the
-    /// only way this source is built.
+    /// The catalog vouches for content ids. Peers have no check that binds a raw transport
+    /// hash to an `acestream:` name (spec §2.6), so the user's explicit opt-in
+    /// (`OUTPACE_BEP9_CONTENT_ID_FALLBACK`), the only way this source is built, stands in for
+    /// trust until such a check exists. Their answers still never enter catalog-only stores.
     fn trust(&self, _namespace: Namespace) -> Trust {
         Trust::Trusted
     }
@@ -84,21 +86,17 @@ where
         _name: &Name,
     ) -> impl std::future::Future<Output = Option<ContentIdAnswer>> + Send {
         let retry = match self {
-            Self::Catalog(catalog) => Some((
-                catalog.provider,
-                retry_catalog(
-                    catalog.provider.descriptor_fallback.clone(),
-                    catalog.key,
-                    catalog.catalog,
-                ),
+            Self::Catalog(catalog) => Some(retry_catalog(
+                catalog.provider.descriptor_fallback.clone(),
+                catalog.key,
+                catalog.catalog,
             )),
             Self::Peers(_) => None,
         };
         async move {
-            let (provider, fresh) = retry?;
-            let info = fresh.await.ok()?;
+            let info = retry?.await.ok()?;
             crate::alog!("[ace] resolved content id via catalog");
-            provider.infohash_index.put(info.clone());
+            // The retry task already saved it; the resolver indexes it by provenance.
             Some(Ok(ContentIdStep::Resolved(ResolvedContentId::Catalog(
                 info,
             ))))
@@ -142,9 +140,7 @@ where
                     return Outcome::Found(Err(ProviderStartFailure::from(error)));
                 }
                 crate::alog!("[ace] resolved content id via catalog");
-                provider.infohash_index.put(info.clone());
-                // A fresh result always replaces the stored one: live infohashes rotate.
-                provider.descriptor_fallback.record(key, &info);
+                // The resolver indexes and saves it, gated on its provenance.
                 return Outcome::Found(Ok(ContentIdStep::Resolved(ResolvedContentId::Catalog(
                     info,
                 ))));

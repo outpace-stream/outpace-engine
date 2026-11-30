@@ -383,6 +383,10 @@ impl AceProvider {
                 if let Freshness::Saved { age } = provenance.freshness {
                     log_saved_descriptor(age);
                 }
+                if let Ok(ContentIdStep::Resolved(ResolvedContentId::Catalog(info))) = &answer {
+                    // A fresh result always replaces the stored one: live infohashes rotate.
+                    self.store_catalog_answer(&provenance, Some(key), info);
+                }
                 answer.map(|step| (step, traced(provenance)))
             }
             Resolution::Failed(failed) => Err(content_id_failure(failed)),
@@ -644,7 +648,7 @@ impl AceProvider {
                 answer: InfohashAnswer::Descriptor(info),
                 provenance,
             }) => {
-                self.infohash_index.put(info.clone());
+                self.store_catalog_answer(&provenance, None, &info);
                 crate::alog!("[ace] resolved infohash via authenticated catalog");
                 return Ok((InfohashStep::Resolved(info), traced(provenance)));
             }
@@ -690,6 +694,25 @@ impl AceProvider {
             StartFailureKind::Resolution(kind),
             error,
         ))
+    }
+
+    /// Record a catalog descriptor in the stores that hold only catalog answers: the infohash
+    /// index and, for a content id `key`, the saved descriptors. Only an answer fresh from
+    /// the catalog enters them: a saved copy is never re-stored and another source's answer
+    /// never promoted, whatever it claims (spec §7.3).
+    fn store_catalog_answer(
+        &self,
+        provenance: &Provenance,
+        key: Option<[u8; 20]>,
+        info: &StreamInfo,
+    ) {
+        if !provenance.is_fresh_from(SourceId::CATALOG) {
+            return;
+        }
+        self.infohash_index.put(info.clone());
+        if let Some(key) = key {
+            self.descriptor_fallback.record(key, info);
+        }
     }
 
     pub(super) fn remember_infohash_failure(&self, requested: [u8; 20]) {
@@ -822,7 +845,10 @@ impl AceProvider {
     ) -> Result<VodInfo, ProviderError> {
         if id.starts_with("local:") {
             return match self.local_descriptors.get(id) {
-                Some(crate::local_descriptors::LocalDescriptor::Vod(info)) => Ok(info.clone()),
+                Some(crate::local_descriptors::LocalDescriptor::Vod(info)) => {
+                    log_provenance(&local(LOCAL, None));
+                    Ok(info.clone())
+                }
                 Some(_) => Err(ProviderError::Unresolvable(
                     "local_descriptor_is_not_vod".into(),
                 )),
@@ -831,7 +857,7 @@ impl AceProvider {
                 )),
             };
         }
-        let bytes = if let Some(content_id) = id.strip_prefix("cid:") {
+        let (bytes, resolution) = if let Some(content_id) = id.strip_prefix("cid:") {
             let key =
                 hex20(content_id).map_err(|_| ProviderError::Backend("bad content-id".into()))?;
             self.content_id_transport_with_catalog(key, catalog).await?
@@ -841,9 +867,10 @@ impl AceProvider {
                     "remote_descriptor_disabled_in_private_mode".into(),
                 ));
             }
-            transport_bytes_from_url(&url)
+            let bytes = transport_bytes_from_url(&url)
                 .await
-                .map_err(ProviderError::from)?
+                .map_err(ProviderError::from)?;
+            (bytes, local(TRANSPORT_URL, None))
         } else if id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ProviderError::Backend(
                 "a bare infohash is not a VOD target (no descriptor with piece hashes)".into(),
@@ -853,17 +880,22 @@ impl AceProvider {
                 "id must be cid:<40hex> or a transport-url id for VOD".into(),
             ));
         };
-        vod_info_from_transport(&bytes).map_err(ProviderError::from)
+        let info = vod_info_from_transport(&bytes).map_err(ProviderError::from)?;
+        // Only a descriptor that decoded is reported as resolved.
+        log_provenance(&resolution);
+        Ok(info)
     }
 
     async fn content_id_transport_with_catalog(
         &self,
         key: [u8; 20],
         catalog: impl std::future::Future<Output = Result<Vec<u8>, ResolveError>> + Send,
-    ) -> Result<Vec<u8>, ProviderError> {
+    ) -> Result<Traced<Vec<u8>>, ProviderError> {
         if let Some(bytes) = self.seed_registry.broadcast_transport_for_content_id(&key) {
-            log_provenance(&local(BROADCAST, Some(Namespace::AceStream)));
-            return Ok(bytes.as_ref().clone());
+            return Ok((
+                bytes.as_ref().clone(),
+                local(BROADCAST, Some(Namespace::AceStream)),
+            ));
         }
         let private = self.peer_policy.is_private();
         if private && !self.bep9_content_id_fallback {
@@ -889,8 +921,7 @@ impl AceProvider {
             .await
         {
             Resolution::Found(Answered { answer, provenance }) => {
-                log_provenance(&traced(provenance));
-                answer
+                answer.map(|bytes| (bytes, traced(provenance)))
             }
             Resolution::Failed(Failed {
                 ended: [catalog, peers],
@@ -936,10 +967,10 @@ impl AceProvider {
 /// The start failure for a content-id lookup that found no answer.
 fn content_id_failure(failed: Failed<ContentIdMiss, 2>) -> ProviderStartFailure {
     if let Some(miss) = failed.saved_error {
-        return match miss {
-            ContentIdMiss::Saved(error) => ProviderStartFailure::from(error),
-            ContentIdMiss::Catalog(_) | ContentIdMiss::NoPeer => no_metadata_peer(),
+        let ContentIdMiss::Saved(error) = miss else {
+            unreachable!("only SavedDescriptors reports a saved error, always as Saved");
         };
+        return ProviderStartFailure::from(error);
     }
     let [catalog, peers] = failed.ended;
     // Opted-in peers run last: their failure is the start's.

@@ -244,7 +244,7 @@ async fn vouched_names_ignore_untrusted_sources_but_self_checking_names_do_not()
             .resolve(accept_all)
             .await,
     );
-    assert!(matches!(failure.ended, [Ended::Untrusted]));
+    assert!(matches!(failure.ended, [Ended::NotApplicable]));
     assert_eq!(
         failure.combined(),
         Combined::Unavailable,
@@ -553,11 +553,63 @@ fn combined_outcomes_follow_the_spec() {
     };
     assert_eq!(mixed.combined(), Combined::Unavailable);
     let untrusted_ignored = Failed {
-        ended: [not_found(None), Ended::Untrusted],
+        ended: [not_found(None), Ended::NotApplicable],
         saved_error: None,
     };
     assert_eq!(
         untrusted_ignored.combined(),
         Combined::NotFound { ttl: None }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn untrusted_sources_do_not_count_toward_a_vouched_outcome() {
+    let log = log();
+    let name = acestream();
+    let mut relay = Scripted::new("relay", Duration::ZERO, Script::Unavailable, &log);
+    relay.trust = Trust::Untrusted;
+    let chain = Chain::new(
+        &name,
+        [
+            Some(Entry::new(
+                Scripted::new(
+                    "catalog",
+                    Duration::ZERO,
+                    Script::NotFound(Some(60 * MS)),
+                    &log,
+                ),
+                Start::Now,
+            )),
+            Some(Entry::new(relay, Start::Now)),
+        ],
+    );
+    let failure = failed(chain.resolve(accept_all).await);
+    assert!(matches!(
+        failure.ended,
+        [Ended::NotFound { .. }, Ended::NotApplicable]
+    ));
+    assert_eq!(
+        failure.combined(),
+        Combined::NotFound { ttl: Some(60 * MS) },
+        "an untrusted source's unavailability does not make a vouched name unavailable"
+    );
+
+    // For a self-checking name the same source applies, and its unavailability counts.
+    let mut relay = Scripted::new("relay", Duration::ZERO, Script::Unavailable, &log);
+    relay.trust = Trust::Untrusted;
+    let btih = Name::Btih([7; 20]);
+    let chain = Chain::new(
+        &btih,
+        [
+            Some(Entry::new(
+                Scripted::new("catalog", Duration::ZERO, Script::NotFound(None), &log),
+                Start::Now,
+            )),
+            Some(Entry::new(relay, Start::Now)),
+        ],
+    );
+    assert_eq!(
+        failed(chain.resolve(accept_all).await).combined(),
+        Combined::Unavailable
     );
 }
