@@ -1,0 +1,22 @@
+[package]
+name = "ace-resolve"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+description = "Name resolution for outpace: names, records, sources and the chain policy"
+
+[features]
+# Lets dependent crates' tests age and inspect a down-memory. Never enabled in a build.
+test-support = []
+
+[dependencies]
+# Stagger timers and down-memory clocks; already linked by every other crate.
+tokio = { version = "1", features = ["time"] }
+# Running sources concurrently; already linked through `futures`.
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+# `sha256:` content hashes (already a dependency of ace-wire and ace-engine).
+sha2 = "0.11"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "test-util", "time"] }
