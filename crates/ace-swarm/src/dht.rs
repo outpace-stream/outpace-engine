@@ -4,7 +4,9 @@
 //!
 //! This is a focused, time-bounded *lookup client* (not a full routing-table node): it
 //! bootstraps off the well-known routers, walks closer to the target collecting `nodes`,
-//! and harvests any `values` (peers) it's handed along the way.
+//! and harvests any `values` (peers) it's handed along the way. The same walk also drives
+//! BEP-44 `get`/`put` for mutable and immutable items ([`item`]); being a client only,
+//! outpace never stores items for other nodes.
 
 use crate::resolver::Resolver;
 use ace_wire::bencode::Bencode;
@@ -141,6 +143,12 @@ pub struct GetPeersResponse {
     /// The KRPC transaction id (`t`) this reply echoes, used to correlate it against the
     /// outbound query it answers. Empty if the response omitted `t`.
     pub txid: Vec<u8>,
+    /// The responding node's id (`r.id`), when it is 20 bytes. A BEP-44 `put` uses it to
+    /// pick the nodes closest to the item's target.
+    pub id: Option<[u8; 20]>,
+    /// A BEP-44 item (`r.v`, with `k`, `seq` and `sig` for a mutable item), unverified.
+    /// Only `get` replies carry one; [`item`] checks it before use.
+    pub item: Option<item::ItemReply>,
 }
 
 /// Parse a KRPC response, extracting `r.values` (peers), `r.nodes` (compact nodes), and
@@ -182,6 +190,13 @@ pub fn parse_response(buf: &[u8]) -> Option<GetPeersResponse> {
         .get(b"token")
         .and_then(Bencode::as_bytes)
         .map(|b| b.to_vec());
+    out.id = r
+        .get(b"id")
+        .and_then(Bencode::as_bytes)
+        .and_then(|b| <[u8; 20]>::try_from(b).ok());
+    if r.get(b"v").is_some() {
+        out.item = item::ItemReply::from_response(buf, r);
+    }
     // Transaction id lives at the top level (`t`), alongside `r`/`y` — capture it so the walk
     // can correlate this reply against the query it answers.
     out.txid = v
@@ -231,6 +246,8 @@ struct DhtWalkMetrics {
     peers_discovered: usize,
     /// Compact node records harvested from accepted responses (`r.nodes`).
     nodes_discovered: usize,
+    /// Accepted responses that carried a BEP-44 item (`r.v`), before it is verified.
+    items_discovered: usize,
     /// Datagrams that failed to parse as a well-formed `get_peers` response and were not
     /// recognizable KRPC errors.
     malformed_responses: usize,
@@ -277,6 +294,25 @@ fn distance(id: &[u8; 20], target: &[u8; 20]) -> [u8; 20] {
     d
 }
 
+/// What a walk asks each node. Every kind returns closer `nodes` and a write `token`, so
+/// one walk implementation serves peer discovery and BEP-44 items alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookupQuery {
+    /// BEP-5 `get_peers` for the target infohash.
+    GetPeers,
+    /// BEP-44 `get` for the target item; `seq` asks nodes to omit an item that is not newer.
+    GetItem { seq: Option<i64> },
+}
+
+impl LookupQuery {
+    fn build(self, node_id: &[u8; 20], target: &[u8; 20], txid: &[u8]) -> Vec<u8> {
+        match self {
+            LookupQuery::GetPeers => build_get_peers(node_id, target, txid),
+            LookupQuery::GetItem { seq } => item::build_get(node_id, target, seq, txid),
+        }
+    }
+}
+
 /// Iterative `get_peers` walk toward `infohash`, shared by `dht_get_peers` (harvest peers)
 /// and `dht_announce_peer` (harvest tokens to announce back with). Seeds the frontier from
 /// bootstrap routers, keeps queries outstanding to the closest not-yet-queried nodes, and calls
@@ -309,6 +345,30 @@ async fn dht_walk_with_bootstraps(
     cache: Option<&NodeCache>,
     on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> bool,
 ) -> DhtWalkMetrics {
+    dht_query_walk_with_bootstraps(
+        LookupQuery::GetPeers,
+        infohash,
+        budget,
+        sock,
+        bootstraps,
+        resolver,
+        cache,
+        on_response,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dht_query_walk_with_bootstraps(
+    query: LookupQuery,
+    infohash: &[u8; 20],
+    budget: Duration,
+    sock: &UdpSocket,
+    bootstraps: &[&str],
+    resolver: Resolver,
+    cache: Option<&NodeCache>,
+    on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> bool,
+) -> DhtWalkMetrics {
     let deadline = tokio::time::Instant::now() + budget;
     let mut lookups = tokio::task::JoinSet::new();
     for (i, host) in bootstraps.iter().take(BOOTSTRAP.len()).enumerate() {
@@ -325,6 +385,7 @@ async fn dht_walk_with_bootstraps(
         lookups,
         cache,
         MAX_QUERIES,
+        query,
         on_response,
     )
     .await
@@ -402,6 +463,7 @@ async fn dht_walk_from_bootstrap_seeds(
         tokio::task::JoinSet::new(),
         cache,
         MAX_QUERIES,
+        LookupQuery::GetPeers,
         on_response,
     )
     .await
@@ -424,6 +486,7 @@ async fn dht_walk_frontier(
         tokio::task::JoinSet::new(),
         None,
         MAX_QUERIES,
+        LookupQuery::GetPeers,
         on_response,
     )
     .await
@@ -653,6 +716,7 @@ async fn dht_walk_owned(
     mut lookups: BootstrapLookups,
     cache: Option<&NodeCache>,
     max_queries: usize,
+    lookup: LookupQuery,
     mut on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> bool,
 ) -> DhtWalkMetrics {
     let node_id = session_node_id();
@@ -720,7 +784,7 @@ async fn dht_walk_owned(
             queried.insert(addr);
             let txid = next_txid.to_be_bytes();
             next_txid = next_txid.wrapping_add(1);
-            let query = build_get_peers(&node_id, infohash, &txid);
+            let query = lookup.build(&node_id, infohash, &txid);
             let sent =
                 tokio::time::timeout_at(tokio_deadline, sock.send_to(&query, SocketAddr::V4(addr)))
                     .await
@@ -747,6 +811,7 @@ async fn dht_walk_owned(
             && !metrics.query_cap_reached
             && recovery_started_at.is_none()
             && metrics.peers_discovered == 0
+            && metrics.items_discovered == 0
         {
             // The frontier ran dry inside the budget without a single peer, usually because
             // the routers' first referrals were all silent (#494). Once per walk, ask every
@@ -776,7 +841,7 @@ async fn dht_walk_owned(
                 next_txid = next_txid.wrapping_add(1);
                 let query = match kind {
                     RecoveryQuery::FindNode => build_find_node(&node_id, &rand::random(), &txid),
-                    RecoveryQuery::GetPeers => build_get_peers(&node_id, infohash, &txid),
+                    RecoveryQuery::GetPeers => lookup.build(&node_id, infohash, &txid),
                 };
                 let sent = tokio::time::timeout_at(
                     tokio_deadline,
@@ -906,6 +971,7 @@ async fn dht_walk_owned(
         }
         metrics.peers_discovered += resp.peers.len();
         metrics.nodes_discovered += resp.nodes.len();
+        metrics.items_discovered += usize::from(resp.item.is_some());
         for (id, addr) in &resp.nodes {
             frontier.entry(distance(id, infohash)).or_insert(*addr);
         }
@@ -930,7 +996,7 @@ async fn dht_walk_owned(
         cache.record_answered(&entries);
     }
     crate::alog!(
-        "[dht] walk done: seeded={} queried={} valid={} peers={} nodes={} malformed={} \
+        "[dht] walk done: seeded={} queried={} valid={} peers={} nodes={} items={} malformed={} \
          krpc_err={} uncorrelated={} timeouts={} recovery_queries={} recovery_peers={} \
          frontier_exhausted={} query_cap_reached={}",
         metrics.bootstrap_seeded,
@@ -938,6 +1004,7 @@ async fn dht_walk_owned(
         metrics.valid_responses,
         metrics.peers_discovered,
         metrics.nodes_discovered,
+        metrics.items_discovered,
         metrics.malformed_responses,
         metrics.krpc_errors,
         metrics.uncorrelated_responses,
@@ -2075,6 +2142,7 @@ mod tests {
             lookups,
             None,
             MAX_QUERIES,
+            LookupQuery::GetPeers,
             |_src, resp| {
                 accepted |= resp.peers.contains(&peer);
                 false
@@ -2261,6 +2329,7 @@ mod tests {
             tokio::task::JoinSet::new(),
             None,
             CAP,
+            LookupQuery::GetPeers,
             |_, _| false,
         )
         .await;
@@ -3477,3 +3546,5 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod comparison;
+
+pub mod item;

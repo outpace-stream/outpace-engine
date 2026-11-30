@@ -15,6 +15,8 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "
 bytes = "1"
 rand = "0.10"
 sha1 = "0.11"
+# BEP-44 item signatures (the same version ace-wire already links).
+ed25519-dalek = "3"
 base64ct = { version = "1.8", features = ["alloc"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 # Preserve the ring TLS provider so musl builds do not need AWS-LC's CMake toolchain.
