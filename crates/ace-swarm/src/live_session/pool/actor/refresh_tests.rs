@@ -894,6 +894,51 @@ async fn probe_rechecks_the_current_cursor_cover_victim_and_effective_stale_budg
 }
 
 #[tokio::test]
+async fn binary_have_advances_cover_while_complete_myinfo_can_move_it_past_the_cursor() {
+    for cover_moved in [false, true] {
+        let mut f = Fixture::new(100, 80, &[(0, 79), (0, 79), (0, 84), (0, 82)]);
+        let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+        for id in [1, 2] {
+            actor
+                .on_message(id, addr(id as u16), ace_wire::live_codec::live_have(100))
+                .await;
+            assert_eq!(actor.peers[&id].max_piece, 100);
+            assert_eq!(
+                actor.continuity.active_peers.observed_window(id),
+                Some((0, 79))
+            );
+        }
+        reserve_probe(&mut actor, CANDIDATE);
+        let mut remote = PeerSession::new(refill(&mut actor, CANDIDATE, 98).await);
+        assert!(actor.activation.is_some());
+        if cover_moved {
+            for id in [1, 2] {
+                actor
+                    .on_message(
+                        id,
+                        addr(id as u16),
+                        PeerMessage::Extended {
+                            ext_id: 1,
+                            payload: b"d9:max_piecei100e9:min_piecei81ee".to_vec(),
+                        },
+                    )
+                    .await;
+                assert_eq!(
+                    actor.continuity.active_peers.observed_window(id),
+                    Some((81, 100))
+                );
+            }
+        }
+        assert_eq!(actor.continuity.reasm.next_needed(), 80);
+        remote.send(&PeerMessage::Unchoke).await.unwrap();
+        finish(&mut actor).await;
+        assert_eq!(actor.peers.contains_key(&4), cover_moved);
+        assert_eq!(actor.refresh.evictions, usize::from(!cover_moved));
+        pool_support::shutdown_peer_pool(&mut actor.peers, actor.continuity).await;
+    }
+}
+
+#[tokio::test]
 async fn a_full_pool_probe_rejects_a_window_with_no_coverage_and_an_old_receipt() {
     let mut f = Fixture::new(100, 80, &LAGGING_POOL);
     let mut actor = f.actor(MIN_UPSTREAM_TENURE);

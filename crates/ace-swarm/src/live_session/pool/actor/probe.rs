@@ -182,10 +182,11 @@ impl PoolActor<'_> {
                         .continuity
                         .active_peers
                         .observed_window(other)
-                        .is_some_and(|(min, max)| {
+                        .is_some_and(|(min, _)| {
                             let mut view = self.upstream_view(other, peer);
+                            // Binary HAVEs extend runtime coverage without another full
+                            // myinfo. The last observed minimum can still rule out the cursor.
                             view.min_piece = view.min_piece.max(min);
-                            view.max_piece = view.max_piece.min(max);
                             view.covers(freshness)
                         })
             })
@@ -358,7 +359,14 @@ impl PoolActor<'_> {
         // Control, media and head advertisements from before admission never enter the
         // live actor's message path.
         for message in deferred {
-            self.on_message(job.peer_id, job.addr, message).await;
+            match message {
+                PeerMessage::Interested => self.on_interested(job.peer_id).await,
+                PeerMessage::Unknown { id: 12, payload } => self.on_peer_exchange(&payload),
+                PeerMessage::Unknown { id: 36, payload } => {
+                    self.on_source_announce(job.addr, &payload)
+                }
+                _ => unreachable!("only reciprocal and discovery messages are deferred"),
+            }
         }
         crate::alog!(
             "[ace] {}: lagging upstream window max={victim_max} (next needed {}, corroborated head {}); replaced after unchoked probe with window max={replacement_max}",

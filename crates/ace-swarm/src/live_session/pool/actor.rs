@@ -909,6 +909,61 @@ impl PoolActor<'_> {
         self.on_message(peer_id, addr, msg).await
     }
 
+    async fn on_interested(&mut self, peer_id: u64) {
+        let should_unchoke = if self.seed.enabled {
+            self.peers
+                .get_mut(&peer_id)
+                .map(|peer| {
+                    let first = !peer.unchoked_peer;
+                    peer.unchoked_peer = true;
+                    first
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        // A full queue drops the Unchoke; forget it so their next Interested
+        // retries. A closed worker's loss is accounted by its terminal event.
+        if should_unchoke
+            && send_peer_command(
+                peer_id,
+                PeerMessage::Unchoke,
+                &mut self.peers,
+                self.continuity,
+            )
+            .await
+                == PeerSend::Dropped
+        {
+            if let Some(peer) = self.peers.get_mut(&peer_id) {
+                peer.unchoked_peer = false;
+            }
+        }
+    }
+
+    fn on_peer_exchange(&mut self, payload: &[u8]) {
+        let advertised = ace_wire::peer_exchange::parse_peer_exchange_detailed(payload);
+        let ranked = ace_wire::peer_exchange::rank_by_window_coverage(
+            &advertised,
+            self.continuity.reasm.next_needed(),
+        );
+        for addr in ranked {
+            self.candidates.learn(addr, CandidateKind::Pex);
+        }
+        self.maybe_refill(false);
+    }
+
+    fn on_source_announce(&mut self, addr: SocketAddrV4, payload: &[u8]) {
+        if let Some(source) = ace_wire::peer_exchange::parse_peer_announce(payload) {
+            self.candidates.learn(source, CandidateKind::Source);
+            crate::alog!(
+                "[ace] source-node announce from {addr}: retained {source}",
+                addr = self.seed.peer_policy.log_endpoint(addr),
+                source = self.seed.peer_policy.log_endpoint(source)
+            );
+            self.maybe_refill(false);
+        }
+    }
+
     async fn on_message(
         &mut self,
         peer_id: u64,
@@ -976,36 +1031,7 @@ impl PoolActor<'_> {
                     made_output = output;
                 }
             },
-            PeerMessage::Interested => {
-                let should_unchoke = if self.seed.enabled {
-                    self.peers
-                        .get_mut(&peer_id)
-                        .map(|peer| {
-                            let first = !peer.unchoked_peer;
-                            peer.unchoked_peer = true;
-                            first
-                        })
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
-                // A full queue drops the Unchoke; forget it so their next Interested
-                // retries. A closed worker's loss is accounted by its terminal event.
-                if should_unchoke
-                    && send_peer_command(
-                        peer_id,
-                        PeerMessage::Unchoke,
-                        &mut self.peers,
-                        self.continuity,
-                    )
-                    .await
-                        == PeerSend::Dropped
-                {
-                    if let Some(peer) = self.peers.get_mut(&peer_id) {
-                        peer.unchoked_peer = false;
-                    }
-                }
-            }
+            PeerMessage::Interested => self.on_interested(peer_id).await,
             PeerMessage::Unknown { id: 6, payload } if self.seed.enabled => {
                 self.queue_reciprocal(peer_id, &payload);
             }
@@ -1035,31 +1061,11 @@ impl PoolActor<'_> {
             PeerMessage::Unknown {
                 id: 12,
                 ref payload,
-            } => {
-                let advertised = ace_wire::peer_exchange::parse_peer_exchange_detailed(payload);
-                let ranked = ace_wire::peer_exchange::rank_by_window_coverage(
-                    &advertised,
-                    self.continuity.reasm.next_needed(),
-                );
-                for addr in ranked {
-                    self.candidates.learn(addr, CandidateKind::Pex);
-                }
-                self.maybe_refill(false);
-            }
+            } => self.on_peer_exchange(payload),
             PeerMessage::Unknown {
                 id: 36,
                 ref payload,
-            } => {
-                if let Some(source) = ace_wire::peer_exchange::parse_peer_announce(payload) {
-                    self.candidates.learn(source, CandidateKind::Source);
-                    crate::alog!(
-                        "[ace] source-node announce from {addr}: retained {source}",
-                        addr = self.seed.peer_policy.log_endpoint(addr),
-                        source = self.seed.peer_policy.log_endpoint(source)
-                    );
-                    self.maybe_refill(false);
-                }
-            }
+            } => self.on_source_announce(addr, payload),
             // Peer telemetry we don't act on: id=11 bencode stats, id=13 keepalive, id=34
             // counter. Explicit no-ops so they don't spam the "unhandled msg" log.
             PeerMessage::Unknown {
