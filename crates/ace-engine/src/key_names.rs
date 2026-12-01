@@ -662,9 +662,7 @@ fn write_private(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     // After a rename the temporary name is gone; after a link (or a failure) it is removed.
     let _ = std::fs::remove_file(&tmp);
     written?;
-    #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    Ok(())
+    crate::dir_sync::sync_directory(dir)
 }
 
 fn read_seed(path: &Path) -> io::Result<[u8; 32]> {
