@@ -52,6 +52,10 @@ pub fn validate_private_config(
         if !config.resolvers.is_empty() {
             return Err(PrivateConfigError("private_mode_conflict_resolvers"));
         }
+        // A relay answers from the catalog and open resolvers, which private mode never asks.
+        if config.relay.is_some() {
+            return Err(PrivateConfigError("private_mode_conflict_resolver_relay"));
+        }
         if bootstrap
             .iter()
             .any(|peer| !config.peer_policy.permits(*peer))

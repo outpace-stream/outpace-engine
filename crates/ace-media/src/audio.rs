@@ -1,6 +1,6 @@
 //! Conservative, single-packet PSI normalization for live HLS only.
 //! Unsupported PSI disables selection; malformed/non-current tables never replace good metadata.
-use crate::mpegts::{mpeg_crc32, ts_pid, ts_timing};
+use crate::mpegts::{mpeg_crc32, ts_payload_offset, ts_pid, ts_timing};
 
 const N: usize = 188;
 
@@ -232,7 +232,7 @@ pub fn prefer_audio_track(packet: &mut [u8], language: AudioLanguage, program: u
     if first == start {
         return false;
     }
-    let off = payload(packet).expect("a validated section has a payload");
+    let off = ts_payload_offset(packet).expect("a validated section has a payload");
     let at = off + 1 + packet[off] as usize;
     let sec = &mut packet[at..at + len];
     sec[first..stop].rotate_right(stop - start);
@@ -337,20 +337,12 @@ enum PsiError {
     Unsupported,
 }
 
-fn payload(packet: &[u8; N]) -> Option<usize> {
-    match packet[3] & 0x30 {
-        0x10 => Some(4),
-        0x30 => (5 + (packet[4] as usize) < N).then_some(5 + packet[4] as usize),
-        _ => None,
-    }
-}
-
 fn section(packet: &[u8; N], id: u8, min: usize, program: Option<u16>) -> Result<&[u8], PsiError> {
     use PsiError::*;
     if packet[0] != 0x47 || packet[1] & 0x80 != 0 || packet[3] & 0xc0 != 0 {
         return Err(Invalid);
     }
-    let off = payload(packet).ok_or(Invalid)?;
+    let off = ts_payload_offset(packet).ok_or(Invalid)?;
     if packet[1] & 0x40 == 0 {
         return Err(Unsupported);
     }
@@ -580,7 +572,9 @@ impl LiveAudioSelection {
                 }
             }
             resolved |= !known && self.tables_known();
-        } else if self.mapping.is_some_and(|(_, p)| p == source_pid) && payload(&packet).is_some() {
+        } else if self.mapping.is_some_and(|(_, p)| p == source_pid)
+            && ts_payload_offset(&packet).is_some()
+        {
             let known = self.tables_known();
             match self.update_pmt(&packet) {
                 Ok(different) => {

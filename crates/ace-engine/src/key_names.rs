@@ -107,7 +107,7 @@ pub fn engine_id(id: &str) -> Result<String, &'static str> {
         .ok_or("a key name is key:<64 hex>[/<label>], with a lowercase label")
 }
 
-/// The current Unix time in seconds.
+/// The current Unix time in whole seconds, or 0 when the system clock is before the epoch.
 pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -119,7 +119,7 @@ pub(crate) fn unix_now() -> u64 {
 pub struct KeyNames {
     nodes: Nodes,
     contents: Mutex<VecDeque<(ContentHash, Arc<Vec<u8>>)>>,
-    held: Mutex<VecDeque<(RecordSet, std::time::Instant)>>,
+    held: Mutex<VecDeque<(Arc<RecordSet>, std::time::Instant)>>,
 }
 
 impl KeyNames {
@@ -164,17 +164,17 @@ impl KeyNames {
 
     /// The last answer accepted for `name` and how long ago it was fetched, if any. The
     /// caller checks it again before use.
-    pub fn held(&self, name: &Name) -> Option<(RecordSet, Duration)> {
+    pub fn held(&self, name: &Name) -> Option<(Arc<RecordSet>, Duration)> {
         self.held
             .lock()
             .unwrap()
             .iter()
             .find(|(set, _)| set.name == *name)
-            .map(|(set, at)| (set.clone(), at.elapsed()))
+            .map(|(set, at)| (Arc::clone(set), at.elapsed()))
     }
 
     /// Keep `set` as the last accepted answer for its name, within [`HELD_ENTRIES`].
-    pub fn hold(&self, set: RecordSet) {
+    pub fn hold(&self, set: Arc<RecordSet>) {
         let mut held = self.held.lock().unwrap();
         held.retain(|(kept, _)| kept.name != set.name);
         if held.len() >= HELD_ENTRIES {

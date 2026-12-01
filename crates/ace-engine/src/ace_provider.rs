@@ -28,6 +28,7 @@ mod live;
 #[cfg(test)]
 use live::AceSource;
 mod key_resolution;
+pub use key_resolution::relay_key_lookup;
 mod metadata_lookup;
 #[cfg(test)]
 pub(crate) use metadata_lookup::with_metadata_discovery_for_test;
@@ -730,10 +731,7 @@ pub(crate) fn canonical_ace_id(id: &str) -> std::borrow::Cow<'_, str> {
         return std::borrow::Cow::Borrowed(id);
     }
     let hex = id.strip_prefix("cid:").unwrap_or(id);
-    if hex.len() == 40
-        && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        && hex.bytes().any(|b| b.is_ascii_uppercase())
-    {
+    if crate::hex_id::is_hex40(hex) && hex.bytes().any(|b| b.is_ascii_uppercase()) {
         std::borrow::Cow::Owned(id.to_ascii_lowercase())
     } else {
         std::borrow::Cow::Borrowed(id)
@@ -792,7 +790,7 @@ impl StreamProvider for AceProvider {
         {
             info.ensure_playable().map_err(ProviderError::from)?;
         }
-        if id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if crate::hex_id::is_hex40(id) {
             if let Some(info) = hex20(id)
                 .ok()
                 .and_then(|hash| self.infohash_index.get(&hash))

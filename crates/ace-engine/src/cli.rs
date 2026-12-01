@@ -1,5 +1,6 @@
 use std::net::SocketAddrV4;
 
+use crate::key_names::unix_now;
 use ace_swarm::resolve::infohash_hex;
 use clap::{Args, Parser, Subcommand};
 
@@ -258,12 +259,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ServiceCommand::Run => crate::win_service::run(),
         }),
     }
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
 }
 
 pub(crate) fn run_descriptors(
@@ -856,11 +851,7 @@ fn magnet_target(magnet: &str) -> Result<PlaybackTarget, String> {
 }
 
 fn normalize_hex40(id: &str) -> Result<String, String> {
-    if id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Ok(id.to_ascii_lowercase())
-    } else {
-        Err("identifier must be 40 hex characters".into())
-    }
+    crate::hex_id::normalize_hex40(id).ok_or_else(|| "identifier must be 40 hex characters".into())
 }
 
 /// Duplicate keys are rejected rather than resolved by position: a selector or file index

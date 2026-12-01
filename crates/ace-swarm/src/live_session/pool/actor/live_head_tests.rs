@@ -1,4 +1,5 @@
 //! Issue #560: one peer's live-head claim must not move playback by itself.
+use super::test_harness::{TestChannels, TestCounters, TestDeps};
 use super::*;
 
 fn runtime(host: u32, id: u16, max_piece: u64) -> (PeerRuntime, mpsc::Receiver<PeerCommand>) {
@@ -63,18 +64,14 @@ async fn bogus_haves(hosts: &[u32], liars: usize, honest_max: u64, claim: u32) -
     };
     let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(4, 2, 4096)));
     let (tx, _output) = mpsc::channel(1);
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let uploaded = Arc::new(AtomicU64::new(0));
-    let served = Arc::new(AtomicU32::new(0));
-    let count = Arc::new(AtomicU32::new(0));
+    let counters = TestCounters::default();
     let (mut continuity, start) = Continuity::fresh(&info, 0, honest_max, prefetch, policy);
     assert_eq!(start, honest_max - prefetch);
     // Output is already flowing; startup corroboration (#170, #521) is over.
     continuity.emitted = 1;
     let mut candidates = SessionCandidates::default();
     let mut discovery = None;
-    let (event_tx, event_rx) = mpsc::channel(128);
-    let (pex_tx, refill_rx) = mpsc::channel(2);
+    let channels = TestChannels::new();
     let window = WireLivePosition {
         min_piece: 0,
         max_piece: honest_max as i64,
@@ -93,44 +90,18 @@ async fn bogus_haves(hosts: &[u32], liars: usize, honest_max: u64, claim: u32) -
     let liars: Vec<(u64, SocketAddrV4)> = (peer_count as usize - liars + 1..=peer_count as usize)
         .map(|id| (id as u64, peers[&(id as u64)].addr))
         .collect();
-    let mut actor = PoolActor {
-        output_reservation: None,
-        activation: None,
-        reciprocal: Default::default(),
-        refresh: Default::default(),
-        publication: None,
-        gossip: None,
-        closed_peer_events: BTreeMap::new(),
-        observed_retry: Instant::now(),
-        observed_capacity: (2, 0),
-        refill_closed: true,
-        next_peer_id: peer_count as u64 + 1,
-        loss_count: 0,
-        peers,
-        learned_pending: HashSet::new(),
-        learned_connects: tokio::task::JoinSet::new(),
-        inbound: Default::default(),
-        pex_tx,
-        refill_rx,
-        event_rx,
-        event_tx,
-        _stats_guard: LiveStatsGuard(None),
-        live_recovery: policy,
+    let deps = TestDeps {
         info: &info,
         identity: &identity,
-        chunks_per_piece: 2,
-        tx: &tx,
-        downloaded: &downloaded,
-        uploaded: &uploaded,
-        peers_served: &served,
         seed: &seed,
         store: &store,
+        tx: &tx,
+        counters: &counters,
         candidates: &mut candidates,
-        peer_count: &count,
-        reachability: None,
         discovery_run: &mut discovery,
         continuity: &mut continuity,
     };
+    let mut actor = PoolActor::for_test(deps, channels, peers);
 
     for (liar, liar_addr) in liars {
         actor
