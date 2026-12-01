@@ -563,6 +563,11 @@ config_with_root_redaction! {
     /// Skipped by serde so a serialized config cannot carry tokens; `Debug` redacts them.
     #[serde(skip)]
     pub resolvers: crate::resolvers::ResolverSettings,
+    /// Resolver relay mode (`OUTPACE_RESOLVER_BIND` and friends, #614): also serve the open
+    /// resolver API on its own listener. `None` (off) by default. Skipped by serde so a
+    /// serialized config cannot carry token digests or the attestation key.
+    #[serde(skip)]
+    pub relay: Option<crate::relay::RelaySettings>,
 }
 
 /// The descriptor fallback store's directory under the data directory.
@@ -647,6 +652,7 @@ impl Default for Config {
             proxy: Default::default(),
             catalog_hosts: Default::default(),
             resolvers: Default::default(),
+            relay: None,
         }
     }
 }

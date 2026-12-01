@@ -1136,6 +1136,9 @@ mod engine_alias_tests;
 mod resolver_tests;
 
 #[cfg(test)]
+mod relay_tests;
+
+#[cfg(test)]
 mod classified_tests {
     use super::*;
     use crate::start_failure::StartFailureKind;

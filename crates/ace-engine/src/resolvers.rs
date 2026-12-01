@@ -309,6 +309,19 @@ pub struct Answer {
     pub claim: Claim,
 }
 
+/// An accepted answer with its whole record set, for a relay that serves it on (#614).
+#[derive(Debug)]
+pub struct Relayed {
+    /// The record set as the resolver gave it: its signatures and claimed provenance intact.
+    pub set: RecordSet,
+    pub vouch: Vouch,
+    /// How long the answer may be reused, already capped by its pointer or attestation expiry.
+    pub ttl: Duration,
+    /// Whether it may be stored: fresh, not in the clock-skew window, and with a positive ttl
+    /// (a relay's stale answer, or one with ttl 0, is used once and never stored, spec §7.2).
+    pub storable: bool,
+}
+
 /// Why a resolver gave no answer. Fixed strings only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Miss(pub &'static str);
@@ -380,6 +393,11 @@ impl Resolvers {
 
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// The client-wide trusted attester keys (`OUTPACE_RESOLVER_ATTESTERS`).
+    pub fn attesters(&self) -> &[[u8; 32]] {
+        self.checker.attesters()
     }
 
     /// The resolvers, in configured order.
@@ -529,6 +547,35 @@ impl Resolver {
                 .is_none_or(|info| info.serves(namespace))
     }
 
+    /// Whether a relay (#614) asks this resolver for names in `namespace`: every namespace its
+    /// `/v1/info` lists (all of them until it answers), minus content ids when nothing could
+    /// vouch for its answers to them.
+    pub fn relays(&self, namespace: Namespace) -> bool {
+        (namespace != Namespace::AceStream || self.asks_content_ids)
+            && self
+                .info
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|info| info.serves(namespace))
+    }
+
+    /// How the user trusts this resolver for content ids.
+    pub fn source_trust(&self) -> &SourceTrust {
+        &self.config.trust
+    }
+
+    /// A stable fingerprint of this resolver's configured URL, for a relay's cache (#614): it
+    /// tells sources apart across restarts without storing the URL.
+    pub fn fingerprint(&self) -> u64 {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(self.config.base.as_bytes());
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&digest[..8]);
+        // The low bit pair `10` keeps it apart from the catalog's fingerprint, 1.
+        (u64::from_be_bytes(bytes) & !3) | 2
+    }
+
     /// The user's trust in this resolver for `namespace`.
     pub fn trust(&self, namespace: Namespace) -> Trust {
         if namespace != Namespace::AceStream || self.config.trust.vouches {
@@ -563,6 +610,7 @@ impl Resolver {
             connect_timeout: CONNECT_TIMEOUT.min(deadline),
             deadline,
             loopback_only: self.config.loopback,
+            via: None,
         }
     }
 
@@ -588,6 +636,7 @@ impl Resolver {
                 connect_timeout: CONNECT_TIMEOUT,
                 deadline: REQUEST_DEADLINE,
                 loopback_only: loopback,
+                via: None,
             };
             let info = match http_fetch::api_get(request).await {
                 Ok(reply) if reply.status == 200 => api::info(&reply.body),
@@ -611,6 +660,16 @@ impl Resolver {
 
     /// Resolve `name` through this resolver.
     pub async fn resolve(&self, resolvers: &Resolvers, name: &Name) -> Outcome<Answer, Miss> {
+        match self.resolve_set(resolvers, name).await {
+            Outcome::Found(found) => Outcome::Found(self.answer(found.set, found.vouch)),
+            Outcome::NotFound { ttl, reason } => Outcome::NotFound { ttl, reason },
+            Outcome::Unavailable(miss) => Outcome::Unavailable(miss),
+            Outcome::NotApplicable => Outcome::NotApplicable,
+        }
+    }
+
+    /// Resolve `name` through this resolver, keeping the whole record set.
+    pub async fn resolve_set(&self, resolvers: &Resolvers, name: &Name) -> Outcome<Relayed, Miss> {
         self.learn_info();
         let now = Instant::now();
         let cached = self.cache.lock().unwrap().take(name);
@@ -666,8 +725,11 @@ impl Resolver {
             return Outcome::Unavailable(Miss("invalid request URL"));
         };
         let etag = revalidate.as_ref().map(|(_, etag, _)| etag.as_str());
-        let fetched =
-            http_fetch::api_get(self.request(&url, etag, api::MAX_RESPONSE_BYTES, deadline)).await;
+        // A relay forwarding this lookup names the relays it passed (spec §8).
+        let via = crate::relay::forwarded_via();
+        let mut request = self.request(&url, etag, api::MAX_RESPONSE_BYTES, deadline);
+        request.via = via.as_deref();
+        let fetched = http_fetch::api_get(request).await;
         // Every path from here reports to the down-memory, which ends the claim.
         claim.reported();
         let reply = match fetched {
@@ -751,6 +813,9 @@ impl Resolver {
                         api::Unavailable::Unauthorized => {
                             " (token missing, invalid or not permitted: check its token)"
                         }
+                        api::Unavailable::Status(508) => {
+                            " (a relay loop: it forwards lookups back to this relay)"
+                        }
                         _ => "",
                     };
                     crate::alog!(
@@ -763,7 +828,7 @@ impl Resolver {
         }
     }
 
-    fn refused(&self, refused: Refused) -> Outcome<Answer, Miss> {
+    fn refused<T>(&self, refused: Refused) -> Outcome<T, Miss> {
         match refused {
             // Not misbehaviour: nobody the user trusts vouches for it (spec §7.2).
             Refused::NotVouched => Outcome::Unavailable(Miss("no trusted voucher")),
@@ -785,7 +850,7 @@ impl Resolver {
         set: RecordSet,
         ttl: Duration,
         keep: Option<Option<String>>,
-    ) -> Result<Answer, Refused> {
+    ) -> Result<Relayed, Refused> {
         let now = (resolvers.clock)();
         let accepted =
             resolvers
@@ -793,22 +858,26 @@ impl Resolver {
                 .accept(name, &set, &TransportRules, now, &self.config.trust)?;
         let reuse = Duration::from_secs(accepted.checked.cap_ttl(ttl.as_secs(), now));
         let storable = !accepted.checked.in_skew_window(now) && !reuse.is_zero();
-        let answer = self.answer(&set, accepted.vouch);
-        if let (Some(etag), true) = (keep, storable) {
+        if let (Some(etag), true) = (&keep, storable) {
             self.cache.lock().unwrap().put(
                 name.clone(),
                 Cached::Found {
-                    set: Box::new(set),
-                    etag,
+                    set: Box::new(set.clone()),
+                    etag: etag.clone(),
                     fresh_until: Instant::now() + reuse,
                     ttl: reuse,
                 },
             );
         }
-        Ok(answer)
+        Ok(Relayed {
+            set,
+            vouch: accepted.vouch,
+            ttl: reuse,
+            storable: storable && keep.is_some(),
+        })
     }
 
-    fn answer(&self, set: &RecordSet, vouch: Vouch) -> Answer {
+    fn answer(&self, set: RecordSet, vouch: Vouch) -> Answer {
         let voucher = match vouch {
             Vouch::SelfChecked => "hash".to_owned(),
             Vouch::Publisher => "publisher".to_owned(),
@@ -822,9 +891,9 @@ impl Resolver {
             set.claim.hops
         );
         Answer {
-            payload: set.content.payload().to_vec(),
-            vouch,
             claim: set.claim,
+            payload: set.content.into_payload(),
+            vouch,
         }
     }
 }

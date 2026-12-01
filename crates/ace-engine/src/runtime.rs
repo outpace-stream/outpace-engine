@@ -55,6 +55,8 @@ pub struct EngineRuntime {
     source_configs: BTreeMap<String, ValidatedSourceConfig>,
 
     srt_config: Option<crate::srt::config::PreparedConfig>,
+    /// The resolver relay (#614), when `OUTPACE_RESOLVER_BIND` is set.
+    relay: Option<Arc<crate::relay::Relay>>,
 
     background: RuntimeTasks,
 }
@@ -348,6 +350,7 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     config.proxy = crate::outbound_proxy::settings_from_env()?;
     config.catalog_hosts = catalog_hosts_from_env(std::env::var("OUTPACE_CATALOG_HOSTS"))?;
     config.resolvers = crate::resolvers::ResolverSettings::from_env()?;
+    config.relay = crate::relay::RelaySettings::from_env()?;
     crate::outbound_proxy::normalize_proxy_env(
         &mut config,
         bool_from_env("OUTPACE_ENABLE_INBOUND")?,
@@ -812,9 +815,20 @@ fn url_host_from_ip(ip: IpAddr) -> String {
     }
 }
 
+#[cfg(test)]
 fn ace_provider_from_config(provider: AceProvider, config: &Config) -> AceProvider {
     let resolvers = Arc::new(crate::resolvers::Resolvers::new(&config.resolvers));
     resolvers.log_configuration();
+    ace_provider_with_resolvers(provider, config, resolvers)
+}
+
+/// [`ace_provider_from_config`] with resolvers the relay (#614) shares: one down-memory, cache
+/// and replay memory per resolver for playback and relaying alike.
+fn ace_provider_with_resolvers(
+    provider: AceProvider,
+    config: &Config,
+    resolvers: Arc<crate::resolvers::Resolvers>,
+) -> AceProvider {
     provider
         .with_resolvers(resolvers)
         .with_bep9_content_id_fallback(config.bep9_content_id_fallback)
@@ -856,6 +870,9 @@ pub async fn build_runtime(
     config.hls_history.validate()?;
     config.normalization_config().validate()?;
     validate_cache_budget(&config)?;
+    if let Some(relay) = &config.relay {
+        relay.validate()?;
+    }
     let local_descriptors = config.private_descriptors.load()?;
     preflight_broadcasts(&config)?;
     preflight_disk_cache_paths(&config)?;
@@ -927,6 +944,20 @@ pub async fn build_runtime(
     } else {
         broadcast_trackers_from_env()
     };
+    let resolvers = Arc::new(crate::resolvers::Resolvers::new(&config.resolvers));
+    resolvers.log_configuration();
+    // Relay mode (#614): the open resolver API on its own listener, bound when serving starts.
+    // Private mode never gets here with a relay (it is refused with the other private checks).
+    let relay = config.relay.as_ref().map(|settings| {
+        let relay = crate::relay::Relay::new(
+            settings,
+            Arc::clone(&resolvers),
+            Some(crate::relay::signed_catalog()),
+            Some(&crate::relay::cache_dir(&config.data_dir)),
+        );
+        relay.log_configuration();
+        Arc::new(relay)
+    });
     if config.networks.iter().any(|n| n == "ace") {
         let provider = AceProvider::new(identity.clone(), config.peer_listen.port())
             .with_peer_policy(config.peer_policy.clone())
@@ -940,7 +971,7 @@ pub async fn build_runtime(
             .with_seed_store_retention(std::time::Duration::from_secs(config.seed_retention_secs))
             .with_cache(config.cache_type, config.cache_dir.clone())
             .with_vod_disk_reserve(config.vod_disk_reserve_bytes);
-        let provider = ace_provider_from_config(provider, &config)
+        let provider = ace_provider_with_resolvers(provider, &config, Arc::clone(&resolvers))
             .with_seeding_enabled(config.enable_seeding)
             .with_inbound_announce_port_receiver(announce_port_rx.clone())
             .with_reachability(reachability.clone());
@@ -1055,6 +1086,7 @@ pub async fn build_runtime(
         source_configs,
 
         srt_config,
+        relay,
 
         background,
     })
@@ -1196,6 +1228,7 @@ async fn serve_http_inner(
         source_configs,
 
         srt_config,
+        relay,
 
         background: _,
     } = runtime;
@@ -1332,6 +1365,19 @@ async fn serve_http_inner(
     // Bind HTTP before starting broadcast-owned network work. RTMP keeps its existing
     // dependency listener/bind behavior; its owned handle is stopped on every exit path.
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    if let Some(relay) = relay {
+        let relay_listener = tokio::net::TcpListener::bind(relay.bind()).await?;
+        eprintln!(
+            "outpace: resolver relay listening on http://{}/v1 ({}; put HTTPS in front with a reverse proxy)",
+            relay_listener.local_addr().unwrap_or(relay.bind()),
+            if config.relay.as_ref().is_some_and(|relay| relay.token_count() > 0) {
+                "bearer tokens required"
+            } else {
+                "loopback, no tokens"
+            }
+        );
+        background.spawn_until(move |cancel| relay.serve(relay_listener, cancel));
+    }
     let cast = config.enable_cast.then(|| {
         let cast = Arc::new(crate::cast::CastService::new());
         cast.set_http_bind(listener.local_addr().unwrap_or(config.bind));
@@ -2135,6 +2181,58 @@ mod tests {
         std::env::set_var("OUTPACE_PRIVATE_PEERS", "127.0.0.1:8621");
         let error = config_from_env().unwrap_err().to_string();
         assert!(error.contains("private_mode_conflict_resolvers"), "{error}");
+    }
+
+    #[test]
+    fn resolver_relay_env_is_off_by_default_and_refuses_a_network_without_tokens() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let names = [
+            "OUTPACE_RESOLVER_BIND",
+            "OUTPACE_RESOLVER_TOKENS",
+            "OUTPACE_RESOLVER_TOKENS_FILE",
+            "OUTPACE_RESOLVER_RATE",
+            "OUTPACE_RESOLVER_CACHE_ENTRIES",
+            "OUTPACE_RESOLVER_ATTESTATION_KEY_FILE",
+            "OUTPACE_PRIVATE_PEERS",
+        ];
+        let _restore = EnvRestore::clear(&names);
+        assert!(config_from_env().unwrap().relay.is_none());
+        std::env::set_var("OUTPACE_RESOLVER_BIND", "0.0.0.0:8653");
+        let error = config_from_env().unwrap_err().to_string();
+        assert!(error.contains("OUTPACE_RESOLVER_TOKENS"), "{error}");
+        std::env::set_var("OUTPACE_RESOLVER_TOKENS", "synthetic-token-0123456789");
+        let config = config_from_env().unwrap();
+        assert_eq!(config.relay.as_ref().unwrap().token_count(), 1);
+        assert!(!format!("{config:?}").contains("synthetic-token"));
+        std::env::set_var("OUTPACE_RESOLVER_BIND", "127.0.0.1:8653");
+        std::env::set_var("OUTPACE_PRIVATE_PEERS", "127.0.0.1:8621");
+        let error = config_from_env().unwrap_err().to_string();
+        assert!(
+            error.contains("private_mode_conflict_resolver_relay"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_runtime_refuses_a_relay_facing_a_network_without_tokens() {
+        let root =
+            std::env::temp_dir().join(format!("outpace-relay-refusal-{}", rand::random::<u64>()));
+        let config = Config {
+            data_dir: root.clone(),
+            enable_inbound: false,
+            relay: Some(crate::relay::RelaySettings::new(
+                "0.0.0.0:0".parse().unwrap(),
+            )),
+            ..Config::default()
+        };
+        let error = build_runtime(config, vec![])
+            .await
+            .err()
+            .expect("a relay on a non-loopback bind without tokens must not start")
+            .to_string();
+        assert!(error.contains("OUTPACE_RESOLVER_TOKENS"), "{error}");
+        // Refused before anything was written.
+        assert!(!root.exists());
     }
 
     #[test]

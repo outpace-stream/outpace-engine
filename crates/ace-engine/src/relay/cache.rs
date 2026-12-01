@@ -1,0 +1,351 @@
+//! The relay's answer cache (spec §7.2, §8): bounded in entries and bytes, kept in memory and
+//! in one owner-private file, holding record sets in the protocol's own JSON form.
+//!
+//! An entry is the record set as the relay serves it (signatures and claimed provenance
+//! intact), when it was fetched, the ttl it was fetched with, the earliest expiry in its chain,
+//! and which source delivered it. Only fresh answers with a positive ttl are put here; a stale
+//! answer or one with ttl 0 never is. Fetch times come from the fresh answer and never change,
+//! so serving an entry never extends how long it may be used.
+//!
+//! The file lives under [`ace_swarm::private_dir`] (no-follow walk, owner-only modes, a writer
+//! lock, atomic replacement) with a constant name. It is rewritten by one writer a few seconds
+//! after a change, and on shutdown. It is read once at startup, and every entry is decoded with
+//! the strict record codec and checked again before it is kept. Platforms without the private
+//! directory keep the cache in memory only.
+
+use ace_resolve::record::RecordSet;
+use ace_resolve::Name;
+use ace_swarm::private_dir::{resolve_ancestors, PrivateDir};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Byte budget of the cache: the record sets' JSON plus a fixed overhead per entry.
+pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Bookkeeping counted per entry on top of its JSON.
+const ENTRY_OVERHEAD: usize = 128;
+const HEADER: &str = "OUTPACE-RELAY-CACHE-1\n";
+const FILE: &str = "relay-cache-v1";
+const LOCK_FILE: &str = "relay-cache-v1.lock";
+/// How long after a change the file is rewritten, so a burst of lookups costs one write.
+const WRITE_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(5)
+};
+
+/// One cached answer.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Entry {
+    /// The record set's JSON object, compact, as served.
+    pub(super) json: Box<str>,
+    /// A strong validator for the record set.
+    pub(super) etag: Box<str>,
+    /// Unix seconds when the fresh answer arrived.
+    pub(super) fetched: u64,
+    /// The ttl it arrived with, in seconds; positive.
+    pub(super) ttl: u64,
+    /// The earliest pointer or attestation expiry in its chain.
+    pub(super) expires_at: Option<u64>,
+    /// The fingerprint of the source that delivered it.
+    pub(super) source: u64,
+}
+
+impl Entry {
+    pub(super) fn new(
+        set: &RecordSet,
+        fetched: u64,
+        ttl: u64,
+        expires_at: Option<u64>,
+        source: u64,
+    ) -> Self {
+        let json = set.to_json().to_string();
+        let digest = Sha256::digest(json.as_bytes());
+        Self {
+            etag: format!("\"{}\"", hex::encode(&digest[..16])).into(),
+            json: json.into(),
+            fetched,
+            ttl,
+            expires_at,
+            source,
+        }
+    }
+
+    /// An entry with only its timing, for checking whether one would still be usable.
+    pub(super) fn timing(fetched: u64, ttl: u64, expires_at: Option<u64>) -> Self {
+        Self {
+            json: Box::default(),
+            etag: Box::default(),
+            fetched,
+            ttl,
+            expires_at,
+            source: 0,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.json.len() + ENTRY_OVERHEAD
+    }
+}
+
+/// Why a restored entry is kept: the caller decides from the decoded set.
+pub(super) type Restore<'a> = &'a dyn Fn(&RecordSet, u64, u64, u64) -> Option<Option<u64>>;
+
+#[derive(Default)]
+struct State {
+    /// Each entry with the tick it was last used, for least-recently-used eviction.
+    map: HashMap<Name, (Arc<Entry>, u64)>,
+    bytes: usize,
+    tick: u64,
+    write_scheduled: bool,
+}
+
+struct Inner {
+    capacity: usize,
+    max_bytes: usize,
+    state: Mutex<State>,
+    /// The open private directory, or `None` when it could not be opened.
+    dir: Mutex<Option<PrivateDir>>,
+    write_failed: AtomicBool,
+}
+
+/// The cache; disabled (stores nothing) with a capacity of 0.
+#[derive(Clone)]
+pub(super) struct Cache(Option<Arc<Inner>>);
+
+impl Cache {
+    /// A cache of at most `capacity` entries and `max_bytes`, kept in `dir`, restoring what the
+    /// file holds through `restore`.
+    pub(super) fn open(
+        dir: Option<&Path>,
+        capacity: usize,
+        max_bytes: usize,
+        restore: Restore<'_>,
+    ) -> Self {
+        if capacity == 0 {
+            return Self(None);
+        }
+        let inner = Arc::new(Inner {
+            capacity,
+            max_bytes,
+            state: Mutex::default(),
+            dir: Mutex::new(None),
+            write_failed: AtomicBool::new(false),
+        });
+        if let Some(dir) = dir {
+            match PrivateDir::open(&resolve_ancestors(dir), LOCK_FILE) {
+                Ok(private) => {
+                    let restored = inner.restore(&private, restore);
+                    if restored > 0 {
+                        crate::alog!("[relay] restored {restored} cached answer(s)");
+                    }
+                    *inner.dir.lock().unwrap() = Some(private);
+                }
+                Err(failure) => crate::alog!(
+                    "[relay] cache directory unavailable at {}: {}; answers are cached in memory only",
+                    failure.stage,
+                    failure.error
+                ),
+            }
+        }
+        Self(Some(inner))
+    }
+
+    pub(super) fn get(&self, name: &Name) -> Option<Arc<Entry>> {
+        let inner = self.0.as_ref()?;
+        let mut state = inner.state.lock().unwrap();
+        state.tick += 1;
+        let tick = state.tick;
+        let (entry, used) = state.map.get_mut(name)?;
+        *used = tick;
+        Some(Arc::clone(entry))
+    }
+
+    pub(super) fn put(&self, name: Name, entry: Arc<Entry>) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        if inner.insert(name, entry) {
+            inner.schedule_write();
+        }
+    }
+
+    pub(super) fn remove(&self, name: &Name) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let removed = {
+            let mut state = inner.state.lock().unwrap();
+            match state.map.remove(name) {
+                Some((entry, _)) => {
+                    state.bytes -= entry.bytes();
+                    true
+                }
+                None => false,
+            }
+        };
+        if removed {
+            inner.schedule_write();
+        }
+    }
+
+    /// Write the file now, on the calling thread.
+    pub(super) fn flush(&self) {
+        if let Some(inner) = &self.0 {
+            inner.write();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |inner| inner.state.lock().unwrap().map.len())
+    }
+}
+
+impl Inner {
+    /// Insert, evicting the least recently used entries over the bounds. `false` when the
+    /// entry alone is over the byte budget.
+    fn insert(&self, name: Name, entry: Arc<Entry>) -> bool {
+        let bytes = entry.bytes();
+        if bytes > self.max_bytes {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap();
+        if let Some((old, _)) = state.map.remove(&name) {
+            state.bytes -= old.bytes();
+        }
+        while state.map.len() >= self.capacity || state.bytes + bytes > self.max_bytes {
+            let Some(oldest) = state
+                .map
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(name, _)| name.clone())
+            else {
+                break;
+            };
+            if let Some((evicted, _)) = state.map.remove(&oldest) {
+                state.bytes -= evicted.bytes();
+            }
+        }
+        state.tick += 1;
+        let tick = state.tick;
+        state.bytes += bytes;
+        state.map.insert(name, (entry, tick));
+        true
+    }
+
+    fn restore(&self, dir: &PrivateDir, restore: Restore<'_>) -> usize {
+        let limit = HEADER.len() + self.max_bytes + self.capacity * ENTRY_OVERHEAD;
+        let bytes = match dir.read(FILE, limit) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
+            Err(error) => {
+                crate::alog!(
+                    "[relay] ignoring an unreadable cache file: {}",
+                    error.kind()
+                );
+                return 0;
+            }
+        };
+        let Some(entries) = parse(&bytes) else {
+            crate::alog!(
+                "[relay] ignoring a malformed cache file; it is replaced on the next write"
+            );
+            return 0;
+        };
+        let mut kept = 0;
+        for (fetched, ttl, source, set) in entries {
+            if let Some(expires_at) = restore(&set, fetched, ttl, source) {
+                let name = set.name.clone();
+                let entry = Entry::new(&set, fetched, ttl, expires_at, source);
+                if self.insert(name, Arc::new(entry)) {
+                    kept += 1;
+                }
+            }
+        }
+        // Later entries may have evicted earlier ones.
+        kept.min(self.state.lock().unwrap().map.len())
+    }
+
+    fn schedule_write(self: &Arc<Self>) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.write_scheduled {
+                return;
+            }
+            state.write_scheduled = true;
+        }
+        let inner = Arc::clone(self);
+        let write = move || {
+            inner.state.lock().unwrap().write_scheduled = false;
+            inner.write();
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move {
+                    tokio::time::sleep(WRITE_DELAY).await;
+                    let _ = tokio::task::spawn_blocking(write).await;
+                });
+            }
+            Err(_) => write(),
+        }
+    }
+
+    fn write(&self) {
+        let dir = self.dir.lock().unwrap();
+        let Some(dir) = dir.as_ref() else {
+            return;
+        };
+        let snapshot = {
+            let state = self.state.lock().unwrap();
+            let mut out = String::with_capacity(HEADER.len() + state.bytes);
+            out.push_str(HEADER);
+            for (entry, _) in state.map.values() {
+                out.push_str(&format!(
+                    "{} {} {:016x} {}\n",
+                    entry.fetched, entry.ttl, entry.source, entry.json
+                ));
+            }
+            out
+        };
+        let limit = HEADER.len() + self.max_bytes + self.capacity * ENTRY_OVERHEAD;
+        match dir.write(FILE, snapshot.as_bytes(), limit) {
+            Ok(()) => self.write_failed.store(false, Ordering::Relaxed),
+            Err(failure) => {
+                if !self.write_failed.swap(true, Ordering::Relaxed) {
+                    crate::alog!(
+                        "[relay] cache write failed at {}: {}; cached answers are kept in memory (repeats are not logged)",
+                        failure.stage,
+                        failure.error
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Every entry of a cache file, or `None` when any line is malformed.
+fn parse(bytes: &[u8]) -> Option<Vec<(u64, u64, u64, RecordSet)>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let body = text.strip_prefix(HEADER)?;
+    let mut entries = Vec::new();
+    for line in body.split_terminator('\n') {
+        let mut fields = line.splitn(4, ' ');
+        let fetched = fields.next()?.parse().ok()?;
+        let ttl = fields.next()?.parse().ok()?;
+        let source = u64::from_str_radix(fields.next()?, 16).ok()?;
+        let set = RecordSet::decode(fields.next()?.as_bytes()).ok()?;
+        entries.push((fetched, ttl, source, set));
+    }
+    Some(entries)
+}
+
+/// The cache directory under the data directory.
+pub(crate) fn dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("resolver-relay")
+}

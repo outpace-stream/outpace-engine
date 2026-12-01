@@ -2,8 +2,8 @@
 
 Status: **draft specification**, issue #613 (epic #610). Outpace implements the client
 side of the HTTP API (`GET /v1/resolve/{name}`, `GET /v1/info`), the record codec and the
-checks of §7.1 in its `ace-resolve` crate (#613). Relay mode (#614), bundles (#615) and
-`key:` names (#616) are built on the same code.
+checks of §7.1 in its `ace-resolve` crate (#613), and the server side as a relay (§8) in
+`outpace serve` (#614). Bundles (#615) and `key:` names (#616) are built on the same code.
 
 The protocol turns a **name** into a **descriptor** that the client can check. It is
 designed by Outpace but does not depend on it: any project can run a resolver, write a
@@ -798,6 +798,7 @@ considered.
 | `413` | `too_large`, `too_many_names` | request body or batch over the limits |
 | `429` | `rate_limited` | rate limit reached |
 | `501` | `not_implemented` | reserved endpoint not implemented |
+| `508` | `loop_detected` | a relay received a lookup it had already forwarded ([§8](#8-relay-behaviour)) |
 
 Rate limiting is signalled with `429` and `Retry-After`. Resolvers MAY add the IETF
 `RateLimit-Policy` and `RateLimit` headers. Clients treat `429` as **unavailable** for
@@ -1136,6 +1137,25 @@ other relays.
   attestations through unchanged, MAY add its own (up to the chain limit of four), and
   keeps the upstream's `provenance.origin` unchanged, adding 1 to `hops`. It never
   claims an origin its own source did not claim.
+- **Answers from a source outside this protocol.** When the relay's source is not a
+  resolver or bundle, for example the AceStream catalog, the relay itself is the voucher.
+  It serves a record set with `provenance.origin` naming that source (`catalog`) and
+  `hops` 0, and either an empty chain, which a client accepts only under source trust in
+  the relay, or an attestation of its own with `o` set to the same origin, which a client
+  that trusts the relay's attestation key accepts from any source. It never wraps such an
+  answer in another origin. Outpace serves an empty chain by default, and attests every
+  `acestream:` answer it serves (whatever its source, for 24 hours) when its operator
+  configures an attestation key.
+- **Loop prevention.** A relay that forwards a lookup to a resolver sends the request
+  header `Open-Resolver-Via` with the comma-separated relay ids it received in that header
+  (if any) followed by its own. A relay id is 16 lowercase hex digits chosen at random when
+  the relay starts; it identifies nothing beyond that process. A relay that receives a
+  lookup whose `Open-Resolver-Via` lists its own id answers `508` with `loop_detected`
+  without looking the name up. A relay that receives 4 or more ids, or a malformed value,
+  answers from its other sources and its cache without forwarding, and reports a not-found
+  reached that way as unavailable, because the resolvers it skipped might have had the
+  name. A client that is not a relay does not send the header, and a resolver that does not
+  forward ignores it. A client maps `508` like any other error status: unavailable.
 - **Outcomes.** Found if any upstream gives an acceptable answer. Not found only if
   every upstream answered definitively (its `negative_ttl` is at most the smallest
   upstream one). Otherwise unavailable, unless a stale cached answer is still within
@@ -1166,6 +1186,9 @@ other relays.
   address. The key itself is public, and the target links lookups for the same name.
 - **No names in logs.** This applies to resolvers, relays and clients at default
   verbosity.
+- **Relay chains.** `Open-Resolver-Via` ([§8](#8-relay-behaviour)) tells an upstream how many
+  relays a lookup passed. Its ids are random per relay process and carry no address or
+  name, but they do link the lookups one relay forwards while it runs.
 - **Cache probes.** A relay's cache is shared by its users. Response time, `ttl`,
   `stale` and found versus not-found can reveal whether another user recently resolved
   a name. Relays SHOULD give tokens only to users who may learn this about each other.

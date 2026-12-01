@@ -21,6 +21,11 @@ So:
 - Treat RTMP (`1935`) and SRT the same way. Anyone who can reach RTMP can publish to any
   broadcast name.
 - Only the peer port (TCP 8621) is meant to be public.
+- (edge) The [resolver relay](Resolvers#running-a-relay) listener, `OUTPACE_RESOLVER_BIND`, is
+  off unless you set it. It is the one listener built to face the internet, and only with
+  bearer tokens: on any address other than loopback the daemon refuses to start without
+  `OUTPACE_RESOLVER_TOKENS` or `OUTPACE_RESOLVER_TOKENS_FILE`. Put HTTPS in front of it with
+  a reverse proxy ([example](#a-resolver-relay-behind-caddy)).
 
 The API also refuses requests whose `Host` header is a public DNS name it wasn't told about, so
 a web page can't reach it through DNS rebinding. IP addresses, `localhost`, single-label names
@@ -322,6 +327,48 @@ server {
 
 Most players can't send basic-auth credentials in a URL. For players, a LAN-only firewall rule
 is often simpler than proxy authentication.
+
+### A resolver relay behind Caddy
+
+From `edge`, a daemon can also serve the open resolver API to your other devices
+([Running a relay](Resolvers#running-a-relay)). The relay speaks plain HTTP, so keep it on
+loopback and let a reverse proxy add HTTPS. Caddy gets and renews the certificate itself.
+
+Run Outpace with the relay on loopback and tokens set, even though the bind is loopback: once
+the proxy forwards to it, it faces the internet, and without tokens anyone could use it.
+
+```dotenv
+OUTPACE_RESOLVER_BIND=127.0.0.1:8653
+OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
+```
+
+`/etc/outpace/relay-tokens` holds one token per line, at least 16 characters each (for
+example from `openssl rand -base64 33`), and should be readable only by the daemon's user.
+Then a `Caddyfile`:
+
+```caddyfile
+resolver.example.net {
+    # Only the protocol's paths; everything else gets a plain 404 from Caddy.
+    @v1 path /v1/*
+    handle @v1 {
+        reverse_proxy 127.0.0.1:8653
+    }
+    handle {
+        respond 404
+    }
+}
+```
+
+Caddy writes no access log unless a site has a `log` directive. Leave it out: request paths
+contain the names your users resolve, and the relay itself never logs them. On each client,
+add the relay to `OUTPACE_RESOLVERS` with its token:
+
+```dotenv
+OUTPACE_RESOLVERS=https://resolver.example.net token-file=/run/secrets/relay-token
+```
+
+The playback API (`OUTPACE_BIND`) stays on loopback on the relay host: the relay listener
+serves only `/v1`.
 
 ## LXC guest behind Cloudflare WARP
 

@@ -11,6 +11,7 @@
 //!   verification path every source shares.
 //! - [`trust`]: which valid answers are usable: source trust, trusted attesters, and the
 //!   replay and sequence memory.
+//! - [`attest`]: signing attestations, for a resolver or relay that vouches with its own key.
 //! - [`api`]: the client side of the HTTP API `/v1`, without the HTTP: what a reply means.
 //! - [`json`], [`bencode`]: the strict encodings records use.
 //! - [`source`]: the [`Source`] trait, whose answers are found, not found (with a negative TTL)
@@ -22,6 +23,7 @@
 //! As a library crate it returns errors and never logs; callers log provenance.
 
 pub mod api;
+pub mod attest;
 pub mod bencode;
 pub mod chain;
 pub mod down;

@@ -17,7 +17,7 @@ pub use resource::{open_playlist_resource, open_resource, ResourceEncoding, Reso
 mod pool;
 pub use pool::ResourceClientPool;
 mod api;
-pub use api::{api_get, ApiRequest, ApiResponse};
+pub use api::{api_get, ApiRequest, ApiResponse, VIA_HEADER};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const SOURCE_HEADERS_TIMEOUT: Duration = Duration::from_secs(15);
