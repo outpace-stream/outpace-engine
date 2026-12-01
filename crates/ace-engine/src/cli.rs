@@ -63,7 +63,8 @@ pub enum DescriptorsCommand {
 
 #[derive(Debug, Args)]
 pub struct ExportArgs {
-    /// Write the bundle to this file (owner-private) instead of standard output.
+    /// Write the bundle to this file instead of standard output (mode 0600 on unix; on
+    /// Windows it takes the folder's permissions).
     #[arg(long)]
     pub out: Option<std::path::PathBuf>,
     /// Sign the bundle with the ed25519 seed in this file (32 bytes, raw or 64 hex).
@@ -310,6 +311,19 @@ pub(crate) fn run_descriptors(
                     summary.unreadable_bundles
                 );
             }
+            if summary.oversized_bundles > 0 {
+                eprintln!(
+                    "outpace descriptors: left out {} imported bundle(s) that would take the export over its size or entry limit",
+                    summary.oversized_bundles
+                );
+            }
+            if let Some(until) = summary.vouches_until {
+                let now = unix_now();
+                eprintln!(
+                    "outpace descriptors: its content ids answer on their own for {} more (30 days after the oldest was resolved); after that only with a trusted attestation",
+                    crate::resolvers::bundles::describe_span(until.saturating_sub(now))
+                );
+            }
             Ok(())
         }
         DescriptorsCommand::Import(args) => {
@@ -346,6 +360,15 @@ pub(crate) fn run_descriptors(
                     "outpace descriptors: replaced {} earlier import(s) of the same file or signer",
                     imported.replaced
                 );
+            }
+            for (path, error) in &imported.not_removed {
+                eprintln!(
+                    "outpace descriptors: warning: could not remove the replaced {}: {error}; delete it to stop it answering",
+                    path.display()
+                );
+            }
+            if let Some(warning) = imported.stale_vouch(vouches, unix_now()) {
+                eprintln!("outpace descriptors: warning: {warning}");
             }
             if signer.is_none() {
                 if imported.signed_by.is_some() {

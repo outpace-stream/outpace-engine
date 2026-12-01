@@ -38,6 +38,7 @@ fn entry(bytes: &[u8], located: Located) -> RecordSet {
 fn the_signed_vector_reads_under_its_expected_key() {
     let index = read(SIGNED.as_bytes(), Some(&signer())).unwrap();
     assert_eq!(index.len(), 2);
+    assert_eq!(index.content_ids, 1, "one acestream: entry, one key: entry");
     assert_eq!(index.created, Some(1_796_083_200));
     assert_eq!(index.signer, Some(signer()));
     assert_eq!(index.signed_by, Some(signer()));
@@ -392,4 +393,13 @@ fn a_bundle_vouches_on_its_own_for_thirty_days_after_created() {
     assert!(vouches_at(Some(NOW + crate::record::CLOCK_SKEW), NOW));
     assert!(!vouches_at(Some(NOW + crate::record::CLOCK_SKEW + 1), NOW));
     assert!(!vouches_at(None, NOW));
+    // No overflow at the ends of the clock.
+    assert!(vouches_at(Some(u64::MAX), u64::MAX));
+    assert!(vouches_at(Some(u64::MAX - SOURCE_VOUCH_MAX_AGE), u64::MAX));
+    assert!(!vouches_at(
+        Some(u64::MAX - SOURCE_VOUCH_MAX_AGE - 1),
+        u64::MAX
+    ));
+    assert!(!vouches_at(Some(u64::MAX), 0));
+    assert!(vouches_at(Some(0), 0));
 }

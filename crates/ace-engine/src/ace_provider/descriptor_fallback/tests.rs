@@ -89,7 +89,11 @@ fn bounded_parser_rejects_corrupt_hostile_and_oversized_files() {
             "duplicate id behind an expired row",
             file(&[row(time - MAX_AGE_SECS - 1), row(time)]),
         ),
-        ("extra field", file(&[format!("{} x", row(time))])),
+        (
+            "non-hex eleventh field",
+            file(&[format!("{} x", row(time))]),
+        ),
+        ("twelfth field", file(&[format!("{} 00 00", row(time))])),
         (
             "missing field",
             file(&[row(time).rsplit_once(' ').unwrap().0.into()]),
@@ -107,7 +111,20 @@ fn bounded_parser_rejects_corrupt_hostile_and_oversized_files() {
             "zero bitrate",
             file(&[row(time).replace(" 1000000 ", " 0 ")]),
         ),
-        ("long line", file(&["a".repeat(MAX_ENTRY_BYTES + 1)])),
+        ("long line", file(&["a".repeat(MAX_READ_ENTRY_BYTES + 1)])),
+        (
+            "long descriptor part before a transport",
+            file(&[{
+                let mut stored = Stored {
+                    at: time,
+                    info: info(7),
+                    transport: None,
+                };
+                stored.info.metadata.title = Some("t".repeat(200));
+                stored.info.trackers = vec!["u".repeat(MAX_ITEM_BYTES); MAX_LIST_ITEMS];
+                format!("{} 00ff", encode_row(&KEY, &stored))
+            }]),
+        ),
         (
             "too many trackers",
             file(&[{
@@ -136,7 +153,7 @@ fn bounded_parser_rejects_corrupt_hostile_and_oversized_files() {
     }
     cases.push(("too many rows", file(&too_many)));
     let mut oversized = HEADER.as_bytes().to_vec();
-    oversized.resize(MAX_FILE_BYTES + 1, b'\n');
+    oversized.resize(MAX_READ_FILE_BYTES + 1, b'\n');
     cases.push(("oversized file", oversized));
     let mut non_utf8 = file(&[row(time)]);
     non_utf8.extend_from_slice(b"\xff\n");
@@ -647,6 +664,58 @@ fn kept_transports_live_in_their_own_file_and_leave_the_descriptors_file_unchang
         encode_transports(&plain),
         TRANSPORT_HEADER.as_bytes(),
         "no transport, no rows"
+    );
+}
+
+#[test]
+fn rows_with_a_pre_release_transport_field_are_still_read() {
+    let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(1_048_576);
+    let signed = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
+    // Loads keep it unchecked; padded so the legacy row is longer than a ten-field line may be.
+    let mut transport = transport;
+    transport.resize(MAX_ENTRY_BYTES / 2 + 1, 0);
+    let time = now();
+    let other = [0x02; 20];
+    let plain = encode_row(
+        &other,
+        &Stored {
+            at: time,
+            info: info(7),
+            transport: None,
+        },
+    );
+    let stored = Stored {
+        at: time,
+        info: signed.clone(),
+        transport: None,
+    };
+    // Written by an earlier #630 build: the transport as an eleventh field, next to ten-field
+    // rows, in a file larger than the ten-field limits allow per line.
+    let legacy = format!("{} {}", encode_row(&KEY, &stored), hex::encode(&transport));
+    assert!(legacy.len() > MAX_ENTRY_BYTES);
+    let entries = parse(&file(&[legacy, plain]), time).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[&KEY].info, signed);
+    assert_eq!(
+        entries[&KEY].transport.as_deref(),
+        Some(transport.as_slice())
+    );
+    assert!(entries[&other].transport.is_none());
+    // The next write is ten-field rows plus the transports file.
+    let rewritten = encode(&entries);
+    assert!(String::from_utf8(rewritten.clone())
+        .unwrap()
+        .lines()
+        .skip(1)
+        .all(|row| row.split(' ').count() == 10));
+    let mut reread = parse(&rewritten, time).unwrap();
+    attach_transports(
+        &mut reread,
+        parse_transports(&encode_transports(&entries)).unwrap(),
+    );
+    assert_eq!(
+        reread[&KEY].transport.as_deref(),
+        Some(transport.as_slice())
     );
 }
 

@@ -32,6 +32,8 @@ pub const MAX_IMPORTED: usize = 8;
 const SIGNED_PREFIX: &str = "signed-";
 const UNSIGNED_PREFIX: &str = "unsigned-";
 const ATTESTED_ONLY: &str = ".attested-only";
+/// Held while an import lists, writes and removes files in the store.
+const IMPORT_LOCK: &str = ".import.lock";
 /// Read buffer for a validating pass.
 const READ_BUFFER: usize = 64 * 1024;
 
@@ -275,9 +277,10 @@ pub(super) async fn resolve(
             }
         };
         // Past `created` plus 30 days the bundle no longer vouches on its own (spec §6.3);
-        // an attestation by a trusted key still can.
+        // an attestation by a trusted key still can. With pinned attesters the bundle never
+        // vouches on its own anyway (a pinned attestation is required), so they stay in force.
         let expired_vouch;
-        let trust = if bundle::vouches_at(created, now) {
+        let trust = if bundle::vouches_at(created, now) || file.config.trust.pinned.is_some() {
             &file.config.trust
         } else {
             expired_vouch = SourceTrust {
@@ -424,6 +427,28 @@ pub struct Imported {
     pub signed_by: Option<[u8; 32]>,
     /// Earlier imports this one replaced (same file or same signer).
     pub replaced: usize,
+    /// Earlier imports that should have been replaced but could not be removed, and why.
+    pub not_removed: Vec<(PathBuf, io::Error)>,
+    /// The header's `created`, which bounds how long the bundle vouches on its own.
+    pub created: Option<u64>,
+    /// Entries for `acestream:` names.
+    pub content_ids: usize,
+}
+
+impl Imported {
+    /// For a bundle trusted for content ids (`vouches`) whose window to vouch on its own is
+    /// already over at `now` (spec §6.3), what to tell the user.
+    pub fn stale_vouch(&self, vouches: bool, now: u64) -> Option<String> {
+        if !vouches || self.content_ids == 0 || bundle::vouches_at(self.created, now) {
+            return None;
+        }
+        Some(format!(
+            "this bundle was made {} and no longer vouches for content ids on its own (it does for 30 days after it is made); its {} content-id entr{} answer only with an attestation by a trusted key",
+            describe_age(self.created, now),
+            self.content_ids,
+            if self.content_ids == 1 { "y" } else { "ies" }
+        ))
+    }
 }
 
 /// Why an import failed. Nothing was stored.
@@ -437,6 +462,7 @@ pub enum ImportError {
     Older {
         stored: Option<u64>,
         imported: Option<u64>,
+        now: u64,
     },
 }
 
@@ -449,16 +475,16 @@ impl fmt::Display for ImportError {
                 f,
                 "the imported store already holds {MAX_IMPORTED} bundles; delete one from it first"
             ),
-            Self::Older { stored, imported } => {
-                let time =
-                    |at: &Option<u64>| at.map_or_else(|| "no time".to_owned(), |at| at.to_string());
-                write!(
-                    f,
-                    "the bundle from this signer already imported is newer (created {}) than this one (created {}); pass --force to import it anyway",
-                    time(stored),
-                    time(imported)
-                )
-            }
+            Self::Older {
+                stored,
+                imported,
+                now,
+            } => write!(
+                f,
+                "the bundle from this signer already imported is newer (made {}) than this one (made {}); pass --force to import it anyway",
+                describe_age(*stored, *now),
+                describe_age(*imported, *now)
+            ),
         }
     }
 }
@@ -497,6 +523,13 @@ pub fn import(
     let index = bundle::scan(bytes.as_slice(), &TransportRules, now, signer.as_ref())
         .map_err(ImportError::Bundle)?;
     create_private_dir(dir)?;
+    // One import at a time: listing, writing and removing are one step for other importers.
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(IMPORT_LOCK))?;
+    lock.lock()?;
     let name = file_name(signer.as_ref(), &bytes, vouches);
     let digest = sha2::Sha256::digest(&bytes);
     let existing = list_imported_all(dir)?;
@@ -516,11 +549,12 @@ pub fn import(
                     return Err(ImportError::Older {
                         stored,
                         imported: index.created,
+                        now,
                     });
                 }
             }
         }
-        if *file != name && (same_signer || file_digest(&config.path)? == digest.as_slice()) {
+        if *file != name && (same_signer || same_file(&config.path, &bytes, &digest)) {
             replaced.push(&config.path);
         }
     }
@@ -532,30 +566,85 @@ pub fn import(
     }
     let target = dir.join(&name);
     write_private(dir, &target, &bytes)?;
+    // The new file is in place: a removal that fails leaves one extra bundle, not a failure.
+    let mut not_removed = Vec::new();
     for path in &replaced {
-        std::fs::remove_file(path)?;
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => not_removed.push(((*path).clone(), error)),
+        }
     }
+    if !replaced.is_empty() {
+        sync_dir(dir);
+    }
+    drop(lock);
     Ok(Imported {
         path: target,
         entries: index.len(),
         signed_by: index.signed_by.filter(|_| signer.is_none()),
-        replaced: replaced.len(),
+        replaced: replaced.len() - not_removed.len(),
+        not_removed,
+        created: index.created,
+        content_ids: index.content_ids,
     })
 }
 
-/// The SHA-256 of the file at `path`, read in a bounded streaming pass.
-fn file_digest(path: &Path) -> io::Result<Vec<u8>> {
+/// When a bundle was made, relative to `now`, for messages.
+pub fn describe_age(created: Option<u64>, now: u64) -> String {
+    let Some(created) = created else {
+        return "at no stated time".to_owned();
+    };
+    if created > now {
+        return format!("{} in the future", describe_span(created - now));
+    }
+    format!("{} ago", describe_span(now - created))
+}
+
+/// A duration in seconds, for messages.
+pub fn describe_span(seconds: u64) -> String {
+    const DAY: u64 = 86_400;
+    match seconds {
+        0..120 => format!("{seconds} s"),
+        120..7200 => format!("{} min", seconds / 60),
+        7200..172_800 => format!("{} h", seconds / 3600),
+        _ => format!("{} days", seconds / DAY),
+    }
+}
+
+/// Whether the file at `path` holds exactly `bytes`: sizes first, then the digest. A file that
+/// can't be read is not the same file.
+fn same_file(path: &Path, bytes: &[u8], digest: &[u8]) -> bool {
     use sha2::Digest;
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    if file.metadata().map(|metadata| metadata.len()).ok() != Some(bytes.len() as u64) {
+        return false;
+    }
     let mut hasher = sha2::Sha256::new();
-    let mut file = File::open(path)?.take(bundle::MAX_FILE_BYTES + 1);
+    let mut file = file.take(bundle::MAX_FILE_BYTES + 1);
     let mut buffer = vec![0; READ_BUFFER];
     loop {
-        match file.read(&mut buffer)? {
-            0 => break,
-            read => hasher.update(&buffer[..read]),
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buffer[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
         }
     }
-    Ok(hasher.finalize().to_vec())
+    hasher.finalize().as_slice() == digest
+}
+
+/// Make renames and removals in `dir` durable. Best effort: some filesystems (network ones)
+/// refuse to sync a directory, and the files themselves were synced already.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(dir) {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// Every imported file with its name, without the [`MAX_IMPORTED`] cut.
@@ -624,9 +713,7 @@ pub(crate) fn write_private(dir: &Path, target: &Path, bytes: &[u8]) -> io::Resu
         file.sync_all()?;
         drop(file);
         std::fs::rename(&temporary, target)?;
-        // Make the rename itself durable.
-        #[cfg(unix)]
-        File::open(dir)?.sync_all()?;
+        sync_dir(dir);
         Ok(())
     })();
     if result.is_err() {

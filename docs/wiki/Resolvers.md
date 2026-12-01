@@ -153,8 +153,9 @@ outpace descriptors export --sign-key ~/.config/outpace-bundle.key --out channel
   bundles imported with `--trust none` aren't re-exported, except self-checking ones.
 
 Expired entries are left out, and the result is checked exactly as an import will check it.
-`--out` replaces the file in one step, readable only by you: a failed export leaves an earlier
-one as it was. With `--sign-key`, `export` prints the signing key's public half: give it to whoever imports
+`--out` replaces the file in one step, so a failed export leaves an earlier one as it was.
+On Linux and macOS the file is readable only by you (mode `0600`); on Windows it takes the
+folder's permissions, so write it to a folder only you can read. With `--sign-key`, `export` prints the signing key's public half: give it to whoever imports
 the bundle, by a channel other than the bundle itself. See [Command Line](Command-Line#outpace-descriptors).
 
 ### Importing one
@@ -191,7 +192,9 @@ A bundle vouches for content ids on its own for **30 days** after its `created` 
 long as the catalog's saved copies last. After that, its content-id entries answer only with
 an attestation by a trusted key; infohash entries keep answering. `export` writes the oldest
 time any content-id entry in it was resolved as `created`, so passing a bundle on never
-extends that.
+extends that. `export` prints how much of that time is left, and `import` warns, with the
+number of content-id entries affected, when a bundle it trusts for content ids is already
+past it, undated, or dated in the future.
 
 To remove an imported bundle, delete its file from `<data dir>/bundles/` and restart.
 
@@ -223,6 +226,8 @@ each starting a second after the previous one, or at once when the catalog has a
 failed. A healthy catalog still answers first. A name missing from a bundle doesn't stop the
 catalog's saved copy from being used. Expired entries don't answer, nor do content-id
 entries more than 30 days past their bundle's `created` time without a trusted attestation.
+An entry whose attestation has expired doesn't answer even from a bundle you trust for
+content ids: the attestation sets its own end date.
 Bundles aren't used in [private peer mode](Private-Peer-Mode), which resolves only through
 its own descriptors.
 

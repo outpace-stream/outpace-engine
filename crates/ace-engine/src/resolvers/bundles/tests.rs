@@ -244,6 +244,41 @@ async fn a_bundle_stops_vouching_thirty_days_after_it_was_created() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[tokio::test]
+async fn pinned_attesters_still_vouch_after_the_bundle_window() {
+    let dir = temp_dir();
+    // The vector's attested entry, in a bundle made 31 days before `NOW`: the attestation is
+    // valid, the bundle no longer vouches on its own.
+    let index = bundle::scan(SIGNED, &TransportRules, NOW, None).unwrap();
+    let located = index.locate(&content_id()).unwrap();
+    let attested =
+        RecordSet::decode(&SIGNED[located.offset as usize..][..located.len as usize]).unwrap();
+    let mut writer = bundle::Writer::new(
+        Vec::new(),
+        Some(NOW - bundle::SOURCE_VOUCH_MAX_AGE - 86_400),
+    )
+    .unwrap();
+    writer.push(&attested).unwrap();
+    let path = write(&dir, "old.resolver-bundle", &writer.finish(None).unwrap());
+    let pinned = Resolvers::new(&settings(
+        &path,
+        &format!("trust=acestream attesters={RESOLVER_KEY}"),
+        None,
+    ))
+    .with_clock(|| NOW);
+    assert_eq!(
+        found(resolve_at(&pinned, &content_id()).await).vouch,
+        Vouch::Attester(bundle::parse_key(RESOLVER_KEY).unwrap())
+    );
+    // Without a pinned or client-wide attester, nobody vouches for it any more.
+    let plain = Resolvers::new(&settings(&path, "trust=acestream", None)).with_clock(|| NOW);
+    assert!(matches!(
+        resolve_at(&plain, &content_id()).await,
+        Outcome::Unavailable(Miss("no trusted voucher"))
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn file_entries_parse_and_reject_bad_options() {
     let parse = |raw: &str| ResolverSettings::parse(Some(raw), None, &|_| None, &|_| None);
@@ -395,11 +430,14 @@ fn an_older_bundle_from_the_same_signer_needs_force() {
             ImportError::Older {
                 stored: Some(stored),
                 imported: Some(imported),
+                ..
             } if stored == NOW && imported == NOW - 60
         ),
         "{error}"
     );
-    assert!(error.to_string().contains("--force"));
+    let message = error.to_string();
+    assert!(message.contains("--force"), "{message}");
+    assert!(message.contains("(made 60 s ago)"), "{message}");
     // The same age or newer replaces it; so does an older one with force.
     assert_eq!(
         import(&store, &at(NOW + 60), Some(key), true, false, NOW)
@@ -586,4 +624,69 @@ fn bundle_scan_measurement() {
             elapsed / entries as u32
         );
     }
+}
+
+#[test]
+fn concurrent_imports_neither_collide_nor_overfill_the_store() {
+    let store = temp_dir().join("bundles");
+    let sources = temp_dir();
+    let body = &UNSIGNED[UNSIGNED.iter().position(|b| *b == b'\n').unwrap() + 1..];
+    // Twice as many distinct bundles as the store holds, imported at once.
+    let paths: Vec<_> = (0..2 * MAX_IMPORTED)
+        .map(|index| {
+            let mut bytes = format!(
+                "{{\"format\":\"open-resolver-bundle\",\"version\":1,\"created\":{index}}}\n"
+            )
+            .into_bytes();
+            bytes.extend_from_slice(body);
+            write(&sources, &format!("n{index}"), &bytes)
+        })
+        .collect();
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .iter()
+            .map(|path| scope.spawn(|| import(&store, path, None, true, false, NOW)))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let stored = results.iter().filter(|result| result.is_ok()).count();
+    assert_eq!(stored, MAX_IMPORTED);
+    assert!(results
+        .iter()
+        .filter_map(|result| result.as_ref().err())
+        .all(|error| matches!(error, ImportError::Full)));
+    assert_eq!(list_imported_all(&store).unwrap().len(), MAX_IMPORTED);
+    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(sources).unwrap();
+}
+
+#[test]
+fn importing_a_trusted_bundle_past_its_window_says_what_will_not_answer() {
+    let store = temp_dir().join("bundles");
+    let sources = temp_dir();
+    let at = |created: Option<u64>, name: &str| {
+        let mut writer = bundle::Writer::new(Vec::new(), created).unwrap();
+        writer.push(&unattested_entry()).unwrap();
+        write(&sources, name, &writer.finish(None).unwrap())
+    };
+    let fresh = import(&store, &at(Some(NOW), "fresh"), None, true, false, NOW).unwrap();
+    assert_eq!(fresh.content_ids, 1);
+    assert_eq!(fresh.stale_vouch(true, NOW), None);
+    for (created, name, said) in [
+        (Some(NOW - 31 * 86_400), "old", "made 31 days ago"),
+        (None, "undated", "made at no stated time"),
+        (Some(NOW + 3600), "future", "made 60 min in the future"),
+    ] {
+        let imported = import(&store, &at(created, name), None, true, false, NOW).unwrap();
+        let warning = imported.stale_vouch(true, NOW).unwrap();
+        assert!(warning.contains(said), "{warning}");
+        assert!(
+            warning.contains("its 1 content-id entry answer"),
+            "{warning}"
+        );
+        // Not trusted for content ids: nothing changes, nothing to say.
+        assert_eq!(imported.stale_vouch(false, NOW), None);
+    }
+    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(sources).unwrap();
 }

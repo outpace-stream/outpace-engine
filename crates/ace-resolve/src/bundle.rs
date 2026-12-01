@@ -120,6 +120,8 @@ pub struct Index {
     pub signer: Option<[u8; 32]>,
     /// Bytes scanned, the whole file.
     pub bytes: u64,
+    /// Entries for `acestream:` names, the ones that need a voucher.
+    pub content_ids: usize,
 }
 
 impl Index {
@@ -319,6 +321,9 @@ pub(crate) fn scan_with(
             };
             if index.entries.insert(name_key(&set.name), located).is_some() {
                 return Err(BundleError::DuplicateName { line: number });
+            }
+            if matches!(set.name, Name::AceStream(_)) {
+                index.content_ids += 1;
             }
         }
         hasher.update(line);

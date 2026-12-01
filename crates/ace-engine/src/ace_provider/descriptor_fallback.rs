@@ -45,6 +45,11 @@ pub(crate) const MAX_TRANSPORT_BYTES: usize = 16 * 1024;
 const MAX_ENTRY_BYTES: usize = 8 * 1024;
 const HEADER: &str = "OUTPACE-DESCRIPTORS-1\n";
 const MAX_FILE_BYTES: usize = HEADER.len() + MAX_ENTRIES * (MAX_ENTRY_BYTES + 1);
+/// Read ceilings: pre-release #630 builds wrote the transport as an eleventh row field. Such
+/// rows are still read (the transport kept, the descriptor part held to [`MAX_ENTRY_BYTES`]);
+/// every write uses the ten-field format and the limits above.
+const MAX_READ_ENTRY_BYTES: usize = MAX_ENTRY_BYTES + 1 + 2 * MAX_TRANSPORT_BYTES;
+const MAX_READ_FILE_BYTES: usize = HEADER.len() + MAX_ENTRIES * (MAX_READ_ENTRY_BYTES + 1);
 const FILE: &str = "descriptors-v1";
 /// The kept transports, one `cid transport` row (both hex) per saved descriptor that has one.
 const TRANSPORT_FILE: &str = "transports-v1";
@@ -136,7 +141,7 @@ pub(crate) struct ExportRead {
 /// (a running daemon keeps it). Writes replace each file atomically, so a read sees whole ones.
 /// Each transport is checked against its row here: loads never decode them.
 pub(crate) fn read_for_export(dir: &Path) -> io::Result<ExportRead> {
-    let Some(bytes) = read_optional(&dir.join(FILE), MAX_FILE_BYTES)? else {
+    let Some(bytes) = read_optional(&dir.join(FILE), MAX_READ_FILE_BYTES)? else {
         return Ok(ExportRead {
             rows: Vec::new(),
             without_transport: 0,
@@ -144,8 +149,11 @@ pub(crate) fn read_for_export(dir: &Path) -> io::Result<ExportRead> {
     };
     let time = now();
     let mut entries = parse(&bytes, time)?;
-    // A malformed transports file is ignored as a whole, as a load ignores it.
-    let transports = read_optional(&dir.join(TRANSPORT_FILE), MAX_TRANSPORT_FILE_BYTES)?
+    // An unreadable, oversized or malformed transports file is ignored as a whole, as a load
+    // ignores it: the export then has fewer rows, never an error.
+    let transports = read_optional(&dir.join(TRANSPORT_FILE), MAX_TRANSPORT_FILE_BYTES)
+        .ok()
+        .flatten()
         .and_then(|bytes| parse_transports(&bytes).ok())
         .unwrap_or_default();
     attach_transports(&mut entries, transports);
@@ -614,7 +622,7 @@ impl Inner {
         }
         let from_disk = matches!(io, Io::Open(_));
         let restored = match &*io {
-            Io::Open(directory) => match directory.read(FILE, MAX_FILE_BYTES) {
+            Io::Open(directory) => match directory.read(FILE, MAX_READ_FILE_BYTES) {
                 Ok(bytes) => match parse(&bytes, now()) {
                     Ok(mut entries) => {
                         attach_transports(&mut entries, read_transports(directory));
@@ -793,13 +801,16 @@ fn read_transports(directory: &PrivateDir) -> HashMap<[u8; 20], Arc<[u8]>> {
     }
 }
 
-/// Give each saved descriptor its kept transport; transports without a row are dropped.
+/// Give each saved descriptor its kept transport; transports without a row are dropped. The
+/// transports file wins over a transport read from a pre-release eleventh row field.
 fn attach_transports(
     entries: &mut HashMap<[u8; 20], Stored>,
     mut transports: HashMap<[u8; 20], Arc<[u8]>>,
 ) {
     for (key, stored) in entries.iter_mut() {
-        stored.transport = transports.remove(key);
+        if let Some(transport) = transports.remove(key) {
+            stored.transport = Some(transport);
+        }
     }
 }
 
@@ -811,7 +822,7 @@ fn invalid() -> io::Error {
 }
 
 fn parse(bytes: &[u8], time: u64) -> io::Result<HashMap<[u8; 20], Stored>> {
-    if bytes.len() > MAX_FILE_BYTES || !bytes.starts_with(HEADER.as_bytes()) {
+    if bytes.len() > MAX_READ_FILE_BYTES || !bytes.starts_with(HEADER.as_bytes()) {
         return Err(invalid());
     }
     let mut entries = HashMap::new();
@@ -822,7 +833,7 @@ fn parse(bytes: &[u8], time: u64) -> io::Result<HashMap<[u8; 20], Stored>> {
             continue;
         }
         rows += 1;
-        if line.len() > MAX_ENTRY_BYTES || rows > MAX_ENTRIES {
+        if line.len() > MAX_READ_ENTRY_BYTES || rows > MAX_ENTRIES {
             return Err(invalid());
         }
         let row = std::str::from_utf8(line).map_err(|_| invalid())?;
@@ -902,6 +913,17 @@ fn parse_row(row: &str, time: u64) -> io::Result<Option<([u8; 20], Stored)>> {
     };
     let categories = list_field(next()?)?;
     let trackers = list_field(next()?)?;
+    // An eleventh field is a transport from a pre-release build: kept, and dropped from the
+    // row on the next write. The descriptor part is held to the ten-field limit either way.
+    let transport = match fields.next() {
+        None if row.len() <= MAX_ENTRY_BYTES => None,
+        Some(field) if row.len() - field.len() - 1 <= MAX_ENTRY_BYTES => {
+            Some(hex_field(field, MAX_TRANSPORT_BYTES)?)
+                .filter(|bytes| !bytes.is_empty())
+                .map(Arc::from)
+        }
+        _ => return Err(invalid()),
+    };
     if fields.next().is_some() {
         return Err(invalid());
     }
@@ -931,7 +953,7 @@ fn parse_row(row: &str, time: u64) -> io::Result<Option<([u8; 20], Stored)>> {
         Stored {
             at,
             info,
-            transport: None,
+            transport,
         },
     )))
 }

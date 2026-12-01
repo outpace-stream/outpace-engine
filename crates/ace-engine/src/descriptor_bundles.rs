@@ -50,6 +50,48 @@ pub struct ExportSummary {
     pub skipped: usize,
     /// Imported bundles that could not be read or failed validation.
     pub unreadable_bundles: usize,
+    /// Imported bundles left out because their entries would take the export over its entry
+    /// or size limit.
+    pub oversized_bundles: usize,
+    /// When the export stops vouching on its own for its content-id entries (`created` plus
+    /// 30 days), if it has any that rest on it.
+    pub vouches_until: Option<u64>,
+}
+
+/// Room kept for the header line in the size budget.
+const HEADER_RESERVE: u64 = 4 * 1024;
+/// Room [`Writer`] keeps for a signature line.
+const SIGNATURE_RESERVE: u64 = 256;
+
+/// What the export will hold so far, against the bundle limits.
+#[derive(Default)]
+struct Budget {
+    entries: usize,
+    bytes: u64,
+}
+
+impl Budget {
+    /// The encoded size of `entries`, or `None` when one does not encode.
+    fn measure(entries: &[Pending]) -> Option<u64> {
+        entries.iter().try_fold(0u64, |total, entry| {
+            let line = serde_json::to_vec(&entry.set.to_json()).ok()?;
+            Some(total + line.len() as u64 + 1)
+        })
+    }
+
+    /// Add `entries` if the result stays within the limits.
+    fn admit(&mut self, entries: &[Pending]) -> bool {
+        let Some(bytes) = Self::measure(entries) else {
+            return false;
+        };
+        let fits = self.entries + entries.len() <= format::MAX_ENTRIES
+            && HEADER_RESERVE + self.bytes + bytes <= format::MAX_FILE_BYTES - SIGNATURE_RESERVE;
+        if fits {
+            self.entries += entries.len();
+            self.bytes += bytes;
+        }
+        fits
+    }
 }
 
 /// Why an export failed.
@@ -135,11 +177,18 @@ pub fn export(
         });
         summary.catalog += 1;
     }
+    // The saved descriptors are at most 512 small rows: always within the limits.
+    let mut budget = Budget::default();
+    if !budget.admit(&pending) {
+        return Err(ExportError::Write(format::WriteError::TooLarge));
+    }
     for config in bundles::list_imported(imported_dir)? {
         // A bundle's entries go in whole or not at all: one that fails part-way adds nothing.
         let mut from_bundle = Vec::new();
         let mut counts = ExportSummary::default();
         match export_imported(&config, &names, &mut from_bundle, &mut counts, now) {
+            // A bundle that would take the export over a limit is left out whole.
+            Ok(()) if !budget.admit(&from_bundle) => summary.oversized_bundles += 1,
             Ok(()) => {
                 names.extend(
                     from_bundle
@@ -154,12 +203,9 @@ pub fn export(
             Err(_) => summary.unreadable_bundles += 1,
         }
     }
-    let created = pending
-        .iter()
-        .filter_map(|entry| entry.vouched_at)
-        .min()
-        .unwrap_or(now)
-        .min(now);
+    let oldest = pending.iter().filter_map(|entry| entry.vouched_at).min();
+    let created = oldest.unwrap_or(now).min(now);
+    summary.vouches_until = oldest.map(|_| created.saturating_add(format::SOURCE_VOUCH_MAX_AGE));
     let mut writer = Writer::new(Vec::new(), Some(created))?;
     for entry in &pending {
         writer.push(&entry.set)?;

@@ -148,7 +148,7 @@ outpace descriptors import channels.resolver-bundle --signer <64-hex public key>
 | Command and option | Meaning |
 | --- | --- |
 | `export` | Writes the saved catalog descriptors and the trusted imported bundles' entries as one bundle, to standard output by default. Prints a summary on standard error. |
-| `export --out FILE` | Write to `FILE` instead, readable only by you. The file is replaced in one step, so a failed export leaves an earlier one intact. |
+| `export --out FILE` | Write to `FILE` instead, replaced in one step so a failed export leaves an earlier one intact. Mode `0600` on Linux and macOS; on Windows it takes the folder's permissions. Prints how long its content ids answer on their own. |
 | `export --sign-key FILE` | Sign with the ed25519 seed in `FILE`: 32 raw bytes, or 64 hex characters. Prints the public key to give to importers. |
 | `import FILE` | Checks the whole bundle and copies it into `<data dir>/bundles/` (at most 8). Stores nothing if any part fails. Importing the same file again replaces the earlier import. Restart `outpace serve` afterwards. |
 | `import --signer KEY` | Require a valid signature by this 64-hex ed25519 public key, and trust the bundle for content ids. It replaces the same signer's earlier import. |

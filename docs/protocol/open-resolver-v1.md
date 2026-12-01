@@ -962,6 +962,11 @@ entries are evaluated independently of the bundle signature ([§7.2](#72-source-
 - An entry whose checks fail for any reason other than time rejects the bundle, even when
   the entry has also expired: an implementation evaluates every check of every pointer and
   attestation and reports `Expired` only when nothing else is wrong.
+- An entry carrying an expired attestation is expired, even from a bundle the user trusts
+  for `acestream:` on its own: an attestation states its own validity, and a client never
+  serves a set whose attestation it can see has lapsed. Such an entry does not answer; the
+  bundle stays valid. A writer that wants the mapping to rest on the bundle alone leaves
+  the chain empty.
 - Re-importing: an import of a file with the same bytes as an earlier import replaces it,
   in whatever trust mode. Under an expected key, an import replaces the earlier import by
   the same key, and SHOULD refuse one whose `created` is older than the stored bundle's

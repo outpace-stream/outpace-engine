@@ -64,10 +64,12 @@ async fn saved_catalog_descriptors_export_with_catalog_provenance_and_import_bac
     let seed = [9; 32];
     let now = unix_now();
     let (bytes, summary) = export(&descriptors, &imported, Some(&seed), now).unwrap();
+    let vouches_until = summary.vouches_until;
     assert_eq!(
         summary,
         ExportSummary {
             catalog: 1,
+            vouches_until,
             ..Default::default()
         }
     );
@@ -80,6 +82,11 @@ async fn saved_catalog_descriptors_export_with_catalog_provenance_and_import_bac
     // `created` is when the catalog answered, not when the export ran.
     let created = format::read_created(bytes.as_slice()).unwrap().unwrap();
     assert!(created <= now && now - created < 60);
+    assert_eq!(
+        vouches_until,
+        Some(created + format::SOURCE_VOUCH_MAX_AGE),
+        "the summary says when it stops vouching on its own"
+    );
     let (later, _) = export(&descriptors, &imported, None, now + 3600).unwrap();
     assert_eq!(
         format::read_created(later.as_slice()).unwrap(),
@@ -198,4 +205,37 @@ fn an_export_replaces_its_output_file_atomically_and_privately() {
     assert!(crate::resolvers::bundles::write_private_file(&missing, b"y").is_err());
     assert_eq!(std::fs::read(&out).unwrap(), b"new");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_export_budget_admits_a_bundle_whole_or_not_at_all() {
+    let entry = || Pending {
+        set: RecordSet {
+            name: Name::parse("btih:0123456789abcdef0123456789abcdef01234567").unwrap(),
+            chain: Vec::new(),
+            content: ContentRecord::new(ACESTREAM_TRANSPORT, b"AceStreamTransport x".to_vec()),
+            claim: Claim::default(),
+        },
+        vouched_at: None,
+    };
+    let line = Budget::measure(&[entry()]).unwrap();
+    let mut budget = Budget {
+        entries: format::MAX_ENTRIES - 1,
+        bytes: 0,
+    };
+    assert!(
+        !budget.admit(&[entry(), entry()]),
+        "one entry over the count"
+    );
+    assert_eq!(budget.entries, format::MAX_ENTRIES - 1, "nothing admitted");
+    assert!(budget.admit(&[entry()]));
+    let mut budget = Budget {
+        entries: 0,
+        bytes: format::MAX_FILE_BYTES - SIGNATURE_RESERVE - HEADER_RESERVE - line,
+    };
+    assert!(
+        !budget.admit(&[entry(), entry()]),
+        "one entry over the size"
+    );
+    assert!(budget.admit(&[entry()]));
 }
