@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::resolvers::tests::PLACEHOLDER_ID;
-use crate::resolvers::{ResolverSettings, BUNDLE_SOURCE};
+use crate::resolvers::{Answer, ResolverSettings, BUNDLE_SOURCE};
 use ace_resolve::Namespace;
 
 const SIGNED: &[u8] =

@@ -14,7 +14,7 @@
 //! content ids. An import replaces any earlier import of the same file, in either trust mode,
 //! and a signed import replaces the earlier import by the same signer unless it is older.
 
-use super::{Answer, Miss, Resolver, Resolvers, TransportRules};
+use super::{Miss, Relayed, Resolver, Resolvers, TransportRules};
 use ace_resolve::bundle::{self, BundleError, Index};
 use ace_resolve::record::RecordSet;
 use ace_resolve::{Name, Outcome, Refused, SourceTrust, Vouch};
@@ -250,12 +250,20 @@ pub(super) async fn resolve(
     resolver: &Resolver,
     resolvers: &Resolvers,
     name: &Name,
-) -> Outcome<Answer, Miss> {
+) -> Outcome<Relayed, Miss> {
     let now = (resolvers.clock)();
     let files = std::sync::Arc::clone(&resolver.files);
     let source = resolver.label;
     let requested = name.clone();
+    // Held by the blocking read until it ends, even if this lookup is dropped meanwhile.
+    let Ok(permit) = std::sync::Arc::clone(&resolvers.bundle_work)
+        .acquire_owned()
+        .await
+    else {
+        return Outcome::Unavailable(Miss("bundle lookup failed"));
+    };
     let lookups = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         files
             .iter()
             .enumerate()
@@ -294,13 +302,19 @@ pub(super) async fn resolve(
             .accept(name, &set, &TransportRules, now, trust)
         {
             Ok(accepted) => {
-                return Outcome::Found(answer(
-                    source,
-                    index + 1,
-                    &file.config,
-                    &set,
-                    accepted.vouch,
-                ))
+                log_answer(source, index + 1, &file.config, &set, accepted.vouch);
+                // A relay (#614) tells its clients they may reuse a bundle answer briefly, but
+                // never keeps it itself: deleting a bundle must revoke its answers at once, and
+                // a kept copy could be served stale after that.
+                let ttl = accepted.checked.cap_ttl(RELAY_TTL.as_secs(), now);
+                return Outcome::Found(Relayed {
+                    set: *set,
+                    vouch: accepted.vouch,
+                    ttl: std::time::Duration::from_secs(ttl),
+                    storable: false,
+                    stale: false,
+                    stale_window: None,
+                });
             }
             // Not misbehaviour: nobody the user trusts vouches for it (spec §7.2).
             Err(Refused::NotVouched) => miss = Some(Miss("no trusted voucher")),
@@ -323,13 +337,10 @@ pub(super) async fn resolve(
     }
 }
 
-fn answer(
-    source: usize,
-    file: usize,
-    config: &BundleConfig,
-    set: &RecordSet,
-    vouch: Vouch,
-) -> Answer {
+/// How long a relay (#614) may reuse a bundle answer.
+const RELAY_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+fn log_answer(source: usize, file: usize, config: &BundleConfig, set: &RecordSet, vouch: Vouch) {
     let voucher = match vouch {
         Vouch::SelfChecked => "hash".to_owned(),
         Vouch::Publisher => "publisher".to_owned(),
@@ -344,11 +355,6 @@ fn answer(
         set.claim.origin.token(),
         set.claim.hops
     );
-    Answer {
-        payload: set.content.payload().to_vec(),
-        vouch,
-        claim: set.claim,
-    }
 }
 
 /// The imported bundles' directory for `data_dir`.

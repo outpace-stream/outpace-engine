@@ -55,6 +55,8 @@ pub struct EngineRuntime {
     source_configs: BTreeMap<String, ValidatedSourceConfig>,
 
     srt_config: Option<crate::srt::config::PreparedConfig>,
+    /// The resolver relay (#614), when `OUTPACE_RESOLVER_BIND` is set.
+    relay: Option<Arc<crate::relay::Relay>>,
 
     background: RuntimeTasks,
 }
@@ -344,6 +346,7 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     config.catalog_hosts = catalog_hosts_from_env(std::env::var("OUTPACE_CATALOG_HOSTS"))?;
     config.resolvers =
         crate::resolvers::ResolverSettings::from_env()?.with_imported(&config.data_dir)?;
+    config.relay = crate::relay::RelaySettings::from_env()?;
     crate::outbound_proxy::normalize_proxy_env(
         &mut config,
         enable_inbound_env,
@@ -582,6 +585,12 @@ fn preflight_disk_cache_paths(config: &Config) -> Result<(), Box<dyn std::error:
                 .into(),
         );
     }
+    if cache.starts_with(crate::relay::cache_dir(&data)) {
+        return Err(
+            "OUTPACE_CACHE_DIR must not be inside the resolver relay's cache <OUTPACE_DATA_DIR>/resolver-relay"
+                .into(),
+        );
+    }
     ensure_disk_cache_is_dedicated(&cache)
 }
 
@@ -630,6 +639,16 @@ fn prepare_disk_cache_paths(config: &mut Config) -> Result<(), Box<dyn std::erro
             "OUTPACE_CACHE_DIR {} must not be inside {}, which keeps last-known-good descriptors",
             config.cache_dir.display(),
             descriptors.display()
+        )
+        .into());
+    }
+    // Nor the resolver relay's saved answers (#614).
+    let relay = crate::relay::cache_dir(&data_dir);
+    if cache_dir.starts_with(&relay) {
+        return Err(format!(
+            "OUTPACE_CACHE_DIR {} must not be inside {}, which keeps the resolver relay's answers",
+            config.cache_dir.display(),
+            relay.display()
         )
         .into());
     }
@@ -843,9 +862,20 @@ fn url_host_from_ip(ip: IpAddr) -> String {
     }
 }
 
+#[cfg(test)]
 fn ace_provider_from_config(provider: AceProvider, config: &Config) -> AceProvider {
     let resolvers = Arc::new(crate::resolvers::Resolvers::new(&config.resolvers));
     resolvers.log_configuration();
+    ace_provider_with_resolvers(provider, config, resolvers)
+}
+
+/// [`ace_provider_from_config`] with resolvers the relay (#614) shares: one down-memory, cache
+/// and replay memory per resolver for playback and relaying alike.
+fn ace_provider_with_resolvers(
+    provider: AceProvider,
+    config: &Config,
+    resolvers: Arc<crate::resolvers::Resolvers>,
+) -> AceProvider {
     provider
         .with_resolvers(resolvers)
         .with_bep9_content_id_fallback(config.bep9_content_id_fallback)
@@ -887,6 +917,9 @@ pub async fn build_runtime(
     config.hls_history.validate()?;
     config.normalization_config().validate()?;
     validate_cache_budget(&config)?;
+    if let Some(relay) = &config.relay {
+        relay.validate()?;
+    }
     let local_descriptors = config.private_descriptors.load()?;
     preflight_broadcasts(&config)?;
     preflight_disk_cache_paths(&config)?;
@@ -958,6 +991,13 @@ pub async fn build_runtime(
     } else {
         broadcast_trackers_from_env()
     };
+    // Only playback (the `ace` network) and the relay ask resolvers.
+    let ace = config.networks.iter().any(|n| n == "ace");
+    let resolvers = Arc::new(crate::resolvers::Resolvers::new(&config.resolvers));
+    if ace || config.relay.is_some() {
+        resolvers.log_configuration();
+    }
+    let mut key_lookup = None;
     if config.networks.iter().any(|n| n == "ace") {
         let provider = AceProvider::new(identity.clone(), config.peer_listen.port())
             .with_peer_policy(config.peer_policy.clone())
@@ -971,12 +1011,35 @@ pub async fn build_runtime(
             .with_seed_store_retention(std::time::Duration::from_secs(config.seed_retention_secs))
             .with_cache(config.cache_type, config.cache_dir.clone())
             .with_vod_disk_reserve(config.vod_disk_reserve_bytes);
-        let provider = ace_provider_from_config(provider, &config)
+        let provider = ace_provider_with_resolvers(provider, &config, Arc::clone(&resolvers))
             .with_seeding_enabled(config.enable_seeding)
             .with_inbound_announce_port_receiver(announce_port_rx.clone())
             .with_reachability(reachability.clone());
-        registry.register(Arc::new(provider));
+        let provider = Arc::new(provider);
+        key_lookup = Some(crate::ace_provider::relay_key_lookup(Arc::clone(&provider)));
+        registry.register(provider);
     }
+    // Relay mode (#614): the open resolver API on its own listener, bound when serving starts.
+    // Private mode never gets here with a relay (it is refused with the other private checks).
+    // With the ace provider, the relay also looks `key:` names up in the DHT itself (#667).
+    let relay = config.relay.as_ref().map(|settings| {
+        let catalog = Some(crate::relay::signed_catalog());
+        let cache = crate::relay::cache_dir(&config.data_dir);
+        let relay = match key_lookup.take() {
+            Some(lookup) => crate::relay::Relay::with_dht(
+                settings,
+                Arc::clone(&resolvers),
+                catalog,
+                lookup,
+                Some(&cache),
+            ),
+            None => {
+                crate::relay::Relay::new(settings, Arc::clone(&resolvers), catalog, Some(&cache))
+            }
+        };
+        relay.log_configuration();
+        Arc::new(relay)
+    });
     let networks: Vec<String> = registry.networks().iter().map(|s| s.to_string()).collect();
 
     let manager = StreamManager::with_history_and_audio_config(
@@ -1087,6 +1150,7 @@ pub async fn build_runtime(
         source_configs,
 
         srt_config,
+        relay,
 
         background,
     })
@@ -1228,6 +1292,7 @@ async fn serve_http_inner(
         source_configs,
 
         srt_config,
+        relay,
 
         background: _,
     } = runtime;
@@ -1364,6 +1429,19 @@ async fn serve_http_inner(
     // Bind HTTP before starting broadcast-owned network work. RTMP keeps its existing
     // dependency listener/bind behavior; its owned handle is stopped on every exit path.
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    if let Some(relay) = relay {
+        let relay_listener = tokio::net::TcpListener::bind(relay.bind()).await?;
+        eprintln!(
+            "outpace: resolver relay listening on http://{}/v1 ({}; put HTTPS in front with a reverse proxy)",
+            relay_listener.local_addr().unwrap_or(relay.bind()),
+            if config.relay.as_ref().is_some_and(|relay| relay.token_count() > 0) {
+                "bearer tokens required"
+            } else {
+                "loopback, no tokens"
+            }
+        );
+        background.spawn_until(move |cancel| relay.serve(relay_listener, cancel));
+    }
     let cast = config.enable_cast.then(|| {
         let cast = Arc::new(crate::cast::CastService::new());
         cast.set_http_bind(listener.local_addr().unwrap_or(config.bind));
@@ -1675,11 +1753,7 @@ async fn reachability_status_loop(
 }
 
 fn hex_node_id(identity: &ace_wire::identity::Identity) -> String {
-    identity
-        .node_id()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex::encode(identity.node_id())
 }
 
 #[cfg(test)]

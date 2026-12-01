@@ -307,30 +307,10 @@ impl BroadcastPersist {
     }
 
     fn sync_directory(&self, path: &Path) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            #[cfg(test)]
-            self.observe(PersistOperation::DirectorySync, path, None)?;
-            let dir = std::fs::File::open(path)?;
-            #[cfg(target_os = "macos")]
-            {
-                use std::os::fd::AsRawFd;
-                // File::sync_all on macOS requests F_FULLFSYNC; directories need fsync.
-                if unsafe { libc::fsync(dir.as_raw_fd()) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            }
-            #[cfg(not(target_os = "macos"))]
-            dir.sync_all()
-        }
-        #[cfg(not(unix))]
-        {
-            // Approved Windows boundary: process restart with surviving filesystem state.
-            // No unsupported directory flush, elevation or power-loss promise.
-            let _ = path;
-            Ok(())
-        }
+        // Windows has no directory flush, so it never reaches this test hook.
+        #[cfg(all(unix, test))]
+        self.observe(PersistOperation::DirectorySync, path, None)?;
+        crate::dir_sync::sync_directory(path)
     }
 
     #[cfg(test)]

@@ -159,7 +159,8 @@ struct SeedEntry {
     /// Unique id stamped at creation (see `next_generation`). A `SeedLease` records the generation
     /// it saw and only mutates the entry if it still matches — so a stale lease can't corrupt a
     /// different entry that reused the key. `Default` gives 0, but entries are never created via
-    /// bare `or_default()`; always `or_insert_with(|| SeedEntry { generation: next_generation(), .. })`.
+    /// bare `or_default()`; always `or_insert_with(|| SeedEntry::new(canonical))`, so a generation
+    /// is only drawn when an entry is actually inserted.
     generation: u64,
     /// Millis-since-epoch timestamp of the last activity (creation or `get`), used by the
     /// idle-TTL reaper to decide whether a `Leech` entry has been abandoned.
@@ -174,6 +175,18 @@ struct SeedEntry {
 }
 
 impl SeedEntry {
+    /// A fresh entry bound to `canonical`, stamped with a new generation and the current time.
+    /// `canonical` is the broadcast group's infohash, which differs from the map key for a
+    /// content-id metadata entry.
+    fn new(canonical: [u8; 20]) -> Self {
+        SeedEntry {
+            canonical: Some(canonical),
+            generation: next_generation(),
+            last_active: now_millis(),
+            ..Default::default()
+        }
+    }
+
     fn require_canonical(&mut self, canonical: [u8; 20]) {
         if self.canonical != Some(canonical) {
             self.canonical = None;
@@ -225,12 +238,9 @@ impl SeedRegistry {
     /// Register (or replace) the store for `infohash`.
     pub fn register(&self, infohash: [u8; 20], store: SharedStore) {
         let mut map = self.stores.lock().unwrap();
-        let entry = map.entry(infohash).or_insert_with(|| SeedEntry {
-            canonical: Some(infohash),
-            generation: next_generation(),
-            last_active: now_millis(),
-            ..Default::default()
-        });
+        let entry = map
+            .entry(infohash)
+            .or_insert_with(|| SeedEntry::new(infohash));
         entry.require_canonical(infohash);
         let old = entry.store.replace(store);
         drop(map);
@@ -240,12 +250,7 @@ impl SeedRegistry {
     /// Register (or replace) the BEP-9 metadata for `key`.
     pub fn register_metadata(&self, key: [u8; 20], metadata: Vec<u8>) {
         let mut map = self.stores.lock().unwrap();
-        let entry = map.entry(key).or_insert_with(|| SeedEntry {
-            canonical: Some(key),
-            generation: next_generation(),
-            last_active: now_millis(),
-            ..Default::default()
-        });
+        let entry = map.entry(key).or_insert_with(|| SeedEntry::new(key));
         entry.require_canonical(key);
         entry.metadata = Some(Arc::new(metadata));
     }
@@ -277,12 +282,9 @@ impl SeedRegistry {
             .clone();
         let store = {
             let mut map = self.stores.lock().unwrap();
-            let entry = map.entry(infohash).or_insert_with(|| SeedEntry {
-                canonical: Some(infohash),
-                generation: next_generation(),
-                last_active: now_millis(),
-                ..Default::default()
-            });
+            let entry = map
+                .entry(infohash)
+                .or_insert_with(|| SeedEntry::new(infohash));
             entry.require_canonical(infohash);
             entry.store.get_or_insert_with(|| candidate.clone()).clone()
         };
@@ -305,12 +307,9 @@ impl SeedRegistry {
     ) -> (SharedStore, SeedLease) {
         let candidate = self.get_or_create(infohash, make);
         let mut map = self.stores.lock().unwrap();
-        let entry = map.entry(infohash).or_insert_with(|| SeedEntry {
-            canonical: Some(infohash),
-            generation: next_generation(),
-            last_active: now_millis(),
-            ..Default::default()
-        });
+        let entry = map
+            .entry(infohash)
+            .or_insert_with(|| SeedEntry::new(infohash));
         entry.require_canonical(infohash);
         let store = entry.store.get_or_insert_with(|| candidate.clone()).clone();
         entry.producers += 1;
@@ -339,12 +338,9 @@ impl SeedRegistry {
         let candidate = self.get_or_create(infohash, make);
         let mut map = self.stores.lock().unwrap();
         let (store, ih_generation) = {
-            let entry = map.entry(infohash).or_insert_with(|| SeedEntry {
-                canonical: Some(infohash),
-                generation: next_generation(),
-                last_active: now_millis(),
-                ..Default::default()
-            });
+            let entry = map
+                .entry(infohash)
+                .or_insert_with(|| SeedEntry::new(infohash));
             entry.associate_broadcast(infohash, content_id);
             entry.producers += 1;
             entry.kind = OwnerKind::Broadcast;
@@ -352,12 +348,9 @@ impl SeedRegistry {
             (store, entry.generation)
         };
         let cid_generation = {
-            let meta_entry = map.entry(content_id).or_insert_with(|| SeedEntry {
-                canonical: Some(infohash),
-                generation: next_generation(),
-                last_active: now_millis(),
-                ..Default::default()
-            });
+            let meta_entry = map
+                .entry(content_id)
+                .or_insert_with(|| SeedEntry::new(infohash));
             meta_entry.associate_broadcast(infohash, content_id);
             meta_entry.producers += 1;
             meta_entry.kind = OwnerKind::Broadcast;

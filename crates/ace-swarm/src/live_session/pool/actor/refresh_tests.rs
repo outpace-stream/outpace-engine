@@ -1,5 +1,6 @@
 //! Issue #601: a full pool replaces lagging upstreams with fresher ones, with bounded churn.
 use super::refresh::*;
+use super::test_harness::{TestChannels, TestCounters, TestDeps};
 use super::*;
 
 const PREFETCH: u64 = 20;
@@ -543,10 +544,7 @@ struct Fixture {
     store: Arc<tokio::sync::Mutex<PieceStore>>,
     tx: mpsc::Sender<LiveOutput>,
     _output: mpsc::Receiver<LiveOutput>,
-    downloaded: Arc<AtomicU64>,
-    uploaded: Arc<AtomicU64>,
-    served: Arc<AtomicU32>,
-    count: Arc<AtomicU32>,
+    counters: TestCounters,
     continuity: Continuity,
     candidates: SessionCandidates,
     discovery: Option<DiscoveryRun>,
@@ -591,10 +589,7 @@ impl Fixture {
             policy,
             tx,
             _output: output,
-            downloaded: Default::default(),
-            uploaded: Default::default(),
-            served: Default::default(),
-            count: Default::default(),
+            counters: TestCounters::default(),
             continuity,
             candidates: SessionCandidates::default(),
             discovery: None,
@@ -635,48 +630,26 @@ impl Fixture {
                 (id, peer)
             })
             .collect::<BTreeMap<_, _>>();
-        let (event_tx, event_rx) = mpsc::channel(128);
-        let (pex_tx, refill_rx) = mpsc::channel(2);
-        PoolActor {
-            output_reservation: None,
-            activation: None,
-            reciprocal: Default::default(),
-            refresh: UpstreamRefresh::resuming(
-                Instant::now() - tenure,
-                self.continuity.refresh_backoff,
-            ),
-            publication: None,
-            gossip: None,
-            closed_peer_events: BTreeMap::new(),
-            observed_retry: Instant::now(),
-            observed_capacity: (peers.len(), 0),
-            refill_closed: false,
-            next_peer_id: peers.len() as u64 + 1,
-            loss_count: 0,
-            peers,
-            learned_pending: HashSet::new(),
-            learned_connects: tokio::task::JoinSet::new(),
-            inbound: Default::default(),
-            pex_tx,
-            refill_rx,
-            event_rx,
-            event_tx,
-            _stats_guard: LiveStatsGuard(None),
-            live_recovery: self.policy,
+        let refresh =
+            UpstreamRefresh::resuming(Instant::now() - tenure, self.continuity.refresh_backoff);
+        let channels = TestChannels::new();
+        let deps = TestDeps {
             info: &self.info,
             identity: &self.identity,
-            chunks_per_piece: 2,
-            tx: &self.tx,
-            downloaded: &self.downloaded,
-            uploaded: &self.uploaded,
-            peers_served: &self.served,
             seed: &self.seed,
             store: &self.store,
+            tx: &self.tx,
+            counters: &self.counters,
             candidates: &mut self.candidates,
-            peer_count: &self.count,
-            reachability: None,
             discovery_run: &mut self.discovery,
             continuity: &mut self.continuity,
+        };
+        PoolActor {
+            refresh,
+            observed_capacity: (peers.len(), 0),
+            refill_closed: false,
+            live_recovery: self.policy,
+            ..PoolActor::for_test(deps, channels, peers)
         }
     }
 }

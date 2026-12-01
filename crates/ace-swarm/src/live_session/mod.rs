@@ -155,9 +155,9 @@ mod continuity;
 #[cfg(test)]
 use continuity::prefetch_start;
 mod pool;
-#[cfg(test)]
-use pool::follow_peer_pool;
 use pool::follow_peer_pool_with_discovery;
+#[cfg(test)]
+use pool::FollowPoolFixture;
 #[cfg(test)]
 use pool::{activate_upstream_peer, recovery_channel_capacities, ActivationInputs};
 mod pool_support;
@@ -792,6 +792,8 @@ mod resync_tests;
 mod stats_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ts_test_packets;
 #[cfg(test)]
 fn test_store_factory(bytes: u64, retention: Option<Duration>) -> StoreFactory {
     Arc::new(move |_| {

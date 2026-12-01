@@ -19,6 +19,7 @@
 //! source for the bundles imported with `outpace descriptors import`. They are checked the same
 //! way and carry the provenance `bundle`.
 
+use crate::key_names::unix_now;
 use ace_resolve::down::{DownMemory, Remembered, Timings};
 use ace_resolve::record::{Claim, PayloadRules, RecordSet, ACESTREAM_TRANSPORT};
 use ace_resolve::{
@@ -436,9 +437,42 @@ pub struct Answer {
     pub claim: Claim,
 }
 
+/// An accepted answer with its whole record set, for a relay that serves it on (#614).
+#[derive(Debug)]
+pub struct Relayed {
+    /// The record set as the resolver gave it: its signatures and claimed provenance intact.
+    pub set: RecordSet,
+    pub vouch: Vouch,
+    /// How long the answer may be reused, already capped by its pointer or attestation expiry.
+    pub ttl: Duration,
+    /// Whether it may be stored: fresh, not in the clock-skew window, and with a positive ttl
+    /// (a relay's stale answer, or one with ttl 0, is used once and never stored, spec §7.2).
+    pub storable: bool,
+    /// An upstream relay served it stale (`"stale": true`): passed on as stale, never stored.
+    pub stale: bool,
+    /// The source's `stale-if-error` window, if it gave one: how long after its ttl the answer
+    /// may still be used once the source fails (spec §7.2).
+    pub stale_window: Option<Duration>,
+}
+
 /// Why a resolver gave no answer. Fixed strings only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Miss(pub &'static str);
+
+/// The miss of a lookup a relay refused to forward (`508`): about that lookup only (#614).
+pub const LOOP_MISS: Miss = Miss("relay loop or hop limit");
+/// The miss of a lookup a relay could not answer from its own sources (`504`): about that
+/// lookup only, never the relay being down (#614).
+pub const UPSTREAM_MISS: Miss = Miss("the relay's sources gave no answer");
+/// Bundle reads that may run at once, across all bundle sources.
+const BUNDLE_WORK: usize = 4;
+/// How often what a resolver serves (`/v1/info`) is asked again, lazily on a lookup. Tests
+/// ask on every lookup, to see a change at once.
+const INFO_REFRESH: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(60 * 60)
+};
 
 impl fmt::Display for Miss {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -450,6 +484,10 @@ impl fmt::Display for Miss {
 pub struct Resolvers {
     list: Box<[Resolver]>,
     checker: Checker,
+    /// Bundle reads running on blocking threads. A permit lives inside the read until it
+    /// finishes, even after the lookup that started it gave up, so a stalled file cannot
+    /// pile up blocking work.
+    pub(crate) bundle_work: Arc<tokio::sync::Semaphore>,
     /// Unix seconds, for expiry checks.
     clock: fn() -> u64,
 }
@@ -466,12 +504,6 @@ impl fmt::Debug for Resolvers {
             .field("resolvers", &self.list.len())
             .finish_non_exhaustive()
     }
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
 }
 
 impl Resolvers {
@@ -501,7 +533,8 @@ impl Resolvers {
                     down: DownMemory::new(DOWN_TIMINGS),
                     cache: Mutex::default(),
                     info: Arc::default(),
-                    info_requested: AtomicBool::new(false),
+                    info_asked: Mutex::new(None),
+                    loop_logged: AtomicBool::new(false),
                     // Spec §9: a resolver whose content-id answers nothing can vouch for is
                     // never told which content ids the user starts.
                     asks_content_ids: config.trust.vouches || !settings.attesters.is_empty(),
@@ -514,6 +547,7 @@ impl Resolvers {
                 })
                 .collect(),
             checker: Checker::new(settings.attesters.clone()),
+            bundle_work: Arc::new(tokio::sync::Semaphore::new(BUNDLE_WORK)),
             clock: unix_now,
         }
     }
@@ -527,6 +561,11 @@ impl Resolvers {
 
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// The client-wide trusted attester keys (`OUTPACE_RESOLVER_ATTESTERS`).
+    pub fn attesters(&self) -> &[[u8; 32]] {
+        self.checker.attesters()
     }
 
     /// The checker every source shares, so `key:` sequence memory and attestation replay
@@ -606,6 +645,25 @@ struct Cache {
     bytes: usize,
 }
 
+/// An expired answer taken for revalidation: the set, its validator, ttl and stale window.
+type Revalidate = (Box<RecordSet>, String, Duration, Option<Duration>);
+
+/// An expired answer a lookup took for revalidation, put back when the lookup ends without
+/// replacing it, even when the lookup is dropped midway.
+struct HeldForRevalidation<'a> {
+    resolver: &'a Resolver,
+    name: &'a Name,
+    held: Option<Revalidate>,
+}
+
+impl Drop for HeldForRevalidation<'_> {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.resolver.keep_for_revalidation(self.name, Some(held));
+        }
+    }
+}
+
 enum Cached {
     Found {
         set: Box<RecordSet>,
@@ -614,6 +672,8 @@ enum Cached {
         fresh_until: Instant,
         /// The ttl the resolver gave, to cap a revalidated answer.
         ttl: Duration,
+        /// The resolver's `stale-if-error`, if any.
+        stale_window: Option<Duration>,
     },
     NotFound {
         until: Instant,
@@ -630,6 +690,10 @@ impl Cached {
 }
 
 impl Cache {
+    fn holds(&self, name: &Name) -> bool {
+        self.entries.iter().any(|(cached, _)| cached == name)
+    }
+
     fn take(&mut self, name: &Name) -> Option<Cached> {
         let index = self.entries.iter().position(|(cached, _)| cached == name)?;
         let (_, cached) = self.entries.remove(index)?;
@@ -683,7 +747,10 @@ pub struct Resolver {
     down: DownMemory,
     cache: Mutex<Cache>,
     info: Arc<Mutex<Option<api::Info>>>,
-    info_requested: AtomicBool,
+    /// When `/v1/info` was last asked.
+    info_asked: Mutex<Option<Instant>>,
+    /// Whether a relay loop through this resolver was logged (once per process).
+    loop_logged: AtomicBool,
     /// Whether any content-id answer from it could be accepted: it is trusted for them, or a
     /// client-wide attester key could vouch for one.
     asks_content_ids: bool,
@@ -729,6 +796,40 @@ impl Resolver {
                 .unwrap()
                 .as_ref()
                 .is_none_or(|info| info.serves(namespace))
+    }
+
+    /// Whether a relay (#614) asks this resolver for names in `namespace`: every namespace its
+    /// `/v1/info` lists (all of them until it answers), minus content ids when nothing could
+    /// vouch for its answers to them.
+    pub fn relays(&self, namespace: Namespace) -> bool {
+        // A bundle source answers what bundles hold.
+        if self.is_bundle() {
+            return self.serves(namespace)
+                && (namespace != Namespace::AceStream || self.asks_content_ids);
+        }
+        (namespace != Namespace::AceStream || self.asks_content_ids)
+            && self
+                .info
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|info| info.serves(namespace))
+    }
+
+    /// How the user trusts this resolver for content ids.
+    pub fn source_trust(&self) -> &SourceTrust {
+        &self.config.trust
+    }
+
+    /// A stable fingerprint of this resolver's configured URL, for a relay's cache (#614): it
+    /// tells sources apart across restarts without storing the URL.
+    pub fn fingerprint(&self) -> u64 {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(self.config.base.as_bytes());
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&digest[..8]);
+        // The low bit pair `10` keeps it apart from the catalog's fingerprint, 1.
+        (u64::from_be_bytes(bytes) & !3) | 2
     }
 
     /// Whether content can be fetched from this resolver by its `sha256:` hash: a `key:`
@@ -777,14 +878,19 @@ impl Resolver {
             connect_timeout: CONNECT_TIMEOUT.min(deadline),
             deadline,
             loopback_only: self.config.loopback,
+            via: None,
         }
     }
 
-    /// Learn what the resolver answers from `/v1/info`, once per process, in the background:
-    /// lookups never wait for it.
-    fn learn_info(&self) {
-        if self.info_requested.swap(true, Ordering::AcqRel) {
-            return;
+    /// Learn what the resolver answers from `/v1/info` in the background, at most once per
+    /// [`INFO_REFRESH`]: lookups never wait for it.
+    pub(crate) fn learn_info(&self) {
+        {
+            let mut asked = self.info_asked.lock().unwrap();
+            if asked.is_some_and(|at| at.elapsed() < INFO_REFRESH) {
+                return;
+            }
+            *asked = Some(Instant::now());
         }
         let Some(url) = self.url("v1/info") else {
             return;
@@ -802,6 +908,7 @@ impl Resolver {
                 connect_timeout: CONNECT_TIMEOUT,
                 deadline: REQUEST_DEADLINE,
                 loopback_only: loopback,
+                via: None,
             };
             let info = match http_fetch::api_get(request).await {
                 Ok(reply) if reply.status == 200 => api::info(&reply.body),
@@ -825,6 +932,16 @@ impl Resolver {
 
     /// Resolve `name` through this resolver.
     pub async fn resolve(&self, resolvers: &Resolvers, name: &Name) -> Outcome<Answer, Miss> {
+        match self.resolve_set(resolvers, name).await {
+            Outcome::Found(found) => Outcome::Found(self.answer(found.set, found.vouch)),
+            Outcome::NotFound { ttl, reason } => Outcome::NotFound { ttl, reason },
+            Outcome::Unavailable(miss) => Outcome::Unavailable(miss),
+            Outcome::NotApplicable => Outcome::NotApplicable,
+        }
+    }
+
+    /// Resolve `name` through this resolver or bundle source, keeping the whole record set.
+    pub async fn resolve_set(&self, resolvers: &Resolvers, name: &Name) -> Outcome<Relayed, Miss> {
         if self.is_bundle() {
             return bundles::resolve(self, resolvers, name).await;
         }
@@ -836,6 +953,7 @@ impl Resolver {
                 set,
                 etag,
                 fresh_until,
+                stale_window,
                 ..
             }) if now < fresh_until => {
                 // Re-checked on every use: a pointer or attestation may have expired since.
@@ -845,12 +963,19 @@ impl Resolver {
                     *set,
                     fresh_until - now,
                     Some(etag),
+                    stale_window,
                 ) {
                     Ok(answer) => Outcome::Found(answer),
                     Err(refused) => self.refused(refused),
                 };
             }
-            Some(Cached::Found { set, etag, ttl, .. }) => etag.map(|etag| (set, etag, ttl)),
+            Some(Cached::Found {
+                set,
+                etag,
+                ttl,
+                stale_window,
+                ..
+            }) => etag.map(|etag| (set, etag, ttl, stale_window)),
             Some(Cached::NotFound { until }) if now < until => {
                 self.cache
                     .lock()
@@ -862,6 +987,14 @@ impl Resolver {
                 };
             }
             Some(Cached::NotFound { .. }) | None => None,
+        };
+        // Whatever ends this lookup without a new answer (an outage, an early return, or the
+        // lookup being dropped, as at a relay's deadline), the expired answer goes back for
+        // the next lookup to revalidate.
+        let mut revalidate = HeldForRevalidation {
+            resolver: self,
+            name,
+            held: revalidate,
         };
         let remembered = self.down.remembered();
         if remembered == Remembered::Outage {
@@ -882,9 +1015,15 @@ impl Resolver {
         let Some(url) = self.url(&format!("v1/resolve/{name}")) else {
             return Outcome::Unavailable(Miss("invalid request URL"));
         };
-        let etag = revalidate.as_ref().map(|(_, etag, _)| etag.as_str());
-        let fetched =
-            http_fetch::api_get(self.request(&url, etag, api::MAX_RESPONSE_BYTES, deadline)).await;
+        let etag = revalidate
+            .held
+            .as_ref()
+            .map(|(_, etag, _, _)| etag.as_str());
+        // A relay forwarding this lookup names the relays it passed (spec §8).
+        let via = crate::relay::forwarded_via();
+        let mut request = self.request(&url, etag, api::MAX_RESPONSE_BYTES, deadline);
+        request.via = via.as_deref();
+        let fetched = http_fetch::api_get(request).await;
         // Every path from here reports to the down-memory, which ends the claim.
         claim.reported();
         let reply = match fetched {
@@ -899,6 +1038,7 @@ impl Resolver {
                 return Outcome::Unavailable(Miss("unreachable"));
             }
         };
+        let window = reply.cache_control.as_deref().and_then(api::stale_if_error);
         let outcome = api::classify(
             name,
             api::Reply {
@@ -912,6 +1052,8 @@ impl Resolver {
         match outcome {
             api::Outcome::Found(found) => {
                 self.down.clear();
+                // A new answer replaces the expired one.
+                revalidate.held = None;
                 let api::Found {
                     set,
                     ttl,
@@ -920,25 +1062,27 @@ impl Resolver {
                 } = *found;
                 // A relay's stale answer is used once, never stored (spec §7.2).
                 let keep = (!stale).then_some(etag);
-                match self.accept_and_store(resolvers, name, set, ttl, keep) {
-                    Ok(answer) => Outcome::Found(answer),
+                match self.accept_and_store(resolvers, name, set, ttl, keep, window) {
+                    Ok(answer) => Outcome::Found(Relayed { stale, ..answer }),
                     Err(refused) => self.refused(refused),
                 }
             }
             api::Outcome::NotModified { ttl } => {
                 self.down.clear();
-                let Some((set, etag, given)) = revalidate else {
+                let Some((set, etag, given, given_window)) = revalidate.held.take() else {
                     return Outcome::Unavailable(Miss("304 without a cached answer"));
                 };
-                // The 304's fresh `max-age`, else the ttl the answer had.
+                // The 304's fresh `max-age` and `stale-if-error`, else what the answer had.
                 let ttl = ttl.unwrap_or(given);
-                match self.accept_and_store(resolvers, name, *set, ttl, Some(Some(etag))) {
+                let window = window.or(given_window);
+                match self.accept_and_store(resolvers, name, *set, ttl, Some(Some(etag)), window) {
                     Ok(answer) => Outcome::Found(answer),
                     Err(refused) => self.refused(refused),
                 }
             }
             api::Outcome::NotFound { ttl } => {
                 self.down.clear();
+                revalidate.held = None;
                 if !ttl.is_zero() {
                     self.cache.lock().unwrap().put(
                         name.clone(),
@@ -955,6 +1099,27 @@ impl Resolver {
             api::Outcome::NotApplicable => {
                 self.down.clear();
                 Outcome::NotApplicable
+            }
+            // A relay refused to forward this one lookup. Its `Open-Resolver-Via` may have been
+            // forged by whoever asked us, so it never marks the resolver down for everyone else
+            // (spec §8). Only when the lookup started here (we sent our own id alone) is it this
+            // relay's own configuration that loops.
+            //
+            // Likewise a relay that is up but whose own sources gave no answer (`504`): its
+            // sources being down for one name says nothing about the relay for the next one.
+            api::Outcome::Unavailable(why) if why.is_per_lookup() => {
+                self.down.abandon_retry(epoch);
+                if why != api::Unavailable::Loop {
+                    return Outcome::Unavailable(UPSTREAM_MISS);
+                }
+                let ours = via.as_deref().is_some_and(|via| !via.contains(','));
+                if ours && !self.loop_logged.swap(true, Ordering::Relaxed) {
+                    crate::alog!(
+                        "[resolver] resolver={} refused a lookup this relay forwarded: a relay loop or too many relays in a row (check its OUTPACE_RESOLVERS)",
+                        self.label
+                    );
+                }
+                Outcome::Unavailable(LOOP_MISS)
             }
             api::Outcome::Unavailable(why) => {
                 let new = match why {
@@ -980,7 +1145,28 @@ impl Resolver {
         }
     }
 
-    fn refused(&self, refused: Refused) -> Outcome<Answer, Miss> {
+    /// Put back an expired answer taken for revalidation when the lookup got no answer, so the
+    /// next lookup can still revalidate it with its `ETag`.
+    /// A newer answer another lookup stored meanwhile is never replaced.
+    fn keep_for_revalidation(&self, name: &Name, revalidate: Option<Revalidate>) {
+        if let Some((set, etag, ttl, stale_window)) = revalidate {
+            let mut cache = self.cache.lock().unwrap();
+            if !cache.holds(name) {
+                cache.put(
+                    name.clone(),
+                    Cached::Found {
+                        set,
+                        etag: Some(etag),
+                        fresh_until: Instant::now(),
+                        ttl,
+                        stale_window,
+                    },
+                );
+            }
+        }
+    }
+
+    fn refused<T>(&self, refused: Refused) -> Outcome<T, Miss> {
         match refused {
             // Not misbehaviour: nobody the user trusts vouches for it (spec §7.2).
             Refused::NotVouched => Outcome::Unavailable(Miss("no trusted voucher")),
@@ -1002,7 +1188,8 @@ impl Resolver {
         set: RecordSet,
         ttl: Duration,
         keep: Option<Option<String>>,
-    ) -> Result<Answer, Refused> {
+        stale_window: Option<Duration>,
+    ) -> Result<Relayed, Refused> {
         let now = (resolvers.clock)();
         let accepted =
             resolvers
@@ -1010,22 +1197,37 @@ impl Resolver {
                 .accept(name, &set, &TransportRules, now, &self.config.trust)?;
         let reuse = Duration::from_secs(accepted.checked.cap_ttl(ttl.as_secs(), now));
         let storable = !accepted.checked.in_skew_window(now) && !reuse.is_zero();
-        let answer = self.answer(&set, accepted.vouch);
-        if let (Some(etag), true) = (keep, storable) {
+        if let (Some(etag), true) = (&keep, storable) {
             self.cache.lock().unwrap().put(
                 name.clone(),
                 Cached::Found {
-                    set: Box::new(set),
-                    etag,
+                    set: Box::new(set.clone()),
+                    etag: etag.clone(),
                     fresh_until: Instant::now() + reuse,
                     ttl: reuse,
+                    stale_window,
                 },
             );
         }
-        Ok(answer)
+        Ok(Relayed {
+            set,
+            vouch: accepted.vouch,
+            ttl: reuse,
+            storable: storable && keep.is_some(),
+            stale: false,
+            stale_window,
+        })
     }
 
-    fn answer(&self, set: &RecordSet, vouch: Vouch) -> Answer {
+    fn answer(&self, set: RecordSet, vouch: Vouch) -> Answer {
+        // A bundle source logs its own answers, naming the file.
+        if self.is_bundle() {
+            return Answer {
+                claim: set.claim,
+                payload: set.content.into_payload(),
+                vouch,
+            };
+        }
         let voucher = match vouch {
             Vouch::SelfChecked => "hash".to_owned(),
             Vouch::Publisher => "publisher".to_owned(),
@@ -1039,9 +1241,9 @@ impl Resolver {
             set.claim.hops
         );
         Answer {
-            payload: set.content.payload().to_vec(),
-            vouch,
             claim: set.claim,
+            payload: set.content.into_payload(),
+            vouch,
         }
     }
 }

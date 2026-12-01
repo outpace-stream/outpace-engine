@@ -712,32 +712,22 @@ async fn idle_pool_turn_replenishes_request_credit_without_inbound_peer_frames()
     });
     let mut pool = tokio::spawn(async move {
         let mut continuity = Some(continuity);
-        follow_peer_pool(
-            vec![ConnectedUpstream {
+        FollowPoolFixture::new(&info, 1, &output_tx, &seed, &store)
+            .identity(&identity)
+            .downloaded(&downloaded)
+            .uploaded(&uploaded)
+            .peers_served(&peers_served)
+            .continuity(&mut continuity)
+            .candidates(&mut candidates)
+            .peer_count(&peer_count)
+            .run(vec![ConnectedUpstream {
                 session: PeerSession::new(client),
                 addr,
                 window: live_pos(1, 256),
                 unchoked: true,
                 yourip: None,
-            }],
-            &info,
-            &identity,
-            1,
-            &output_tx,
-            &downloaded,
-            &uploaded,
-            &peers_served,
-            &seed,
-            &store,
-            &mut continuity,
-            vec![],
-            vec![],
-            completed_discovery(|_| Box::pin(async { vec![] })),
-            &mut candidates,
-            &peer_count,
-            None,
-        )
-        .await
+            }])
+            .await
     });
 
     let result = tokio::time::timeout(Duration::from_secs(3), async {
@@ -1146,8 +1136,13 @@ async fn active_source_loss_enters_cooldown_before_another_announcement() {
             info.chunk_length,
             4096,
         )));
-        let end = follow_peer_pool(
-            vec![
+        let end = FollowPoolFixture::new(&info, 1, &tx, &seed, &store)
+            .known_refill_peers(vec![relay_addr, source_addr])
+            .discovery(completed_discovery(|_| {
+                Box::pin(async { panic!("no discovery required") })
+            }))
+            .candidates(&mut candidates)
+            .run(vec![
                 ConnectedUpstream {
                     session: PeerSession::new(relay_client),
                     addr: relay_addr,
@@ -1162,25 +1157,8 @@ async fn active_source_loss_enters_cooldown_before_another_announcement() {
                     unchoked: false,
                     yourip: None,
                 },
-            ],
-            &info,
-            &Identity::generate(),
-            1,
-            &tx,
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU32::new(0)),
-            &seed,
-            &store,
-            &mut None,
-            vec![],
-            vec![relay_addr, source_addr],
-            completed_discovery(|_| Box::pin(async { panic!("no discovery required") })),
-            &mut candidates,
-            &Arc::new(AtomicU32::new(0)),
-            None,
-        )
-        .await;
+            ])
+            .await;
         (end, candidates)
     });
     announce_rx.await.unwrap();
@@ -1781,26 +1759,15 @@ async fn retained_producer_window_control(
         candidates.learn(addresses[1], CandidateKind::Source);
         let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(752, 752, 4096)));
         let mut continuity = None;
-        let end = follow_peer_pool(
-            upstreams,
-            &info,
-            &Identity::generate(),
-            1,
-            &tx,
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU32::new(0)),
-            &seed,
-            &store,
-            &mut continuity,
-            vec![],
-            addresses,
-            completed_discovery(|_| Box::pin(async { panic!("no discovery required") })),
-            &mut candidates,
-            &Arc::new(AtomicU32::new(0)),
-            None,
-        )
-        .await;
+        let end = FollowPoolFixture::new(&info, 1, &tx, &seed, &store)
+            .continuity(&mut continuity)
+            .known_refill_peers(addresses)
+            .discovery(completed_discovery(|_| {
+                Box::pin(async { panic!("no discovery required") })
+            }))
+            .candidates(&mut candidates)
+            .run(upstreams)
+            .await;
         let continuity = continuity.unwrap();
         (
             end,

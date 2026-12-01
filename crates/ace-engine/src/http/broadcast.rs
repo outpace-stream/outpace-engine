@@ -38,7 +38,30 @@ pub(super) fn broadcast_error(error: crate::broadcast::BroadcastError) -> Respon
             StatusCode::SERVICE_UNAVAILABLE
         }
     };
-    (status, Json(json!({ "error": { "code": error.code() } }))).into_response()
+    broadcast_error_code(status, error.code())
+}
+
+/// The `{"error":{"code":..}}` envelope every broadcast JSON route answers with.
+pub(super) fn broadcast_error_code(status: StatusCode, code: &str) -> Response {
+    (status, Json(json!({"error":{"code":code}}))).into_response()
+}
+
+/// The guard every named broadcast JSON route shares, in this order: `400 invalid_name`,
+/// then `404 broadcasts_disabled`. The transport route keeps its bare 404 instead.
+pub(super) fn broadcast_guard<'a>(
+    state: &'a AppState,
+    name: &str,
+) -> Result<&'a BroadcastState, Box<Response>> {
+    use crate::broadcast::{valid_broadcast_name, BroadcastError};
+    if !valid_broadcast_name(name) {
+        return Err(Box::new(broadcast_error(BroadcastError::InvalidName)));
+    }
+    state.broadcasts.as_ref().ok_or_else(|| {
+        Box::new(broadcast_error_code(
+            StatusCode::NOT_FOUND,
+            "broadcasts_disabled",
+        ))
+    })
 }
 
 /// Immediate successful admission; the entry owns the streaming body's task independently
@@ -48,16 +71,10 @@ pub(super) async fn broadcast_ingest(
     Path(name): Path<String>,
     body: Body,
 ) -> Response {
-    use crate::broadcast::{cancelled, BroadcastError, ProducerKind};
-    if !crate::broadcast::valid_broadcast_name(&name) {
-        return broadcast_error(BroadcastError::InvalidName);
-    }
-    let Some(bs) = &s.broadcasts else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error":{"code":"broadcasts_disabled"}})),
-        )
-            .into_response();
+    use crate::broadcast::{cancelled, ProducerKind};
+    let bs = match broadcast_guard(&s, &name) {
+        Ok(bs) => bs,
+        Err(response) => return *response,
     };
     let (bc, session) = match bs.acquire_producer(&name, ProducerKind::RawPut).await {
         Ok(pair) => pair,
@@ -133,29 +150,15 @@ pub(super) async fn broadcast_key_name(
     State(s): State<AppState>,
     Path(name): Path<String>,
 ) -> Response {
-    if !crate::broadcast::valid_broadcast_name(&name) {
-        return broadcast_error(crate::broadcast::BroadcastError::InvalidName);
-    }
-    let Some(bs) = &s.broadcasts else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error":{"code":"broadcasts_disabled"}})),
-        )
-            .into_response();
+    let bs = match broadcast_guard(&s, &name) {
+        Ok(bs) => bs,
+        Err(response) => return *response,
     };
     if bs.registry.get(&name).await.is_none() {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error":{"code":"broadcast_not_found"}})),
-        )
-            .into_response();
+        return broadcast_error_code(StatusCode::NOT_FOUND, "broadcast_not_found");
     }
     let Some(key_name) = bs.registry.key_name(&name) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error":{"code":"key_name_not_configured"}})),
-        )
-            .into_response();
+        return broadcast_error_code(StatusCode::NOT_FOUND, "key_name_not_configured");
     };
     let status = bs.registry.key_name_status(&name);
     let publishing = status.is_some();
@@ -177,15 +180,9 @@ pub(super) async fn broadcast_delete(
     State(s): State<AppState>,
     Path(name): Path<String>,
 ) -> Response {
-    if !crate::broadcast::valid_broadcast_name(&name) {
-        return broadcast_error(crate::broadcast::BroadcastError::InvalidName);
-    }
-    let Some(bs) = &s.broadcasts else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error":{"code":"broadcasts_disabled"}})),
-        )
-            .into_response();
+    let bs = match broadcast_guard(&s, &name) {
+        Ok(bs) => bs,
+        Err(response) => return *response,
     };
     match bs.delete(&name).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -202,41 +199,26 @@ pub(super) async fn broadcast_register(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    use crate::broadcast::{BroadcastError, CatalogRegistration};
+    use crate::broadcast::CatalogRegistration;
     // POST needs no CORS preflight, so refuse a web page publishing a descriptor irreversibly.
     if super::cross_site(&headers) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":{"code":"cross_origin"}})),
-        )
-            .into_response();
+        return broadcast_error_code(StatusCode::FORBIDDEN, "cross_origin");
     }
-    if !crate::broadcast::valid_broadcast_name(&name) {
-        return broadcast_error(BroadcastError::InvalidName);
-    }
-    let Some(bs) = &s.broadcasts else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error":{"code":"broadcasts_disabled"}})),
-        )
-            .into_response();
+    let bs = match broadcast_guard(&s, &name) {
+        Ok(bs) => bs,
+        Err(response) => return *response,
     };
     let (status, catalog_content_id) = match bs.request_registration(&name, true).await {
         Ok(CatalogRegistration::Unknown) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error":{"code":"broadcast_not_found"}})),
-            )
-                .into_response();
+            return broadcast_error_code(StatusCode::NOT_FOUND, "broadcast_not_found");
         }
         Ok(CatalogRegistration::Registered(id)) => (StatusCode::OK, Some(infohash_hex(&id))),
         Ok(CatalogRegistration::Pending) => (StatusCode::ACCEPTED, None),
         Err(super::RegistrationRefused::PrivateMode) => {
-            return (
+            return broadcast_error_code(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({"error":{"code":"catalog_disabled_in_private_mode"}})),
-            )
-                .into_response();
+                "catalog_disabled_in_private_mode",
+            );
         }
         Err(super::RegistrationRefused::Broadcast(error)) => return broadcast_error(error),
     };
