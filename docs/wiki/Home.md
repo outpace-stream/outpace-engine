@@ -89,7 +89,7 @@ New here? Start with the [FAQ](FAQ) or [Getting Started](Getting-Started).
 
 ## Release availability
 
-This wiki describes the current stable release, **v1.4.0**. Outpace 1.0.0 was the first
+This wiki describes the current stable release, **v1.5.0**. Outpace 1.0.0 was the first
 stable release. Optional SRT ingest requires a feature build. See the
 [Configuration](Configuration) reference for setting availability and
 [Releases and Versions](Releases-and-Versions) for changes in each release.

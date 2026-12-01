@@ -60,12 +60,12 @@ Download the package for the container's architecture from the
 x86_64:
 
 ```bash
-curl -LO https://github.com/outpace-stream/outpace-engine/releases/download/v1.4.0/outpace_1.4.0_amd64.deb
-sudo apt install ./outpace_1.4.0_amd64.deb
+curl -LO https://github.com/outpace-stream/outpace-engine/releases/download/v1.5.0/outpace_1.5.0_amd64.deb
+sudo apt install ./outpace_1.5.0_amd64.deb
 sudoedit /etc/outpace/outpace.env
 ```
 
-On ARM, use `outpace_1.4.0_arm64.deb` or `outpace_1.4.0_armhf.deb`. On Fedora and other RPM
+On ARM, use `outpace_1.5.0_arm64.deb` or `outpace_1.5.0_armhf.deb`. On Fedora and other RPM
 distributions, use the `.rpm` with `dnf`; see
 [Installation](Installation#debian-ubuntu-and-fedora-packages). Without systemd, run the
 [release binary](Installation#release-binaries) with the same settings.
