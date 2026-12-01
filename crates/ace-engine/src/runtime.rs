@@ -1737,11 +1737,7 @@ async fn reachability_status_loop(
 }
 
 fn hex_node_id(identity: &ace_wire::identity::Identity) -> String {
-    identity
-        .node_id()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex::encode(identity.node_id())
 }
 
 #[cfg(test)]

@@ -573,6 +573,19 @@ struct Inflight {
     heard: bool,
 }
 
+impl Inflight {
+    /// A query just sent at `sent_at`: holding a slot, nothing heard back yet.
+    fn sent(txid: [u8; 2], sent_at: Instant) -> Self {
+        Inflight {
+            txid,
+            release: sent_at + SLOT_TIMEOUT,
+            expires: sent_at + INFLIGHT_TTL,
+            active: true,
+            heard: false,
+        }
+    }
+}
+
 /// Nodes that recently gave a correlated, well-formed reply (#522), newest first. Only the
 /// dead-end recovery round reads it, next to the bootstrap routers, so a walk that never
 /// dead-ends is not slowed by stale entries (the startup cost that ruled out #42). Bounded
@@ -815,16 +828,7 @@ async fn dht_walk_owned<R: Into<WalkStep>>(
             if sent {
                 metrics.nodes_queried += 1;
                 let sent_at = Instant::now();
-                inflight.insert(
-                    addr,
-                    Inflight {
-                        txid,
-                        release: sent_at + SLOT_TIMEOUT,
-                        expires: sent_at + INFLIGHT_TTL,
-                        active: true,
-                        heard: false,
-                    },
-                );
+                inflight.insert(addr, Inflight::sent(txid, sent_at));
                 active += 1;
             }
         }
@@ -884,16 +888,7 @@ async fn dht_walk_owned<R: Into<WalkStep>>(
                     // Replaces the first query's entry, whose slot was already released: a
                     // late reply to the old txid is now uncorrelated, and only the fresh txid
                     // from this exact address is accepted.
-                    inflight.insert(
-                        addr,
-                        Inflight {
-                            txid,
-                            release: sent_at + SLOT_TIMEOUT,
-                            expires: sent_at + INFLIGHT_TTL,
-                            active: true,
-                            heard: false,
-                        },
-                    );
+                    inflight.insert(addr, Inflight::sent(txid, sent_at));
                     active += 1;
                 }
             }
