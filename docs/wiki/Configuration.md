@@ -154,8 +154,8 @@ have been tuned against real swarms.
 | `OUTPACE_REQUEST_TIMEOUT_MS` | `1500` | ms, at least 1, below the stale timeout | all | How long to wait for one piece before asking another peer. Raising it turns a short hiccup into a visible gap. |
 | `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS` | `12000` | ms, at least 1 | all | No progress from any peer for this long rebuilds the peer pool. Don't lower it much: discovery needs this margin. |
 | `OUTPACE_REQUEST_CHECK_INTERVAL_MS` | `1000` | ms, at least 1, no more than the request timeout | all | How often outstanding requests are checked. |
-| `OUTPACE_MAX_ACTIVE_UPSTREAMS` | `4` | 1–256 | all | Peers one stream downloads from at the same time. From `edge` (not yet in a numbered release), when every slot is taken, Outpace replaces at most one peer that lags far behind the live edge every 10 seconds or more, if a fresher peer may be available. See [stalls and gaps](Troubleshooting#stalls-and-gaps-during-playback). |
-| `OUTPACE_MAX_PARALLEL_CONNECT` | `12` | 1–1024 | all | Peers dialled at once while searching for upstreams. |
+| `OUTPACE_MAX_ACTIVE_UPSTREAMS` | `4` | 1–256 | all | Peers one stream downloads from at the same time. From `edge` (not yet in a numbered release), a full pool can probe a candidate while keeping its current peers. A candidate that can serve the next piece, advertises a fresher window and has unchoked Outpace can replace a lagging upstream. See [stalls and gaps](Troubleshooting#stalls-and-gaps-during-playback). |
+| `OUTPACE_MAX_PARALLEL_CONNECT` | `12` | 1–1024 | all | Transport slots used to find upstreams, including pending dials and connections awaiting admission. A full-pool probe uses one of these slots. |
 | `OUTPACE_MAX_PIECE_ADVANCE` | `256` | 1–16384 | all | Pieces scheduled in one forward step. |
 | `OUTPACE_MAX_REASM_PIECES_AHEAD` | `512` | at least `OUTPACE_MAX_PIECE_ADVANCE`, at most 65536 | all | Pieces accepted ahead of the playback cursor. |
 

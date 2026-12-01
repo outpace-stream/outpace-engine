@@ -177,6 +177,7 @@ async fn activation_obsolete_completion_preserves_current_peers_and_counters() {
             addr,
             peer_id: 3,
             replacement: target,
+            probe: false,
             inbound: false,
             write: activation::prepare_with_policy(
                 activation::Start {
@@ -526,6 +527,7 @@ async fn full_worker_budget_keeps_healthy_control_and_cancellation_responsive() 
             addr,
             peer_id: 2,
             replacement: None,
+            probe: false,
             inbound: false,
             write,
         }),

@@ -529,6 +529,47 @@ where
 
 use tokio::net::TcpStream;
 
+impl PeerSession<TcpStream> {
+    /// Read one small pre-admission frame. When already unchoked, stop only at an idle
+    /// frame boundary. A buffered or partial Choke must be resolved before admission.
+    /// The caller sets one deadline for the entire probe, including these reads.
+    pub async fn read_probe_message(
+        &mut self,
+        wait_when_idle: bool,
+    ) -> Result<Option<PeerMessage>> {
+        const FRAME_BUDGET: usize = 16 * 1024;
+        loop {
+            let settled = !self.late_peer_id_possible || self.skip_late_peer_id();
+            if settled {
+                if let Some((message, consumed)) = PeerMessage::decode(&self.buf)? {
+                    if consumed > FRAME_BUDGET {
+                        return Err(PeerError::Protocol("probe frame exceeds read budget"));
+                    }
+                    self.buf.advance(consumed);
+                    return Ok(Some(message));
+                }
+            }
+            let room = FRAME_BUDGET.saturating_sub(self.buf.len());
+            if room == 0 {
+                return Err(PeerError::Protocol("probe frame exceeds read budget"));
+            }
+            self.buf.reserve(room);
+            let mut writable = (&mut self.buf).limit(room);
+            match self.stream.try_read_buf(&mut writable) {
+                Ok(0) => return Err(PeerError::Closed),
+                Ok(_) => (),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if !wait_when_idle && self.buf.is_empty() {
+                        return Ok(None);
+                    }
+                    self.stream.readable().await?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+}
+
 /// Connect a TCP peer session to `addr` (e.g. "1.2.3.4:8621").
 ///
 /// The TCP connect is bounded by [`DEFAULT_PEER_TIMEOUT`] so an unreachable peer

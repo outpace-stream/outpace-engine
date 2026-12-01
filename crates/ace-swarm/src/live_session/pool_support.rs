@@ -153,62 +153,86 @@ pub(super) struct CandidateConnectInputs<'a> {
     pub(super) include_discovered: bool,
 }
 
-pub(super) fn spawn_candidate_connects(inputs: CandidateConnectInputs<'_>) {
-    let CandidateConnectInputs {
-        held,
-        candidates,
-        peers,
-        infohash,
-        max_parallel,
-        tx,
-        tasks,
-        pending,
-        include_discovered,
-    } = inputs;
-    let (sources, pex) = candidates.learned_counts();
-    if !include_discovered && sources + pex == 0 {
+pub(super) fn spawn_candidate_connects(mut inputs: CandidateConnectInputs<'_>) {
+    let (sources, pex) = inputs.candidates.learned_counts();
+    if !inputs.include_discovered && sources + pex == 0 {
         return;
     }
-    let active = peers.values().map(|peer| peer.addr).chain(held).collect();
-    let cohort = candidates.exploration_cohort(Instant::now(), &active, pending);
-    let eligible = if include_discovered {
-        candidates.eligible(Instant::now())
+    let active = inputs
+        .peers
+        .values()
+        .map(|peer| peer.addr)
+        .chain(inputs.held)
+        .collect();
+    let now = Instant::now();
+    let cohort = inputs
+        .candidates
+        .exploration_cohort(now, &active, inputs.pending);
+    let eligible = if inputs.include_discovered {
+        inputs.candidates.eligible(now)
     } else {
-        candidates.eligible_learned(Instant::now())
+        inputs.candidates.eligible_learned(now)
     };
     for addr in eligible {
-        if Some(candidates.explorations(addr)) != cohort {
+        if Some(inputs.candidates.explorations(addr)) != cohort {
             continue;
         }
-        if tasks.len() >= max_parallel || pending.len() >= max_parallel {
+        if inputs.tasks.len() >= inputs.max_parallel || inputs.pending.len() >= inputs.max_parallel
+        {
             break;
         }
-        if held == Some(addr) || peers.values().any(|p| p.addr == addr) || !pending.insert(addr) {
-            continue;
-        }
-        // Reserve a retry slot before spawning: gossip floods cannot duplicate pending work.
-        candidates.attempting(addr, Instant::now() + CONNECT_TIMEOUT);
-        let discovered = candidates.kind(addr) == CandidateKind::Discovered;
-        let tx = tx.clone();
-        let policy = candidates.policy().clone();
-        tasks.spawn(async move {
-            let (failure, queued) = match connect_upstream_with_policy(addr, infohash, policy).await
-            {
-                PeerConnectAttempt::Connected(upstream, _) => {
-                    let receipt = if discovered {
-                        PoolRefill::ReservedDiscovered(upstream)
-                    } else {
-                        PoolRefill::Learned(upstream)
-                    };
-                    (None, tx.try_send(receipt).is_ok())
-                }
-                PeerConnectAttempt::Failed(failure) => (Some(failure), false),
-            };
-            // Successful queued peers remain pending until activation/rejection; neither
-            // cooldown expiry nor gossip can race an older cohort into their capacity.
-            (addr, failure, queued)
-        });
+        spawn_candidate_connect(&mut inputs, addr);
     }
+}
+
+/// Reserve a slot from the shared connection allowance before a dial starts.
+pub(super) fn reserve_candidate_connect(
+    inputs: &mut CandidateConnectInputs<'_>,
+    addr: SocketAddrV4,
+) -> bool {
+    if inputs.tasks.len() >= inputs.max_parallel
+        || inputs.pending.len() >= inputs.max_parallel
+        || inputs.held == Some(addr)
+        || inputs.peers.values().any(|peer| peer.addr == addr)
+        || !inputs.pending.insert(addr)
+    {
+        return false;
+    }
+    inputs
+        .candidates
+        .attempting(addr, Instant::now() + CONNECT_TIMEOUT);
+    true
+}
+
+pub(super) fn spawn_candidate_connect(
+    inputs: &mut CandidateConnectInputs<'_>,
+    addr: SocketAddrV4,
+) -> bool {
+    if !reserve_candidate_connect(inputs, addr) {
+        return false;
+    }
+    let discovered = inputs.candidates.kind(addr) == CandidateKind::Discovered;
+    let tx = inputs.tx.clone();
+    let policy = inputs.candidates.policy().clone();
+    let infohash = inputs.infohash;
+    inputs.tasks.spawn(async move {
+        let (failure, queued) = match connect_upstream_with_policy(addr, infohash, policy).await {
+            PeerConnectAttempt::Connected(upstream, _) => {
+                let received_at = Instant::now();
+                let receipt = if discovered {
+                    PoolRefill::ReservedDiscovered(upstream, received_at)
+                } else {
+                    PoolRefill::Learned(upstream, received_at)
+                };
+                (None, tx.try_send(receipt).is_ok())
+            }
+            PeerConnectAttempt::Failed(failure) => (Some(failure), false),
+        };
+        // Successful queued peers remain pending until activation/rejection; neither
+        // cooldown expiry nor gossip can race an older cohort into their capacity.
+        (addr, failure, queued)
+    });
+    true
 }
 
 // Stale peers are gossip transports only. One deadline covers the whole batch,
@@ -642,9 +666,19 @@ pub(super) fn drop_peer_runtime(
     peers: &mut BTreeMap<u64, PeerRuntime>,
     continuity: &mut Continuity,
 ) -> Option<SocketAddrV4> {
-    let peer = peers.remove(&peer_id)?;
+    let addr = retire_peer_runtime(peer_id, peers, continuity)?;
     continuity.admitted_upstreams = peers.len() as u32;
     continuity.publish_upstreams();
+    Some(addr)
+}
+
+/// Remove an incumbent without publishing a transient vacancy during an in-turn swap.
+pub(super) fn retire_peer_runtime(
+    peer_id: u64,
+    peers: &mut BTreeMap<u64, PeerRuntime>,
+    continuity: &mut Continuity,
+) -> Option<SocketAddrV4> {
+    let peer = peers.remove(&peer_id)?;
     for piece in continuity.active_peers.remove(peer_id) {
         // A former owner's held slot must not requeue a solo piece another peer now
         // owns (#561): reassignment would displace that owner and discard its bytes.
