@@ -426,6 +426,9 @@ fn play_provider_from_config(
         .with_cache(config.cache_type, config.cache_dir.clone())
         .with_vod_disk_reserve(config.vod_disk_reserve_bytes)
         .with_seeding_enabled(config.enable_seeding)
+        .with_resolvers(std::sync::Arc::new(crate::resolvers::Resolvers::new(
+            &config.resolvers,
+        )))
         .with_bep9_content_id_fallback(config.bep9_content_id_fallback)
         .with_descriptor_fallback(
             config.descriptor_fallback_dir(),

@@ -167,6 +167,36 @@ impl ProxyEndpoint {
         self.credentials.is_some()
     }
 
+    /// This endpoint as a `reqwest` proxy, for HTTPS requests that cannot go through
+    /// [`connect_host`] (open resolvers). Target names are resolved by the proxy (`socks5h`).
+    ///
+    /// `None` when `reqwest` could not honour it, and the caller then fails the request: a
+    /// configured proxy never becomes a direct connection. `reqwest` stores the URL normalised
+    /// (a non-ASCII host percent-encoded) and its connector re-parses that with `http::Uri`;
+    /// a URL the second parse rejects would leave the connector with no proxy at all, so the
+    /// same parse is checked here.
+    pub(crate) fn reqwest_proxy(&self) -> Option<reqwest::Proxy> {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let userinfo = match &self.credentials {
+            Some(credentials) => format!(
+                "{}:{}@",
+                percent_encode(&credentials.username),
+                percent_encode(&credentials.password)
+            ),
+            None => String::new(),
+        };
+        let url = reqwest::Url::parse(&format!("socks5h://{userinfo}{host}:{}", self.port)).ok()?;
+        url.as_str()
+            .parse::<hyper::Uri>()
+            .ok()
+            .filter(|uri| uri.host().is_some_and(|parsed| !parsed.is_empty()))?;
+        reqwest::Proxy::all(url).ok()
+    }
+
     /// Whether the proxy is on this host, so RFC 1929 credentials never cross a network.
     fn is_loopback(&self) -> bool {
         self.host.eq_ignore_ascii_case("localhost")
@@ -198,6 +228,20 @@ impl ProxyEndpoint {
         )
         .await
     }
+}
+
+/// Percent-encode everything but RFC 3986 unreserved characters.
+fn percent_encode(raw: &str) -> String {
+    use std::fmt::Write;
+    raw.bytes()
+        .fold(String::with_capacity(raw.len()), |mut out, byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                out.push(byte as char);
+            } else {
+                let _ = write!(out, "%{byte:02X}");
+            }
+            out
+        })
 }
 
 fn percent_decode(raw: &str) -> Option<String> {
@@ -728,6 +772,23 @@ async fn recv_from_tracker<'a>(
 mod tests {
     use super::*;
     use crate::socks5::tests::{serve_one, FakeProxy};
+
+    #[test]
+    fn a_proxy_reqwest_cannot_honour_is_refused_not_skipped() {
+        for usable in [
+            "socks5://127.0.0.1:1080",
+            "socks5h://proxy.example.invalid:9050",
+            "socks5://us%40er:p%3Ass@proxy.example.invalid:9050",
+            "socks5://[::1]:1080",
+        ] {
+            let endpoint = ProxyEndpoint::parse(usable).unwrap();
+            assert!(endpoint.reqwest_proxy().is_some(), "{usable}");
+        }
+        // Accepted for the engine's own SOCKS paths, but reqwest's connector would find no
+        // proxy for it and connect directly.
+        let endpoint = ProxyEndpoint::parse("socks5h://\u{e9}.example.invalid:9050").unwrap();
+        assert!(endpoint.reqwest_proxy().is_none());
+    }
     use ace_tracker::codec::{build_announce_response, build_connect_response};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;

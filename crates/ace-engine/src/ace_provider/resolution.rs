@@ -2,15 +2,20 @@ use super::descriptor_fallback::DescriptorFallback;
 use super::engine_alias::{self, AliasTarget};
 use super::*;
 use crate::provider::ResolutionProvenance;
-use ace_resolve::chain::{Ended, Failed, Stale};
+use crate::resolvers::{MAX_RESOLVERS, RESOLVER_STAGGER};
+use ace_resolve::chain::{Combined, Ended, Failed, Stale};
 #[cfg(test)]
 use ace_resolve::down::RETRY_BUDGET;
 use ace_resolve::{Answered, Chain, Entry, Freshness, Name, Namespace, Provenance, Resolution};
 use ace_resolve::{SourceId, Start};
 use sources::{
     check_infohash, ContentIdCatalog, ContentIdMiss, ContentIdPeers, ContentIdSource,
-    InfohashAnswer, InfohashCatalog, InfohashMiss, SavedDescriptors, VodMiss, VodSource,
+    InfohashAnswer, InfohashCatalog, InfohashMiss, InfohashSource, ResolverLookup,
+    SavedDescriptors, VodMiss, VodSource,
 };
+
+/// Chain slots for a content id: the catalog, the open resolvers, then opted-in peers.
+const CONTENT_ID_SLOTS: usize = MAX_RESOLVERS + 2;
 
 mod sources;
 
@@ -115,14 +120,15 @@ fn supersedes_saved_descriptor(error: &ResolveError) -> bool {
 
 /// Retry the catalog for `key`, whose start has a saved descriptor, during a remembered outage
 /// (#611). The retry runs as a store task bounded by the catalog lookup deadline. A fresh
-/// playable descriptor replaces the saved one and is also sent back, so a start still waiting
-/// can use it; a definitive answer evicts the saved one; any answer ends the outage.
+/// playable descriptor replaces the saved one; a definitive answer evicts it; any answer ends
+/// the outage. The catalog's reply is sent back either way, so a start still waiting can use a
+/// fresh descriptor, and a refusal or not-found ends it instead of serving the saved copy.
 fn retry_catalog(
     fallback: DescriptorFallback,
     key: [u8; 20],
     catalog: impl std::future::Future<Output = Result<StreamInfo, ResolveError>> + Send + 'static,
-) -> tokio::sync::oneshot::Receiver<StreamInfo> {
-    let (fresh, received) = tokio::sync::oneshot::channel();
+) -> tokio::sync::oneshot::Receiver<Result<StreamInfo, ResolveError>> {
+    let (reply, received) = tokio::sync::oneshot::channel();
     let epoch = fallback.outage_epoch();
     // Tests script the catalog per task; carry that script into the retry's own task.
     #[cfg(test)]
@@ -137,12 +143,12 @@ fn retry_catalog(
     };
     let store = fallback.clone();
     fallback.spawn_task(Box::pin(async move {
-        match catalog.await {
+        let result = catalog.await;
+        match &result {
             Ok(info) => {
                 store.note_catalog_answer();
                 if info.ensure_playable().is_ok() {
-                    store.record(key, &info);
-                    let _ = fresh.send(info);
+                    store.record(key, info);
                 } else {
                     store.forget(key);
                 }
@@ -150,11 +156,12 @@ fn retry_catalog(
             Err(error) if error.is_catalog_outage() => store.note_catalog_outage(epoch),
             Err(error) => {
                 store.note_catalog_answer();
-                if supersedes_saved_descriptor(&error) {
+                if supersedes_saved_descriptor(error) {
                     store.forget(key);
                 }
             }
         }
+        let _ = reply.send(result);
     }));
     received
 }
@@ -173,6 +180,30 @@ async fn catalog_lookup(content_id: String) -> Result<StreamInfo, ResolveError> 
 }
 
 impl AceProvider {
+    /// The chain entries of the configured open resolvers (#613), in order. The first starts
+    /// [`RESOLVER_STAGGER`] after the lookup and each next one a stagger later, or earlier once
+    /// every source before it ended without an answer: a healthy catalog keeps answering
+    /// first, and a blocked one costs a second instead of its whole deadline. Never in private
+    /// mode (startup refuses resolvers there).
+    fn resolver_entries<'a, S>(
+        &'a self,
+        make: impl Fn(ResolverLookup<'a>) -> S,
+    ) -> [Option<Entry<S>>; MAX_RESOLVERS] {
+        let private = self.peer_policy.is_private();
+        let mut resolvers = self.resolvers.iter();
+        std::array::from_fn(|index| {
+            let resolver = resolvers.next().filter(|_| !private)?;
+            let lookup = ResolverLookup {
+                resolver,
+                resolvers: &self.resolvers,
+            };
+            Some(Entry::new(
+                make(lookup),
+                Start::After(RESOLVER_STAGGER * (index as u32 + 1)),
+            ))
+        })
+    }
+
     pub(super) async fn resolve_content_id_prepared(
         &self,
         cid: &str,
@@ -338,19 +369,23 @@ impl AceProvider {
                 ProviderError::Unresolvable("catalog_disabled_in_private_mode".into()),
             ));
         }
-        // The signed catalog first (never in private mode), then, only with explicit opt-in,
-        // raw-hash BEP-9 peers. The catalog's saved descriptors answer only after it was
-        // unavailable, before peers are tried: they are catalog-authenticated. While the
-        // catalog is remembered down, an id with a saved descriptor starts from it, and once
-        // per backoff window a start retries the catalog within its budget (#611).
+        // The signed catalog first (never in private mode), the user's open resolvers
+        // staggered after it (#613), then, only with explicit opt-in, raw-hash BEP-9 peers.
+        // The catalog's saved descriptors answer only after it was unavailable and no fresh
+        // answer won, before peers are tried: they are catalog-authenticated. While the
+        // catalog is remembered down, an id with a saved descriptor starts from it unless a
+        // resolver answers fresh first, and once per backoff window a start retries the
+        // catalog within its budget (#611).
         let name = Name::AceStream(key);
+        // Boxed: every chain slot is as large as the largest source, and the catalog lookup is
+        // by far the largest, so inline it would be paid once per slot in this future.
         let catalog = (!private).then(|| {
             Entry::new(
                 ContentIdSource::Catalog(ContentIdCatalog {
                     provider: self,
                     content_id,
                     key,
-                    catalog,
+                    catalog: Box::pin(catalog),
                 }),
                 Start::Now,
             )
@@ -366,11 +401,12 @@ impl AceProvider {
                 Start::OnFailure,
             )
         });
+        let [r0, r1, r2, r3] = self.resolver_entries(ContentIdSource::Resolver);
         let saved = SavedDescriptors {
             fallback: &self.descriptor_fallback,
             key,
         };
-        let resolution = Chain::new(&name, [catalog, peers])
+        let resolution = Chain::new(&name, [catalog, r0, r1, r2, r3, peers])
             .with_saved(Stale {
                 entry: 0,
                 copies: &saved,
@@ -633,31 +669,64 @@ impl AceProvider {
                 )),
             ));
         }
-        // The catalog's descriptor must derive the requested infohash: the `btih:` check.
+        // Every descriptor must derive the requested infohash: the `btih:` check. The catalog
+        // first, the user's open resolvers staggered after it (#613).
         let name = Name::Btih(requested);
-        let source = InfohashCatalog {
+        // Boxed for the same reason as the content-id catalog lookup.
+        let source = InfohashSource::Catalog(InfohashCatalog {
             provider: self,
             requested,
-            catalog,
-        };
-        let resolution = Chain::new(&name, [Some(Entry::new(source, Start::Now))])
-            .resolve(check_infohash)
-            .await;
+            catalog: Box::pin(catalog),
+        });
+        let [r0, r1, r2, r3] = self.resolver_entries(InfohashSource::Resolver);
+        let resolution = Chain::new(
+            &name,
+            [Some(Entry::new(source, Start::Now)), r0, r1, r2, r3],
+        )
+        .resolve(check_infohash)
+        .await;
         let failure = match resolution {
             Resolution::Found(Answered {
                 answer: InfohashAnswer::Descriptor(info),
                 provenance,
             }) => {
+                // Only a fresh catalog answer enters the infohash index.
                 self.store_catalog_answer(&provenance, None, &info);
-                crate::alog!("[ace] resolved infohash via authenticated catalog");
+                crate::alog!(
+                    "[ace] resolved infohash via {}",
+                    if provenance.source == SourceId::CATALOG {
+                        "authenticated catalog"
+                    } else {
+                        "open resolver"
+                    }
+                );
                 return Ok((InfohashStep::Resolved(info), traced(provenance)));
             }
             Resolution::Found(Answered {
                 answer: InfohashAnswer::Step(step),
                 provenance,
             }) => return step.map(|step| (step, traced(provenance))),
-            Resolution::Failed(Failed { ended: [ended], .. }) => ended,
+            Resolution::Failed(failed) => failed,
         };
+        // A catalog not-found refuses the id only when every resolver asked also said
+        // not-found (spec §7.2); otherwise the lookup was unavailable, and an outage of an
+        // open resolver never starts the cooldown. Catalog-only lookups are unchanged: absent
+        // resolver slots do not change the combined outcome.
+        let combined = failure.combined();
+        let [failure, ..] = failure.ended;
+        if let (Ended::NotFound { reason, .. }, Combined::Unavailable) = (&failure, combined) {
+            let detail = match reason {
+                InfohashMiss::Catalog(error) => format!("{error:?}"),
+                _ => "no answer".into(),
+            };
+            return Err(ProviderStartFailure::new(
+                StartFailureKind::Resolution(ace_swarm::resolve::ResolveFailureKind::Network),
+                ProviderError::UnresolvableNetwork(format!(
+                    "{} Catalog lookup failed: {detail}; an open resolver was unavailable.",
+                    unresolved_infohash_message(id)
+                )),
+            ));
+        }
         self.remember_infohash_failure(requested);
         let error = match failure {
             Ended::Rejected(InfohashMiss::Mismatch) => {
@@ -903,9 +972,12 @@ impl AceProvider {
                 "catalog_disabled_in_private_mode".into(),
             ));
         }
-        // The catalog (never in private mode), then opted-in raw-hash BEP-9 peers.
+        // The catalog (never in private mode), the user's open resolvers staggered after it,
+        // then opted-in raw-hash BEP-9 peers.
         let name = Name::AceStream(key);
-        let catalog = (!private).then(|| Entry::new(VodSource::Catalog(catalog), Start::Now));
+        let catalog =
+            (!private).then(|| Entry::new(VodSource::Catalog(Box::pin(catalog)), Start::Now));
+        let [r0, r1, r2, r3] = self.resolver_entries(VodSource::Resolver);
         let peers = self.bep9_content_id_fallback.then(|| {
             Entry::new(
                 VodSource::Peers {
@@ -916,30 +988,39 @@ impl AceProvider {
                 Start::OnFailure,
             )
         });
-        match Chain::new(&name, [catalog, peers])
+        match Chain::new(&name, [catalog, r0, r1, r2, r3, peers])
             .resolve(|_, _| Ok(()))
             .await
         {
             Resolution::Found(Answered { answer, provenance }) => {
-                answer.map(|bytes| (bytes, traced(provenance)))
+                answer.map(|vod| (vod.bytes, traced(provenance)))
             }
-            Resolution::Failed(Failed {
-                ended: [catalog, peers],
-                ..
-            }) => Err(match (catalog, peers) {
-                (_, Ended::Unavailable(Some(VodMiss::Peers(error)))) => error,
+            Resolution::Failed(failed) => Err(match (failed.combined(), failed.ended) {
+                (_, [.., Ended::Unavailable(Some(VodMiss::Peers(error)))]) => error,
+                // A catalog not-found refuses the id only when every resolver asked also said
+                // not-found (spec §7.2).
                 (
+                    Combined::Unavailable,
+                    [Ended::NotFound {
+                        reason: VodMiss::Catalog(error),
+                        ..
+                    }, ..],
+                ) => ProviderError::Network(format!(
+                    "vod content-id catalog resolution failed: {error:?}; an open resolver was unavailable"
+                )),
+                (_, [catalog, ..]) => match catalog {
                     Ended::NotFound {
                         reason: VodMiss::Catalog(error),
                         ..
                     }
-                    | Ended::Unavailable(Some(VodMiss::Catalog(error))),
-                    _,
-                ) => disabled_content_id_fallback(&error),
-                // Each source above always answers or fails with its own reason.
-                _ => ProviderError::Network(
-                    "vod content-id resolution ended without an answer".into(),
-                ),
+                    | Ended::Unavailable(Some(VodMiss::Catalog(error))) => {
+                        disabled_content_id_fallback(&error)
+                    }
+                    // Each source above always answers or fails with its own reason.
+                    _ => ProviderError::Network(
+                        "vod content-id resolution ended without an answer".into(),
+                    ),
+                },
             }),
         }
     }
@@ -965,17 +1046,35 @@ impl AceProvider {
 }
 
 /// The start failure for a content-id lookup that found no answer.
-fn content_id_failure(failed: Failed<ContentIdMiss, 2>) -> ProviderStartFailure {
+fn content_id_failure(failed: Failed<ContentIdMiss, CONTENT_ID_SLOTS>) -> ProviderStartFailure {
     if let Some(miss) = failed.saved_error {
         let ContentIdMiss::Saved(error) = miss else {
             unreachable!("only SavedDescriptors reports a saved error, always as Saved");
         };
         return ProviderStartFailure::from(error);
     }
-    let [catalog, peers] = failed.ended;
+    let combined = failed.combined();
+    let [catalog, .., peers] = failed.ended;
     // Opted-in peers run last: their failure is the start's.
     if peers.ran() {
         return no_metadata_peer();
+    }
+    // A catalog not-found refuses the id only when every resolver asked also said not-found
+    // (spec §7.2). Catalog-only lookups are unchanged: absent slots do not change the outcome.
+    if let (
+        Ended::NotFound {
+            reason: ContentIdMiss::Catalog(error),
+            ..
+        },
+        Combined::Unavailable,
+    ) = (&catalog, combined)
+    {
+        return ProviderStartFailure::new(
+            StartFailureKind::Resolution(ace_swarm::resolve::ResolveFailureKind::Network),
+            ProviderError::Network(format!(
+                "content-id catalog resolution failed: {error:?}; an open resolver was unavailable"
+            )),
+        );
     }
     match catalog {
         Ended::NotFound {
@@ -1032,6 +1131,9 @@ fn unresolved_infohash_message(id: &str) -> String {
 
 #[cfg(test)]
 mod engine_alias_tests;
+
+#[cfg(test)]
+mod resolver_tests;
 
 #[cfg(test)]
 mod classified_tests {
@@ -1563,6 +1665,28 @@ mod catalog_outage_tests {
         // Inside the new window, saved ids start at once again.
         let served = resolve_with(&provider, ID, never_asked()).await.unwrap();
         assert!(matches!(served, ResolvedContentId::Provider(saved) if saved == info(7)));
+        finish(provider, dir).await;
+    }
+
+    /// A retry that the catalog refuses within the budget ends the start with that refusal: a
+    /// saved copy answers only after an outage (#613, from the #622 review).
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_refused_by_the_catalog_never_serves_the_saved_copy() {
+        let dir = temp_dir();
+        let provider = provider_in_outage(&dir).await;
+        retry_due(&provider);
+        let failure = resolve_with(&provider, ID, async {
+            Err(ResolveError::Catalog("synthetic not found"))
+        })
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            failure.kind,
+            StartFailureKind::Resolution(ResolveFailureKind::RejectedMetadata)
+        );
+        provider.descriptor_fallback.settled().await;
+        assert_eq!(backoff(&provider), None, "the refusal ended the outage");
         finish(provider, dir).await;
     }
 

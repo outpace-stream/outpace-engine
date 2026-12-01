@@ -51,6 +51,7 @@ pub mod outbound_proxy;
 pub mod panic_log;
 pub mod private_network;
 pub mod provider;
+pub mod resolvers;
 pub mod routes;
 pub mod rtmp;
 pub mod rtmp_ts;

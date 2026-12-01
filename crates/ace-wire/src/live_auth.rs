@@ -131,6 +131,51 @@ pub fn signature_len_from_pubkey_der(pubkey_der: &[u8]) -> Option<usize> {
     decode_pubkey_der(pubkey_der).map(|k| k.size())
 }
 
+/// Largest `pubkey` accepted by [`check_source_pubkey`] (open resolver spec §4.2 rule 5).
+pub const MAX_SOURCE_PUBKEY_BYTES: usize = 2048;
+
+/// The strict source-key rule of the open resolver protocol (spec §4.2 rule 5): `pubkey` is at
+/// most [`MAX_SOURCE_PUBKEY_BYTES`] of DER (not BER) X.509 `SubjectPublicKeyInfo` with no
+/// trailing bytes, the algorithm is `rsaEncryption`, the bit string holds a DER PKCS#1
+/// `RSAPublicKey`, the modulus is odd and 512 to 8192 bits long, and the public exponent is odd
+/// with `3 <= e <= 2^33 - 1` and `e < n`. Returns the signature length (the modulus's byte
+/// length) of an accepted key.
+///
+/// Stricter than [`signature_len_from_pubkey_der`], which the catalog path keeps: a key that
+/// fails here is rejected, never treated as absent, so a junk key cannot turn piece
+/// verification off.
+pub fn check_source_pubkey(pubkey_der: &[u8]) -> Option<usize> {
+    if pubkey_der.len() > MAX_SOURCE_PUBKEY_BYTES {
+        return None;
+    }
+    // `der` decodes DER only: definite minimal lengths, minimal positive INTEGERs, and no
+    // trailing bytes after the outer value.
+    let spki = rsa::pkcs8::SubjectPublicKeyInfoRef::from_der(pubkey_der).ok()?;
+    spki.algorithm
+        .assert_algorithm_oid(rsa::pkcs1::ALGORITHM_OID)
+        .ok()?;
+    let key = rsa::pkcs1::RsaPublicKeyRef::from_der(spki.subject_public_key.as_bytes()?).ok()?;
+    let n = key.modulus.as_bytes();
+    let e = key.public_exponent.as_bytes();
+    let bits = |bytes: &[u8]| match bytes.first() {
+        None | Some(0) => 0,
+        Some(first) => (bytes.len() - 1) * 8 + (8 - first.leading_zeros() as usize),
+    };
+    let (n_bits, e_bits) = (bits(n), bits(e));
+    let odd = |bytes: &[u8]| bytes.last().is_some_and(|last| last & 1 == 1);
+    if !(512..=8192).contains(&n_bits) || !odd(n) || !odd(e) || e_bits > 33 {
+        return None;
+    }
+    let e_value = e
+        .iter()
+        .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte));
+    // e < n holds by size: e has at most 33 bits and n at least 512.
+    if e_value < 3 {
+        return None;
+    }
+    Some(n.len())
+}
+
 /// Decode a broadcaster's DER SubjectPublicKeyInfo, accepting legacy modulus sizes down to
 /// `MIN_PUBKEY_BITS`. `rsa`'s own `DecodePublicKey` enforces a 1024-bit minimum, so the SPKI
 /// and PKCS#1 layers are decoded here and the key built with explicit size limits.

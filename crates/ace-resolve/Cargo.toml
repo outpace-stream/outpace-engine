@@ -17,6 +17,15 @@ tokio = { version = "1", features = ["time"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 # `sha256:` content hashes (already a dependency of ace-wire and ace-engine).
 sha2 = "0.11"
+# The record codec (spec §3.1): every one already linked through ace-wire, ace-swarm or
+# ace-engine, so the binary gains no dependency.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64ct = { version = "1.8", features = ["alloc"] }
+ed25519-dalek = "3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "test-util", "time"] }
+# The vectors' peer locator, and signing synthetic records.
+sha1 = "0.11"
+ed25519-dalek = { version = "3", features = ["rand_core"] }
