@@ -22,12 +22,25 @@ Examples use `http://127.0.0.1:6878` and the placeholder id
 | Transport file (`.acelive` / `.torrent` URL) | via the compat `url=` selector or `outpace play <url>` | Fetched over HTTP(S) with a 1 MiB limit, no redirects, and private addresses refused. |
 | Magnet (`magnet:?xt=urn:btih:...`) | via compat `magnet=` or `outpace play` | Reduced to its infohash, then treated like an infohash. BitTorrent v2 magnets aren't supported. |
 | Local descriptor | `/streams/ace/local%3A<alias>` | [Private Peer Mode](Private-Peer-Mode) only. |
+| Key name (`key:<public key>[/<label>]`) | `/streams/ace/key:<public key>~<label>` | (edge) A name a broadcaster owns ([Key names](Broadcasting#key-names)). Resolved through the BitTorrent DHT and your [open resolvers](Resolvers#key-names), and checked against the owner's signature. Not in private peer mode. |
 
 A bare 40-hex id on `/streams/ace/` always means a **content id**. Use `ih:<infohash>` for an
 infohash; there is no silent fallback from one to the other.
 
 Content ids are case-insensitive. Outpace lowercases them, and the bare and `cid:` forms share
 one session.
+
+A key name's `/` can't go into one URL path segment as is. Write it as `~`, or encode it as
+`%2F`; both spellings, and an uppercase public key, play the same session, and status and
+playlist URLs use the `~` form:
+
+```text
+/streams/ace/key:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef~my-channel
+/streams/ace/key:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef%2Fmy-channel
+```
+
+In a query string (the compatibility API) the `/` can stay as it is. Labels are lowercase:
+`key:…/My-Channel` is refused, not folded.
 
 ## Native live playback
 
@@ -342,11 +355,14 @@ outpace play acestream://0123456789abcdef0123456789abcdef01234567 | vlc -
 outpace play "acestream:?content_id=0123456789abcdef0123456789abcdef01234567" > live.ts
 outpace play https://example.com/channel.acelive | mpv -
 outpace play --peer 192.0.2.10:8621 acestream://0123456789abcdef0123456789abcdef01234567 > live.ts
+outpace play key:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/my-channel | mpv -
 ```
 
 - `--vod` downloads and verifies a VOD file. Add `index=<n>` to the URI for one file of a
   multi-file torrent.
 - `--peer IP:PORT` adds a bootstrap peer. You can repeat it.
+- A `key:` name is looked up in the DHT (and your open resolvers); with `--peer`, the
+  descriptor is fetched from those peers.
 - Infohash and magnet inputs need a verified descriptor from the catalog. A one-shot process
   has no local history, so they fail if the catalog can't help.
 
@@ -366,7 +382,8 @@ http://127.0.0.1:6878/ace/manifest.m3u8?id=0123456789abcdef0123456789abcdef01234
 - `manifest.m3u8` redirects (`302`) to a stable, tokenised HLS playlist.
 
 Selectors are tried in this order: `content_id`, `infohash`, `id` (an alias for `content_id`),
-`url`, `magnet`. URL-encode `url=` and `magnet=` values.
+`url`, `magnet`. A [key name](#what-you-can-play) is accepted in `content_id`, `infohash` or `id`
+(edge), and takes precedence there. URL-encode `url=` and `magnet=` values.
 
 ### Audio language
 

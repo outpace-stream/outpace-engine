@@ -133,6 +133,21 @@ impl Checker {
         &self.attesters
     }
 
+    /// The highest pointer `seq` accepted so far for the `key:` name `name`, if remembered.
+    /// A lookup uses it to skip fetching content for an older pointer.
+    pub fn sequence(&self, name: &Name) -> Option<u64> {
+        (name.namespace() == Namespace::Key)
+            .then(|| {
+                self.memory
+                    .lock()
+                    .unwrap()
+                    .highest
+                    .get(&slot(name, None))
+                    .map(|(seq, _)| *seq)
+            })
+            .flatten()
+    }
+
     /// Check `set` as the answer for `requested` from a source trusted as `source`, at Unix
     /// time `now`. An accepted answer raises the replay and sequence memory.
     pub fn accept(
@@ -435,6 +450,43 @@ mod tests {
         assert_eq!(accept(&seq6), Err(Refused::Replay));
         assert!(accept(&seq8).is_ok());
         assert_eq!(accept(&seq7), Err(Refused::Replay));
+    }
+
+    #[test]
+    fn the_sequence_vector_files_replace_and_reject_in_order() {
+        use crate::record::tests::{KEY_DEMO_SEQ6, KEY_DEMO_SEQ8, PUBLISHER_SEED};
+        let (seq6, seq7, seq8) = (set(KEY_DEMO_SEQ6), set(KEY_DEMO), set(KEY_DEMO_SEQ8));
+        // Each file verifies on its own; a fresh client accepts any of them.
+        for each in [&seq6, &seq7, &seq8] {
+            assert!(Checker::default()
+                .accept(&each.name, each, &VectorRules, NOW, &untrusted())
+                .is_ok());
+        }
+        let checker = Checker::default();
+        let accept =
+            |set: &RecordSet| checker.accept(&set.name, set, &VectorRules, NOW, &untrusted());
+        assert!(accept(&seq7).is_ok());
+        assert_eq!(accept(&seq6), Err(Refused::Replay));
+        assert!(accept(&seq8).is_ok(), "a higher seq replaces");
+        assert_eq!(accept(&seq7), Err(Refused::Replay));
+        // Another value signed under the held seq is a conflict, and the held one stays.
+        let ChainRecord::Pointer(held) = &seq8.chain[0] else {
+            unreachable!()
+        };
+        let mut value = held.value.clone();
+        let x = value
+            .windows(12)
+            .position(|w| w == b"i1796688000e")
+            .unwrap();
+        value[x + 10] = b'1';
+        let rival = RecordSet {
+            chain: vec![ChainRecord::Pointer(
+                Pointer::sign(&PUBLISHER_SEED, Some("demo"), 8, value).unwrap(),
+            )],
+            ..seq8.clone()
+        };
+        assert_eq!(accept(&rival), Err(Refused::Conflict));
+        assert!(accept(&seq8).is_ok());
     }
 
     #[test]
