@@ -22,6 +22,8 @@ mod reciprocal;
 pub(in crate::live_session) mod refresh;
 #[cfg(test)]
 mod refresh_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod scheduling_bench;
 use publication::PublicationOperation;
 
 type OutputReservation = std::pin::Pin<
@@ -295,12 +297,6 @@ impl PoolActor<'_> {
             if let Some(deadline) = self.continuity.startup_deadline {
                 wait = wait.min(deadline.saturating_duration_since(now));
             }
-            let active = self
-                .peers
-                .values()
-                .map(|peer| peer.addr)
-                .chain(self.activation.as_ref().map(|job| job.addr))
-                .collect();
             let retry_deadline = if (self.peers.len() < self.live_recovery.max_active_upstreams
                 || self.continuity.startup_deadline.is_some())
                 && self.learned_pending.len()
@@ -309,6 +305,12 @@ impl PoolActor<'_> {
                     < self.live_recovery.max_parallel_connect
                 && self.learned_connects.len() < self.live_recovery.max_parallel_connect
             {
+                let active = self
+                    .peers
+                    .values()
+                    .map(|peer| peer.addr)
+                    .chain(self.activation.as_ref().map(|job| job.addr))
+                    .collect();
                 self.candidates.retry_deadline_after(
                     self.observed_retry,
                     &active,
