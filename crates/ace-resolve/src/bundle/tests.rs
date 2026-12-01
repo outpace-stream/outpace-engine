@@ -160,6 +160,28 @@ fn an_entry_carrying_a_signature_member_is_never_an_entry() {
         read(bytes.as_bytes(), None).unwrap_err(),
         BundleError::SignatureLine { line: 3 }
     );
+    // Spelled with a JSON escape, the member is still found after decoding.
+    let escaped = format!(
+        "{},\"bundle\\u005fsignature\":{{}}}}\n",
+        entry.strip_suffix('}').unwrap()
+    );
+    let bytes = [all[0], all[1], &escaped].concat();
+    assert_eq!(
+        read(bytes.as_bytes(), None).unwrap_err(),
+        BundleError::SignatureLine { line: 3 }
+    );
+}
+
+#[test]
+fn read_created_reads_only_the_header() {
+    assert_eq!(read_created(SIGNED.as_bytes()), Ok(Some(NOW)));
+    assert_eq!(
+        read_created(&b"{\"format\":\"open-resolver-bundle\",\"version\":1}\n"[..]),
+        Ok(None)
+    );
+    for bad in [&b""[..], b"{}\n", b"{\"format\":\"x\",\"version\":1}\n"] {
+        assert_eq!(read_created(bad), Err(BundleError::Header));
+    }
 }
 
 #[test]
@@ -359,4 +381,15 @@ fn an_expired_entry_still_has_to_pass_every_other_check() {
             }
         );
     }
+}
+
+#[test]
+fn a_bundle_vouches_on_its_own_for_thirty_days_after_created() {
+    assert!(vouches_at(Some(NOW), NOW));
+    assert!(vouches_at(Some(NOW), NOW + SOURCE_VOUCH_MAX_AGE));
+    assert!(!vouches_at(Some(NOW), NOW + SOURCE_VOUCH_MAX_AGE + 1));
+    // A little in the future is clock skew; further is never trusted, nor a missing time.
+    assert!(vouches_at(Some(NOW + crate::record::CLOCK_SKEW), NOW));
+    assert!(!vouches_at(Some(NOW + crate::record::CLOCK_SKEW + 1), NOW));
+    assert!(!vouches_at(None, NOW));
 }

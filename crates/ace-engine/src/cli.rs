@@ -80,9 +80,13 @@ pub struct ImportArgs {
     #[arg(long)]
     pub signer: Option<String>,
     /// Whether the bundle vouches for content ids on its own (acestream), or only through
-    /// attestations by keys in OUTPACE_RESOLVER_ATTESTERS (none).
-    #[arg(long, default_value = "acestream", value_parser = ["acestream", "none"])]
-    pub trust: String,
+    /// attestations by keys in OUTPACE_RESOLVER_ATTESTERS (none). Defaults to acestream with
+    /// --signer and to none without it.
+    #[arg(long, value_parser = ["acestream", "none"])]
+    pub trust: Option<String>,
+    /// Import a bundle from the same signer even if it is older than the one already imported.
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -248,9 +252,12 @@ fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-fn run_descriptors(command: DescriptorsCommand) -> Result<(), Box<dyn std::error::Error>> {
-    let config = crate::runtime::config_from_env()?;
-    let imported_dir = crate::resolvers::bundles::imported_dir(&config.data_dir);
+pub(crate) fn run_descriptors(
+    command: DescriptorsCommand,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Only the data directory: these commands start nothing, so serve-time checks don't apply.
+    let data_dir = crate::runtime::data_dir_from_env();
+    let imported_dir = crate::resolvers::bundles::imported_dir(&data_dir);
     match command {
         DescriptorsCommand::Export(args) => {
             let seed = args
@@ -259,13 +266,13 @@ fn run_descriptors(command: DescriptorsCommand) -> Result<(), Box<dyn std::error
                 .map(crate::descriptor_bundles::read_signing_seed)
                 .transpose()?;
             let (bytes, summary) = crate::descriptor_bundles::export(
-                &config.descriptor_fallback_dir(),
+                &data_dir.join(crate::config::DESCRIPTOR_FALLBACK_SUBDIR),
                 &imported_dir,
                 seed.as_ref(),
                 unix_now(),
             )?;
             match &args.out {
-                Some(path) => crate::descriptor_bundles::write_private_file(path, &bytes)?,
+                Some(path) => crate::resolvers::bundles::write_private_file(path, &bytes)?,
                 None => {
                     use std::io::Write;
                     let mut stdout = std::io::stdout().lock();
@@ -315,11 +322,17 @@ fn run_descriptors(command: DescriptorsCommand) -> Result<(), Box<dyn std::error
                         .ok_or("--signer must be a 64-hex ed25519 public key")
                 })
                 .transpose()?;
+            // An unsigned bundle vouches for content ids only when the user says so.
+            let vouches = match args.trust.as_deref() {
+                Some(trust) => trust == "acestream",
+                None => signer.is_some(),
+            };
             let imported = crate::resolvers::bundles::import(
                 &imported_dir,
                 &args.file,
                 signer,
-                args.trust == "acestream",
+                vouches,
+                args.force,
                 unix_now(),
             )?;
             eprintln!(
@@ -329,7 +342,10 @@ fn run_descriptors(command: DescriptorsCommand) -> Result<(), Box<dyn std::error
                 imported.path.display()
             );
             if imported.replaced > 0 {
-                eprintln!("outpace descriptors: replaced the earlier bundle from the same signer");
+                eprintln!(
+                    "outpace descriptors: replaced {} earlier import(s) of the same file or signer",
+                    imported.replaced
+                );
             }
             if signer.is_none() {
                 if imported.signed_by.is_some() {
@@ -337,9 +353,13 @@ fn run_descriptors(command: DescriptorsCommand) -> Result<(), Box<dyn std::error
                         "outpace descriptors: warning: the bundle is signed, but without --signer the signature only proves the file is intact"
                     );
                 }
-                if args.trust == "acestream" {
+                if vouches {
                     eprintln!(
                         "outpace descriptors: warning: unsigned import trusted for content ids: whoever made this file decides what those ids play; pass --signer to check who made it"
+                    );
+                } else {
+                    eprintln!(
+                        "outpace descriptors: imported without --signer, so its content ids answer only with an attestation by a key in OUTPACE_RESOLVER_ATTESTERS; pass --trust acestream to trust the file itself"
                     );
                 }
             }

@@ -10,6 +10,11 @@
 //!   from bundles imported as trusted for content ids, so an export never vouches for a mapping
 //!   this client would not use itself.
 //!
+//! The header's `created` is the oldest time any included `acestream:` entry was vouched for:
+//! a saved descriptor's catalog answer, or an imported bundle's own `created`. A bundle vouches
+//! on its own for 30 days after `created` (spec §6.3), so re-exporting never extends how long a
+//! mapping answers. Entries past that age are left out.
+//!
 //! Every entry is checked exactly as an importer will check it, and the finished bundle is
 //! validated as a whole before it is written, so an export is never one an import rejects.
 //! Import validates the same way and stores a copy in the imported store
@@ -23,8 +28,9 @@ use ace_resolve::record::{
     verify_set, Claim, ContentRecord, Origin, RecordSet, VerifyError, ACESTREAM_TRANSPORT,
 };
 use ace_resolve::Name;
+use std::collections::HashSet;
 use std::fmt;
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// What an export wrote and left out.
@@ -36,7 +42,8 @@ pub struct ExportSummary {
     pub imported: usize,
     /// Saved catalog descriptors without a kept transport.
     pub without_transport: usize,
-    /// Entries that no longer pass their checks (an expired attestation, for example).
+    /// Entries that no longer pass their checks (an expired attestation, for example), or
+    /// that the bundle they came from no longer vouches for (older than 30 days).
     pub unusable: usize,
     /// Imported entries for a name already written, or from a bundle not trusted for content
     /// ids.
@@ -49,7 +56,7 @@ pub struct ExportSummary {
 #[derive(Debug)]
 pub enum ExportError {
     Io(io::Error),
-    /// The bundle is over a size or count limit.
+    /// The bundle would be over a size or count limit. Nothing is written.
     Write(format::WriteError),
     /// The finished bundle failed validation: a bug, never written.
     SelfCheck(format::BundleError),
@@ -59,7 +66,10 @@ impl fmt::Display for ExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => write!(f, "{error}"),
-            Self::Write(error) => write!(f, "{error}"),
+            Self::Write(error) => write!(
+                f,
+                "{error}; nothing was written (import fewer bundles or export from a smaller store)"
+            ),
             Self::SelfCheck(error) => {
                 write!(f, "the exported bundle failed its own check: {error}")
             }
@@ -81,6 +91,13 @@ impl From<format::WriteError> for ExportError {
     }
 }
 
+/// One entry to write, and when its `acestream:` mapping was vouched for (`None` for an entry
+/// that checks itself or rests only on its attestations' own times).
+struct Pending {
+    set: RecordSet,
+    vouched_at: Option<u64>,
+}
+
 /// Build a bundle from the stores under `descriptor_dir` and `imported_dir`, signed with the
 /// ed25519 seed `seed` when given, at Unix time `now`.
 pub fn export(
@@ -90,7 +107,8 @@ pub fn export(
     now: u64,
 ) -> Result<(Vec<u8>, ExportSummary), ExportError> {
     let mut summary = ExportSummary::default();
-    let mut writer = Writer::new(Vec::new(), Some(now))?;
+    let mut pending = Vec::new();
+    let mut names = HashSet::new();
     let saved = descriptor_fallback::read_for_export(descriptor_dir)?;
     summary.without_transport = saved.without_transport;
     for row in saved.rows {
@@ -104,17 +122,47 @@ pub fn export(
                 hops: 0,
             },
         };
-        if verify_set(&name, &set, &TransportRules, now).is_err() {
+        if !format::vouches_at(Some(row.at), now)
+            || verify_set(&name, &set, &TransportRules, now).is_err()
+        {
             summary.unusable += 1;
             continue;
         }
-        writer.push(&set)?;
+        names.insert(name);
+        pending.push(Pending {
+            set,
+            vouched_at: Some(row.at),
+        });
         summary.catalog += 1;
     }
     for config in bundles::list_imported(imported_dir)? {
-        if export_imported(&config, &mut writer, &mut summary, now).is_err() {
-            summary.unreadable_bundles += 1;
+        // A bundle's entries go in whole or not at all: one that fails part-way adds nothing.
+        let mut from_bundle = Vec::new();
+        let mut counts = ExportSummary::default();
+        match export_imported(&config, &names, &mut from_bundle, &mut counts, now) {
+            Ok(()) => {
+                names.extend(
+                    from_bundle
+                        .iter()
+                        .map(|entry: &Pending| entry.set.name.clone()),
+                );
+                summary.imported += counts.imported;
+                summary.unusable += counts.unusable;
+                summary.skipped += counts.skipped;
+                pending.append(&mut from_bundle);
+            }
+            Err(_) => summary.unreadable_bundles += 1,
         }
+    }
+    let created = pending
+        .iter()
+        .filter_map(|entry| entry.vouched_at)
+        .min()
+        .unwrap_or(now)
+        .min(now);
+    let mut writer = Writer::new(Vec::new(), Some(created))?;
+    for entry in &pending {
+        writer.push(&entry.set)?;
     }
     let bytes = writer.finish(seed)?;
     let expected = seed.map(format::public_key);
@@ -123,10 +171,11 @@ pub fn export(
     Ok((bytes, summary))
 }
 
-/// Copy the usable entries of one imported bundle into `writer`.
+/// Collect the usable entries of one imported bundle into `out`, skipping names in `names`.
 fn export_imported(
     config: &BundleConfig,
-    writer: &mut Writer<Vec<u8>>,
+    names: &HashSet<Name>,
+    out: &mut Vec<Pending>,
     summary: &mut ExportSummary,
     now: u64,
 ) -> Result<(), format::BundleError> {
@@ -138,6 +187,7 @@ fn export_imported(
         now,
         config.signer().as_ref(),
     )?;
+    let vouches = config.vouches() && format::vouches_at(index.created, now);
     let mut located: Vec<_> = index.iter().collect();
     located.sort_by_key(|entry| entry.offset);
     for entry in located {
@@ -150,9 +200,18 @@ fn export_imported(
         let Ok(mut set) = RecordSet::decode(&line) else {
             return Err(format::BundleError::Entry { line: 0 });
         };
+        // Content-id entries only from a bundle trusted for them, even if one carries an
+        // attestation: which attesters an importer trusts is the importer's setting, and a
+        // signed export would put this client's signature behind the mapping. Self-checking
+        // entries need no voucher.
         let vouched = matches!(set.name, Name::AceStream(_));
-        if writer.contains(&set.name) || (vouched && !config.vouches()) {
+        if names.contains(&set.name) || (vouched && !config.vouches()) {
             summary.skipped += 1;
+            continue;
+        }
+        if vouched && !vouches {
+            // Past its bundle's 30 days: this client would not use it either.
+            summary.unusable += 1;
             continue;
         }
         match verify_set(&set.name.clone(), &set, &TransportRules, now) {
@@ -164,9 +223,10 @@ fn export_imported(
             Err(_) => return Err(format::BundleError::Entry { line: 0 }),
         }
         set.claim.origin = Origin::Bundle;
-        writer
-            .push(&set)
-            .map_err(|_| format::BundleError::TooManyEntries)?;
+        out.push(Pending {
+            vouched_at: if vouched { index.created } else { None },
+            set,
+        });
         summary.imported += 1;
     }
     Ok(())
@@ -190,17 +250,6 @@ pub fn read_signing_seed(path: &Path) -> io::Result<[u8; 32]> {
         io::ErrorKind::InvalidData,
         "the signing key file must hold a 32-byte ed25519 seed, raw or as 64 hex characters",
     ))
-}
-
-/// Write `bytes` to `path` as an owner-private file (bundles show what their creator watched).
-pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
 }
 
 #[cfg(test)]

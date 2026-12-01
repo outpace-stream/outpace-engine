@@ -315,7 +315,9 @@ fn parse_entry(
 }
 
 /// A `file://` entry: a bundle file read as a source (spec §6.3). Options: `signer=KEY` (the
-/// bundle must be signed by it), `trust` and `attesters`, as for resolvers.
+/// bundle must be signed by it), `trust` and `attesters`, as for resolvers. Without `trust=`,
+/// a bundle with an expected signer is trusted for content ids and one without is not: an
+/// unsigned bundle vouches only after an explicit `trust=acestream`.
 fn parse_file_entry<'a>(
     url: &str,
     rest: &str,
@@ -334,7 +336,7 @@ fn parse_file_entry<'a>(
         return Err("a bundle is file:///absolute/path, with no query, fragment or escapes");
     }
     let mut signer = None;
-    let mut vouches = true;
+    let mut vouches = None;
     let mut pinned = None;
     for option in words {
         let (key, value) = option
@@ -349,11 +351,11 @@ fn parse_file_entry<'a>(
                 )
             }
             "trust" => {
-                vouches = match value {
+                vouches = Some(match value {
                     "acestream" => true,
                     "none" => false,
                     _ => return Err("trust is acestream or none"),
-                }
+                })
             }
             "attesters" => {
                 pinned = Some(
@@ -366,8 +368,11 @@ fn parse_file_entry<'a>(
             _ => return Err("unknown bundle option: expected signer, trust or attesters"),
         }
     }
+    let vouches = vouches.unwrap_or(signer.is_some());
     if pinned.is_some() && !vouches {
-        return Err("attesters pins keys for a trusted bundle; drop trust=none");
+        return Err(
+            "attesters pins keys for a trusted bundle: add signer= or trust=acestream, or drop it",
+        );
     }
     let trust = SourceTrust { vouches, pinned };
     Ok(ResolverConfig {

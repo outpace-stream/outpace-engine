@@ -34,10 +34,28 @@ fn signer() -> [u8; 32] {
     bundle::parse_key(SIGNER).unwrap()
 }
 
+/// The `file://` URL of the absolute `path`: `file:///C:/…` on Windows.
+fn file_url(path: &Path) -> String {
+    let text = path.to_str().unwrap().replace('\\', "/");
+    match text.strip_prefix('/') {
+        Some(rest) => format!("file:///{rest}"),
+        None => format!("file:///{text}"),
+    }
+}
+
+/// An absolute path for parse tests, valid on this platform.
+fn absolute(name: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(format!("C:/srv/{name}"))
+    } else {
+        PathBuf::from(format!("/srv/{name}"))
+    }
+}
+
 /// Settings with one `file://` entry for `path` and `options`.
 fn settings(path: &Path, options: &str, attesters: Option<&str>) -> ResolverSettings {
     ResolverSettings::parse(
-        Some(&format!("file://{} {options}", path.display())),
+        Some(&format!("{} {options}", file_url(path))),
         attesters,
         &|_| None,
         &|_| None,
@@ -120,7 +138,7 @@ async fn trust_modes_apply_to_bundles_as_to_resolvers() {
     let dir = temp_dir();
     let path = write(&dir, "u.resolver-bundle", UNSIGNED);
     // Unsigned but trusted: the user's explicit choice.
-    let trusted = Resolvers::new(&settings(&path, "", None)).with_clock(|| NOW);
+    let trusted = Resolvers::new(&settings(&path, "trust=acestream", None)).with_clock(|| NOW);
     assert_eq!(
         found(resolve_at(&trusted, &content_id()).await).vouch,
         Vouch::Source
@@ -181,26 +199,85 @@ async fn an_expired_entry_does_not_answer_from_a_valid_file() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The vector's content-id entry without its attestation, so only a bundle can vouch for it.
+fn unattested_entry() -> RecordSet {
+    let index = bundle::scan(SIGNED, &TransportRules, NOW, None).unwrap();
+    let located = index.locate(&content_id()).unwrap();
+    let line = &SIGNED[located.offset as usize..][..located.len as usize];
+    RecordSet {
+        chain: Vec::new(),
+        ..RecordSet::decode(line).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_bundle_stops_vouching_thirty_days_after_it_was_created() {
+    let dir = temp_dir();
+    let at = |created: Option<u64>, name: &str| {
+        let mut writer = bundle::Writer::new(Vec::new(), created).unwrap();
+        writer.push(&unattested_entry()).unwrap();
+        write(&dir, name, &writer.finish(None).unwrap())
+    };
+    let lookup = |path: PathBuf| async move {
+        let resolvers =
+            Resolvers::new(&settings(&path, "trust=acestream", None)).with_clock(|| NOW);
+        resolve_at(&resolvers, &content_id()).await
+    };
+    let fresh = at(
+        Some(NOW - bundle::SOURCE_VOUCH_MAX_AGE),
+        "fresh.resolver-bundle",
+    );
+    assert_eq!(found(lookup(fresh).await).vouch, Vouch::Source);
+    for (created, name) in [
+        (
+            Some(NOW - bundle::SOURCE_VOUCH_MAX_AGE - 1),
+            "old.resolver-bundle",
+        ),
+        (Some(NOW + 3600), "future.resolver-bundle"),
+        (None, "undated.resolver-bundle"),
+    ] {
+        assert!(matches!(
+            lookup(at(created, name)).await,
+            Outcome::Unavailable(Miss("no trusted voucher"))
+        ));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn file_entries_parse_and_reject_bad_options() {
     let parse = |raw: &str| ResolverSettings::parse(Some(raw), None, &|_| None, &|_| None);
+    let (a, b, c) = (
+        absolute("a.resolver-bundle"),
+        absolute("b.resolver-bundle"),
+        absolute("c.resolver-bundle"),
+    );
     let settings = parse(&format!(
-        "file:///srv/a.resolver-bundle signer={}, file:///srv/b.resolver-bundle trust=none",
-        SIGNER.to_uppercase()
+        "{} signer={}, {} trust=none, {}",
+        file_url(&a),
+        SIGNER.to_uppercase(),
+        file_url(&b),
+        file_url(&c)
     ))
     .unwrap();
-    assert_eq!(settings.resolvers.len(), 2);
+    assert_eq!(settings.resolvers.len(), 3);
     let first = &settings.resolvers[0].bundles[0];
-    assert_eq!(first.path, PathBuf::from("/srv/a.resolver-bundle"));
+    assert_eq!(first.path, a);
     assert_eq!(first.signer, Some(signer()));
+    // With a signer and no trust=, trusted; without a signer, not trusted unless asked.
+    assert!(first.trust.vouches);
     assert!(!settings.resolvers[1].bundles[0].trust.vouches);
+    assert!(!settings.resolvers[2].bundles[0].trust.vouches);
+    let explicit = parse(&format!("{} trust=acestream", file_url(&c))).unwrap();
+    assert!(explicit.resolvers[0].bundles[0].trust.vouches);
     for (raw, reason) in [
         ("file://host/a", "no host"),
         ("file:///a?x=1", "no query"),
         ("file:///a token-env=T", "takes no token"),
         ("file:///a signer=00", "signer is a 64-hex"),
         ("file:///a bogus=1", "unknown bundle option"),
-        ("file:///a trust=none attesters=8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394", "drop trust=none"),
+        ("file:///a trust=none attesters=8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394", "add signer= or trust=acestream"),
+        ("file:///a attesters=8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394", "add signer= or trust=acestream"),
         ("file:///a, file:///a", "listed twice"),
         ("https://r.example.invalid signer=00", "signer is for file://"),
     ] {
@@ -210,13 +287,31 @@ fn file_entries_parse_and_reject_bad_options() {
 }
 
 #[test]
+fn a_windows_drive_path_parses_as_one_absolute_path() {
+    let parsed = ResolverSettings::parse(
+        Some("file:///C:/srv/a.resolver-bundle trust=none"),
+        None,
+        &|_| None,
+        &|_| None,
+    )
+    .unwrap();
+    // On Windows the drive letter starts the path; elsewhere it is an ordinary directory name.
+    let expected = if cfg!(windows) {
+        "C:/srv/a.resolver-bundle"
+    } else {
+        "/C:/srv/a.resolver-bundle"
+    };
+    assert_eq!(parsed.resolvers[0].bundles[0].path, PathBuf::from(expected));
+}
+
+#[test]
 fn imports_are_validated_named_by_signer_and_bounded() {
     let store = temp_dir().join("bundles");
     let sources = temp_dir();
     let signed = write(&sources, "s", SIGNED);
     let unsigned = write(&sources, "u", UNSIGNED);
     // A signed import under its expected key.
-    let first = import(&store, &signed, Some(signer()), true, NOW).unwrap();
+    let first = import(&store, &signed, Some(signer()), true, false, NOW).unwrap();
     assert_eq!(
         (first.entries, first.replaced, first.signed_by),
         (2, 0, None)
@@ -226,11 +321,11 @@ fn imports_are_validated_named_by_signer_and_bounded() {
         format!("signed-{SIGNER}.resolver-bundle")
     );
     // The same signer again, now attested-only: it replaces the first.
-    let second = import(&store, &signed, Some(signer()), false, NOW).unwrap();
+    let second = import(&store, &signed, Some(signer()), false, false, NOW).unwrap();
     assert_eq!(second.replaced, 1);
     assert!(!first.path.exists());
     // Unsigned, and signed without an expected key: integrity only.
-    let third = import(&store, &unsigned, None, true, NOW).unwrap();
+    let third = import(&store, &unsigned, None, true, false, NOW).unwrap();
     assert!(third
         .path
         .file_name()
@@ -238,27 +333,106 @@ fn imports_are_validated_named_by_signer_and_bounded() {
         .to_str()
         .unwrap()
         .starts_with("unsigned-"));
-    let fourth = import(&store, &signed, None, true, NOW).unwrap();
-    assert_eq!(fourth.signed_by, Some(signer()));
+    // The same bytes without an expected key: integrity only, and it replaces the earlier
+    // import of the same file whatever its trust mode.
+    let fourth = import(&store, &signed, None, true, false, NOW).unwrap();
+    assert_eq!((fourth.signed_by, fourth.replaced), (Some(signer()), 1));
+    assert!(!second.path.exists());
     let listed = list_imported(&store).unwrap();
-    assert_eq!(listed.len(), 3);
-    assert_eq!(listed[0].signer, Some(signer()));
-    assert!(!listed[0].trust.vouches);
-    assert!(listed[1..]
+    assert_eq!(listed.len(), 2);
+    assert!(listed
         .iter()
         .all(|config| config.signer.is_none() && config.trust.vouches));
     // Files with other names are ignored.
     write(&store, "notes.txt", b"x");
-    assert_eq!(list_imported(&store).unwrap().len(), 3);
+    assert_eq!(list_imported(&store).unwrap().len(), 2);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&store), 0o700);
-        assert_eq!(mode(&second.path), 0o600);
+        assert_eq!(mode(&fourth.path), 0o600);
     }
     std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
     std::fs::remove_dir_all(sources).unwrap();
+}
+
+#[test]
+fn the_same_file_replaces_its_earlier_import_in_either_trust_mode() {
+    let store = temp_dir().join("bundles");
+    let sources = temp_dir();
+    let unsigned = write(&sources, "u", UNSIGNED);
+    let trusted = import(&store, &unsigned, None, true, false, NOW).unwrap();
+    let untrusted = import(&store, &unsigned, None, false, false, NOW).unwrap();
+    assert_eq!(untrusted.replaced, 1);
+    assert!(!trusted.path.exists());
+    let listed = list_imported(&store).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(!listed[0].trust.vouches);
+    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(sources).unwrap();
+}
+
+#[test]
+fn an_older_bundle_from_the_same_signer_needs_force() {
+    let store = temp_dir().join("bundles");
+    let sources = temp_dir();
+    let seed = [9; 32];
+    let key = bundle::public_key(&seed);
+    let at = |created: u64| {
+        let writer = bundle::Writer::new(Vec::new(), Some(created)).unwrap();
+        write(
+            &sources,
+            &format!("b{created}"),
+            &writer.finish(Some(&seed)).unwrap(),
+        )
+    };
+    import(&store, &at(NOW), Some(key), true, false, NOW).unwrap();
+    let error = import(&store, &at(NOW - 60), Some(key), true, false, NOW).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ImportError::Older {
+                stored: Some(stored),
+                imported: Some(imported),
+            } if stored == NOW && imported == NOW - 60
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("--force"));
+    // The same age or newer replaces it; so does an older one with force.
+    assert_eq!(
+        import(&store, &at(NOW + 60), Some(key), true, false, NOW)
+            .unwrap()
+            .replaced,
+        0,
+        "same signer and trust: the same file name, overwritten"
+    );
+    import(&store, &at(NOW - 60), Some(key), false, true, NOW).unwrap();
+    let listed = list_imported(&store).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(!listed[0].trust.vouches);
+    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(sources).unwrap();
+}
+
+#[test]
+fn a_stale_temporary_file_never_blocks_a_write() {
+    let dir = temp_dir();
+    let stale = dir.join(format!(".outpace-write-{}-0.tmp", std::process::id()));
+    std::fs::write(&stale, b"left by a crash").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let target = dir.join("out.resolver-bundle");
+    write_private_file(&target, b"new").unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    assert!(!stale.exists(), "a stale temporary is cleaned up");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -267,7 +441,7 @@ fn a_rejected_import_stores_nothing_and_a_full_store_refuses_more() {
     let sources = temp_dir();
     let unsigned = write(&sources, "u", UNSIGNED);
     // Expecting a signer, an unsigned bundle is rejected as a whole.
-    let error = import(&store, &unsigned, Some(signer()), true, NOW).unwrap_err();
+    let error = import(&store, &unsigned, Some(signer()), true, false, NOW).unwrap_err();
     assert!(
         matches!(error, ImportError::Bundle(BundleError::Unsigned)),
         "{error}"
@@ -275,7 +449,7 @@ fn a_rejected_import_stores_nothing_and_a_full_store_refuses_more() {
     let mut broken = SIGNED.to_vec();
     broken.push(b'x');
     let broken = write(&sources, "b", &broken);
-    assert!(import(&store, &broken, None, true, NOW).is_err());
+    assert!(import(&store, &broken, None, true, false, NOW).is_err());
     assert!(list_imported(&store).unwrap().is_empty());
     // Fill the store with distinct unsigned bundles: each differs in its header's `created`.
     let body = &UNSIGNED[UNSIGNED.iter().position(|b| *b == b'\n').unwrap() + 1..];
@@ -285,7 +459,7 @@ fn a_rejected_import_stores_nothing_and_a_full_store_refuses_more() {
                 .into_bytes();
         bytes.extend_from_slice(body);
         let path = write(&sources, &format!("n{index}"), &bytes);
-        let result = import(&store, &path, None, true, NOW);
+        let result = import(&store, &path, None, true, false, NOW);
         if index < MAX_IMPORTED {
             result.unwrap();
         } else {
@@ -301,7 +475,15 @@ async fn imported_bundles_answer_as_one_more_source_after_the_listed_ones() {
     let data = temp_dir();
     let sources = temp_dir();
     let signed = write(&sources, "s", SIGNED);
-    import(&imported_dir(&data), &signed, Some(signer()), true, NOW).unwrap();
+    import(
+        &imported_dir(&data),
+        &signed,
+        Some(signer()),
+        true,
+        false,
+        NOW,
+    )
+    .unwrap();
     let settings = ResolverSettings::parse(
         Some("https://resolver.example.invalid"),
         None,
@@ -349,7 +531,7 @@ async fn a_descriptor_without_a_usable_source_key_rejects_the_whole_bundle() {
     let dir = temp_dir();
     let path = write(&dir, "junk.resolver-bundle", &bytes);
     let store = dir.join("bundles");
-    let error = import(&store, &path, None, true, NOW).unwrap_err();
+    let error = import(&store, &path, None, true, false, NOW).unwrap_err();
     assert!(
         matches!(
             error,

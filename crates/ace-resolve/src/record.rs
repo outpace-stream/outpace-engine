@@ -614,23 +614,33 @@ pub fn verify_set(
                 });
             }
             let name = requested.to_string();
-            for record in &set.chain {
+            // An expired attestation must not hide a bad one after it: every attestation gets
+            // every other check, and `Expired` is returned only once all of them pass (§6.3).
+            let mut expired = false;
+            for (index, record) in set.chain.iter().enumerate() {
                 let ChainRecord::Attestation(attestation) = record else {
                     return Err(VerifyError::ChainShape);
                 };
-                if checked
-                    .attested
-                    .iter()
-                    .any(|seen| seen.key == attestation.key)
-                {
+                if set.chain[..index].iter().any(|seen| {
+                    matches!(seen, ChainRecord::Attestation(seen) if seen.key == attestation.key)
+                }) {
                     return Err(VerifyError::ChainShape);
                 }
-                let (issued, expires) = check_attestation(&name, attestation, content, now)?;
+                let (issued, expires) = match check_attestation(&name, attestation, content, now) {
+                    Err(VerifyError::Expired) => {
+                        expired = true;
+                        continue;
+                    }
+                    checked => checked?,
+                };
                 checked.expires_at = Some(checked.expires_at.map_or(expires, |x| x.min(expires)));
                 checked.attested.push(Attested {
                     key: attestation.key,
                     issued,
                 });
+            }
+            if expired {
+                return Err(VerifyError::Expired);
             }
         }
     }

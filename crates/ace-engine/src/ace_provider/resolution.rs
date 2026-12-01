@@ -181,11 +181,13 @@ async fn catalog_lookup(content_id: String) -> Result<StreamInfo, ResolveError> 
 }
 
 impl AceProvider {
-    /// The chain entries of the configured open resolvers (#613) and bundles (#615), in order. The first starts
-    /// [`RESOLVER_STAGGER`] after the lookup and each next one a stagger later, or earlier once
-    /// every source before it ended without an answer: a healthy catalog keeps answering
-    /// first, and a blocked one costs a second instead of its whole deadline. Never in private
-    /// mode (startup refuses resolvers there).
+    /// The chain entries of the configured open resolvers (#613) and bundles (#615), in order.
+    /// The first starts [`RESOLVER_STAGGER`] after the lookup and each next one a stagger
+    /// later, or earlier once every source before it ended without an answer: a healthy catalog
+    /// keeps answering first, and a blocked one costs a second instead of its whole deadline.
+    /// Never in private mode (startup refuses resolvers there). Local bundles are skipped too,
+    /// though they send nothing: private mode resolves only through its own descriptors
+    /// (`OUTPACE_PRIVATE_DESCRIPTORS`), and a bundle is a mapping from outside that allowlist.
     fn resolver_entries<'a, S>(
         &'a self,
         make: impl Fn(ResolverLookup<'a>) -> S,

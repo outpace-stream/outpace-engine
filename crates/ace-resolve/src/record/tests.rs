@@ -458,3 +458,30 @@ fn an_unknown_pointer_field_may_hold_any_canonical_integer() {
         Err(VerifyError::Malformed)
     );
 }
+
+#[test]
+fn an_expired_attestation_never_hides_a_bad_one_after_it() {
+    let set = set(ACESTREAM_ATTESTED);
+    let placeholder = name(PLACEHOLDER);
+    let later = 1_796_169_901;
+    // The vector's attestation has expired by `later`; the second one is by another key with
+    // the first one's signature, so its signature fails.
+    let ChainRecord::Attestation(first) = &set.chain[0] else {
+        unreachable!()
+    };
+    let other = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+    let mut both = set.clone();
+    both.chain.push(ChainRecord::Attestation(Attestation {
+        key: other,
+        ..first.clone()
+    }));
+    assert_eq!(
+        verify_set(&placeholder, &both, &VectorRules, later),
+        Err(VerifyError::BadSignature)
+    );
+    // With only the expired one, the entry is merely expired.
+    assert_eq!(
+        verify_set(&placeholder, &set, &VectorRules, later),
+        Err(VerifyError::Expired)
+    );
+}

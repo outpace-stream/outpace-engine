@@ -11,7 +11,8 @@
 //!
 //! Imported bundles live in `<data dir>/bundles/`, one file per import. The file name records
 //! how the user imported it: the expected signer (or `unsigned`) and whether it is trusted for
-//! content ids. A signed import replaces the earlier import by the same signer.
+//! content ids. An import replaces any earlier import of the same file, in either trust mode,
+//! and a signed import replaces the earlier import by the same signer unless it is older.
 
 use super::{Answer, Miss, Resolver, Resolvers, TransportRules};
 use ace_resolve::bundle::{self, BundleError, Index};
@@ -123,7 +124,8 @@ pub(crate) struct BundleFile {
 
 /// One file's answer to a lookup.
 pub(crate) enum Lookup {
-    Found(Box<RecordSet>),
+    /// The entry, and the bundle's `created` time.
+    Found(Box<RecordSet>, Option<u64>),
     Absent,
     Unavailable,
 }
@@ -187,7 +189,7 @@ impl BundleFile {
             .seek(SeekFrom::Start(located.offset))
             .and_then(|_| opened.file.read_exact(&mut line));
         match read.map(|()| bundle::read_entry(&located, &line, name)) {
-            Ok(Ok(Some(set))) => Lookup::Found(Box::new(set)),
+            Ok(Ok(Some(set))) => Lookup::Found(Box::new(set), opened.index.created),
             // An index key shared by another name: this file has no entry for `name`.
             Ok(Ok(None)) => Lookup::Absent,
             _ => {
@@ -264,17 +266,29 @@ pub(super) async fn resolve(
     };
     let mut miss = None;
     for (index, (file, lookup)) in resolver.files.iter().zip(lookups).enumerate() {
-        let set = match lookup {
-            Lookup::Found(set) => set,
+        let (set, created) = match lookup {
+            Lookup::Found(set, created) => (set, created),
             Lookup::Absent => continue,
             Lookup::Unavailable => {
                 miss = Some(Miss("bundle unavailable"));
                 continue;
             }
         };
+        // Past `created` plus 30 days the bundle no longer vouches on its own (spec §6.3);
+        // an attestation by a trusted key still can.
+        let expired_vouch;
+        let trust = if bundle::vouches_at(created, now) {
+            &file.config.trust
+        } else {
+            expired_vouch = SourceTrust {
+                vouches: false,
+                ..file.config.trust.clone()
+            };
+            &expired_vouch
+        };
         match resolvers
             .checker
-            .accept(name, &set, &TransportRules, now, &file.config.trust)
+            .accept(name, &set, &TransportRules, now, trust)
         {
             Ok(accepted) => {
                 return Outcome::Found(answer(
@@ -408,7 +422,7 @@ pub struct Imported {
     pub entries: usize,
     /// A signature line that verified without an expected key: integrity only.
     pub signed_by: Option<[u8; 32]>,
-    /// Earlier imports this one replaced (same signer).
+    /// Earlier imports this one replaced (same file or same signer).
     pub replaced: usize,
 }
 
@@ -418,6 +432,12 @@ pub enum ImportError {
     Io(io::Error),
     Bundle(BundleError),
     Full,
+    /// The same signer's bundle already imported is newer (its `created`); `--force` imports
+    /// the older one anyway.
+    Older {
+        stored: Option<u64>,
+        imported: Option<u64>,
+    },
 }
 
 impl fmt::Display for ImportError {
@@ -429,6 +449,16 @@ impl fmt::Display for ImportError {
                 f,
                 "the imported store already holds {MAX_IMPORTED} bundles; delete one from it first"
             ),
+            Self::Older { stored, imported } => {
+                let time =
+                    |at: &Option<u64>| at.map_or_else(|| "no time".to_owned(), |at| at.to_string());
+                write!(
+                    f,
+                    "the bundle from this signer already imported is newer (created {}) than this one (created {}); pass --force to import it anyway",
+                    time(stored),
+                    time(imported)
+                )
+            }
         }
     }
 }
@@ -444,13 +474,19 @@ impl From<io::Error> for ImportError {
 /// Validate the bundle at `source` exactly as a lookup would (spec §6.3) and store a copy in
 /// the imported store `dir`. With `signer`, it must be signed by that key. Nothing is stored
 /// unless the whole file is valid.
+///
+/// It replaces any earlier import of the same bytes, in either trust mode, and a signed import
+/// replaces the earlier import by the same signer; an older one (by `created`) than the stored
+/// one is refused unless `force`.
 pub fn import(
     dir: &Path,
     source: &Path,
     signer: Option<[u8; 32]>,
     vouches: bool,
+    force: bool,
     now: u64,
 ) -> Result<Imported, ImportError> {
+    use sha2::Digest;
     let mut bytes = Vec::new();
     File::open(source)?
         .take(bundle::MAX_FILE_BYTES + 1)
@@ -462,13 +498,32 @@ pub fn import(
         .map_err(ImportError::Bundle)?;
     create_private_dir(dir)?;
     let name = file_name(signer.as_ref(), &bytes, vouches);
+    let digest = sha2::Sha256::digest(&bytes);
     let existing = list_imported_all(dir)?;
-    // A signed import replaces the same signer's earlier import, in either trust mode.
-    let replaced: Vec<&PathBuf> = existing
-        .iter()
-        .filter(|(file, config)| *file != name && signer.is_some() && config.signer == signer)
-        .map(|(_, config)| &config.path)
-        .collect();
+    let mut replaced = Vec::new();
+    for (file, config) in &existing {
+        let same_signer = signer.is_some() && config.signer == signer;
+        // Checked also for the file this import overwrites (same signer and trust mode).
+        if same_signer && !force {
+            let stored = File::open(&config.path)
+                .map_err(ImportError::Io)
+                .and_then(|file| {
+                    bundle::read_created(BufReader::new(file)).map_err(ImportError::Bundle)
+                });
+            // An unreadable stored bundle is replaced, not compared.
+            if let Ok(stored) = stored {
+                if index.created < stored {
+                    return Err(ImportError::Older {
+                        stored,
+                        imported: index.created,
+                    });
+                }
+            }
+        }
+        if *file != name && (same_signer || file_digest(&config.path)? == digest.as_slice()) {
+            replaced.push(&config.path);
+        }
+    }
     let kept = existing.len()
         - replaced.len()
         - usize::from(existing.iter().any(|(file, _)| *file == name));
@@ -486,6 +541,21 @@ pub fn import(
         signed_by: index.signed_by.filter(|_| signer.is_none()),
         replaced: replaced.len(),
     })
+}
+
+/// The SHA-256 of the file at `path`, read in a bounded streaming pass.
+fn file_digest(path: &Path) -> io::Result<Vec<u8>> {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    let mut file = File::open(path)?.take(bundle::MAX_FILE_BYTES + 1);
+    let mut buffer = vec![0; READ_BUFFER];
+    loop {
+        match file.read(&mut buffer)? {
+            0 => break,
+            read => hasher.update(&buffer[..read]),
+        }
+    }
+    Ok(hasher.finalize().to_vec())
 }
 
 /// Every imported file with its name, without the [`MAX_IMPORTED`] cut.
@@ -528,9 +598,22 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// Write `bytes` to `target` through an owner-private temporary file and an atomic rename.
-fn write_private(dir: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = dir.join(format!(".import-{}.tmp", std::process::id()));
+/// Prefix of the temporary files [`write_private`] renames into place.
+const TEMPORARY_PREFIX: &str = ".outpace-write-";
+/// A temporary file older than this was left by a write that never finished.
+const STALE_TEMPORARY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Write `bytes` to `target` in `dir` through an owner-private temporary file in the same
+/// directory and an atomic rename: a reader sees the old file or the new one, never part of
+/// one, and a failed write leaves the old one as it was. Temporary files that earlier writes
+/// left behind are removed once stale.
+pub(crate) fn write_private(dir: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
+    remove_stale_temporaries(dir);
+    let temporary = dir.join(format!(
+        "{TEMPORARY_PREFIX}{}-{:016x}.tmp",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -539,12 +622,49 @@ fn write_private(dir: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        std::fs::rename(&temporary, target)
+        drop(file);
+        std::fs::rename(&temporary, target)?;
+        // Make the rename itself durable.
+        #[cfg(unix)]
+        File::open(dir)?.sync_all()?;
+        Ok(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+/// Write `bytes` to `path` as an owner-private file, replacing it atomically (bundles show
+/// what their creator watched, and a failed export must not truncate an earlier one).
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    write_private(dir, path, bytes)
+}
+
+fn remove_stale_temporaries(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(TEMPORARY_PREFIX) || !name.ends_with(".tmp") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE_TEMPORARY);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(test)]

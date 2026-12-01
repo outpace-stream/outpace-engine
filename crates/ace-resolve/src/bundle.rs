@@ -39,6 +39,19 @@ pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const SIGNATURE_DOMAIN: &[u8] = b"open-resolver-v1 bundle\0";
 /// The recommended file extension, without the dot.
 pub const EXTENSION: &str = "resolver-bundle";
+/// How long after the header's `created` a bundle still vouches, on its own, for its
+/// `acestream:` entries (spec §6.3): the age limit of a saved catalog descriptor.
+pub const SOURCE_VOUCH_MAX_AGE: u64 = 30 * 24 * 60 * 60;
+
+/// Whether a bundle created at `created` still vouches, on its own, for its `acestream:`
+/// entries at `now` (spec §6.3). A bundle without `created`, or created in the future beyond
+/// the clock skew, never does; attestations and self-checking entries are unaffected.
+pub fn vouches_at(created: Option<u64>, now: u64) -> bool {
+    created.is_some_and(|created| {
+        created <= now.saturating_add(crate::record::CLOCK_SKEW)
+            && now <= created.saturating_add(SOURCE_VOUCH_MAX_AGE)
+    })
+}
 
 /// The limits a scan enforces. Only tests shrink them.
 #[derive(Clone, Copy, Debug)]
@@ -98,7 +111,8 @@ fn line_digest(line: &[u8]) -> [u8; 16] {
 #[derive(Debug, Default)]
 pub struct Index {
     entries: HashMap<NameKey, Located>,
-    /// The header's informational `created` time.
+    /// The header's `created` time, which bounds how long the bundle vouches on its own
+    /// ([`vouches_at`]).
     pub created: Option<u64>,
     /// The key of a signature line that verified, whether or not a key was expected.
     pub signed_by: Option<[u8; 32]>,
@@ -199,6 +213,25 @@ struct WireHeader {
     format: String,
     version: u64,
     created: Option<u64>,
+}
+
+/// The `created` time of the bundle whose header `reader` starts with, reading the header only.
+/// For comparing two bundles' ages; it validates nothing else.
+pub fn read_created(mut reader: impl BufRead) -> Result<Option<u64>, BundleError> {
+    let mut buffer = Vec::new();
+    let line = read_line(
+        &mut reader,
+        &mut buffer,
+        MAX_HEADER_BYTES,
+        MAX_HEADER_BYTES as u64 + 1,
+    )
+    .map_err(|_| BundleError::Header)?
+    .ok_or(BundleError::Header)?;
+    let header: WireHeader = json::decode(line).map_err(|_| BundleError::Header)?;
+    if header.format != FORMAT || header.version != VERSION {
+        return Err(BundleError::Header);
+    }
+    Ok(header.created)
 }
 
 /// Validate a whole bundle read from `reader` at Unix time `now`, and index its entries.
@@ -369,9 +402,13 @@ fn read_line<'a>(
 /// `bundle_signature` member is never an entry: it must be exactly
 /// `{"bundle_signature":{"key":...,"sig":...}}`.
 fn signature_line(line: &[u8], number: usize) -> Result<Option<SignatureLine>, BundleError> {
-    // Cheap pre-filter: only a line holding this token can be a signature line.
+    // Cheap pre-filter: only a line holding this token, or a JSON escape that could spell it,
+    // can be a signature line. Every other line is decided after decoding.
     const TOKEN: &[u8] = b"\"bundle_signature\"";
-    if !line.windows(TOKEN.len()).any(|window| window == TOKEN) {
+    const ESCAPE: &[u8] = b"\\u";
+    if !line.windows(TOKEN.len()).any(|window| window == TOKEN)
+        && !line.windows(ESCAPE.len()).any(|window| window == ESCAPE)
+    {
         return Ok(None);
     }
     let malformed = BundleError::SignatureLine { line: number };
@@ -468,7 +505,8 @@ pub struct Writer<W: Write> {
 }
 
 impl<W: Write> Writer<W> {
-    /// Start a bundle on `out`, with an informational `created` time.
+    /// Start a bundle on `out`, with its `created` time: no later than when any `acestream:`
+    /// entry it vouches for on its own was resolved (spec §6.1).
     pub fn new(out: W, created: Option<u64>) -> io::Result<Self> {
         let mut writer = Self {
             out,

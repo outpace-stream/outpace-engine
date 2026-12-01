@@ -153,7 +153,8 @@ outpace descriptors export --sign-key ~/.config/outpace-bundle.key --out channel
   bundles imported with `--trust none` aren't re-exported, except self-checking ones.
 
 Expired entries are left out, and the result is checked exactly as an import will check it.
-With `--sign-key`, `export` prints the signing key's public half: give it to whoever imports
+`--out` replaces the file in one step, readable only by you: a failed export leaves an earlier
+one as it was. With `--sign-key`, `export` prints the signing key's public half: give it to whoever imports
 the bundle, by a channel other than the bundle itself. See [Command Line](Command-Line#outpace-descriptors).
 
 ### Importing one
@@ -164,18 +165,33 @@ outpace descriptors import channels.resolver-bundle --signer <64-hex public key>
 
 `import` checks the whole file first, every entry exactly as if a resolver had sent it, and
 stores nothing if any part fails: a bad header, a line or file over its limit, an invalid or
-duplicate entry, anything after the signature, or a signature that doesn't verify. It then
-copies the file into `<data dir>/bundles/`, which holds at most 8 bundles. Restart
+duplicate entry, anything after the signature, or a signature that doesn't verify. An entry
+that has expired doesn't fail the import, but one that is also wrong in any other way does.
+It then copies the file into `<data dir>/bundles/`, which holds at most 8 bundles. Restart
 `outpace serve` to use a newly imported bundle; `outpace play` reads them at each start.
+`import` needs only `OUTPACE_DATA_DIR`, so it works before any resolver is configured, for
+example to add the first bundle of a setup that trusts only `OUTPACE_RESOLVER_ATTESTERS`.
 
 - **With `--signer`**, the bundle must be signed by that key, and its content-id entries are
-  vouched for by that signer. Importing a newer bundle from the same signer replaces the
-  older one.
+  vouched for by that signer.
 - **Without `--signer`**, a signature only proves the file is intact, since anyone can sign
-  with a key of their own. The import warns: whoever made the file decides what its content
-  ids play.
+  with a key of their own. Such a bundle is imported as `--trust none` unless you add
+  `--trust acestream`, which warns: whoever made the file then decides what its content ids
+  play.
 - **`--trust none`** keeps the bundle for entries that check themselves (infohashes), or that
-  carry an attestation by a key in `OUTPACE_RESOLVER_ATTESTERS`.
+  carry an attestation by a key in `OUTPACE_RESOLVER_ATTESTERS`. It is the default without
+  `--signer`; `--trust acestream` is the default with it.
+
+Importing the same file again replaces the earlier import, in whatever trust mode, so you
+can change how a bundle is trusted by importing it again. A bundle from the same signer
+replaces that signer's earlier import, but one older than it (by the `created` time in its
+header) is refused unless you pass `--force`, so an old bundle can't roll your mappings back.
+
+A bundle vouches for content ids on its own for **30 days** after its `created` time, as
+long as the catalog's saved copies last. After that, its content-id entries answer only with
+an attestation by a trusted key; infohash entries keep answering. `export` writes the oldest
+time any content-id entry in it was resolved as `created`, so passing a bundle on never
+extends that.
 
 To remove an imported bundle, delete its file from `<data dir>/bundles/` and restart.
 
@@ -190,8 +206,8 @@ OUTPACE_RESOLVERS=file:///srv/outpace/channels.resolver-bundle signer=<64-hex pu
 
 | Option | Meaning |
 | --- | --- |
-| `signer=KEY` | The bundle must be signed by this 64-hex ed25519 public key. Without it, its content-id entries are trusted as an unsigned bundle, and the startup log warns. |
-| `trust=acestream` / `trust=none` | As for resolvers. |
+| `signer=KEY` | The bundle must be signed by this 64-hex ed25519 public key. |
+| `trust=acestream` / `trust=none` | As for resolvers. The default is `acestream` with `signer=` and `none` without it. An unsigned bundle with `trust=acestream` is trusted as an unsigned bundle, and the startup log warns. |
 | `attesters=KEY[+KEY…]` | As for resolvers. |
 
 The path must be absolute (`file:///C:/…` on Windows). Outpace checks the whole file when it
@@ -205,8 +221,10 @@ Bundles take part in starts exactly like resolvers: a `file://` entry at its pla
 `OUTPACE_RESOLVERS`, and the imported bundles as one more source after the listed entries,
 each starting a second after the previous one, or at once when the catalog has already
 failed. A healthy catalog still answers first. A name missing from a bundle doesn't stop the
-catalog's saved copy from being used. Expired entries don't answer. Bundles aren't used in
-[private peer mode](Private-Peer-Mode).
+catalog's saved copy from being used. Expired entries don't answer, nor do content-id
+entries more than 30 days past their bundle's `created` time without a trusted attestation.
+Bundles aren't used in [private peer mode](Private-Peer-Mode), which resolves only through
+its own descriptors.
 
 ## Logs
 

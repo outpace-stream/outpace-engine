@@ -1,10 +1,18 @@
 //! Export from the local stores and import of the result, round trip. The saved-descriptor
-//! store is Unix-only, so these are too.
-#![cfg(unix)]
+//! store keeps its file on Unix only, so the tests that need one are Unix-only too.
 
 use super::*;
-use crate::ace_provider::descriptor_fallback::{tests::temp_dir, DescriptorFallback};
+#[cfg(unix)]
+use crate::ace_provider::descriptor_fallback::DescriptorFallback;
 use crate::resolvers::bundles::import;
+
+fn temp_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "outpace-descriptor-bundles-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ))
+}
 
 const SIGNED: &[u8] =
     include_bytes!("../../../../tests/vectors/open-resolver/signed.resolver-bundle");
@@ -12,6 +20,7 @@ const SIGNER: &str = "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac
 /// `now` for the vectors (§11).
 const NOW: u64 = 1_796_083_200;
 
+#[cfg(unix)]
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -21,6 +30,7 @@ fn unix_now() -> u64 {
 
 /// A saved catalog descriptor under a fresh store in `dir`, with its raw transport, for the
 /// synthetic content id `key`.
+#[cfg(unix)]
 async fn saved_catalog_descriptor(dir: &Path, key: [u8; 20]) -> Vec<u8> {
     let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(524_288);
     let info = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
@@ -44,6 +54,7 @@ fn entries(bytes: &[u8], now: u64, expected: Option<&[u8; 32]>) -> Vec<RecordSet
         .collect()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn saved_catalog_descriptors_export_with_catalog_provenance_and_import_back() {
     let descriptors = temp_dir();
@@ -66,17 +77,34 @@ async fn saved_catalog_descriptors_export_with_catalog_provenance_and_import_bac
     assert!(sets[0].chain.is_empty());
     assert_eq!(sets[0].claim.origin, Origin::Catalog);
     assert_eq!(sets[0].content.payload(), transport.as_slice());
+    // `created` is when the catalog answered, not when the export ran.
+    let created = format::read_created(bytes.as_slice()).unwrap().unwrap();
+    assert!(created <= now && now - created < 60);
+    let (later, _) = export(&descriptors, &imported, None, now + 3600).unwrap();
+    assert_eq!(
+        format::read_created(later.as_slice()).unwrap(),
+        Some(created)
+    );
     // The export imports under its signer's key, into the imported store.
     std::fs::create_dir_all(&imported).unwrap();
     let file = imported.join("export.resolver-bundle");
-    write_private_file(&file, &bytes).unwrap();
+    crate::resolvers::bundles::write_private_file(&file, &bytes).unwrap();
     let store = crate::resolvers::bundles::imported_dir(&imported);
-    let done = import(&store, &file, Some(format::public_key(&seed)), true, now).unwrap();
+    let done = import(
+        &store,
+        &file,
+        Some(format::public_key(&seed)),
+        true,
+        false,
+        now,
+    )
+    .unwrap();
     assert_eq!(done.entries, 1);
     let _ = std::fs::remove_dir_all(descriptors);
     let _ = std::fs::remove_dir_all(imported);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn rows_saved_without_a_transport_are_counted_not_exported() {
     let descriptors = temp_dir();
@@ -106,18 +134,23 @@ fn imported_entries_export_with_bundle_provenance_from_trusted_bundles_only() {
     let descriptors = data.join("descriptors");
     // Imported as attested-only: its content-id entry is not re-exported; its key: entry is
     // self-certifying and is.
-    import(&store, &source, Some(signer), false, NOW).unwrap();
+    import(&store, &source, Some(signer), false, false, NOW).unwrap();
     let (bytes, summary) = export(&descriptors, &store, None, NOW).unwrap();
     assert_eq!((summary.imported, summary.skipped), (1, 1));
     let sets = entries(&bytes, NOW, None);
     assert!(matches!(sets[0].name, Name::Key { .. }));
     assert_eq!(sets[0].claim.origin, Origin::Bundle);
+    // With only self-certifying entries, `created` is the export time.
+    assert_eq!(format::read_created(bytes.as_slice()).unwrap(), Some(NOW));
     // Imported as trusted: both entries, each with the origin `bundle`.
-    import(&store, &source, Some(signer), true, NOW).unwrap();
-    let (bytes, summary) = export(&descriptors, &store, None, NOW).unwrap();
+    import(&store, &source, Some(signer), true, false, NOW).unwrap();
+    let (bytes, summary) = export(&descriptors, &store, None, NOW + 60).unwrap();
     assert_eq!(summary.imported, 2);
-    let sets = entries(&bytes, NOW, None);
+    let sets = entries(&bytes, NOW + 60, None);
     assert!(sets.iter().all(|set| set.claim.origin == Origin::Bundle));
+    // The content-id entry keeps its bundle's `created`: re-exporting never extends how long
+    // the mapping answers.
+    assert_eq!(format::read_created(bytes.as_slice()).unwrap(), Some(NOW));
     // 60 days on, both entries have expired and are left out; the export is still valid.
     let later = NOW + 60 * 86_400;
     let (bytes, summary) = export(&descriptors, &store, None, later).unwrap();
@@ -144,5 +177,25 @@ fn signing_seeds_read_raw_or_as_hex() {
     let bad = dir.join("bad");
     std::fs::write(&bad, b"short").unwrap();
     assert!(read_signing_seed(&bad).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_export_replaces_its_output_file_atomically_and_privately() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("channels.resolver-bundle");
+    std::fs::write(&out, b"an older, world-readable export").unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o644)).unwrap();
+    crate::resolvers::bundles::write_private_file(&out, b"new").unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), b"new");
+    let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the replaced file is not left world-readable");
+    // A write that cannot finish leaves the earlier file as it was.
+    let missing = dir.join("no-such-dir").join("x.resolver-bundle");
+    assert!(crate::resolvers::bundles::write_private_file(&missing, b"y").is_err());
+    assert_eq!(std::fs::read(&out).unwrap(), b"new");
     std::fs::remove_dir_all(dir).unwrap();
 }

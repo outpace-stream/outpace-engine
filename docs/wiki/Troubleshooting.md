@@ -251,8 +251,10 @@ descriptors with a [bundle](Resolvers#bundles):
 
 If the import is rejected, the message names the first problem and its line, for example
 `the bundle is rejected as a whole: the bundle is signed by a different key`. A bundle only
-helps while its swarms keep the same infohash; export a fresh one when channels stop
-connecting.
+helps while its swarms keep the same infohash, and its content ids answer for at most 30
+days after it was made; export a fresh one when channels stop connecting. If the import says
+the bundle from this signer already imported is newer, you copied an older export: use the
+newer file, or pass `--force` if you really mean to go back.
 
 ## No peers, or discovery fails
 

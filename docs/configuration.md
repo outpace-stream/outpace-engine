@@ -43,7 +43,8 @@ Other environment variables parsed by the daemon include:
   optional `token-file=`, `token-env=`, `trust=` and `attesters=` options, at most 4. Resolver
   *i* starts *i* seconds after the catalog, or at once if the catalog has failed. Unset keeps
   catalog-only resolution. Setting it in private mode fails startup. Entries may also be
-  `file:///path` bundle files with optional `signer=`, `trust=` and `attesters=`; bundles
+  `file:///path` bundle files with optional `signer=`, `trust=` (default `none` without
+  `signer=`) and `attesters=`; bundles
   imported with `outpace descriptors import` (under `<OUTPACE_DATA_DIR>/bundles`) answer as
   one more source after the listed ones. See the Resolvers wiki page.
 - `OUTPACE_RESOLVER_ATTESTERS` - trusted resolver attestation keys, comma-separated 64-hex

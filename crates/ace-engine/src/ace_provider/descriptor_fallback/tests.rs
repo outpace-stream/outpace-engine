@@ -612,30 +612,105 @@ async fn a_cancelled_reopening_lookup_still_writes_what_it_owes() {
 }
 
 #[test]
-fn a_kept_transport_round_trips_unchecked_and_lookups_ignore_it() {
+fn kept_transports_live_in_their_own_file_and_leave_the_descriptors_file_unchanged() {
     let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(1_048_576);
     let signed = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
     let time = now();
-    let stored = Stored {
+    let with = Stored {
         at: time,
         info: signed.clone(),
         transport: Some(transport.clone().into()),
     };
-    let encoded = encode_row(&KEY, &stored);
-    let (_, restored) = parse_row(&encoded, time).unwrap().unwrap();
-    assert_eq!(restored.transport.as_deref(), Some(transport.as_slice()));
-    assert_eq!(restored.info, signed);
-    // Loading never decodes the transport: a row whose transport is junk still restores its
-    // descriptor. Export checks each entry before writing it.
-    let junk = Stored {
-        transport: Some(Arc::from(&b"junk"[..])),
-        ..stored
+    let without = Stored {
+        transport: None,
+        ..with.clone()
     };
-    let (_, restored) = parse_row(&encode_row(&KEY, &junk), time).unwrap().unwrap();
-    assert_eq!(restored.info, signed);
-    // Larger than the transport limit: the whole file is rejected, as any oversized field.
-    let huge = format!("{} {}", row(time), "00".repeat(MAX_TRANSPORT_BYTES + 1));
-    assert!(parse(&file(&[huge]), time).is_err());
+    // Byte-compatible with versions that predate kept transports: the same ten-field rows
+    // under the same header, which those versions parse as a whole.
+    let entries = HashMap::from([(KEY, with.clone())]);
+    let plain = HashMap::from([(KEY, without)]);
+    assert_eq!(encode(&entries), encode(&plain));
+    assert_eq!(encode_row(&KEY, &with).split(' ').count(), 10);
+    let mut restored = parse(&encode(&entries), time).unwrap();
+    assert!(restored[&KEY].transport.is_none());
+    // The transports file round-trips and attaches by id; one without a row is dropped.
+    let mut transports = parse_transports(&encode_transports(&entries)).unwrap();
+    transports.insert([0x02; 20], Arc::from(&b"orphan"[..]));
+    attach_transports(&mut restored, transports);
+    assert_eq!(restored.len(), 1);
+    assert_eq!(
+        restored[&KEY].transport.as_deref(),
+        Some(transport.as_slice())
+    );
+    assert_eq!(restored[&KEY].info, signed);
+    assert_eq!(
+        encode_transports(&plain),
+        TRANSPORT_HEADER.as_bytes(),
+        "no transport, no rows"
+    );
+}
+
+#[test]
+fn a_malformed_transports_file_is_rejected_as_a_whole() {
+    let header = TRANSPORT_HEADER.as_bytes();
+    let file = |rows: &[&str]| {
+        let mut bytes = header.to_vec();
+        for row in rows {
+            bytes.extend_from_slice(row.as_bytes());
+            bytes.push(b'\n');
+        }
+        bytes
+    };
+    let id = hex::encode(KEY);
+    assert_eq!(
+        parse_transports(&file(&[&format!("{id} 00ff")]))
+            .unwrap()
+            .len(),
+        1
+    );
+    let huge = format!("{id} {}", "00".repeat(MAX_TRANSPORT_BYTES + 1));
+    for bad in [
+        b"OUTPACE-DESCRIPTORS-1\n".to_vec(),
+        file(&[&format!("{id} 00ff"), &format!("{id} 00ff")]),
+        file(&[&format!("{id} -")]),
+        file(&[&format!("{id} ")]),
+        file(&[&format!("{id}00ff")]),
+        file(&[&format!("{id} 0g")]),
+        file(&[&huge]),
+    ] {
+        assert!(parse_transports(&bad).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_saved_transport_survives_a_restart_and_a_downgrade_keeps_the_descriptors() {
+    let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(1_048_576);
+    let signed = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
+    let key = [0x5d; 20];
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 8);
+    note_catalog_transport(key, &transport);
+    store.record(key, &signed);
+    store.settled().await;
+    drop(store);
+    let exported = read_for_export(&dir).unwrap();
+    assert_eq!(exported.rows.len(), 1);
+    assert_eq!(&*exported.rows[0].transport, transport.as_slice());
+    // An older version reads only the descriptors file; it holds no transport bytes.
+    let descriptors = std::fs::read(dir.join(FILE)).unwrap();
+    assert!(parse(&descriptors, now()).unwrap().contains_key(&key));
+    assert!(!String::from_utf8(descriptors)
+        .unwrap()
+        .contains(&hex::encode(&transport[..32])));
+    // A corrupt transports file costs only the transports.
+    private_file(&dir.join(TRANSPORT_FILE), b"junk");
+    let store = DescriptorFallback::new(&dir, 8);
+    assert_eq!(store.lookup(key).await.unwrap().0, signed);
+    drop(store);
+    let exported = read_for_export(&dir).unwrap();
+    assert_eq!((exported.rows.len(), exported.without_transport), (0, 1));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -696,28 +771,9 @@ fn record_transport_measurement() {
     };
     let without = measure(false);
     let with = measure(true);
-    let time = now();
-    let plain = encode_row(
-        &KEY,
-        &Stored {
-            at: time,
-            info: signed.clone(),
-            transport: None,
-        },
-    );
-    let kept = encode_row(
-        &KEY,
-        &Stored {
-            at: time,
-            info: signed,
-            transport: Some(transport.clone().into()),
-        },
-    );
     eprintln!(
-        "record(): without transport {without:?}, with transport {with:?}; transport {} B; row on disk {} B -> {} B; in memory +{} B per entry",
-        transport.len(),
-        plain.len() + 1,
-        kept.len() + 1,
+        "record(): without transport {without:?}, with transport {with:?}; transports file +{} B per entry; in memory +{} B per entry",
+        40 + 1 + 2 * transport.len() + 1,
         transport.len()
     );
 }
