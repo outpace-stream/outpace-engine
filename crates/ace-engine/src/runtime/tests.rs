@@ -545,12 +545,7 @@ fn the_first_import_works_in_an_attested_only_setup() {
         "OUTPACE_CACHE_DIR",
         "OUTPACE_PRIVATE_PEERS",
     ]);
-    let root = std::env::temp_dir().join(format!(
-        "outpace-attested-import-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::test_dir::TestDir::new("attested-import");
     let source = root.join("in.resolver-bundle");
     std::fs::write(
         &source,
@@ -578,7 +573,6 @@ fn the_first_import_works_in_an_attested_only_setup() {
     let config = config_from_env().unwrap();
     assert_eq!(config.resolvers.imported.len(), 1);
     assert!(!config.resolvers.imported[0].vouches());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -676,12 +670,9 @@ fn descriptor_fallback_env_defaults_on_bounds_and_disables_with_zero() {
 
 #[tokio::test]
 async fn direct_config_rejects_an_oversized_descriptor_fallback_before_any_disk_work() {
-    let root = std::env::temp_dir().join(format!(
-        "outpace-descriptor-entries-{}",
-        rand::random::<u64>()
-    ));
+    let root = crate::test_dir::TestDir::absent("descriptor-entries");
     let config = Config {
-        data_dir: root.clone(),
+        data_dir: root.to_path_buf(),
         descriptor_fallback_entries: MAX_DESCRIPTOR_FALLBACK_ENTRIES + 1,
         enable_inbound: false,
         ..Config::default()
@@ -1388,30 +1379,23 @@ fn rejects_invalid_cache_type() {
 
 #[test]
 fn disk_cache_may_be_nested_under_data_dir() {
-    let root = std::env::temp_dir().join(format!(
-        "outpace-safe-cache-paths-{}",
-        rand::random::<u64>()
-    ));
+    let root = crate::test_dir::TestDir::absent("safe-cache-paths");
     let mut config = Config {
-        data_dir: root.clone(),
+        data_dir: root.to_path_buf(),
         cache_type: CacheType::Disk,
         cache_dir: root.join("state/../cache"),
         ..Config::default()
     };
     prepare_disk_cache_paths(&mut config).unwrap();
     assert!(config.cache_dir.starts_with(&config.data_dir));
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn disk_cache_inside_the_descriptor_store_is_rejected() {
-    let root = std::env::temp_dir().join(format!(
-        "outpace-cache-in-descriptors-{}",
-        rand::random::<u64>()
-    ));
+    let root = crate::test_dir::TestDir::absent("cache-in-descriptors");
     for cache_dir in [root.join("descriptors"), root.join("descriptors/cache")] {
         let mut config = Config {
-            data_dir: root.clone(),
+            data_dir: root.to_path_buf(),
             cache_type: CacheType::Disk,
             cache_dir,
             ..Config::default()
@@ -1425,7 +1409,6 @@ fn disk_cache_inside_the_descriptor_store_is_rejected() {
             .to_string()
             .contains("last-known-good descriptors"));
     }
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -1456,17 +1439,13 @@ fn disk_cache_inside_the_relay_cache_is_rejected() {
 
 #[tokio::test]
 async fn disk_cache_equal_to_data_dir_is_rejected_before_cleanup() {
-    let root = std::env::temp_dir().join(format!(
-        "outpace-cache-equals-data-{}",
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::test_dir::TestDir::new("cache-equals-data");
     let marker = root.join("persistent-state");
     std::fs::write(&marker, b"keep").unwrap();
     let config = Config {
-        data_dir: root.clone(),
+        data_dir: root.to_path_buf(),
         cache_type: CacheType::Disk,
-        cache_dir: root.clone(),
+        cache_dir: root.to_path_buf(),
         enable_inbound: false,
         ..Config::default()
     };
@@ -1484,15 +1463,11 @@ async fn disk_cache_equal_to_data_dir_is_rejected_before_cleanup() {
         marker.exists(),
         "validation must run before destructive cache cleanup"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]
 async fn disk_cache_ancestor_of_data_dir_is_rejected_before_cleanup() {
-    let root = std::env::temp_dir().join(format!(
-        "outpace-cache-contains-data-{}",
-        rand::random::<u64>()
-    ));
+    let root = crate::test_dir::TestDir::absent("cache-contains-data");
     let data_dir = root.join("persistent");
     std::fs::create_dir_all(&data_dir).unwrap();
     let marker = data_dir.join("identity-and-broadcast-state");
@@ -1500,7 +1475,7 @@ async fn disk_cache_ancestor_of_data_dir_is_rejected_before_cleanup() {
     let config = Config {
         data_dir,
         cache_type: CacheType::Disk,
-        cache_dir: root.clone(),
+        cache_dir: root.to_path_buf(),
         enable_inbound: false,
         ..Config::default()
     };
@@ -1518,7 +1493,6 @@ async fn disk_cache_ancestor_of_data_dir_is_rejected_before_cleanup() {
         marker.exists(),
         "validation must run before destructive cache cleanup"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[cfg(unix)]
@@ -1526,10 +1500,7 @@ async fn disk_cache_ancestor_of_data_dir_is_rejected_before_cleanup() {
 async fn symlink_sensitive_parent_path_cannot_bypass_cache_guard() {
     use std::os::unix::fs::symlink;
 
-    let root = std::env::temp_dir().join(format!(
-        "outpace-cache-symlink-parent-{}",
-        rand::random::<u64>()
-    ));
+    let root = crate::test_dir::TestDir::absent("cache-symlink-parent");
     let a = root.join("a");
     let b = root.join("b");
     let symlink_target = b.join("sub");
@@ -1563,13 +1534,11 @@ async fn symlink_sensitive_parent_path_cannot_bypass_cache_guard() {
         marker.exists(),
         "validated cache path and deleted path must have identical filesystem semantics"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]
 async fn disk_cache_sibling_of_data_dir_does_not_wipe_unrelated_contents() {
-    let root =
-        std::env::temp_dir().join(format!("outpace-cache-sibling-{}", rand::random::<u64>()));
+    let root = crate::test_dir::TestDir::absent("cache-sibling");
     let data_dir = root.join("data");
     let cache_dir = root.join("cache");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -1598,12 +1567,11 @@ async fn disk_cache_sibling_of_data_dir_does_not_wipe_unrelated_contents() {
         error.contains("dedicated Outpace cache") || error.contains(".outpace-cache"),
         "unexpected error: {error}"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]
 async fn disk_cache_fresh_empty_dir_is_marked_and_starts() {
-    let root = std::env::temp_dir().join(format!("outpace-cache-fresh-{}", rand::random::<u64>()));
+    let root = crate::test_dir::TestDir::absent("cache-fresh");
     let data_dir = root.join("data");
     let cache_dir = data_dir.join("cache");
     let config = Config {
@@ -1621,7 +1589,6 @@ async fn disk_cache_fresh_empty_dir_is_marked_and_starts() {
         cache_dir.join(".outpace-cache").is_file(),
         "first startup must mark the cache so later wipes are allowed"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[cfg(unix)]
@@ -1629,10 +1596,7 @@ async fn disk_cache_fresh_empty_dir_is_marked_and_starts() {
 async fn disk_cache_symlink_sentinel_does_not_authorize_wipe() {
     use std::os::unix::fs::symlink;
 
-    let root = std::env::temp_dir().join(format!(
-        "outpace-cache-linked-marker-{}",
-        rand::random::<u64>()
-    ));
+    let root = crate::test_dir::TestDir::absent("cache-linked-marker");
     let cache_dir = root.join("cache");
     std::fs::create_dir_all(&cache_dir).unwrap();
     let canary = cache_dir.join("MUST_SURVIVE");
@@ -1651,7 +1615,6 @@ async fn disk_cache_symlink_sentinel_does_not_authorize_wipe() {
     let result = build_runtime(config, vec![]).await;
     let canary_bytes = std::fs::read(canary).ok();
     let target_bytes = std::fs::read(link_target).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 
     assert_eq!(
         canary_bytes.as_deref(),
@@ -1668,7 +1631,7 @@ async fn disk_cache_symlink_sentinel_does_not_authorize_wipe() {
 
 #[tokio::test]
 async fn disk_cache_with_sentinel_still_wipes_leftover_files() {
-    let root = std::env::temp_dir().join(format!("outpace-cache-marked-{}", rand::random::<u64>()));
+    let root = crate::test_dir::TestDir::absent("cache-marked");
     let data_dir = root.join("data");
     let cache_dir = root.join("cache");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -1697,7 +1660,6 @@ async fn disk_cache_with_sentinel_still_wipes_leftover_files() {
         cache_dir.join(".outpace-cache").is_file(),
         "the sentinel must be rewritten after the wipe"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -1727,8 +1689,7 @@ fn simulated_32_bit_memory_cache_enforces_conservative_boundary() {
 async fn build_runtime_reloads_persisted_broadcasts_and_serves_them() {
     use crate::broadcast::BroadcastRegistry;
 
-    let data_dir = std::env::temp_dir().join(format!("outpace-rt-test-{}", rand::random::<u64>()));
-    std::fs::create_dir_all(&data_dir).unwrap();
+    let data_dir = crate::test_dir::TestDir::new("rt-test");
 
     // Mint a broadcast under this data_dir with a throwaway registry (writes the record),
     // capturing its identity, then drop the registry to simulate a shutdown.
@@ -1747,7 +1708,7 @@ async fn build_runtime_reloads_persisted_broadcasts_and_serves_them() {
     // `enable_inbound` off keeps the reload path offline — this test covers reload+serve,
     // not the (network) self-announce that a reloaded broadcast would otherwise spawn.
     let config = Config {
-        data_dir: data_dir.clone(),
+        data_dir: data_dir.to_path_buf(),
         networks: vec![],
         enable_inbound: false,
         ..Config::default()
@@ -1768,17 +1729,13 @@ async fn build_runtime_reloads_persisted_broadcasts_and_serves_them() {
         runtime.seed_registry.serves(&infohash),
         "reloaded broadcast is immediately servable"
     );
-
-    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 #[tokio::test]
 async fn build_runtime_wires_max_unchoked_without_error() {
-    let dir = std::env::temp_dir().join(format!("outpace-rt-mu-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_dir::TestDir::new("rt-mu");
     let config = Config {
-        data_dir: dir.clone(),
+        data_dir: dir.to_path_buf(),
         cache_dir: dir.join("cache"),
         max_unchoked: 2,
         enable_inbound: true,
@@ -1793,7 +1750,6 @@ async fn build_runtime_wires_max_unchoked_without_error() {
         runtime.reachability.is_some(),
         "a reachability monitor exists when inbound serving is on"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1801,11 +1757,9 @@ async fn reachability_monitor_is_absent_when_inbound_is_disabled() {
     // Issue #22 task 5: with inbound serving off we can never be dialed, so the whole
     // reachability feature must be inert — no monitor is created, nothing harvests `yourip`
     // or counts inbound peers, and the status logger never runs.
-    let dir = std::env::temp_dir().join(format!("outpace-rt-reach-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_dir::TestDir::new("rt-reach");
     let config = Config {
-        data_dir: dir.clone(),
+        data_dir: dir.to_path_buf(),
         cache_dir: dir.join("cache"),
         networks: vec![],
         enable_inbound: false,
@@ -1819,7 +1773,6 @@ async fn reachability_monitor_is_absent_when_inbound_is_disabled() {
         runtime.reachability.is_none(),
         "no reachability monitor when inbound serving is disabled"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

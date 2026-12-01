@@ -63,11 +63,7 @@ async fn options51_rtmp_publish_uses_the_named_profile() {
 
 #[tokio::test]
 async fn options51_rtmp_profile_conflict_uses_the_stable_rejection_code() {
-    let dir = std::env::temp_dir().join(format!(
-        "outpace-options51-rtmp-conflict-{}",
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_dir::TestDir::new("options51-rtmp-conflict");
     let original = BroadcastRegistry::with_persist(
         &dir,
         crate::config::CacheType::Memory,
@@ -103,7 +99,6 @@ async fn options51_rtmp_profile_conflict_uses_the_stable_rejection_code() {
     ));
     assert!(registry.get("synthetic-origin").await.is_none());
     registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn session(id: u64) -> SessionContext {

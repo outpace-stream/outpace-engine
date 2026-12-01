@@ -110,11 +110,7 @@ async fn options51_raw_put_uses_the_named_profile() {
 
 #[tokio::test]
 async fn options51_raw_put_conflict_uses_the_existing_http_envelope() {
-    let dir = std::env::temp_dir().join(format!(
-        "outpace-options51-http-conflict-{}",
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_dir::TestDir::new("options51-http-conflict");
     let original = crate::broadcast::BroadcastRegistry::with_persist(
         &dir,
         crate::config::CacheType::Memory,
@@ -161,7 +157,6 @@ async fn options51_raw_put_conflict_uses_the_existing_http_envelope() {
         serde_json::json!({"error":{"code":"broadcast_options_conflict"}})
     );
     registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]

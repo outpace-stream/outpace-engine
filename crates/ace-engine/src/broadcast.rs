@@ -2440,10 +2440,8 @@ mod tests {
         (BroadcastRegistry::new(), SeedRegistry::new())
     }
 
-    fn tmp_dir() -> PathBuf {
-        let path = std::env::temp_dir().join(format!("outpace-bc-test-{}", rand::random::<u64>()));
-        std::fs::create_dir_all(&path).unwrap();
-        path
+    fn tmp_dir() -> crate::test_dir::TestDir {
+        crate::test_dir::TestDir::new("bc-test")
     }
 
     #[tokio::test]
@@ -2514,7 +2512,6 @@ mod tests {
         assert!(!seed.serves(&old.content_id));
         let new = registry.mint("channel", &[], &seed, 1 << 20).await.unwrap();
         assert_ne!(old.infohash, new.infohash);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -2541,7 +2538,6 @@ mod tests {
         assert_eq!(second.cursor.start_piece(), CURSOR_PERSIST_INTERVAL);
         assert_eq!(second.cursor.reserved_until(), CURSOR_PERSIST_INTERVAL * 2);
         assert!(seed2.serves(&second.infohash));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

@@ -342,10 +342,8 @@ fn load_record(path: &Path) -> io::Result<PersistedBroadcast> {
 mod tests {
     use super::*;
 
-    fn tmp_dir() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("outpace-bp-test-{}", rand::random::<u64>()));
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn tmp_dir() -> crate::test_dir::TestDir {
+        crate::test_dir::TestDir::new("bp-test")
     }
 
     fn sample() -> PersistedBroadcast {
@@ -369,7 +367,6 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].0, "news");
         assert_eq!(loaded[0].1.as_ref().unwrap(), &sample());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -386,7 +383,6 @@ mod tests {
         };
         p.save("registered", &registered).unwrap();
         assert_eq!(p.load("registered").unwrap().unwrap(), registered);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -401,7 +397,6 @@ mod tests {
             json["catalog_content_id"] = serde_json::from_str(bad).unwrap();
             std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
             assert_eq!(p.load("bad").unwrap().unwrap(), sample(), "{bad}");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -417,7 +412,6 @@ mod tests {
             json["register"] = serde_json::from_str(bad).unwrap();
             std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
             assert_eq!(p.load("odd").unwrap().unwrap(), sample(), "{bad}");
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -432,7 +426,6 @@ mod tests {
         assert!(p.save(&"a".repeat(65), &sample()).is_err());
         assert!(!dir.join("escape.json").exists());
         assert!(!dir.join("broadcasts").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -454,7 +447,6 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(files, vec!["chan.json".to_string()], "no leftover .tmp");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -466,7 +458,6 @@ mod tests {
         p.save("secret", &sample()).unwrap();
         let meta = std::fs::metadata(dir.join("broadcasts/secret.json")).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -477,7 +468,6 @@ mod tests {
         p.delete("gone").unwrap();
         assert!(p.load_all().unwrap().is_empty());
         p.delete("gone").unwrap(); // idempotent
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -504,7 +494,6 @@ mod tests {
             .unwrap()
             .1
             .is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

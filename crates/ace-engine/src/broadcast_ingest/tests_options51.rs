@@ -131,11 +131,7 @@ async fn options51_signed_geometry_progress_and_rebase() {
 
 #[tokio::test]
 async fn options51_128k_restart_rebases_piece_progress_after_reservation_gap() {
-    let dir = std::env::temp_dir().join(format!(
-        "outpace-options51-restart-{}",
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_dir::TestDir::new("options51-restart");
     let options = BTreeMap::from([(
         "synthetic-origin".to_owned(),
         BroadcastOptions {
@@ -213,5 +209,4 @@ async fn options51_128k_restart_rebases_piece_progress_after_reservation_gap() {
     drop(store);
     assert_eq!(reassembler.take_ready().len(), capacity);
     resumed_registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }

@@ -5,13 +5,10 @@ use super::*;
 #[cfg(unix)]
 use crate::ace_provider::descriptor_fallback::DescriptorFallback;
 use crate::resolvers::bundles::import;
+use crate::test_dir::TestDir;
 
-fn temp_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!(
-        "outpace-descriptor-bundles-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ))
+fn temp_dir() -> TestDir {
+    TestDir::absent("descriptor-bundles")
 }
 
 const SIGNED: &[u8] =
@@ -107,8 +104,6 @@ async fn saved_catalog_descriptors_export_with_catalog_provenance_and_import_bac
     )
     .unwrap();
     assert_eq!(done.entries, 1);
-    let _ = std::fs::remove_dir_all(descriptors);
-    let _ = std::fs::remove_dir_all(imported);
 }
 
 #[cfg(unix)]
@@ -126,8 +121,6 @@ async fn rows_saved_without_a_transport_are_counted_not_exported() {
     let (bytes, summary) = export(&descriptors, &imported, None, unix_now()).unwrap();
     assert_eq!((summary.catalog, summary.without_transport), (0, 1));
     assert!(entries(&bytes, unix_now(), None).is_empty());
-    let _ = std::fs::remove_dir_all(descriptors);
-    let _ = std::fs::remove_dir_all(imported);
 }
 
 #[test]
@@ -163,7 +156,6 @@ fn imported_entries_export_with_bundle_provenance_from_trusted_bundles_only() {
     let (bytes, summary) = export(&descriptors, &store, None, later).unwrap();
     assert_eq!((summary.imported, summary.unusable), (0, 2));
     assert!(entries(&bytes, later, None).is_empty());
-    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[test]
@@ -184,7 +176,6 @@ fn signing_seeds_read_raw_or_as_hex() {
     let bad = dir.join("bad");
     std::fs::write(&bad, b"short").unwrap();
     assert!(read_signing_seed(&bad).is_err());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -204,7 +195,6 @@ fn an_export_replaces_its_output_file_atomically_and_privately() {
     let missing = dir.join("no-such-dir").join("x.resolver-bundle");
     assert!(crate::resolvers::bundles::write_private_file(&missing, b"y").is_err());
     assert_eq!(std::fs::read(&out).unwrap(), b"new");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -3,6 +3,7 @@
 
 use super::{BroadcastRegistry, CatalogRegistration, RegistrarFuture};
 use crate::config::CacheType;
+use crate::test_dir::TestDir;
 use ace_swarm::listen::SeedRegistry;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,10 +13,8 @@ use tokio::sync::watch;
 
 const CATALOG_ID: [u8; 20] = [0x5a; 20];
 
-fn temp_dir() -> PathBuf {
-    let path = std::env::temp_dir().join(format!("outpace-catalog-{}", rand::random::<u64>()));
-    std::fs::create_dir_all(&path).unwrap();
-    path
+fn temp_dir() -> TestDir {
+    TestDir::new("catalog")
 }
 
 /// Transports the stub registrar was handed, in call order.
@@ -84,7 +83,6 @@ async fn registers_the_broadcast_transport_once() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(start_paused = true)]
@@ -117,7 +115,6 @@ async fn retries_with_backoff_until_registered() {
     assert!(started.elapsed() >= Duration::from_secs(90));
 
     registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -139,7 +136,6 @@ async fn off_unless_enabled() {
     assert_eq!(registry.catalog_content_id(&bc.content_id), None);
 
     registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(start_paused = true)]
@@ -162,7 +158,6 @@ async fn shutdown_cancels_a_pending_retry() {
     registry.shutdown().await.unwrap();
     tokio::time::sleep(Duration::from_secs(3600)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1, "no retries after shutdown");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn state_file(dir: &std::path::Path, name: &str) -> PathBuf {
@@ -248,7 +243,6 @@ async fn saved_intent_registers_without_the_global_flag() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -282,7 +276,6 @@ async fn intent_is_sticky_across_a_resume_without_a_new_request() {
         resumed.shutdown().await.unwrap();
         assert_eq!(state_json(&dir, "synthetic-sticky")["register"], true);
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -320,7 +313,6 @@ async fn a_saved_catalog_id_skips_the_registration_round() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 0, "no checktorrent round");
     resumed.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -359,7 +351,6 @@ async fn an_old_state_file_without_catalog_fields_resumes_unregistered() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     resumed.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -398,7 +389,6 @@ async fn an_invalid_saved_catalog_id_is_ignored() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1, "re-registers: {bad}");
         resumed.shutdown().await.unwrap();
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -437,7 +427,6 @@ async fn repeated_requests_start_one_registration() {
         CatalogRegistration::Unknown
     );
     registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -464,7 +453,6 @@ async fn private_mode_never_registers_a_saved_intent() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -510,7 +498,6 @@ async fn a_profile_register_option_opts_the_broadcast_in() {
         .cursor
         .register_intent());
     resumed.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -548,7 +535,6 @@ async fn a_request_waits_for_announcing_before_registering() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Fails every write while armed.
@@ -600,7 +586,6 @@ async fn a_failed_intent_save_sets_nothing_and_starts_nothing() {
     assert_eq!(calls.load(Ordering::SeqCst), 0, "no registration started");
     assert!(state_json(&dir, "synthetic-fail").get("register").is_none());
     registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -667,5 +652,4 @@ async fn private_mode_ignores_a_profile_register_key_and_hides_a_saved_id() {
         .get("catalog_content_id")
         .is_some());
     private.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }

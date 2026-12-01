@@ -3,9 +3,9 @@ use super::*;
 
 #[tokio::test]
 async fn srt_preflight_rejects_enabled_listener_before_identity_or_cache_mutation() {
-    let dir = std::env::temp_dir().join(format!("outpace-srt-preflight-{}", rand::random::<u64>()));
+    let dir = crate::test_dir::TestDir::absent("srt-preflight");
     let mut config = Config {
-        data_dir: dir.clone(),
+        data_dir: dir.to_path_buf(),
         cache_dir: dir.join("cache"),
         networks: vec![],
         enable_inbound: false,
@@ -27,9 +27,9 @@ async fn srt_preflight_rejects_enabled_listener_before_identity_or_cache_mutatio
 
 #[tokio::test]
 async fn disabled_srt_does_not_read_a_configured_missing_secret() {
-    let dir = std::env::temp_dir().join(format!("outpace-srt-disabled-{}", rand::random::<u64>()));
+    let dir = crate::test_dir::TestDir::absent("srt-disabled");
     let mut config = Config {
-        data_dir: dir.clone(),
+        data_dir: dir.to_path_buf(),
         cache_dir: dir.join("cache"),
         networks: vec![],
         enable_inbound: false,
@@ -40,14 +40,13 @@ async fn disabled_srt_does_not_read_a_configured_missing_secret() {
     assert!(runtime.srt_config.is_none());
     assert!(runtime.manager.shutdown().await);
     runtime.broadcasts.shutdown().await.unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "srt")]
 #[tokio::test]
 async fn srt_bind_failure_returns_through_the_real_runtime_cleanup_path() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("outpace-srt-bind-{}", rand::random::<u64>()));
+    let dir = crate::test_dir::TestDir::absent("srt-bind");
     std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let key = dir.join("key");
@@ -77,14 +76,13 @@ async fn srt_bind_failure_returns_through_the_real_runtime_cleanup_path() {
         "SRT bind failure must not silently leave HTTP running"
     );
     assert_eq!(manager.admission_status().0, 0);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "srt")]
 #[tokio::test]
 async fn srt_immediate_shutdown_joins_listener_without_rereading_the_secret() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("outpace-srt-shutdown-{}", rand::random::<u64>()));
+    let dir = crate::test_dir::TestDir::absent("srt-shutdown");
     std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let key = dir.join("key");
@@ -121,7 +119,6 @@ async fn srt_immediate_shutdown_joins_listener_without_rereading_the_secret() {
         std::net::UdpSocket::bind(address).is_ok(),
         "shutdown releases the native address"
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

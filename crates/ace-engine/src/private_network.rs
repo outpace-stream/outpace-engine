@@ -163,12 +163,11 @@ mod tests {
     }
     #[tokio::test]
     async fn private_runtime_rejects_conflicting_direct_config_before_identity_files() {
-        let path =
-            std::env::temp_dir().join(format!("outpace-private-invalid-{}", std::process::id()));
+        let path = crate::test_dir::TestDir::absent("private-invalid");
         assert!(!path.exists());
         let config = Config {
             peer_policy: policy(),
-            data_dir: path.clone(),
+            data_dir: path.to_path_buf(),
             cache_dir: std::path::PathBuf::new(),
             ..Config::default()
         };
@@ -183,9 +182,6 @@ mod tests {
             }
         };
         let created = path.exists();
-        if created {
-            let _ = std::fs::remove_dir_all(&path);
-        }
         assert!(!created, "invalid private config created identity files");
         assert_eq!(error, "private_mode_conflict_enable_inbound");
     }

@@ -4,6 +4,7 @@
 use super::*;
 use crate::resolvers::tests::PLACEHOLDER_ID;
 use crate::resolvers::{Answer, ResolverSettings, BUNDLE_SOURCE};
+use crate::test_dir::TestDir;
 use ace_resolve::Namespace;
 
 const SIGNED: &[u8] =
@@ -16,14 +17,8 @@ const RESOLVER_KEY: &str = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df6
 /// `now` for the vectors (§11).
 const NOW: u64 = 1_796_083_200;
 
-fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "outpace-bundles-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir() -> TestDir {
+    TestDir::new("bundles")
 }
 
 fn content_id() -> Name {
@@ -110,7 +105,6 @@ async fn a_signed_file_source_answers_with_bundle_provenance() {
         resolve_at(&resolvers, &other).await,
         Outcome::NotFound { .. }
     ));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -130,7 +124,6 @@ async fn an_expected_signer_refuses_unsigned_and_foreign_bundles() {
         resolve_at(&resolvers, &content_id()).await,
         Outcome::Unavailable(_)
     ));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -156,7 +149,6 @@ async fn trust_modes_apply_to_bundles_as_to_resolvers() {
         found(resolve_at(&attested, &content_id()).await).vouch,
         Vouch::Attester(bundle::parse_key(RESOLVER_KEY).unwrap())
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -182,7 +174,6 @@ async fn a_changed_file_is_validated_again_and_a_broken_one_answers_nothing() {
         resolve_at(&resolvers, &content_id()).await,
         Outcome::Unavailable(_)
     ));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -196,7 +187,6 @@ async fn an_expired_entry_does_not_answer_from_a_valid_file() {
         resolve_at(&resolvers, &content_id()).await,
         Outcome::Unavailable(Miss("entry failed its checks"))
     ));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The vector's content-id entry without its attestation, so only a bundle can vouch for it.
@@ -241,7 +231,6 @@ async fn a_bundle_stops_vouching_thirty_days_after_it_was_created() {
             Outcome::Unavailable(Miss("no trusted voucher"))
         ));
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -276,7 +265,6 @@ async fn pinned_attesters_still_vouch_after_the_bundle_window() {
         resolve_at(&plain, &content_id()).await,
         Outcome::Unavailable(Miss("no trusted voucher"))
     ));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -341,7 +329,8 @@ fn a_windows_drive_path_parses_as_one_absolute_path() {
 
 #[test]
 fn imports_are_validated_named_by_signer_and_bounded() {
-    let store = temp_dir().join("bundles");
+    let store_root = temp_dir();
+    let store = store_root.join("bundles");
     let sources = temp_dir();
     let signed = write(&sources, "s", SIGNED);
     let unsigned = write(&sources, "u", UNSIGNED);
@@ -388,13 +377,12 @@ fn imports_are_validated_named_by_signer_and_bounded() {
         assert_eq!(mode(&store), 0o700);
         assert_eq!(mode(&fourth.path), 0o600);
     }
-    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
-    std::fs::remove_dir_all(sources).unwrap();
 }
 
 #[test]
 fn the_same_file_replaces_its_earlier_import_in_either_trust_mode() {
-    let store = temp_dir().join("bundles");
+    let store_root = temp_dir();
+    let store = store_root.join("bundles");
     let sources = temp_dir();
     let unsigned = write(&sources, "u", UNSIGNED);
     let trusted = import(&store, &unsigned, None, true, false, NOW).unwrap();
@@ -404,13 +392,12 @@ fn the_same_file_replaces_its_earlier_import_in_either_trust_mode() {
     let listed = list_imported(&store).unwrap();
     assert_eq!(listed.len(), 1);
     assert!(!listed[0].trust.vouches);
-    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
-    std::fs::remove_dir_all(sources).unwrap();
 }
 
 #[test]
 fn an_older_bundle_from_the_same_signer_needs_force() {
-    let store = temp_dir().join("bundles");
+    let store_root = temp_dir();
+    let store = store_root.join("bundles");
     let sources = temp_dir();
     let seed = [9; 32];
     let key = bundle::public_key(&seed);
@@ -450,8 +437,6 @@ fn an_older_bundle_from_the_same_signer_needs_force() {
     let listed = list_imported(&store).unwrap();
     assert_eq!(listed.len(), 1);
     assert!(!listed[0].trust.vouches);
-    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
-    std::fs::remove_dir_all(sources).unwrap();
 }
 
 #[test]
@@ -470,12 +455,12 @@ fn a_stale_temporary_file_never_blocks_a_write() {
     write_private_file(&target, b"new").unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"new");
     assert!(!stale.exists(), "a stale temporary is cleaned up");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn a_rejected_import_stores_nothing_and_a_full_store_refuses_more() {
-    let store = temp_dir().join("bundles");
+    let store_root = temp_dir();
+    let store = store_root.join("bundles");
     let sources = temp_dir();
     let unsigned = write(&sources, "u", UNSIGNED);
     // Expecting a signer, an unsigned bundle is rejected as a whole.
@@ -504,8 +489,6 @@ fn a_rejected_import_stores_nothing_and_a_full_store_refuses_more() {
             assert!(matches!(result, Err(ImportError::Full)));
         }
     }
-    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
-    std::fs::remove_dir_all(sources).unwrap();
 }
 
 #[tokio::test]
@@ -546,8 +529,6 @@ async fn imported_bundles_answer_as_one_more_source_after_the_listed_ones() {
         ResolverSettings::parse(None, Some(RESOLVER_KEY), &|_| None, &|_| None).unwrap();
     assert!(attesters_only.clone().with_imported(&data).is_ok());
     assert!(attesters_only.with_imported(&sources).is_err());
-    std::fs::remove_dir_all(data).unwrap();
-    std::fs::remove_dir_all(sources).unwrap();
 }
 
 #[tokio::test]
@@ -586,7 +567,6 @@ async fn a_descriptor_without_a_usable_source_key_rejects_the_whole_bundle() {
         resolve_at(&resolvers, &content_id()).await,
         Outcome::Unavailable(Miss("bundle unavailable"))
     ));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// How long the first lookup's validating pass takes, per entry, for a bundle of `n` entries
@@ -628,7 +608,8 @@ fn bundle_scan_measurement() {
 
 #[test]
 fn concurrent_imports_neither_collide_nor_overfill_the_store() {
-    let store = temp_dir().join("bundles");
+    let store_root = temp_dir();
+    let store = store_root.join("bundles");
     let sources = temp_dir();
     let body = &UNSIGNED[UNSIGNED.iter().position(|b| *b == b'\n').unwrap() + 1..];
     // Twice as many distinct bundles as the store holds, imported at once.
@@ -656,13 +637,12 @@ fn concurrent_imports_neither_collide_nor_overfill_the_store() {
         .filter_map(|result| result.as_ref().err())
         .all(|error| matches!(error, ImportError::Full)));
     assert_eq!(list_imported_all(&store).unwrap().len(), MAX_IMPORTED);
-    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
-    std::fs::remove_dir_all(sources).unwrap();
 }
 
 #[test]
 fn importing_a_trusted_bundle_past_its_window_says_what_will_not_answer() {
-    let store = temp_dir().join("bundles");
+    let store_root = temp_dir();
+    let store = store_root.join("bundles");
     let sources = temp_dir();
     let at = |created: Option<u64>, name: &str| {
         let mut writer = bundle::Writer::new(Vec::new(), created).unwrap();
@@ -687,6 +667,4 @@ fn importing_a_trusted_bundle_past_its_window_says_what_will_not_answer() {
         // Not trusted for content ids: nothing changes, nothing to say.
         assert_eq!(imported.stale_vouch(false, NOW), None);
     }
-    std::fs::remove_dir_all(store.parent().unwrap()).unwrap();
-    std::fs::remove_dir_all(sources).unwrap();
 }

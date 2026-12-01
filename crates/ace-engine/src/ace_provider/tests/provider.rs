@@ -104,9 +104,7 @@ async fn leech_lease_evicts_registry_entry_when_dropped() {
 
 #[test]
 fn disk_store_dir_is_process_unique_per_instance() {
-    let tmp = std::env::temp_dir().join(format!("outpace-uniqdir-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = crate::test_dir::TestDir::new("uniqdir");
     let ih = [7u8; 20];
     // Two stores for the SAME infohash must land in DIFFERENT directories.
     let _s1 = build_piece_store(1 << 20, 1 << 14, 1 << 20, None, CacheType::Disk, &tmp, &ih);
@@ -124,7 +122,6 @@ fn disk_store_dir_is_process_unique_per_instance() {
         dirs.iter().all(|d| d.starts_with(&infohash_hex(&ih))),
         "dir names keep the readable infohash prefix: {dirs:?}"
     );
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]

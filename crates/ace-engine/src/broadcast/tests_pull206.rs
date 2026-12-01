@@ -11,6 +11,7 @@ use crate::broadcast_pull::{
     TestSourceBody, TestSourceOpen,
 };
 use crate::config::CacheType;
+use crate::test_dir::TestDir;
 use ace_swarm::http_fetch::{FetchError, FetchPolicy};
 use ace_swarm::listen::SeedRegistry;
 use async_trait::async_trait;
@@ -116,10 +117,8 @@ impl Drop for ReleaseDiskGate {
     }
 }
 
-fn temp_dir() -> PathBuf {
-    let path = std::env::temp_dir().join(format!("outpace-pull206-{}", rand::random::<u64>()));
-    std::fs::create_dir_all(&path).unwrap();
-    path
+fn temp_dir() -> TestDir {
+    TestDir::new("pull206")
 }
 
 fn ts(bytes: usize) -> Vec<u8> {
@@ -180,7 +179,6 @@ async fn pull206_reservations_survive_repeated_restart() {
     let rec = BroadcastPersist::new(&dir).load("alpha").unwrap().unwrap();
     assert_eq!(rec.reserved_until, Some(CURSOR_PERSIST_INTERVAL * 3));
     assert_eq!(rec.next_piece, CURSOR_PERSIST_INTERVAL * 2);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -228,7 +226,6 @@ async fn pull206_legacy_and_invalid_records() {
         !seed3.serves(&bc.infohash),
         "invalid record must not create seed state"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -265,7 +262,6 @@ async fn pull206_reserve_before_publish() {
         broadcast.cursor.check().is_err(),
         "failed reservation poisons the producer generation"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -328,7 +324,6 @@ async fn pull206_overflow_and_identity_mismatch_fail_closed() {
         .await
         .is_err());
     assert!(!mismatch_seed.serves(&broadcast.infohash));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -515,7 +510,6 @@ async fn pull206_blocked_save_is_fenced_by_delete_and_recreate() {
         "fresh identity is admitted only after settled deletion"
     );
     assert_eq!(recreated.cursor.start_piece(), 0);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -583,18 +577,13 @@ async fn pull206_settled_delete_failure_requires_explicit_retry() {
         recreated.infohash, broadcast.infohash,
         "new identity follows explicit successful retry"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(start_paused = true)]
 async fn pull206_actual_persistence_failure_is_terminal_and_keeps_failed_claim() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let dir = std::env::temp_dir().join(format!(
-        "outpace-pull206-terminal-{}",
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_dir::TestDir::new("pull206-terminal");
     let observer = persistence_observer();
     let registry = BroadcastRegistry::with_test_persist(BroadcastPersist::with_test_io(
         &dir,
@@ -716,16 +705,11 @@ async fn pull206_actual_persistence_failure_is_terminal_and_keeps_failed_claim()
         .await
         .unwrap()
         .is_none());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(start_paused = true)]
 async fn pull206_detach_timeout_keeps_claim_and_io_fence_until_real_disk_gate_releases() {
-    let dir = std::env::temp_dir().join(format!(
-        "outpace-pull206-detach-gate-{}",
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_dir::TestDir::new("pull206-detach-gate");
     let observer = persistence_observer();
     let registry = BroadcastRegistry::with_test_persist(BroadcastPersist::with_test_io(
         &dir,
@@ -855,7 +839,6 @@ async fn pull206_detach_timeout_keeps_claim_and_io_fence_until_real_disk_gate_re
         .await
         .expect("the producer claim is released only after disk cleanup settles");
     drop(raw_session);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(start_paused = true)]
