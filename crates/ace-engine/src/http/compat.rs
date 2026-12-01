@@ -1444,7 +1444,7 @@ pub(super) fn ace_selected_stream(
         });
     }
     if let Some(content_id) = ace_nonempty_param(params, "content_id") {
-        let content_id = ace_normalized_hex_id(content_id).ok_or("invalid content_id")?;
+        let content_id = normalize_hex40(content_id).ok_or("invalid content_id")?;
         return Ok(AceStreamSelection {
             public_id: content_id.clone(),
             playback_id: format!("cid:{content_id}"),
@@ -1455,7 +1455,7 @@ pub(super) fn ace_selected_stream(
         });
     }
     if let Some(infohash) = ace_nonempty_param(params, "infohash") {
-        let infohash = ace_normalized_hex_id(infohash).ok_or("invalid infohash")?;
+        let infohash = normalize_hex40(infohash).ok_or("invalid infohash")?;
         return Ok(AceStreamSelection {
             public_id: infohash.clone(),
             playback_id: infohash.clone(),
@@ -1482,7 +1482,7 @@ pub(super) fn ace_selected_stream(
         }
     }
     if let Some(content_id) = ace_nonempty_param(params, "id") {
-        let content_id = ace_normalized_hex_id(content_id).ok_or("invalid id")?;
+        let content_id = normalize_hex40(content_id).ok_or("invalid id")?;
         return Ok(AceStreamSelection {
             public_id: content_id.clone(),
             playback_id: format!("cid:{content_id}"),
@@ -1519,10 +1519,6 @@ pub(super) fn ace_selected_stream(
         });
     }
     Err("missing content_id/infohash/id/url/magnet")
-}
-
-pub(super) fn ace_normalized_hex_id(id: &str) -> Option<String> {
-    (id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_ascii_lowercase())
 }
 
 fn ace_nonempty_param<'a>(params: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {

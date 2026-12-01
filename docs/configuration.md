@@ -51,6 +51,16 @@ Other environment variables parsed by the daemon include:
   ed25519 public keys. A content-id answer from any configured resolver or bundle carrying a valid
   attestation by one of them is accepted, whatever that resolver's `trust=` or `attesters=`.
   Unset trusts no attester, and a `trust=none` resolver is then asked for infohashes only.
+- `OUTPACE_RESOLVER_BIND` - resolver relay mode (#614): also serve the open resolver API
+  `/v1` on this address, a listener of its own, answering from the catalog and
+  `OUTPACE_RESOLVERS`. Unset (default) keeps it off. Any address other than loopback needs
+  `OUTPACE_RESOLVER_TOKENS` (comma-separated) or `OUTPACE_RESOLVER_TOKENS_FILE` (one per
+  line), or startup fails; once tokens are set they are required on loopback too.
+  `OUTPACE_RESOLVER_RATE` (names per minute per token, default `120`, `32`-`100000`),
+  `OUTPACE_RESOLVER_CACHE_ENTRIES` (default `1024`, `0`-`16384`, cached under
+  `<OUTPACE_DATA_DIR>/resolver-relay`) and `OUTPACE_RESOLVER_ATTESTATION_KEY_FILE` (a 64-hex
+  ed25519 seed; the relay then attests its content-id answers) tune it. Refused in private
+  mode. See the Resolvers wiki page.
 - `OUTPACE_BIND` - HTTP bind address, default `127.0.0.1:6878`. The API has no
   authentication, and `/streams` lists the IP address of every client watching each stream
   ([stream clients](native-api.md#stream-clients)), so anyone who can reach this address can
