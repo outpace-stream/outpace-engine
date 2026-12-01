@@ -155,9 +155,9 @@ mod continuity;
 #[cfg(test)]
 use continuity::prefetch_start;
 mod pool;
-#[cfg(test)]
-use pool::follow_peer_pool;
 use pool::follow_peer_pool_with_discovery;
+#[cfg(test)]
+use pool::FollowPoolFixture;
 #[cfg(test)]
 use pool::{activate_upstream_peer, recovery_channel_capacities, ActivationInputs};
 mod pool_support;

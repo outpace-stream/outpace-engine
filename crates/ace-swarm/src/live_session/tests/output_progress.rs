@@ -61,26 +61,10 @@ fn run(
             warm_peers: WarmPeerCache::memory(),
         };
         let mut continuity = Some(continuity);
-        follow_peer_pool(
-            vec![upstream, healthy],
-            &info,
-            &Identity::generate(),
-            2,
-            &tx,
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU32::new(0)),
-            &seed,
-            &store,
-            &mut continuity,
-            vec![],
-            vec![],
-            completed_discovery(|_| Box::pin(async { vec![] })),
-            &mut SessionCandidates::default(),
-            &Arc::new(AtomicU32::new(0)),
-            None,
-        )
-        .await;
+        FollowPoolFixture::new(&info, 2, &tx, &seed, &store)
+            .continuity(&mut continuity)
+            .run(vec![upstream, healthy])
+            .await;
         continuity.unwrap()
     }));
     (rx, task)
