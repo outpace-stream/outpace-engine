@@ -912,8 +912,11 @@ async fn relay_cache_hit_measurement() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const ROUNDS: usize = 20_000;
     let calls = Arc::new(AtomicUsize::new(0));
+    // Every request counts toward the rate limit: allow the whole run.
+    let mut settings = settings();
+    settings.rate_per_minute = settings::MAX_RATE;
     let relay = relay(
-        &settings(),
+        &settings,
         &[],
         Some(catalog_with(vector_payload(), Arc::clone(&calls))),
     );
