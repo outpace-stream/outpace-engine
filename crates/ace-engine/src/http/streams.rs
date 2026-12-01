@@ -33,6 +33,10 @@ pub(super) fn native_stream_id<'a>(
     if network != "ace" {
         return Ok(Cow::Borrowed(id));
     }
+    // `key:<hex>/<label>` arrives with its `/` percent-encoded, or as `key:<hex>~<label>`.
+    if crate::key_names::is_key_id(id) {
+        return crate::key_names::engine_id(id).map(Cow::Owned);
+    }
     if let Some(hex) = id.strip_prefix("ih:") {
         return ace_normalized_hex_id(hex)
             .map(Cow::Owned)

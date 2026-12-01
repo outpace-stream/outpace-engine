@@ -75,6 +75,12 @@ Other environment variables parsed by the daemon include:
 - `OUTPACE_BROADCAST_SOURCES` - startup source JSON map, default `{}`; at most 64 names,
   256 KiB UTF-8, URLs up to 8,192 bytes. Duplicate/unknown fields fail startup. Source timing
   defaults: connect 5s, read 15s, reconnect initial 1s, maximum 30s; see the native API limits.
+- `OUTPACE_BROADCAST_KEY_NAMES` - give every broadcast a self-certifying `key:` name, default
+  off; strict boolean. Single broadcasts can opt in through a profile's `key_name`/`key_label`
+  or `outpace broadcast --key-name`. The ed25519 seed is created owner-only as
+  `key-name.ed25519` in the data directory, next to the last published sequence numbers
+  (`key-name-seq.json`). Pointers are put into the BitTorrent DHT (BEP 44) and re-put every
+  45 minutes. Never runs in private peer mode.
 - `OUTPACE_BROADCAST_CATALOG_REGISTER` - opt-in AceStream catalog registration for broadcasts,
   default off; strict boolean. Once a public broadcast is announcing, the daemon asks the
   catalog whether its descriptor is known and uploads it if not, so the catalog-assigned

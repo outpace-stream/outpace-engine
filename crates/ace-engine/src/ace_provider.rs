@@ -27,6 +27,7 @@ use descriptor_fallback::DescriptorFallback;
 mod live;
 #[cfg(test)]
 use live::AceSource;
+mod key_resolution;
 mod metadata_lookup;
 #[cfg(test)]
 pub(crate) use metadata_lookup::with_metadata_discovery_for_test;
@@ -348,6 +349,9 @@ pub struct AceProvider {
     /// The user's open resolvers (`OUTPACE_RESOLVERS`, #613). Empty unless configured; their
     /// answers never enter the catalog-only stores above.
     resolvers: Arc<crate::resolvers::Resolvers>,
+    /// `key:` name lookups (#616): where DHT lookups start, content by hash, and the last
+    /// accepted pointer per name.
+    key_names: Arc<crate::key_names::KeyNames>,
     /// Records the public IP peers echo back in `yourip` on our outbound handshakes (issue #22).
     /// `None` unless inbound serving is enabled — with inbound off we can't be dialed anyway, so
     /// harvesting is inert (never wired). Shared with the inbound listener and the daemon's
@@ -391,6 +395,7 @@ impl AceProvider {
             warm_peers: WarmPeerCache::memory(),
             descriptor_fallback: DescriptorFallback::default(),
             resolvers: Arc::default(),
+            key_names: Arc::default(),
             reachability: None,
             #[cfg(test)]
             test_catalogs: None,
@@ -460,6 +465,12 @@ impl AceProvider {
             self.infohash_failures.lock().unwrap().clear();
         }
         self.peer_policy = policy;
+        self
+    }
+
+    /// Where `key:` name lookups start (the mainline DHT by default).
+    pub fn with_key_names(mut self, key_names: Arc<crate::key_names::KeyNames>) -> Self {
+        self.key_names = key_names;
         self
     }
 
@@ -709,6 +720,15 @@ impl AceProvider {
 /// are keyed lowercase. Every other id form (`local:`, transport urls, magnets) keeps its exact
 /// spelling, and malformed ids pass through for the provider's own validation to reject.
 pub(crate) fn canonical_ace_id(id: &str) -> std::borrow::Cow<'_, str> {
+    // Both spellings of a `key:` name share one session: its route form.
+    if crate::key_names::is_key_id(id) {
+        if let Ok(route) = crate::key_names::engine_id(id) {
+            if route != id {
+                return std::borrow::Cow::Owned(route);
+            }
+        }
+        return std::borrow::Cow::Borrowed(id);
+    }
     let hex = id.strip_prefix("cid:").unwrap_or(id);
     if hex.len() == 40
         && hex.bytes().all(|b| b.is_ascii_hexdigit())

@@ -303,7 +303,7 @@ impl ItemReply {
 
 /// The raw bytes of `key`'s value in the bencoded dict `buf`, the last one if it repeats
 /// (as the parsed tree keeps). `None` if `buf` is not a dict or lacks the key.
-fn dict_value_span<'a>(buf: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+pub(crate) fn dict_value_span<'a>(buf: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     if buf.first() != Some(&b'd') {
         return None;
     }
@@ -413,6 +413,9 @@ pub struct MutableGet {
     /// Verified replies at the kept item's `seq` (the same value or a conflicting one). A
     /// newer item resets it, so stale replies never end the walk on their own.
     pub at_best: usize,
+    /// Nodes that answered at all, with or without an item. Zero means the DHT could not be
+    /// used (no socket, an outbound proxy, or no node answered), not that the item is absent.
+    pub responded: usize,
 }
 
 impl MutableGet {
@@ -450,16 +453,19 @@ pub struct PutReport {
     pub errors: Vec<i64>,
 }
 
-/// Where a walk starts: the public bootstrap routers, or (in tests) in-process nodes.
-#[derive(Clone)]
-enum Start {
-    Bootstrap,
-    #[cfg(test)]
+/// Where an item operation's walk starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Nodes {
+    /// The public mainline DHT, from its bootstrap routers and the process node cache.
+    #[default]
+    Mainline,
+    /// These nodes only, for example in-process test nodes ([`testnet`]). The walk follows
+    /// the nodes they return, under the same bounds.
     Seeds(Vec<SocketAddrV4>),
 }
 
 async fn walk(
-    start: Start,
+    start: Nodes,
     query: LookupQuery,
     target: &[u8; 20],
     budget: Duration,
@@ -467,7 +473,7 @@ async fn walk(
     on_response: impl FnMut(SocketAddrV4, &GetPeersResponse) -> WalkStep,
 ) {
     match start {
-        Start::Bootstrap => {
+        Nodes::Mainline => {
             dht_query_walk_with_bootstraps(
                 query,
                 target,
@@ -480,8 +486,7 @@ async fn walk(
             )
             .await;
         }
-        #[cfg(test)]
-        Start::Seeds(seeds) => {
+        Nodes::Seeds(seeds) => {
             let mut frontier: BTreeMap<[u8; 20], SocketAddrV4> = BTreeMap::new();
             for (i, seed) in seeds.into_iter().enumerate() {
                 let mut key = [0xffu8; 20];
@@ -529,18 +534,29 @@ pub async fn dht_get_mutable(
     newer_than: Option<i64>,
     budget: Duration,
 ) -> Result<MutableGet, ItemError> {
+    get_mutable_from(&Nodes::Mainline, key, salt, newer_than, budget).await
+}
+
+/// [`dht_get_mutable`], starting from `nodes`.
+pub async fn get_mutable_from(
+    nodes: &Nodes,
+    key: &[u8; 32],
+    salt: &[u8],
+    newer_than: Option<i64>,
+    budget: Duration,
+) -> Result<MutableGet, ItemError> {
     if salt.len() > MAX_SALT_LEN {
         return Err(ItemError::SaltTooLarge);
     }
     let Some(sock) = bind().await else {
         return Ok(MutableGet::default());
     };
-    Ok(get_mutable_on(&sock, Start::Bootstrap, key, salt, newer_than, budget).await)
+    Ok(get_mutable_on(&sock, nodes.clone(), key, salt, newer_than, budget).await)
 }
 
 async fn get_mutable_on(
     sock: &UdpSocket,
-    start: Start,
+    start: Nodes,
     key: &[u8; 32],
     salt: &[u8],
     newer_than: Option<i64>,
@@ -550,6 +566,7 @@ async fn get_mutable_on(
     let mut out = MutableGet::default();
     let query = LookupQuery::GetItem { seq: newer_than };
     walk(start, query, &target, budget, sock, |_src, resp| {
+        out.responded += 1;
         let Some(reply) = &resp.item else {
             return WalkStep::default();
         };
@@ -583,12 +600,12 @@ async fn get_mutable_on(
 /// Returns the value only if it hashes to `target`.
 pub async fn dht_get_immutable(target: &[u8; 20], budget: Duration) -> Option<Vec<u8>> {
     let sock = bind().await?;
-    get_immutable_on(&sock, Start::Bootstrap, target, budget).await
+    get_immutable_on(&sock, Nodes::Mainline, target, budget).await
 }
 
 async fn get_immutable_on(
     sock: &UdpSocket,
-    start: Start,
+    start: Nodes,
     target: &[u8; 20],
     budget: Duration,
 ) -> Option<Vec<u8>> {
@@ -628,16 +645,26 @@ pub async fn dht_put_mutable(
     cas: Option<i64>,
     budget: Duration,
 ) -> Result<PutReport, ItemError> {
+    put_mutable_from(&Nodes::Mainline, item, cas, budget).await
+}
+
+/// [`dht_put_mutable`], starting from `nodes`.
+pub async fn put_mutable_from(
+    nodes: &Nodes,
+    item: &MutableItem,
+    cas: Option<i64>,
+    budget: Duration,
+) -> Result<PutReport, ItemError> {
     item.verify()?;
     let Some(sock) = bind().await else {
         return Ok(PutReport::default());
     };
-    put_mutable_on(&sock, Start::Bootstrap, item, cas, budget).await
+    put_mutable_on(&sock, nodes.clone(), item, cas, budget).await
 }
 
 async fn put_mutable_on(
     sock: &UdpSocket,
-    start: Start,
+    start: Nodes,
     item: &MutableItem,
     cas: Option<i64>,
     budget: Duration,
@@ -689,12 +716,12 @@ pub async fn dht_put_immutable(value: &[u8], budget: Duration) -> Result<PutRepo
     let Some(sock) = bind().await else {
         return Ok(PutReport::default());
     };
-    Ok(put_immutable_on(&sock, Start::Bootstrap, value, budget).await)
+    Ok(put_immutable_on(&sock, Nodes::Mainline, value, budget).await)
 }
 
 async fn put_immutable_on(
     sock: &UdpSocket,
-    start: Start,
+    start: Nodes,
     value: &[u8],
     budget: Duration,
 ) -> PutReport {
@@ -833,6 +860,9 @@ fn put_answer(buf: &[u8], txid: &[u8]) -> Option<PutAnswer> {
         _ => None,
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod testnet;
 
 #[cfg(test)]
 mod tests;

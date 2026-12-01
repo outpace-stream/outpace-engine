@@ -712,6 +712,152 @@ fn fixed<const N: usize>(value: Option<&Value<'_>>) -> Result<Option<[u8; N]>, V
         .transpose()
 }
 
+/// What a pointer's value `v` names (spec §3.4), once its signature has verified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerTarget {
+    /// `h`: the content the pointer refers to.
+    pub hash: ContentHash,
+    /// `t`: the content's media type.
+    pub media_type: Box<str>,
+    /// `x`: the expiry, in Unix seconds.
+    pub expires: u64,
+    /// `b`: the peer locator hint, when present.
+    pub locator: Option<[u8; 20]>,
+    /// `i`: the swarm hint, when present.
+    pub swarm: Option<[u8; 20]>,
+}
+
+/// The canonical bencoded pointer value `v` (spec §3.4) for content `hash` of `media_type`,
+/// expiring at `expires`, with the optional peer locator `b` and swarm hint `i`. Keys are
+/// written in sorted order, so the bytes are canonical; a media type outside 1 to 64 bytes
+/// makes no value.
+pub fn pointer_value(
+    hash: &ContentHash,
+    media_type: &str,
+    expires: u64,
+    locator: Option<[u8; 20]>,
+    swarm: Option<[u8; 20]>,
+) -> Option<Vec<u8>> {
+    if !(1..=MAX_MEDIA_TYPE_BYTES).contains(&media_type.len()) {
+        return None;
+    }
+    let expires = i64::try_from(expires).ok()?;
+    let mut value = Vec::with_capacity(160);
+    value.push(b'd');
+    if let Some(locator) = locator {
+        value.extend_from_slice(b"1:b");
+        bencode::put_bytes(&mut value, &locator);
+    }
+    value.extend_from_slice(b"1:h");
+    bencode::put_bytes(&mut value, &hash.0);
+    if let Some(swarm) = swarm {
+        value.extend_from_slice(b"1:i");
+        bencode::put_bytes(&mut value, &swarm);
+    }
+    value.extend_from_slice(b"1:t");
+    bencode::put_bytes(&mut value, media_type.as_bytes());
+    value.extend_from_slice(b"1:x");
+    bencode::put_int(&mut value, expires);
+    value.push(b'e');
+    Some(value)
+}
+
+impl Pointer {
+    /// Sign `value` as the pointer for the name whose owner holds the ed25519 seed `seed`,
+    /// under `label` (the salt) and sequence number `seq`. `value` must be a pointer value
+    /// within the limits ([`pointer_value`] builds one), `seq` at most [`MAX_SEQ`], and the
+    /// label valid for a `key:` name.
+    pub fn sign(
+        seed: &[u8; 32],
+        label: Option<&str>,
+        seq: u64,
+        value: Vec<u8>,
+    ) -> Result<Self, VerifyError> {
+        if seq > MAX_SEQ
+            || value.len() > MAX_POINTER_VALUE_BYTES
+            || label.is_some_and(|label| !crate::name::valid_label(label))
+        {
+            return Err(VerifyError::Malformed);
+        }
+        let mut pointer = Self {
+            seq,
+            value,
+            signature: [0; 64],
+        };
+        decode_pointer_value(&pointer.value)?;
+        let signing = ed25519_dalek::SigningKey::from_bytes(seed);
+        pointer.signature =
+            ed25519_dalek::Signer::sign(&signing, &pointer.signing_input(label)).to_bytes();
+        Ok(pointer)
+    }
+}
+
+/// Decode a pointer value `v`: its size, canonical encoding and required keys (spec §7.1
+/// `key:` step 1).
+fn decode_pointer_value(value: &[u8]) -> Result<PointerTarget, VerifyError> {
+    if value.len() > MAX_POINTER_VALUE_BYTES {
+        return Err(VerifyError::Malformed);
+    }
+    let parsed = bencode::parse(value).map_err(|_| VerifyError::Malformed)?;
+    if !matches!(parsed, Value::Dict(_)) {
+        return Err(VerifyError::Malformed);
+    }
+    let hash: [u8; 32] = fixed(parsed.get(b"h"))?.ok_or(VerifyError::Malformed)?;
+    let media_type = parsed
+        .get(b"t")
+        .and_then(Value::as_bytes)
+        .filter(|t| (1..=MAX_MEDIA_TYPE_BYTES).contains(&t.len()))
+        .and_then(|t| std::str::from_utf8(t).ok())
+        .ok_or(VerifyError::Malformed)?;
+    Ok(PointerTarget {
+        hash: ContentHash(hash),
+        media_type: media_type.into(),
+        expires: time(parsed.get(b"x"))?,
+        locator: fixed(parsed.get(b"b"))?,
+        swarm: fixed(parsed.get(b"i"))?,
+    })
+}
+
+/// The `key:` steps 1 to 3 (spec §7.1): the value decodes, `seq` is in range, and the
+/// signature verifies strictly under the name's key and label.
+fn verified_target(
+    key: &[u8; 32],
+    label: Option<&str>,
+    pointer: &Pointer,
+) -> Result<PointerTarget, VerifyError> {
+    if pointer.seq > MAX_SEQ {
+        return Err(VerifyError::Malformed);
+    }
+    let target = decode_pointer_value(&pointer.value)?;
+    verify_strict(key, &pointer.signing_input(label), &pointer.signature)?;
+    Ok(target)
+}
+
+/// The `key:` step 4 (spec §7.1): expired, or expiring too far ahead.
+fn pointer_time_ok(expires: u64, now: u64) -> Result<(), VerifyError> {
+    if now > expires.saturating_add(CLOCK_SKEW)
+        || expires > now.saturating_add(MAX_VALIDITY + CLOCK_SKEW)
+    {
+        return Err(VerifyError::Expired);
+    }
+    Ok(())
+}
+
+/// Check a pointer on its own, before its content is at hand: steps 1 to 4 of the `key:`
+/// checks (spec §7.1) for the name `key:<key>[/<label>]`. A DHT lookup runs this on the item
+/// it found, then fetches the content the target names and runs [`verify_set`] on the whole
+/// answer, which repeats these checks and adds the content and hint checks.
+pub fn check_pointer_alone(
+    key: &[u8; 32],
+    label: Option<&str>,
+    pointer: &Pointer,
+    now: u64,
+) -> Result<PointerTarget, VerifyError> {
+    let target = verified_target(key, label, pointer)?;
+    pointer_time_ok(target.expires, now)?;
+    Ok(target)
+}
+
 /// The `key:` checks 1 to 6 (spec §7.1). Returns the pointer's expiry.
 fn check_pointer(
     key: &[u8; 32],
@@ -721,44 +867,24 @@ fn check_pointer(
     rules: &impl PayloadRules,
     now: u64,
 ) -> Result<u64, VerifyError> {
-    if pointer.value.len() > MAX_POINTER_VALUE_BYTES || pointer.seq > MAX_SEQ {
-        return Err(VerifyError::Malformed);
-    }
-    let value = bencode::parse(&pointer.value).map_err(|_| VerifyError::Malformed)?;
-    if !matches!(value, Value::Dict(_)) {
-        return Err(VerifyError::Malformed);
-    }
-    let target: [u8; 32] = fixed(value.get(b"h"))?.ok_or(VerifyError::Malformed)?;
-    let media_type = value
-        .get(b"t")
-        .and_then(Value::as_bytes)
-        .filter(|t| (1..=MAX_MEDIA_TYPE_BYTES).contains(&t.len()))
-        .ok_or(VerifyError::Malformed)?;
-    let expires = time(value.get(b"x"))?;
-    let locator: Option<[u8; 20]> = fixed(value.get(b"b"))?;
-    let swarm: Option<[u8; 20]> = fixed(value.get(b"i"))?;
-    verify_strict(key, &pointer.signing_input(label), &pointer.signature)?;
-    if content.hash.0 != target || content.media_type.as_bytes() != media_type {
+    let target = verified_target(key, label, pointer)?;
+    if content.hash != target.hash || content.media_type != target.media_type {
         return Err(VerifyError::WrongName);
     }
-    if let Some(locator) = locator {
+    if let Some(locator) = target.locator {
         if rules.locator(&content.media_type, &content.payload) != Some(locator) {
             return Err(VerifyError::HintMismatch);
         }
     }
-    if let Some(swarm) = swarm {
+    if let Some(swarm) = target.swarm {
         if rules.btih(&content.media_type, &content.payload) != Some(swarm) {
             return Err(VerifyError::HintMismatch);
         }
     }
     // Time checks last: `Expired` then means every other check passed, so a bundle reader can
     // keep an expired entry without keeping a malformed one (spec §6.3).
-    if now > expires.saturating_add(CLOCK_SKEW)
-        || expires > now.saturating_add(MAX_VALIDITY + CLOCK_SKEW)
-    {
-        return Err(VerifyError::Expired);
-    }
-    Ok(expires)
+    pointer_time_ok(target.expires, now)?;
+    Ok(target.expires)
 }
 
 /// The `acestream:` check 1 for one attestation (spec §7.1). Returns `(i, x)`.

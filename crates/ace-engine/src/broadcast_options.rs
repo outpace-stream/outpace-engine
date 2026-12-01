@@ -24,6 +24,13 @@ pub struct BroadcastOptions {
     /// it sets the identity's sticky intent, and `false` never clears a saved one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub register: bool,
+    /// Give this broadcast a `key:` name (#616). Not part of the descriptor.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub key_name: bool,
+    /// The `key:` name's label, which implies `key_name`. Absent: the broadcast name. Empty
+    /// (JSON `null` or `""`): no label, the bare `key:<public key>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_label: Option<String>,
 }
 impl fmt::Debug for BroadcastOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -72,6 +79,10 @@ impl BroadcastOptions {
                 .quality
                 .as_deref()
                 .is_some_and(|s| !matches!(s, "auto" | "SD" | "HD"))
+            || self
+                .key_label
+                .as_deref()
+                .is_some_and(|label| !label.is_empty() && !ace_resolve::name::valid_label(label))
         {
             return Err(BroadcastOptionsError);
         }
@@ -168,6 +179,26 @@ impl<'de, const MAX: usize> Deserialize<'de> for ProfileText<MAX> {
         deserializer.deserialize_string(TextVisitor::<MAX>)
     }
 }
+/// A `key:` label of at most 64 bytes; empty means no label.
+struct KeyLabel(String);
+impl<'de> Deserialize<'de> for KeyLabel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LabelVisitor;
+        impl Visitor<'_> for LabelVisitor {
+            type Value = KeyLabel;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a key: label")
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value.len() > ace_resolve::name::MAX_LABEL_BYTES {
+                    return Err(E::custom(BroadcastOptionsError));
+                }
+                Ok(KeyLabel(value.to_owned()))
+            }
+        }
+        deserializer.deserialize_str(LabelVisitor)
+    }
+}
 struct Categories(Vec<String>);
 impl<'de> Deserialize<'de> for Categories {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -218,6 +249,13 @@ impl<'de> Deserialize<'de> for BroadcastOptions {
                             options.categories = Some(map.next_value::<Categories>()?.0)
                         }
                         "register" => options.register = map.next_value::<bool>()?,
+                        "key_name" => options.key_name = map.next_value::<bool>()?,
+                        "key_label" => {
+                            options.key_label = Some(
+                                map.next_value::<Option<KeyLabel>>()?
+                                    .map_or_else(String::new, |label| label.0),
+                            )
+                        }
                         _ => return Err(de::Error::custom(BroadcastOptionsError)),
                     }
                 }
@@ -298,11 +336,18 @@ pub(crate) fn validate_broadcast_options(
     if options.len() > 64 {
         return Err(BroadcastOptionsError);
     }
+    let mut labels = BTreeSet::new();
     for (name, options) in options {
         if !crate::broadcast::valid_broadcast_name(name) {
             return Err(BroadcastOptionsError);
         }
         options.validate()?;
+        // Two profiles cannot name the same `key:` label.
+        if let Some(label) = &options.key_label {
+            if !labels.insert(label.as_str()) {
+                return Err(BroadcastOptionsError);
+            }
+        }
     }
     serde_json::to_writer(SizeLimit(0), options).map_err(|_| BroadcastOptionsError)
 }

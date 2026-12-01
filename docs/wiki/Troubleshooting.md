@@ -34,6 +34,8 @@ Outpace validates all settings before it opens any listener, and names the probl
 | `private_mode_conflict_*`, `local_descriptors_require_private_mode` | See [Private Peer Mode](Private-Peer-Mode#settings-that-conflict). |
 | `srt_feature_unavailable` | `OUTPACE_SRT_BIND` is set, but this binary was built without SRT. |
 | `srt_unsafe_passphrase_file` | Fix the key file's owner and permissions (`chmod 600`, owned by the daemon user). |
+| `cannot read or create the broadcast key ...: the key-name seed is readable by other users` | The [key name](Broadcasting#key-names) seed must be owner-only: `chmod 600 <data dir>/key-name.ed25519`. On mounts that report every file as `0777` (CIFS/SMB shares, some Docker-on-Windows volumes) that can't work: keep `OUTPACE_DATA_DIR` on a local Linux filesystem or a named Docker volume, or mount the share with `file_mode=0600`. |
+| `would share one key: label` | Two broadcast profiles get the same default [key label](Broadcasting#key-names) (`Foo` and `foo`). Give one a `key_label`. |
 | Address already in use | Another process (often the old AceStream engine) holds 6878, 1935 or 8621. |
 
 With Compose, remember that most settings must go in `compose.override.yml`. If a change in

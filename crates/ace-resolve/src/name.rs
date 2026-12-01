@@ -173,7 +173,9 @@ impl Name {
     }
 }
 
-fn valid_label(label: &str) -> bool {
+/// Whether `label` is a valid `key:` label (spec §2.5): 1 to 64 bytes of lowercase letters,
+/// digits, `.`, `_` and `-`, starting with a letter or digit. It becomes the BEP 44 salt.
+pub fn valid_label(label: &str) -> bool {
     let bytes = label.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= MAX_LABEL_BYTES

@@ -1581,3 +1581,42 @@ async fn expired_pending_direct_playback_removes_its_hidden_lease() {
     release.notify_one();
     state.manager.shutdown().await;
 }
+
+/// A synthetic `key:` name: the public key of a fixed synthetic seed (#616).
+fn synthetic_key_name() -> String {
+    format!(
+        "key:{}/news",
+        hex::encode(ace_resolve::bundle::public_key(&[7; 32]))
+    )
+}
+
+#[test]
+fn key_names_are_accepted_wherever_ids_are() {
+    let name = synthetic_key_name();
+    let route = crate::key_names::engine_id(&name).unwrap();
+    for param in ["content_id", "infohash", "id"] {
+        let sel = ace_selected_stream(&params(&[(param, &name)])).unwrap();
+        assert_eq!(sel.playback_id, route);
+        assert_eq!(sel.session_key, route);
+        assert_eq!(sel.content_id, None);
+    }
+    // The route form round-trips, and both spellings share one native session key.
+    let sel = ace_selected_stream(&params(&[("id", &route)])).unwrap();
+    assert_eq!(sel.session_key, route);
+    assert_eq!(native_stream_id("ace", &name).unwrap(), route);
+    assert_eq!(native_stream_id("ace", &route).unwrap(), route);
+    assert_eq!(crate::ace_provider::canonical_ace_id(&name), route);
+    assert!(native_stream_id("ace", &name.replace("news", "News")).is_err());
+    assert!(ace_selected_stream(&params(&[("content_id", "key:abc")])).is_err());
+    // A key name together with another stream is refused; the same name twice is fine.
+    let error = ace_selected_stream(&params(&[
+        ("content_id", "0123456789abcdef0123456789abcdef01234567"),
+        ("id", &name),
+    ]))
+    .err();
+    assert_eq!(
+        error,
+        Some("conflicting selectors: a key: name and another stream")
+    );
+    assert!(ace_selected_stream(&params(&[("content_id", &name), ("id", &route)])).is_ok());
+}

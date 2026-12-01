@@ -485,3 +485,111 @@ fn an_expired_attestation_never_hides_a_bad_one_after_it() {
         Err(VerifyError::Expired)
     );
 }
+
+pub(crate) const KEY_DEMO_SEQ8: &str =
+    include_str!("../../../../tests/vectors/open-resolver/key-demo-seq8.json");
+pub(crate) const KEY_DEMO_SEQ6: &str =
+    include_str!("../../../../tests/vectors/open-resolver/key-demo-seq6.json");
+/// The publisher's synthetic seed (§11.1).
+pub(crate) const PUBLISHER_SEED: [u8; 32] = [1; 32];
+
+#[test]
+fn signing_reproduces_the_pointer_vectors() {
+    let base = set(KEY_DEMO);
+    let vector = pointer(&base).clone();
+    // `v` is rebuilt byte for byte from its fields (§11.3).
+    let value = pointer_value(
+        &ContentHash(unhex(CONTENT_HASH)),
+        ACESTREAM_TRANSPORT,
+        1_796_688_000,
+        Some(Sha1::digest(base.content.payload()).into()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(value, vector.value);
+    assert_eq!(
+        crate::bundle::public_key(&PUBLISHER_SEED),
+        unhex::<32>(PUBLISHER)
+    );
+    // ed25519 is deterministic, so signing gives the published signatures.
+    for (document, seq) in [(KEY_DEMO, 7), (KEY_DEMO_SEQ8, 8), (KEY_DEMO_SEQ6, 6)] {
+        let signed = Pointer::sign(&PUBLISHER_SEED, Some("demo"), seq, value.clone()).unwrap();
+        assert_eq!(&signed, pointer(&set(document)));
+    }
+    let bare = Pointer::sign(&PUBLISHER_SEED, None, 7, value.clone()).unwrap();
+    assert_eq!(
+        Base64::encode_string(&bare.signature),
+        "togdKTzPO5EkMIxl5dRCAY50R4hADlC9p2u8/jYVdiTsSmmbI5XxU6OOSgJsgGPSeB0Kn1ubgCrg+Bqw70S5Dg=="
+    );
+    // The swarm hint sorts between `h` and `t`.
+    let hinted = pointer_value(
+        &ContentHash(unhex(CONTENT_HASH)),
+        ACESTREAM_TRANSPORT,
+        1,
+        None,
+        Some(unhex(BTIH)),
+    )
+    .unwrap();
+    assert!(bencode::parse(&hinted).is_ok());
+    let i = hinted.windows(3).position(|w| w == b"1:i").unwrap();
+    assert!(hinted.windows(3).position(|w| w == b"1:h").unwrap() < i);
+    assert!(i < hinted.windows(3).position(|w| w == b"1:t").unwrap());
+}
+
+#[test]
+fn signing_refuses_what_no_verifier_accepts() {
+    let value = pointer(&set(KEY_DEMO)).value.clone();
+    assert_eq!(
+        Pointer::sign(&PUBLISHER_SEED, Some("demo"), MAX_SEQ + 1, value.clone()),
+        Err(VerifyError::Malformed)
+    );
+    assert!(Pointer::sign(&PUBLISHER_SEED, Some("demo"), MAX_SEQ, value.clone()).is_ok());
+    assert_eq!(
+        Pointer::sign(&PUBLISHER_SEED, Some("Demo"), 1, value.clone()),
+        Err(VerifyError::Malformed)
+    );
+    assert_eq!(
+        Pointer::sign(&PUBLISHER_SEED, Some("demo"), 1, b"i1e".to_vec()),
+        Err(VerifyError::Malformed)
+    );
+    assert_eq!(
+        Pointer::sign(&PUBLISHER_SEED, Some("demo"), 1, vec![b'x'; 1001]),
+        Err(VerifyError::Malformed)
+    );
+    let hash = ContentHash(unhex(CONTENT_HASH));
+    assert!(pointer_value(&hash, "", 1, None, None).is_none());
+    assert!(pointer_value(&hash, &"a".repeat(65), 1, None, None).is_none());
+    assert!(pointer_value(&hash, "t", u64::MAX, None, None).is_none());
+}
+
+#[test]
+fn a_pointer_is_checked_alone_before_its_content_is_fetched() {
+    let key: [u8; 32] = unhex(PUBLISHER);
+    let vector = pointer(&set(KEY_DEMO)).clone();
+    let target = check_pointer_alone(&key, Some("demo"), &vector, NOW).unwrap();
+    assert_eq!(target.hash.0, unhex::<32>(CONTENT_HASH));
+    assert_eq!(&*target.media_type, ACESTREAM_TRANSPORT);
+    assert_eq!(target.expires, 1_796_688_000);
+    assert!(target.locator.is_some());
+    assert_eq!(target.swarm, None);
+    assert_eq!(
+        check_pointer_alone(&key, None, &vector, NOW),
+        Err(VerifyError::BadSignature)
+    );
+    assert_eq!(
+        check_pointer_alone(&key, Some("demo"), &vector, 1_796_688_301),
+        Err(VerifyError::Expired)
+    );
+    let mut forged = vector.clone();
+    forged.signature[0] ^= 1;
+    assert_eq!(
+        check_pointer_alone(&key, Some("demo"), &forged, NOW),
+        Err(VerifyError::BadSignature)
+    );
+    let mut big = vector;
+    big.seq = MAX_SEQ + 1;
+    assert_eq!(
+        check_pointer_alone(&key, Some("demo"), &big, NOW),
+        Err(VerifyError::Malformed)
+    );
+}

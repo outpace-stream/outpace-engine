@@ -15,6 +15,8 @@ fn profile_map() -> BTreeMap<String, BroadcastOptions> {
             quality: Some("HD".to_owned()),
             categories: Some(vec![]),
             register: false,
+            key_name: false,
+            key_label: None,
         },
     )])
 }
