@@ -75,5 +75,5 @@ async fn announce_infohash_once(
 }
 
 fn hex_preview(bytes: &[u8]) -> String {
-    bytes.iter().take(24).map(|b| format!("{b:02x}")).collect()
+    hex::encode(&bytes[..bytes.len().min(24)])
 }

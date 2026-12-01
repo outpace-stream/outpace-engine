@@ -1,9 +1,8 @@
 use super::*;
 use crate::types::VodInfo;
+use crate::vod::test_support::{answer_handshake, bind_loopback, uniform_timeouts, vod_content};
 use ace_peer::session::PeerSession;
-use ace_wire::handshake::{Handshake, HANDSHAKE_LEN};
 use ace_wire::message::PeerMessage;
-use sha1::{Digest, Sha1};
 use std::{
     net::SocketAddrV4,
     sync::{
@@ -14,7 +13,6 @@ use std::{
 };
 use tokio::{
     io::{duplex, AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
     sync::mpsc,
     task::JoinHandle,
 };
@@ -41,11 +39,7 @@ async fn spawn_scripted_peer(
     maximum_sessions: Arc<AtomicUsize>,
     requests: Arc<Mutex<Vec<(usize, u32)>>>,
 ) -> ScriptedPeer {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = match listener.local_addr().unwrap() {
-        std::net::SocketAddr::V4(address) => address,
-        _ => unreachable!(),
-    };
+    let (listener, address) = bind_loopback().await;
     let owner = tokio::spawn(async move {
         loop {
             let (mut socket, _) = match listener.accept().await {
@@ -55,12 +49,7 @@ async fn spawn_scripted_peer(
             let active = active_sessions.fetch_add(1, Ordering::SeqCst) + 1;
             maximum_sessions.fetch_max(active, Ordering::SeqCst);
             let _active_guard = ActiveSession(active_sessions.clone());
-            let mut incoming = [0; HANDSHAKE_LEN];
-            if socket.read_exact(&mut incoming).await.is_err()
-                || socket
-                    .write_all(&Handshake::new(info.infohash, [peer_id as u8; 20]).encode())
-                    .await
-                    .is_err()
+            if !answer_handshake(&mut socket, info.infohash, [peer_id as u8; 20]).await
                 || socket
                     .write_all(&PeerMessage::Bitfield(bitfield.clone()).encode())
                     .await
@@ -132,34 +121,18 @@ impl Drop for ActiveSession {
 }
 
 fn test_info(piece_count: usize, piece_length: usize) -> (Vec<u8>, VodInfo) {
-    let content: Vec<u8> = (0..piece_count * piece_length)
-        .map(|index| (index % 251) as u8)
-        .collect();
-    let piece_hashes = content
-        .chunks(piece_length)
-        .map(|piece| <[u8; 20]>::from(Sha1::digest(piece)))
-        .collect();
-    let info = VodInfo {
-        protection: None,
-        infohash: [0x7c; 20],
-        peer_protocol: Default::default(),
-        piece_length: piece_length as u64,
-        chunk_length: piece_length as u64,
-        trackers: Vec::new(),
-        piece_hashes,
-        total_length: content.len() as u64,
-        files: None,
-    };
-    (content, info)
+    vod_content(
+        [0x7c; 20],
+        piece_length as u64,
+        piece_length as u64,
+        (piece_count * piece_length) as u64,
+    )
 }
 
 fn test_timeouts(unchoke: Duration) -> VodTimeouts {
     VodTimeouts {
-        connect: Duration::from_secs(2),
-        handshake: Duration::from_secs(2),
         unchoke,
-        block_progress: Duration::from_secs(2),
-        write: Duration::from_secs(2),
+        ..uniform_timeouts(Duration::from_secs(2))
     }
 }
 
@@ -167,20 +140,8 @@ fn test_timeouts(unchoke: Duration) -> VodTimeouts {
 async fn fetch_piece_keeps_at_most_eight_requests_outstanding_and_requests_short_tail() {
     const CHUNK: usize = 32;
     const BLOCKS: usize = REQUESTS + 3;
-    let content: Vec<u8> = (0..CHUNK * BLOCKS - 25)
-        .map(|index| (index % 251) as u8)
-        .collect();
-    let info = VodInfo {
-        protection: None,
-        infohash: [0x5a; 20],
-        peer_protocol: Default::default(),
-        piece_length: content.len() as u64,
-        chunk_length: CHUNK as u64,
-        trackers: Vec::new(),
-        piece_hashes: vec![<[u8; 20]>::from(Sha1::digest(&content))],
-        total_length: content.len() as u64,
-        files: None,
-    };
+    let length = (CHUNK * BLOCKS - 25) as u64;
+    let (content, info) = vod_content([0x5a; 20], length, CHUNK as u64, length);
     let (client, server) = duplex(4096);
     let mut session = PeerSession::new(client);
     let server_content = content.clone();
@@ -343,18 +304,7 @@ async fn fetch_piece_keeps_at_most_eight_requests_outstanding_and_requests_short
 
 #[tokio::test]
 async fn conflicting_partial_overlap_fails_piece_hash_verification() {
-    let content: Vec<u8> = (0..32).collect();
-    let info = VodInfo {
-        protection: None,
-        infohash: [0x5b; 20],
-        peer_protocol: Default::default(),
-        piece_length: 32,
-        chunk_length: 32,
-        trackers: Vec::new(),
-        piece_hashes: vec![<[u8; 20]>::from(Sha1::digest(&content))],
-        total_length: 32,
-        files: None,
-    };
+    let (content, info) = vod_content([0x5b; 20], 32, 32, 32);
     let (client, server) = duplex(4096);
     let mut session = PeerSession::new(client);
     let state = Mutex::new(Availability {
@@ -463,18 +413,7 @@ async fn cancelling_production_request_writer_drops_backpressured_session() {
 
 #[tokio::test(start_paused = true)]
 async fn duplicate_bytes_and_choke_chatter_do_not_extend_progress_deadline() {
-    let content: Vec<u8> = (0..32).collect();
-    let info = VodInfo {
-        protection: None,
-        infohash: [0x6c; 20],
-        peer_protocol: Default::default(),
-        piece_length: 32,
-        chunk_length: 32,
-        trackers: Vec::new(),
-        piece_hashes: vec![<[u8; 20]>::from(Sha1::digest(&content))],
-        total_length: 32,
-        files: None,
-    };
+    let (content, info) = vod_content([0x6c; 20], 32, 32, 32);
     let (client, server) = duplex(4096);
     let mut session = PeerSession::new(client);
     let state = Mutex::new(Availability {
@@ -551,18 +490,7 @@ async fn duplicate_bytes_and_choke_chatter_do_not_extend_progress_deadline() {
 
 #[tokio::test(start_paused = true)]
 async fn fetch_piece_absolute_deadline_stops_unique_byte_dribble_at_120_seconds() {
-    let content: Vec<u8> = (0..13).collect();
-    let info = VodInfo {
-        protection: None,
-        infohash: [0x6b; 20],
-        peer_protocol: Default::default(),
-        piece_length: content.len() as u64,
-        chunk_length: content.len() as u64,
-        trackers: Vec::new(),
-        piece_hashes: vec![<[u8; 20]>::from(Sha1::digest(&content))],
-        total_length: content.len() as u64,
-        files: None,
-    };
+    let (content, info) = vod_content([0x6b; 20], 13, 13, 13);
     let (client, server) = duplex(4096);
     let mut session = PeerSession::new(client);
     let state = Mutex::new(Availability {

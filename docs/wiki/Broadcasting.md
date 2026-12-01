@@ -331,6 +331,11 @@ off by default.
   your broadcast's peers (outpace broadcasts serve it over the peer wire), or from an
   [open resolver](Resolvers#key-names) that has it. Inbound peer serving must be on, as for any
   broadcast.
+- **Relays.** An Outpace [relay](Resolvers#running-a-relay) looks your name up in the DHT
+  itself, so its users can play it without reaching the DHT. A relay that lists `records-put`
+  also accepts your pointer and descriptor directly
+  ([Publishing to a relay](Resolvers#publishing-to-a-relay)); Outpace doesn't push them there
+  for you yet.
 - **Stopping.** A deleted broadcast's name stops answering once its last pointer expires (at
   most 2 days). A recreated broadcast takes the name over at once.
 - **Not in private peer mode** and not while the [outbound proxy](Outbound-Proxy) is active:

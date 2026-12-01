@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_harness::{TestChannels, TestCounters, TestDeps};
     use super::*;
     use std::future::Future;
 
@@ -40,15 +41,11 @@ mod tests {
                 .put_chunk_with_header(piece, 0, [0; 8], &[piece as u8, 0xaa]);
         }
         let (tx, mut output) = mpsc::channel(1);
-        let downloaded = Arc::new(AtomicU64::new(0));
-        let uploaded = Arc::new(AtomicU64::new(0));
-        let served = Arc::new(AtomicU32::new(0));
-        let count = Arc::new(AtomicU32::new(0));
+        let counters = TestCounters::default();
         let (mut continuity, _) = Continuity::fresh(&info, 0, 0, 0, policy);
         let mut candidates = SessionCandidates::default();
         let mut discovery = None;
-        let (event_tx, event_rx) = mpsc::channel(128);
-        let (pex_tx, refill_rx) = mpsc::channel(2);
+        let channels = TestChannels::new();
         let (peer1, mut commands1, worker1) = runtime(1);
         let (peer2, mut commands2, worker2) = runtime(2);
         for (id, peer) in [(1, &peer1), (2, &peer2)] {
@@ -63,44 +60,19 @@ mod tests {
                 },
             );
         }
-        let mut actor = PoolActor {
-            output_reservation: None,
-            activation: None,
-            reciprocal: Default::default(),
-            refresh: Default::default(),
-            publication: None,
-            gossip: None,
-            closed_peer_events: BTreeMap::new(),
-            observed_retry: Instant::now(),
-            observed_capacity: (2, 0),
-            refill_closed: true,
-            next_peer_id: 3,
-            loss_count: 0,
-            peers: BTreeMap::from([(1, peer1), (2, peer2)]),
-            learned_pending: HashSet::new(),
-            learned_connects: tokio::task::JoinSet::new(),
-            inbound: Default::default(),
-            pex_tx,
-            refill_rx,
-            event_rx,
-            event_tx,
-            _stats_guard: LiveStatsGuard(None),
-            live_recovery: policy,
+        let deps = TestDeps {
             info: &info,
             identity: &identity,
-            chunks_per_piece: 2,
-            tx: &tx,
-            downloaded: &downloaded,
-            uploaded: &uploaded,
-            peers_served: &served,
             seed: &seed,
             store: &store,
+            tx: &tx,
+            counters: &counters,
             candidates: &mut candidates,
-            peer_count: &count,
-            reachability: None,
             discovery_run: &mut discovery,
             continuity: &mut continuity,
         };
+        let mut actor =
+            PoolActor::for_test(deps, channels, BTreeMap::from([(1, peer1), (2, peer2)]));
         let payload = |piece: u32| {
             let mut bytes = 999u32.to_be_bytes().to_vec();
             bytes.extend(piece.to_be_bytes());
@@ -154,7 +126,7 @@ mod tests {
         actor.queue_reciprocal(1, &payload(0));
         actor.start_reciprocal();
         let (old, reply) = std::future::poll_fn(|cx| poll_job(&mut actor.reciprocal, cx)).await;
-        let before = uploaded.load(Ordering::Relaxed);
+        let before = counters.uploaded.load(Ordering::Relaxed);
         actor.queue_reciprocal(1, &payload(1));
         let old_peer = actor.peers.remove(&1).unwrap();
         let (mut replacement, mut replacement_rx, worker3) = runtime(3);
@@ -170,8 +142,8 @@ mod tests {
         actor.prune_reciprocal();
         let pruned = actor.reciprocal.queues.waiting.is_empty();
         actor.finish_reciprocal(old, reply).await;
-        let stale_silent =
-            replacement_rx.try_recv().is_err() && uploaded.load(Ordering::Relaxed) == before;
+        let stale_silent = replacement_rx.try_recv().is_err()
+            && counters.uploaded.load(Ordering::Relaxed) == before;
         // Exercise run(), rather than manually completing, for a backlog of
         // immediately ready memory reads with no new incoming events.
         for piece in 70..75 {
@@ -327,7 +299,7 @@ mod tests {
             .values()
             .all(|&(starts, completions)| starts <= 1 && completions <= 1));
         assert_eq!(ready, vec![70, 71, 72, 73, 74]);
-        assert_eq!(uploaded.load(Ordering::Relaxed), 67 * 2 + 6 * 2);
+        assert_eq!(counters.uploaded.load(Ordering::Relaxed), 67 * 2 + 6 * 2);
         let expected = std::iter::once((1, 0))
             .chain(std::iter::once((2, 90)))
             .chain((1..=64).map(|p| (1, p)))
