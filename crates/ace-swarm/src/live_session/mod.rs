@@ -793,6 +793,8 @@ mod stats_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod ts_test_packets;
+#[cfg(test)]
 fn test_store_factory(bytes: u64, retention: Option<Duration>) -> StoreFactory {
     Arc::new(move |_| {
         let store = PieceStore::new(752, 752, bytes);
