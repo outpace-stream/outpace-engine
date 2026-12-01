@@ -1,6 +1,5 @@
 //! Entry-owned announcement lifetimes exercised through BroadcastState/Registry.
 
-use crate::test_dir::TestDir;
 use crate::broadcast::{AnnouncerFactory, BroadcastRegistry};
 use crate::broadcast_persist::BroadcastPersist;
 use crate::broadcast_persist::{PersistOperation, TestPersistIo};
@@ -8,6 +7,7 @@ use crate::broadcast_pull::{
     BroadcastSourceConfig, SourceTestHooks, TestSourceBody, TestSourceOpen,
 };
 use crate::http::BroadcastState;
+use crate::test_dir::TestDir;
 use ace_swarm::http_fetch::{FetchError, FetchPolicy};
 use ace_swarm::listen::SeedRegistry;
 use async_trait::async_trait;
@@ -313,9 +313,10 @@ async fn pull206_restart_attachment_contract_declaration_and_api_only_sources() 
 
             // A declaration is attached only when serving starts, and detaching it suppresses it only
             // for that process. The same current declaration reattaches after a fresh runtime build.
-            let runtime = crate::runtime::build_runtime(serving_config(dir.to_path_buf(), true), vec![])
-                .await
-                .unwrap();
+            let runtime =
+                crate::runtime::build_runtime(serving_config(dir.to_path_buf(), true), vec![])
+                    .await
+                    .unwrap();
             runtime
                 .broadcasts
                 .registry
@@ -347,9 +348,10 @@ async fn pull206_restart_attachment_contract_declaration_and_api_only_sources() 
                 .unwrap()
                 .unwrap();
 
-            let runtime = crate::runtime::build_runtime(serving_config(dir.to_path_buf(), true), vec![])
-                .await
-                .unwrap();
+            let runtime =
+                crate::runtime::build_runtime(serving_config(dir.to_path_buf(), true), vec![])
+                    .await
+                    .unwrap();
             runtime
                 .broadcasts
                 .registry
@@ -392,9 +394,10 @@ async fn pull206_restart_attachment_contract_declaration_and_api_only_sources() 
                 .unwrap()
                 .unwrap();
 
-            let runtime = crate::runtime::build_runtime(serving_config(dir.to_path_buf(), true), vec![])
-                .await
-                .unwrap();
+            let runtime =
+                crate::runtime::build_runtime(serving_config(dir.to_path_buf(), true), vec![])
+                    .await
+                    .unwrap();
             assert!(runtime.broadcasts.registry.get("api-only").await.is_some());
             assert!(runtime
                 .broadcasts
@@ -423,9 +426,10 @@ async fn pull206_restart_attachment_contract_declaration_and_api_only_sources() 
 
             // Removing a declaration leaves it absent on the next rebuild while preserving its
             // descriptor identity under the documented detach/source restart contract.
-            let runtime = crate::runtime::build_runtime(serving_config(dir.to_path_buf(), false), vec![])
-                .await
-                .unwrap();
+            let runtime =
+                crate::runtime::build_runtime(serving_config(dir.to_path_buf(), false), vec![])
+                    .await
+                    .unwrap();
             assert!(runtime
                 .broadcasts
                 .source_status("declared")
@@ -887,9 +891,10 @@ async fn serving_shutdown_reports_manager_cleanup_failure() {
         }
     }
     let dir = temp_dir();
-    let mut runtime = crate::runtime::build_runtime(serving_config(dir.to_path_buf(), false), vec![])
-        .await
-        .unwrap();
+    let mut runtime =
+        crate::runtime::build_runtime(serving_config(dir.to_path_buf(), false), vec![])
+            .await
+            .unwrap();
     assert!(runtime.manager.shutdown().await);
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(Provider));

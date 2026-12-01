@@ -1,10 +1,10 @@
 //! Profile identity, raw resume, geometry, and announcement behavior through the real registry.
 
-use crate::test_dir::TestDir;
 use super::{BroadcastRegistry, ProducerKind};
 use crate::broadcast_options::BroadcastOptions;
 use crate::broadcast_persist::BroadcastPersist;
 use crate::config::CacheType;
+use crate::test_dir::TestDir;
 use ace_swarm::listen::SeedRegistry;
 use ace_wire::bencode::Bencode;
 use ace_wire::infohash::{infohash_of_descriptor, infohash_of_transport, transport_file_hash};

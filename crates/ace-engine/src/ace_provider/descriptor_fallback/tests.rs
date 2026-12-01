@@ -1,5 +1,5 @@
-use crate::test_dir::TestDir;
 use super::*;
+use crate::test_dir::TestDir;
 
 pub(crate) fn temp_dir() -> TestDir {
     TestDir::absent("descriptor-fallback")

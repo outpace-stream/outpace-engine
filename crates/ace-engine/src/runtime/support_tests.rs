@@ -1,12 +1,8 @@
 use super::*;
 use std::time::Duration;
 
-fn directory() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!(
-        "outpace-support-runtime-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ))
+fn directory() -> crate::test_dir::TestDir {
+    crate::test_dir::TestDir::absent("support-runtime")
 }
 fn config(path: &std::path::Path) -> Config {
     Config {
@@ -44,7 +40,6 @@ async fn rtmp_readiness_does_not_accept_a_failed_dependency_bind() {
     assert!(runtime.manager.shutdown().await);
     drop(runtime);
     drop(occupied);
-    std::fs::remove_dir_all(path).unwrap();
     assert!(
         refused,
         "spawned RTMP task must not count as successful listener readiness"
@@ -125,7 +120,6 @@ async fn declared_support_starts_without_viewers_and_joins_on_runtime_shutdown()
         }),
         observe
     );
-    std::fs::remove_dir_all(path).unwrap();
     assert!(result.is_ok(), "runtime returned {result:?}");
     assert!(
         started,
@@ -155,7 +149,6 @@ async fn failed_required_listener_bind_never_opens_declared_support() {
             _ => runtime.config.rtmp_bind = address,
         }
         let result = serve_http_until(runtime, std::future::pending()).await;
-        std::fs::remove_dir_all(path).unwrap();
         assert!(result.is_err(), "{kind} bind must fail");
         assert_eq!(
             probe.opens.load(Ordering::SeqCst),
@@ -201,7 +194,6 @@ async fn runtime_shutdown_retains_admission_until_paused_support_cleanup_finishe
         .await
         .unwrap();
     drop(serving);
-    std::fs::remove_dir_all(path).unwrap();
     assert!(pending, "a canceled wait must not finish runtime cleanup");
     assert_eq!(held, 1);
     assert_eq!(closes, 0);
@@ -231,7 +223,6 @@ async fn failed_support_cleanup_is_reported_and_manager_shutdown_still_runs() {
         }),
         observe
     );
-    std::fs::remove_dir_all(path).unwrap();
     assert_eq!(result.unwrap_err().to_string(), "support cleanup failed");
     assert_eq!(
         manager.admission_status().0,

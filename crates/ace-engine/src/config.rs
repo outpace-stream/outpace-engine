@@ -913,12 +913,10 @@ mod tests {
 
     #[test]
     fn identity_is_stable_across_loads() {
-        let dir = std::env::temp_dir().join(format!("outpace-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::TestDir::absent("test");
         let a = load_or_create_identity(&dir).unwrap();
         let b = load_or_create_identity(&dir).unwrap();
         assert_eq!(a.node_id(), b.node_id());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1107,9 +1105,7 @@ mod tests {
 
     #[test]
     fn acestream_device_id_is_stable_and_rejects_a_short_file() {
-        let dir = std::env::temp_dir().join(format!("outpace-device-id-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir::TestDir::new("device-id");
         assert_eq!(read_acestream_device_id(&dir).unwrap(), None);
         let id = [0x11; 20];
         write_acestream_device_id(&dir, &id).unwrap();
@@ -1130,7 +1126,6 @@ mod tests {
             read_acestream_device_id(&dir).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

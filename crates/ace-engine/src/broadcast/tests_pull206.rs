@@ -1,6 +1,5 @@
 //! Reservation and producer invariants exercised through the real registry and piece store.
 
-use crate::test_dir::TestDir;
 use super::{
     BroadcastError, BroadcastRegistry, ProducerKind, CURSOR_PERSIST_INTERVAL, PIECE_LENGTH,
 };
@@ -12,6 +11,7 @@ use crate::broadcast_pull::{
     TestSourceBody, TestSourceOpen,
 };
 use crate::config::CacheType;
+use crate::test_dir::TestDir;
 use ace_swarm::http_fetch::{FetchError, FetchPolicy};
 use ace_swarm::listen::SeedRegistry;
 use async_trait::async_trait;
@@ -583,11 +583,7 @@ async fn pull206_settled_delete_failure_requires_explicit_retry() {
 async fn pull206_actual_persistence_failure_is_terminal_and_keeps_failed_claim() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let dir = std::env::temp_dir().join(format!(
-        "outpace-pull206-terminal-{}",
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_dir::TestDir::new("pull206-terminal");
     let observer = persistence_observer();
     let registry = BroadcastRegistry::with_test_persist(BroadcastPersist::with_test_io(
         &dir,
@@ -709,16 +705,11 @@ async fn pull206_actual_persistence_failure_is_terminal_and_keeps_failed_claim()
         .await
         .unwrap()
         .is_none());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(start_paused = true)]
 async fn pull206_detach_timeout_keeps_claim_and_io_fence_until_real_disk_gate_releases() {
-    let dir = std::env::temp_dir().join(format!(
-        "outpace-pull206-detach-gate-{}",
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_dir::TestDir::new("pull206-detach-gate");
     let observer = persistence_observer();
     let registry = BroadcastRegistry::with_test_persist(BroadcastPersist::with_test_io(
         &dir,
@@ -848,7 +839,6 @@ async fn pull206_detach_timeout_keeps_claim_and_io_fence_until_real_disk_gate_re
         .await
         .expect("the producer claim is released only after disk cleanup settles");
     drop(raw_session);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(start_paused = true)]

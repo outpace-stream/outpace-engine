@@ -177,11 +177,16 @@ async fn reconnect_source(
     let _ = stop.await;
 }
 
-async fn source_runtime() -> (AppState, crate::runtime::EngineRuntime) {
-    let dir = std::env::temp_dir().join(format!("outpace-source-api-{}", rand::random::<u64>()));
+/// The directory comes first so a caller's `let (_dir, ..)` drops it after the runtime.
+async fn source_runtime() -> (
+    crate::test_dir::TestDir,
+    AppState,
+    crate::runtime::EngineRuntime,
+) {
+    let dir = crate::test_dir::TestDir::absent("source-api");
     let runtime = crate::runtime::build_runtime(
         crate::config::Config {
-            data_dir: dir,
+            data_dir: dir.to_path_buf(),
             networks: vec![],
             enable_inbound: false,
             seed_ttl_secs: 0,
@@ -204,7 +209,7 @@ async fn source_runtime() -> (AppState, crate::runtime::EngineRuntime) {
         hls_as_ts: None,
         broadcasts: Some(runtime.broadcasts.clone()),
     };
-    (app, runtime)
+    (dir, app, runtime)
 }
 
 #[tokio::test]
@@ -290,11 +295,7 @@ async fn pull206_source_api_contract() {
 
 #[tokio::test]
 async fn pull206_source_api_returns_fixed_persistence_and_stopping_errors() {
-    let dir = std::env::temp_dir().join(format!(
-        "outpace-source-api-error-{}",
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_dir::TestDir::new("source-api-error");
     let observer = persistence_observer();
     let registry = crate::broadcast::BroadcastRegistry::with_test_persist(
         BroadcastPersist::with_test_io(&dir, observer.clone()),
@@ -349,8 +350,6 @@ async fn pull206_source_api_returns_fixed_persistence_and_stopping_errors() {
     let (status, body) = error_json(response).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body, json!({"error":{"code":"broadcast_service_stopping"}}));
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -471,7 +470,7 @@ async fn pull206_source_api_contract_idempotent_attach_status_detach_and_identit
         accepted_tx,
         stop_rx,
     ));
-    let (app_state, runtime) = source_runtime().await;
+    let (_dir, app_state, runtime) = source_runtime().await;
     let registry = runtime.broadcasts.registry.clone();
     let app = router(app_state);
 
@@ -736,7 +735,7 @@ async fn pull206_reconnect_signatures_and_tails() {
         stop_rx,
     ));
 
-    let (app_state, runtime) = source_runtime().await;
+    let (_dir, app_state, runtime) = source_runtime().await;
     let broadcasts = runtime.broadcasts.clone();
     let registry = broadcasts.registry.clone();
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();

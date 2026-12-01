@@ -36,13 +36,8 @@ fn assert_selected_profile(broadcast: &crate::broadcast::Broadcast) {
     ));
 }
 
-fn temp_dir(label: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "outpace-options51-{label}-{}",
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(label: &str) -> crate::test_dir::TestDir {
+    crate::test_dir::TestDir::new(&format!("options51-{label}"))
 }
 
 #[test]
@@ -72,15 +67,11 @@ fn options51_config_env_boundary_and_direct_config_validation() {
 
 #[tokio::test]
 async fn options51_preflight_precedes_runtime_effects() {
-    let dir = std::env::temp_dir().join(format!(
-        "outpace-options51-runtime-{}",
-        rand::random::<u64>()
-    ));
+    let dir = crate::test_dir::TestDir::new("options51-runtime");
     let sentinel = dir.join("cache-sentinel");
-    std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&sentinel, b"keep").unwrap();
     let config = Config {
-        data_dir: dir.clone(),
+        data_dir: dir.to_path_buf(),
         cache_dir: dir.join("cache"),
         seed_store_bytes: 131_071,
         broadcast_options: std::collections::BTreeMap::from([(
@@ -105,7 +96,6 @@ async fn options51_preflight_precedes_runtime_effects() {
     assert!(!dir.join("identity.seed").exists());
     assert!(!dir.join("broadcasts").exists());
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -113,7 +103,7 @@ async fn options51_runtime_mint_and_startup_pull_use_the_named_profile() {
     let mint_dir = temp_dir("runtime-mint");
     let runtime = crate::runtime::build_runtime(
         Config {
-            data_dir: mint_dir.clone(),
+            data_dir: mint_dir.to_path_buf(),
             networks: vec![],
             enable_inbound: false,
             broadcast_options: profile_map(),
@@ -129,7 +119,6 @@ async fn options51_runtime_mint_and_startup_pull_use_the_named_profile() {
     assert_selected_profile(&minted);
     runtime.broadcasts.shutdown().await.unwrap();
     runtime.manager.shutdown().await;
-    let _ = std::fs::remove_dir_all(&mint_dir);
 
     let source_dir = temp_dir("startup-pull");
     let mut sources = BTreeMap::new();
@@ -145,7 +134,7 @@ async fn options51_runtime_mint_and_startup_pull_use_the_named_profile() {
     );
     let runtime = crate::runtime::build_runtime(
         Config {
-            data_dir: source_dir.clone(),
+            data_dir: source_dir.to_path_buf(),
             bind: "127.0.0.1:0".parse().unwrap(),
             rtmp_bind: "127.0.0.1:0".parse().unwrap(),
             networks: vec![],
@@ -191,7 +180,6 @@ async fn options51_runtime_mint_and_startup_pull_use_the_named_profile() {
     assert_selected_profile(&broadcast);
     shutdown_tx.send(()).unwrap();
     server.await.unwrap();
-    let _ = std::fs::remove_dir_all(source_dir);
 }
 
 #[tokio::test]
@@ -199,7 +187,7 @@ async fn options51_unused_profile_does_not_mint_and_conflict_without_source_fail
     let unused_dir = temp_dir("unused-profile");
     let runtime = crate::runtime::build_runtime(
         Config {
-            data_dir: unused_dir.clone(),
+            data_dir: unused_dir.to_path_buf(),
             networks: vec![],
             enable_inbound: false,
             broadcast_options: profile_map(),
@@ -213,7 +201,6 @@ async fn options51_unused_profile_does_not_mint_and_conflict_without_source_fail
     assert!(!unused_dir.join("broadcasts").exists());
     runtime.broadcasts.shutdown().await.unwrap();
     runtime.manager.shutdown().await;
-    let _ = std::fs::remove_dir_all(&unused_dir);
 
     let conflict_dir = temp_dir("profile-conflict");
     let registry = crate::broadcast::BroadcastRegistry::with_persist(
@@ -229,7 +216,7 @@ async fn options51_unused_profile_does_not_mint_and_conflict_without_source_fail
     registry.shutdown().await.unwrap();
     let error = crate::runtime::build_runtime(
         Config {
-            data_dir: conflict_dir.clone(),
+            data_dir: conflict_dir.to_path_buf(),
             networks: vec![],
             enable_inbound: false,
             broadcast_options: profile_map(),
@@ -246,7 +233,6 @@ async fn options51_unused_profile_does_not_mint_and_conflict_without_source_fail
     assert!(conflict_dir
         .join("broadcasts/synthetic-origin.json")
         .exists());
-    let _ = std::fs::remove_dir_all(conflict_dir);
 }
 
 #[tokio::test]
@@ -257,7 +243,7 @@ async fn options51_invalid_enumeration_and_legacy_capacity_fail_before_identity(
     std::fs::write(records.join("synthetic-origin.json"), b"not-json").unwrap();
     let invalid_error = crate::runtime::build_runtime(
         Config {
-            data_dir: invalid_dir.clone(),
+            data_dir: invalid_dir.to_path_buf(),
             broadcast_options: profile_map(),
             networks: vec![],
             enable_inbound: false,
@@ -271,13 +257,12 @@ async fn options51_invalid_enumeration_and_legacy_capacity_fail_before_identity(
     .to_string();
     assert_eq!(invalid_error, "broadcast_state_invalid");
     assert!(!invalid_dir.join("identity.seed").exists());
-    let _ = std::fs::remove_dir_all(&invalid_dir);
 
     let enumeration_dir = temp_dir("enumeration-failure");
     std::fs::write(enumeration_dir.join("broadcasts"), b"not-a-directory").unwrap();
     let enumeration_error = crate::runtime::build_runtime(
         Config {
-            data_dir: enumeration_dir.clone(),
+            data_dir: enumeration_dir.to_path_buf(),
             networks: vec![],
             enable_inbound: false,
             ..Config::default()
@@ -290,7 +275,6 @@ async fn options51_invalid_enumeration_and_legacy_capacity_fail_before_identity(
     .to_string();
     assert_eq!(enumeration_error, "broadcast_persistence_failed");
     assert!(!enumeration_dir.join("identity.seed").exists());
-    let _ = std::fs::remove_dir_all(&enumeration_dir);
 
     let capacity_dir = temp_dir("legacy-capacity");
     let registry = crate::broadcast::BroadcastRegistry::with_persist_and_options(
@@ -308,7 +292,7 @@ async fn options51_invalid_enumeration_and_legacy_capacity_fail_before_identity(
     registry.shutdown().await.unwrap();
     let capacity_error = crate::runtime::build_runtime(
         Config {
-            data_dir: capacity_dir.clone(),
+            data_dir: capacity_dir.to_path_buf(),
             seed_store_bytes: 131_071,
             networks: vec![],
             enable_inbound: false,
@@ -322,7 +306,6 @@ async fn options51_invalid_enumeration_and_legacy_capacity_fail_before_identity(
     .to_string();
     assert_eq!(capacity_error, "broadcast_store_too_small");
     assert!(!capacity_dir.join("identity.seed").exists());
-    let _ = std::fs::remove_dir_all(capacity_dir);
 }
 
 #[tokio::test]
@@ -344,7 +327,7 @@ async fn options51_reload_rechecks_raw_profile_after_successful_preflight() {
     let persist = crate::broadcast_persist::BroadcastPersist::new(&dir);
     let before = persist.load("synthetic-origin").unwrap().unwrap();
     let config = Config {
-        data_dir: dir.clone(),
+        data_dir: dir.to_path_buf(),
         broadcast_options: profile_map(),
         networks: vec![],
         enable_inbound: false,
@@ -395,7 +378,6 @@ async fn options51_reload_rechecks_raw_profile_after_successful_preflight() {
     assert_eq!(after.next_piece, before.next_piece);
     assert_eq!(after.reserved_until, before.reserved_until);
     reload_registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
     assert_eq!(
         boxed_debug, "broadcast_options_conflict",
         "the reload error is boxed directly for runtime/CLI propagation"
@@ -418,7 +400,7 @@ async fn options51_configured_invalid_reload_error_has_sanitized_boxed_debug() {
     original_registry.shutdown().await.unwrap();
 
     let config = Config {
-        data_dir: dir.clone(),
+        data_dir: dir.to_path_buf(),
         broadcast_sources: BTreeMap::from([(
             "synthetic-origin".to_owned(),
             crate::broadcast_pull::BroadcastSourceConfig {
@@ -478,7 +460,6 @@ async fn options51_configured_invalid_reload_error_has_sanitized_boxed_debug() {
     assert_eq!(after.next_piece, before.next_piece);
     assert_eq!(after.reserved_until, before.reserved_until);
     reload_registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
     assert_eq!(
         boxed_debug, "broadcast_state_invalid",
         "configured invalid reload errors are boxed directly for runtime/CLI propagation"
@@ -492,7 +473,7 @@ async fn runtime_blocks_catalog_registration_in_private_mode() {
     for private in [false, true] {
         let dir = temp_dir("catalog-private");
         let mut config = Config {
-            data_dir: dir.clone(),
+            data_dir: dir.to_path_buf(),
             networks: vec![],
             enable_inbound: false,
             broadcast_options: BTreeMap::from([(
@@ -521,6 +502,5 @@ async fn runtime_blocks_catalog_registration_in_private_mode() {
         );
         runtime.broadcasts.shutdown().await.unwrap();
         runtime.manager.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

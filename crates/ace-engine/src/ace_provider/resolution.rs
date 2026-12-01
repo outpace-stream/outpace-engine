@@ -1508,8 +1508,8 @@ mod descriptor_fallback_tests {
 mod catalog_outage_tests {
     use super::*;
     use crate::ace_provider::descriptor_fallback::tests::{info, temp_dir};
-    use crate::test_dir::TestDir;
     use crate::start_failure::StartFailureKind;
+    use crate::test_dir::TestDir;
     use ace_swarm::resolve::ResolveFailureKind;
     use tokio::time::Instant;
 

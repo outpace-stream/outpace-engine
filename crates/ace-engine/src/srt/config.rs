@@ -274,12 +274,7 @@ mod tests {
             ));
             return;
         }
-        let directory = std::env::temp_dir().join(format!(
-            "outpace-srt-fifo-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir(&directory).unwrap();
+        let directory = crate::test_dir::TestDir::new("srt-fifo");
         let path = directory.join("fifo");
         let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
@@ -305,7 +300,6 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        std::fs::remove_dir_all(directory).unwrap();
         assert!(
             status.is_some_and(|s| s.success()),
             "FIFO validation must complete before the deadline; owned child reaped"
@@ -316,12 +310,7 @@ mod tests {
     #[test]
     fn secret_file_is_bounded_regular_private_and_never_printed() {
         use std::os::unix::fs::{symlink, PermissionsExt};
-        let directory = std::env::temp_dir().join(format!(
-            "outpace-srt-config-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir(&directory).unwrap();
+        let directory = crate::test_dir::TestDir::new("srt-config");
         let file = directory.join("passphrase");
         let secret = b"synthetic-test-passphrase";
         std::fs::write(&file, secret).unwrap();
@@ -354,11 +343,10 @@ mod tests {
             config.prepare(true),
             Err(ConfigError::UnsafeSecret)
         ));
-        config.passphrase_file = Some(directory.clone());
+        config.passphrase_file = Some(directory.to_path_buf());
         assert!(matches!(
             config.prepare(true),
             Err(ConfigError::UnsafeSecret)
         ));
-        std::fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -1,7 +1,7 @@
 //! Persistence contract tests against the real filesystem implementation.
 
-use crate::test_dir::TestDir;
 use super::{BroadcastPersist, PersistOperation, PersistedBroadcast, TestPersistIo};
+use crate::test_dir::TestDir;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

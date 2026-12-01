@@ -28,15 +28,14 @@ async fn status_line(address: SocketAddr, host: &str) -> String {
 async fn served_listener_refuses_rebound_host_names() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir =
-                std::env::temp_dir().join(format!("outpace-host-guard-{}", rand::random::<u64>()));
+            let dir = crate::test_dir::TestDir::absent("host-guard");
             let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = probe.local_addr().unwrap();
             let runtime = build_runtime(
                 Config {
                     bind: address,
                     rtmp_bind: "127.0.0.1:0".parse().unwrap(),
-                    data_dir: dir.clone(),
+                    data_dir: dir.to_path_buf(),
                     networks: vec![],
                     enable_inbound: false,
                     seed_ttl_secs: 0,
@@ -75,7 +74,6 @@ async fn served_listener_refuses_rebound_host_names() {
                 .expect("the runtime must shut down")
                 .unwrap()
                 .unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
             assert!(refused.starts_with("HTTP/1.1 403 "), "{refused}");
             assert!(allowed.starts_with("HTTP/1.1 200 "), "{allowed}");
         })

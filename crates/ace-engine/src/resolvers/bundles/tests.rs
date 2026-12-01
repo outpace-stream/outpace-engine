@@ -1,10 +1,10 @@
 //! Bundle sources and the imported store, against the specification's synthetic signed bundle
 //! (`tests/vectors/open-resolver/signed.resolver-bundle`, §11.6).
 
-use crate::test_dir::TestDir;
 use super::*;
 use crate::resolvers::tests::PLACEHOLDER_ID;
 use crate::resolvers::{Answer, ResolverSettings, BUNDLE_SOURCE};
+use crate::test_dir::TestDir;
 use ace_resolve::Namespace;
 
 const SIGNED: &[u8] =

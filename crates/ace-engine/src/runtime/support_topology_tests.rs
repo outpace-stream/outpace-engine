@@ -129,15 +129,13 @@ async fn topology(supervised: bool, decoder_unready: bool, restart_cache: Option
         restart_cache.is_none() || parent_dir.is_some(),
         "restart fixtures require launcher-owned temporary directory"
     );
+    let owned_dir = parent_dir
+        .is_none()
+        .then(|| crate::test_dir::TestDir::new("support-topology"));
     let dir = parent_dir
         .clone()
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!(
-                "outpace-support-topology-{}",
-                rand::random::<u64>()
-            ))
-        });
+        .unwrap_or_else(|| owned_dir.as_deref().unwrap().to_path_buf());
     std::fs::create_dir_all(&dir).unwrap();
     let auth = ace_wire::live_auth::LiveSourceAuth::generate();
     let mut fields = BTreeMap::new();
@@ -461,9 +459,6 @@ async fn topology(supervised: bool, decoder_unready: bool, restart_cache: Option
     }
     let removed = !registry.serves(&info.infohash);
     drop(lease);
-    if parent_dir.is_none() {
-        std::fs::remove_dir_all(dir).unwrap();
-    }
     crate::alog!(
         "[support-fixture] {}",
         serde_json::json!({"supervised":supervised,"decoder_unready":decoder_unready,"before":before,"active":active,"after":resource_snapshot(),"cleanup_us":cleanup_us})

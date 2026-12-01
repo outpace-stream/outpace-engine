@@ -157,7 +157,6 @@ fn sequence_numbers_survive_a_restart_with_an_earlier_clock() {
     // A corrupt store is an error, not a silent reset.
     std::fs::write(dir.join(SEQ_FILE), b"{").unwrap();
     assert!(publisher().with_seq_store(&dir).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -235,14 +234,8 @@ fn labels_are_claimed_once_and_released_by_their_own_claim() {
     assert!(publisher.claim("three", Some("news")).is_ok());
 }
 
-fn tmp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "outpace-keyname-{tag}-{}-{:x}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn tmp_dir(tag: &str) -> crate::test_dir::TestDir {
+    crate::test_dir::TestDir::new(&format!("keyname-{tag}"))
 }
 
 #[test]
@@ -268,7 +261,6 @@ fn the_seed_is_created_once_and_survives_restarts() {
             io::ErrorKind::PermissionDenied
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -291,7 +283,6 @@ fn a_corrupt_seed_is_an_error_never_replaced() {
         io::ErrorKind::InvalidData
     );
     assert_eq!(std::fs::read(seed_path(&dir)).unwrap(), b"not hex\n");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -317,5 +308,4 @@ fn a_seed_written_meanwhile_is_kept_not_replaced() {
         })
         .count();
     assert_eq!(leftovers, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }

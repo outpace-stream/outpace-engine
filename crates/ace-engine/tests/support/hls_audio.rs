@@ -255,6 +255,15 @@ pub fn require_synthetic_tools() -> Result<SyntheticTools, String> {
     Ok(SyntheticTools { ffmpeg, ffprobe })
 }
 
+/// Removes the generated source directory on every exit path, including FFmpeg failures.
+struct RemoveDir(std::path::PathBuf);
+
+impl Drop for RemoveDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub fn generate_case(tools: &SyntheticTools, case: AudioCase) -> Result<SyntheticCase, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -264,6 +273,7 @@ pub fn generate_case(tools: &SyntheticTools, case: AudioCase) -> Result<Syntheti
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).map_err(|e| format!("create temp dir: {e}"))?;
+    let _remove_dir = RemoveDir(dir.clone());
     let transport_path = dir.join("source.ts");
     let video_path = dir.join("source.m2v");
     let duration = "10";
@@ -344,7 +354,6 @@ pub fn generate_case(tools: &SyntheticTools, case: AudioCase) -> Result<Syntheti
         std::fs::read(&transport_path).map_err(|e| format!("read generated TS: {e}"))?;
     let video_elementary =
         std::fs::read(&video_path).map_err(|e| format!("read source video: {e}"))?;
-    let _ = std::fs::remove_dir_all(&dir);
     Ok(SyntheticCase {
         transport,
         video_elementary,

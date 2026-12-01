@@ -160,9 +160,7 @@ mod tests {
 
     #[test]
     fn prepare_reuses_a_persisted_device_id_without_installing() {
-        let dir =
-            std::env::temp_dir().join(format!("outpace-identity-prepare-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::TestDir::absent("identity-prepare");
         let id = [0x22; 20];
         write_acestream_device_id(&dir, &id).unwrap();
         let settings = enabled("0123456789abcdef0123456789abcdef01234567");
@@ -171,7 +169,6 @@ mod tests {
         assert_eq!(resolved.identity.device_id, id);
         assert_eq!(resolved.persist_device_id, None);
         assert!(engine_profile::identity().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

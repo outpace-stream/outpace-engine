@@ -286,18 +286,14 @@ mod tests {
 
     #[tokio::test]
     async fn conflicting_support_configuration_has_no_runtime_filesystem_effects() {
-        let root = std::env::temp_dir().join(format!(
-            "outpace-support-config-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
+        let root = crate::test_dir::TestDir::absent("support-config");
         let config = crate::config::Config {
             support_sources: SupportSources::parse(Some(r#"{"source":"local:synthetic"}"#))
                 .unwrap(),
             networks: Vec::new(),
             enable_inbound: false,
             enable_seeding: false,
-            data_dir: root.clone(),
+            data_dir: root.to_path_buf(),
             cache_dir: root.join("cache"),
             ..Default::default()
         };
@@ -311,9 +307,6 @@ mod tests {
             }
         };
         let wrote_files = root.exists();
-        if wrote_files {
-            std::fs::remove_dir_all(&root).unwrap();
-        }
         assert!(
             refused,
             "runtime must reject support configuration before startup"

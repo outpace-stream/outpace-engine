@@ -1,11 +1,11 @@
 //! Export from the local stores and import of the result, round trip. The saved-descriptor
 //! store keeps its file on Unix only, so the tests that need one are Unix-only too.
 
-use crate::test_dir::TestDir;
 use super::*;
 #[cfg(unix)]
 use crate::ace_provider::descriptor_fallback::DescriptorFallback;
 use crate::resolvers::bundles::import;
+use crate::test_dir::TestDir;
 
 fn temp_dir() -> TestDir {
     TestDir::absent("descriptor-bundles")

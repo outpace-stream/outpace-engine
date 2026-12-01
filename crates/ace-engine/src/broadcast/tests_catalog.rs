@@ -1,9 +1,9 @@
 //! Opt-in catalog registration of announced broadcasts. The registrar is stubbed: these tests
 //! never contact a catalog.
 
-use crate::test_dir::TestDir;
 use super::{BroadcastRegistry, CatalogRegistration, RegistrarFuture};
 use crate::config::CacheType;
+use crate::test_dir::TestDir;
 use ace_swarm::listen::SeedRegistry;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
