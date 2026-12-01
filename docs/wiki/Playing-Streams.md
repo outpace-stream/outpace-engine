@@ -22,7 +22,7 @@ Examples use `http://127.0.0.1:6878` and the placeholder id
 | Transport file (`.acelive` / `.torrent` URL) | via the compat `url=` selector or `outpace play <url>` | Fetched over HTTP(S) with a 1 MiB limit, no redirects, and private addresses refused. |
 | Magnet (`magnet:?xt=urn:btih:...`) | via compat `magnet=` or `outpace play` | Reduced to its infohash, then treated like an infohash. BitTorrent v2 magnets aren't supported. |
 | Local descriptor | `/streams/ace/local%3A<alias>` | [Private Peer Mode](Private-Peer-Mode) only. |
-| Key name (`key:<public key>[/<label>]`) | `/streams/ace/key:<public key>~<label>` | (edge) A name a broadcaster owns ([Key names](Broadcasting#key-names)). Resolved through the BitTorrent DHT and your [open resolvers](Resolvers#key-names), and checked against the owner's signature. Not in private peer mode. |
+| Key name (`key:<public key>[/<label>]`) | `/streams/ace/key:<public key>~<label>` | (from v1.5.0) A name a broadcaster owns ([Key names](Broadcasting#key-names)). Resolved through the BitTorrent DHT and your [open resolvers](Resolvers#key-names), and checked against the owner's signature. Not in private peer mode. |
 
 A bare 40-hex id on `/streams/ace/` always means a **content id**. Use `ih:<infohash>` for an
 infohash; there is no silent fallback from one to the other.
@@ -108,9 +108,9 @@ A status response looks like this:
 | `buffer_ms` | Media queued on the **server**. It isn't the player's buffer and can correctly be near zero. |
 | `uploaded`, `peers_served` | What you have uploaded to other peers. |
 | `recovery` | Counters for reconnects, pool rebuilds, skipped gaps and rejected pieces. Rising numbers mean a struggling swarm. |
-| `lag` | How far behind the live edge the stream is, for live streams. `head_pieces` counts pieces between what Outpace needs next (`cursor`) and the live edge its peers agree on (`head`; before playback starts a single peer's claim can set it); `request_pieces` does the same for the furthest piece it may ask for (`request_head`). `head_ms` turns `head_pieces` into an estimated duration, or is `null` until one can be measured. `lag` is `null` until the stream has a live position. From `edge` (not yet in a numbered release). |
+| `lag` | How far behind the live edge the stream is, for live streams. `head_pieces` counts pieces between what Outpace needs next (`cursor`) and the live edge its peers agree on (`head`; before playback starts a single peer's claim can set it); `request_pieces` does the same for the furthest piece it may ask for (`request_head`). `head_ms` turns `head_pieces` into an estimated duration, or is `null` until one can be measured. `lag` is `null` until the stream has a live position. From v1.5.0. |
 | `metadata` | Title, advertised bitrate (bits/s) and categories from the descriptor, or `null`, `null` and `[]`. |
-| `resolution` | Where the stream's descriptor came from. `source` is `catalog` (the AceStream catalog, or descriptors it gave earlier), `peer` (the opt-in [raw-hash peer fallback](Configuration#discovery-trackers-and-resolution)), `resolver` (an [open resolver](Resolvers) you configured), `bundle` (a [bundle](Resolvers#bundles) you imported or listed), `broadcast` (your own broadcast), `local` (a `local:` descriptor) or `transport-url`. `namespace` is `acestream` for a content id, `btih` for an infohash, or `null`. `saved_age_s` is set when the catalog was unreachable and Outpace used the descriptor it saved for this id that many seconds ago; otherwise `null`. `resolution` is only in replies from a running session, where it is present from the start, also while the stream is still connecting or buffering. It is absent from the short record replies: while the stream resolves, while the start is still connecting before a session exists, after a failed start, and after the stream has [ended](#after-a-stream-ends). From `edge` (not yet in a numbered release). |
+| `resolution` | Where the stream's descriptor came from. `source` is `catalog` (the AceStream catalog, or descriptors it gave earlier), `peer` (the opt-in [raw-hash peer fallback](Configuration#discovery-trackers-and-resolution)), `resolver` (an [open resolver](Resolvers) you configured), `bundle` (a [bundle](Resolvers#bundles) you imported or listed), `broadcast` (your own broadcast), `local` (a `local:` descriptor) or `transport-url`. `namespace` is `acestream` for a content id, `btih` for an infohash, or `null`. `saved_age_s` is set when the catalog was unreachable and Outpace used the descriptor it saved for this id that many seconds ago; otherwise `null`. `resolution` is only in replies from a running session, where it is present from the start, also while the stream is still connecting or buffering. It is absent from the short record replies: while the stream resolves, while the start is still connecting before a session exists, after a failed start, and after the stream has [ended](#after-a-stream-ends). From v1.5.0. |
 | `normalization` | Audio-conversion state when [live audio normalisation](HLS-Output#audio-normalisation) is on, otherwise `null`. |
 
 #### Start phase
@@ -383,7 +383,7 @@ http://127.0.0.1:6878/ace/manifest.m3u8?id=0123456789abcdef0123456789abcdef01234
 
 Selectors are tried in this order: `content_id`, `infohash`, `id` (an alias for `content_id`),
 `url`, `magnet`. A [key name](#what-you-can-play) is accepted in `content_id`, `infohash` or `id`
-(edge), and takes precedence there. URL-encode `url=` and `magnet=` values.
+(from v1.5.0), and takes precedence there. URL-encode `url=` and `magnet=` values.
 
 ### Audio language
 

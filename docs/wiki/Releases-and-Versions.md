@@ -28,7 +28,7 @@ for scope, upgrades and validation limits.
 - **Curated notes:** for releases that have them, in
   [`docs/releases/`](https://github.com/outpace-stream/outpace-engine/tree/main/docs/releases)
   (including `1.0.0.md`, `1.0.1.md`, `1.0.2.md`, `1.0.3.md`, `1.1.0.md`, `1.2.0.md`, `1.2.1.md`,
-  `1.3.0.md` and `1.4.0.md`).
+  `1.3.0.md`, `1.4.0.md` and `1.5.0.md`).
 - **Milestones:** <https://github.com/outpace-stream/outpace-engine/milestones> track what each
   version covers.
 
@@ -64,6 +64,38 @@ build.
 | `edge` | With every merge to `main` | amd64 | Testing unreleased features. |
 | `sha-<commit>` | No | amd64 | Pinning one specific `main` build. |
 
+## v1.5.0 changes
+
+A minor release. Read the [upgrade and rollback notes](https://github.com/outpace-stream/outpace-engine/blob/main/docs/releases/1.5.0.md#upgrade-and-rollback)
+first if anything reaches the HTTP API by a DNS name, or if you upload on a metered link:
+
+- **The HTTP API refuses unknown public host names** to block DNS rebinding. IP addresses,
+  `localhost`, single-label and `.local`/`.lan` names keep working; add other names to
+  `OUTPACE_ALLOWED_HOSTS`. See [Allowed host names](Configuration#allowed-host-names) (#593).
+- A non-UTF-8 value in an `OUTPACE_*` variable stops startup instead of being ignored; path
+  variables accept any bytes (#682).
+- Live playback replaces peers that lag behind the live edge, probing fresher ones first, and
+  looks for new peers when its only one stalls (#605, #609, #631, #634). With seeding on, live
+  peers are told about each stored piece and can download from you (#591). Opt-in
+  `OUTPACE_ADOPT_INBOUND` lets an inbound peer become a download source; see
+  [Inbound peers as download sources](Seeding-and-Peers#inbound-peers-as-download-sources) (#594).
+- HLS-origin catalog entries hand off by infohash and magnet too, and local-engine aliases are
+  followed (#580, #590). Opt-in `OUTPACE_HLS_AS_TS` serves them from `/ace/getstream` as
+  MPEG-TS; see [HLS-as-TS output](Managed-HLS-Origins#hls-as-ts-output) (#595, #603).
+- [Catalog hosts](Configuration#catalog-hosts) are configurable with `OUTPACE_CATALOG_HOSTS`,
+  lookups are staggered, and a catalog outage is remembered for every saved id (#576, #619, #629).
+- Opt-in [open resolvers](Resolvers), descriptor bundles (`outpace descriptors`) and relay mode
+  (`OUTPACE_RESOLVER_BIND`) find descriptors when the catalog is blocked (#622, #624, #630, #632).
+- Broadcasts can opt into [key names](Broadcasting#key-names) published in the DHT (#633, #668)
+  and into [catalog registration](Broadcasting#registering-with-the-acestream-catalog) one at a
+  time with `--register` (#583).
+- Stream status adds `idle_ms`, `stalled`, the `ended` phase with a `reason`, `lag` and
+  `resolution`; see [Watching a stream's status](Playing-Streams#watching-a-streams-status)
+  (#588, #607, #622).
+- Native VOD routes play one file of a multi-file torrent with `?index=N`; see
+  [Multi-file VOD](Playing-Streams#multi-file-vod) (#581).
+- Windows binaries no longer need the Visual C++ Redistributable (#587).
+
 ## v1.4.0 changes
 
 A minor release. Read the [upgrade and rollback notes](https://github.com/outpace-stream/outpace-engine/blob/main/docs/releases/1.4.0.md#upgrade-and-rollback)
@@ -88,7 +120,7 @@ first if you use the disk cache or expose the HTTP API beyond loopback:
 - Known limit: an [HLS-origin](Managed-HLS-Origins#default-direct-handoff) entry in the AceStream
   catalog plays only through its content ID, not its infohash or a magnet (#569). A compat
   `url=` selector that points directly at an HLS-origin transport descriptor can still be
-  handed off. Later builds lift this limit; see
+  handed off. 1.5.0 lifts this limit; see
   [Managed HLS Origins](Managed-HLS-Origins#default-direct-handoff).
 
 ## v1.3.0 changes

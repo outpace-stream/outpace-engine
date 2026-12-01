@@ -35,7 +35,7 @@ These settings decide what the daemon exposes to the network. Change them delibe
 | `OUTPACE_BIND` | `127.0.0.1:6878` (container: `0.0.0.0:6878`) | HTTP API and playback. No authentication. |
 | `OUTPACE_RTMP_BIND` | `127.0.0.1:1935` (container: `0.0.0.0:1935`) | RTMP broadcast ingest. Always listening. |
 | `OUTPACE_SRT_BIND` | unset (off) | Encrypted SRT ingest on UDP, in SRT-enabled builds only. |
-| `OUTPACE_RESOLVER_BIND` | unset (off) | (edge) The [resolver relay](Resolvers#running-a-relay): the open resolver API `/v1` on its own listener. Bearer tokens are required on any address other than loopback; without them the daemon refuses to start. Plain HTTP: add TLS with a reverse proxy. |
+| `OUTPACE_RESOLVER_BIND` | unset (off) | (from v1.5.0) The [resolver relay](Resolvers#running-a-relay): the open resolver API `/v1` on its own listener. Bearer tokens are required on any address other than loopback; without them the daemon refuses to start. Plain HTTP: add TLS with a reverse proxy. |
 | `OUTPACE_PEER_LISTEN` | `0.0.0.0:8621` | Inbound peer port on **all interfaces**. Used when inbound serving is on. |
 | `OUTPACE_ENABLE_INBOUND` | `true` | Accept inbound peers and announce yourself to trackers and the DHT. |
 | `OUTPACE_ENABLE_SEEDING` | `true` | Upload to peers you connect to. |
@@ -55,7 +55,7 @@ The **Avail.** column shows where each setting is available:
 
 - **all**: every release, v1.0.0 and later. Earlier 0.x tags were development builds and
   aren't supported; see [Releases and Versions](Releases-and-Versions).
-- **1.1.0**, **1.2.0**, **1.3.0**, **1.4.0**: that release and later, also in `edge` and builds
+- **1.1.0**, **1.2.0**, **1.3.0**, **1.4.0**, **1.5.0**: that release and later, also in `edge` and builds
   from `main`. Earlier releases ignore these variables.
 - **srt build**: v1.0.0 and later, only in binaries built with the `srt` feature.
 - **edge**: current `main` and the `edge` image, not yet in a numbered release.
@@ -66,10 +66,10 @@ The **Avail.** column shows where each setting is available:
 | --- | --- | --- | --- | --- |
 | `OUTPACE_BIND` | `127.0.0.1:6878` | socket address | all | HTTP API, playback, HLS and ingest. Set `0.0.0.0:6878` to reach it from other machines, and protect it with a firewall or proxy first. Anyone who can reach it can see the IP address of every viewer in `/streams` (see [Playing Streams](Playing-Streams#who-is-watching)). [Casting](Casting) needs a LAN-reachable address here: on loopback, `play` fails with `409 loopback_bind`. |
 | `OUTPACE_RTMP_BIND` | `127.0.0.1:1935` | socket address | all | RTMP ingest for [broadcasting](Broadcasting). Use port `0` for a random local port if you never use RTMP. |
-| `OUTPACE_RESOLVER_BIND` | unset (off) | socket address | edge | The [resolver relay](#resolver-relay) listener. Off unless set. |
+| `OUTPACE_RESOLVER_BIND` | unset (off) | socket address | 1.5.0 | The [resolver relay](#resolver-relay) listener. Off unless set. |
 | `OUTPACE_PEER_LISTEN` | `0.0.0.0:8621` | socket address | all | TCP peer listener. Its port is also the port Outpace announces, so the router's external port must match. See [NAT and Port Mapping](NAT-and-Port-Mapping). |
-| `OUTPACE_ALLOWED_HOSTS` | unset | comma-separated host names, `*.suffix`, or `*` | edge | Extra `Host` names the HTTP API answers, such as a reverse proxy's public name. See [Allowed host names](#allowed-host-names). |
-| `OUTPACE_HOST_CHECK` | `default` | `default` or `strict` | edge | `strict` stops answering single-label and local-suffix names that aren't in `OUTPACE_ALLOWED_HOSTS`. See [Allowed host names](#allowed-host-names). |
+| `OUTPACE_ALLOWED_HOSTS` | unset | comma-separated host names, `*.suffix`, or `*` | 1.5.0 | Extra `Host` names the HTTP API answers, such as a reverse proxy's public name. See [Allowed host names](#allowed-host-names). |
+| `OUTPACE_HOST_CHECK` | `default` | `default` or `strict` | 1.5.0 | `strict` stops answering single-label and local-suffix names that aren't in `OUTPACE_ALLOWED_HOSTS`. See [Allowed host names](#allowed-host-names). |
 
 SRT listener settings are under [Broadcasting and ingest](#broadcasting-and-ingest).
 
@@ -154,7 +154,7 @@ have been tuned against real swarms.
 | `OUTPACE_REQUEST_TIMEOUT_MS` | `1500` | ms, at least 1, below the stale timeout | all | How long to wait for one piece before asking another peer. Raising it turns a short hiccup into a visible gap. |
 | `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS` | `12000` | ms, at least 1 | all | No progress from any peer for this long rebuilds the peer pool. Don't lower it much: discovery needs this margin. |
 | `OUTPACE_REQUEST_CHECK_INTERVAL_MS` | `1000` | ms, at least 1, no more than the request timeout | all | How often outstanding requests are checked. |
-| `OUTPACE_MAX_ACTIVE_UPSTREAMS` | `4` | 1–256 | all | Peers one stream downloads from at the same time. From `edge` (not yet in a numbered release), a full pool can probe a candidate while keeping its current peers. A candidate that can serve the next piece, advertises a fresher window and has unchoked Outpace can replace a lagging upstream. See [stalls and gaps](Troubleshooting#stalls-and-gaps-during-playback). |
+| `OUTPACE_MAX_ACTIVE_UPSTREAMS` | `4` | 1–256 | all | Peers one stream downloads from at the same time. From v1.5.0, a full pool can probe a candidate while keeping its current peers. A candidate that can serve the next piece, advertises a fresher window and has unchoked Outpace can replace a lagging upstream. See [stalls and gaps](Troubleshooting#stalls-and-gaps-during-playback). |
 | `OUTPACE_MAX_PARALLEL_CONNECT` | `12` | 1–1024 | all | Transport slots used to find upstreams, including pending dials and connections awaiting admission. A full-pool probe uses one of these slots. |
 | `OUTPACE_MAX_PIECE_ADVANCE` | `256` | 1–16384 | all | Pieces scheduled in one forward step. |
 | `OUTPACE_MAX_REASM_PIECES_AHEAD` | `512` | at least `OUTPACE_MAX_PIECE_ADVANCE`, at most 65536 | all | Pieces accepted ahead of the playback cursor. |
@@ -201,7 +201,7 @@ Off by default. See [Timeshift](Timeshift).
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
 | `OUTPACE_MANAGED_HLS` | `false` | boolean | all | Serve descriptors that point at an HTTP(S) HLS origin through a local relay instead of redirecting the player to the origin. The daemon then fetches public origin URLs itself. See [Managed HLS Origins](Managed-HLS-Origins). |
-| `OUTPACE_HLS_AS_TS` | `false` | boolean | edge | Serve such origins from `/ace/getstream` as one MPEG-TS body, for clients that only accept TS. Only `getstream` changes; it takes precedence over the relay there. The daemon then fetches public origin URLs itself. See [HLS-as-TS output](Managed-HLS-Origins#hls-as-ts-output). |
+| `OUTPACE_HLS_AS_TS` | `false` | boolean | 1.5.0 | Serve such origins from `/ace/getstream` as one MPEG-TS body, for clients that only accept TS. Only `getstream` changes; it takes precedence over the relay there. The daemon then fetches public origin URLs itself. See [HLS-as-TS output](Managed-HLS-Origins#hls-as-ts-output). |
 
 ## Casting
 
@@ -215,12 +215,12 @@ See [Broadcasting](Broadcasting).
 
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
-| `OUTPACE_BROADCAST_OPTIONS` | `{}` | JSON object, at most 64 names and 262144 bytes | all | Per-broadcast title, bitrate, piece size, quality and categories, applied when a broadcast identity is created. From edge, also `register`, which opts one broadcast into catalog registration when it is created or resumed (ignored in private peer mode). |
+| `OUTPACE_BROADCAST_OPTIONS` | `{}` | JSON object, at most 64 names and 262144 bytes | all | Per-broadcast title, bitrate, piece size, quality and categories, applied when a broadcast identity is created. From v1.5.0, also `register`, which opts one broadcast into catalog registration when it is created or resumed (ignored in private peer mode). |
 | `OUTPACE_BROADCAST_SOURCES` | `{}` | JSON object, at most 64 names and 256 KiB | all | HTTP(S) MPEG-TS sources to pull from and broadcast at startup. URLs can contain tokens, so treat this as a secret. An explicitly empty value is an error. |
-| `OUTPACE_BROADCAST_CATALOG_REGISTER` | `false` | boolean | 1.3.0 | Register each public broadcast with the AceStream catalog, as the original engine does, so its catalog `acestream://` id plays on stock clients. Sends the transport descriptor to the catalog operator. Ignored in private peer mode. When off, broadcasts can still opt in one at a time (edge): `outpace broadcast <name> --register`, `POST /broadcast/<name>/register` or a profile's `register` key. Turning the flag off doesn't clear such a saved choice. See [Broadcasting](Broadcasting#registering-with-the-acestream-catalog). |
-| `OUTPACE_BROADCAST_KEY_NAMES` | `false` | boolean | edge | Give every broadcast a self-certifying `key:` name, published in the BitTorrent DHT and kept across restarts. The ed25519 seed is created as `key-name.ed25519` in the data directory (owner-only) on first use; an unreadable or world-readable seed stops startup. Ignored in private peer mode. When off, broadcasts can still opt in one at a time: `outpace broadcast <name> --key-name` or a profile's `key_name`/`key_label`. See [Broadcasting](Broadcasting#key-names). |
+| `OUTPACE_BROADCAST_CATALOG_REGISTER` | `false` | boolean | 1.3.0 | Register each public broadcast with the AceStream catalog, as the original engine does, so its catalog `acestream://` id plays on stock clients. Sends the transport descriptor to the catalog operator. Ignored in private peer mode. When off, broadcasts can still opt in one at a time (from v1.5.0): `outpace broadcast <name> --register`, `POST /broadcast/<name>/register` or a profile's `register` key. Turning the flag off doesn't clear such a saved choice. See [Broadcasting](Broadcasting#registering-with-the-acestream-catalog). |
+| `OUTPACE_BROADCAST_KEY_NAMES` | `false` | boolean | 1.5.0 | Give every broadcast a self-certifying `key:` name, published in the BitTorrent DHT and kept across restarts. The ed25519 seed is created as `key-name.ed25519` in the data directory (owner-only) on first use; an unreadable or world-readable seed stops startup. Ignored in private peer mode. When off, broadcasts can still opt in one at a time: `outpace broadcast <name> --key-name` or a profile's `key_name`/`key_label`. See [Broadcasting](Broadcasting#key-names). |
 | `OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE` | off | exact `1` | all | Let broadcast pull sources use private, loopback, CGNAT and IPv6 ULA addresses. Link-local and cloud-metadata addresses stay blocked. |
-| `OUTPACE_TRACKERS` | built-in public tracker | comma-separated URLs, at most 64 kept | all | Trackers written into **new** broadcast descriptors and used for their announcements. When set, it fully replaces the default. Outpace itself only announces to lowercase `udp://` entries. Existing broadcasts keep the trackers they were created with. From `edge` (not yet in a numbered release) the entries are also asked, after the built-in tracker, when this daemon or `outpace play` resolves a content id through `OUTPACE_BEP9_CONTENT_ID_FALLBACK`. |
+| `OUTPACE_TRACKERS` | built-in public tracker | comma-separated URLs, at most 64 kept | all | Trackers written into **new** broadcast descriptors and used for their announcements. When set, it fully replaces the default. Outpace itself only announces to lowercase `udp://` entries. Existing broadcasts keep the trackers they were created with. From v1.5.0 the entries are also asked, after the built-in tracker, when this daemon or `outpace play` resolves a content id through `OUTPACE_BEP9_CONTENT_ID_FALLBACK`. |
 | `OUTPACE_SRT_BIND` | unset (off) | numeric socket address | srt build | Turns on the SRT listener (UDP), for example `127.0.0.1:9000`. Starting a non-SRT build with this set fails. |
 | `OUTPACE_SRT_PASSPHRASE_FILE` | unset | absolute file path | srt build | Required with `OUTPACE_SRT_BIND`. The file holds a 10–79 byte passphrase, is owned by the daemon user, and has no group or other permissions. |
 | `OUTPACE_SRT_LATENCY_MS` | `120` | 20–2000 | srt build | SRT receiver latency. |
@@ -234,7 +234,7 @@ See [Seeding and Peers](Seeding-and-Peers).
 | --- | --- | --- | --- | --- |
 | `OUTPACE_ENABLE_SEEDING` | `true` | boolean | all | Answer piece requests from peers you downloaded from. |
 | `OUTPACE_ENABLE_INBOUND` | `true` | boolean | all | Run the peer listener on `OUTPACE_PEER_LISTEN`, serve inbound peers and announce to trackers and the DHT. Set both this and seeding to `0` for download-only. Defaults to off, and can't be `1`, with `OUTPACE_PROXY_MODE=on`. |
-| `OUTPACE_ADOPT_INBOUND` | `false` | boolean | edge | Offer an inbound TCP peer to the live stream it asks for, as a download source, once that stream is sending media and when the peer's live window is at or past what the stream still needs. One per stream. Peers behind it, or that the stream doesn't take, are served as usual. Needs `OUTPACE_ENABLE_INBOUND`. See [inbound peers as download sources](Seeding-and-Peers#inbound-peers-as-download-sources). |
+| `OUTPACE_ADOPT_INBOUND` | `false` | boolean | 1.5.0 | Offer an inbound TCP peer to the live stream it asks for, as a download source, once that stream is sending media and when the peer's live window is at or past what the stream still needs. One per stream. Peers behind it, or that the stream doesn't take, are served as usual. Needs `OUTPACE_ENABLE_INBOUND`. See [inbound peers as download sources](Seeding-and-Peers#inbound-peers-as-download-sources). |
 | `OUTPACE_MAX_INBOUND` | `64` | integer (`0` acts as `1`) | all | Inbound connections kept open in total, including ones still handshaking. Extra connections close at once. |
 | `OUTPACE_MAX_INBOUND_PER_STREAM` | `16` | integer, `0` = no per-stream cap | all | Inbound connections admitted per stream. |
 | `OUTPACE_MAX_UNCHOKED` | `8` | integer | all | Peers per stream allowed to download from you at once, plus one rotating "optimistic" slot. `0` still allows the optimistic slot. |
@@ -320,9 +320,9 @@ See [Private Peer Mode](Private-Peer-Mode).
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
 | `OUTPACE_ACE_PEERS` | unset | comma-separated `IPv4:port` | all | Extra bootstrap peers tried on every live stream. In public mode malformed entries are skipped silently; in private mode they must be in the allowlist. For a content-id lookup through `OUTPACE_BEP9_CONTENT_ID_FALLBACK` they are not extra: when set, only they are asked, instead of trackers and the DHT. |
-| `OUTPACE_CATALOG_HOSTS` | the built-in hosts | comma-separated `host[:port]`, at most 8 entries | edge | Catalog endpoints tried in order for content-id and infohash lookups. See [Catalog hosts](#catalog-hosts). |
-| `OUTPACE_RESOLVERS` | unset | comma-separated entries, at most 4: `https://` URL (plain `http://` only to loopback) then optional `token-file=PATH`, `token-env=NAME`, `trust=acestream\|none`, `attesters=KEY[+KEY]`; or `file:///path` then optional `signer=KEY`, `trust=`, `attesters=` | edge | Open resolvers you run or trust, asked for content ids and infohashes after the catalog, the first one second later and each next one a second after that, so a blocked catalog no longer fails the start. `file://` entries read a [bundle](Resolvers#bundles) in place; without `signer=` they default to `trust=none`. The project runs none and sends nothing unless you set this. Fails startup in private mode. See [Resolvers](Resolvers). |
-| `OUTPACE_RESOLVER_ATTESTERS` | unset | comma-separated 64-hex ed25519 public keys | edge | Attestation keys trusted for content-id answers from any configured resolver or [bundle](Resolvers#bundles), whatever its `trust=` or `attesters=`. Keys a resolver lists in its `/v1/info` are never trusted on their own. Unset, a `trust=none` resolver is asked for infohashes only. Needs `OUTPACE_RESOLVERS` or an imported bundle. |
+| `OUTPACE_CATALOG_HOSTS` | the built-in hosts | comma-separated `host[:port]`, at most 8 entries | 1.5.0 | Catalog endpoints tried in order for content-id and infohash lookups. See [Catalog hosts](#catalog-hosts). |
+| `OUTPACE_RESOLVERS` | unset | comma-separated entries, at most 4: `https://` URL (plain `http://` only to loopback) then optional `token-file=PATH`, `token-env=NAME`, `trust=acestream\|none`, `attesters=KEY[+KEY]`; or `file:///path` then optional `signer=KEY`, `trust=`, `attesters=` | 1.5.0 | Open resolvers you run or trust, asked for content ids and infohashes after the catalog, the first one second later and each next one a second after that, so a blocked catalog no longer fails the start. `file://` entries read a [bundle](Resolvers#bundles) in place; without `signer=` they default to `trust=none`. The project runs none and sends nothing unless you set this. Fails startup in private mode. See [Resolvers](Resolvers). |
+| `OUTPACE_RESOLVER_ATTESTERS` | unset | comma-separated 64-hex ed25519 public keys | 1.5.0 | Attestation keys trusted for content-id answers from any configured resolver or [bundle](Resolvers#bundles), whatever its `trust=` or `attesters=`. Keys a resolver lists in its `/v1/info` are never trusted on their own. Unset, a `trust=none` resolver is asked for infohashes only. Needs `OUTPACE_RESOLVERS` or an imported bundle. |
 | `OUTPACE_BEP9_CONTENT_ID_FALLBACK` | `false` | boolean | all | If the catalog can't resolve a content id, ask peers for its metadata. Needed to play an Outpace broadcast's `acestream://` link from a **different** daemon. Peers come from the built-in tracker, the `udp://` entries of `OUTPACE_TRACKERS` and the DHT, or only from `OUTPACE_ACE_PEERS` when that is set (only from the allowed peers in private mode). Up to four are tried at once. See [Broadcasting](Broadcasting#watching-a-broadcast). |
 | `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` | `64` | integer `0`–`512`, `0` = off | 1.4.0 | How many content ids keep their last good catalog descriptor, so they still play while the catalog is unreachable. See [Last-known-good descriptors](#last-known-good-descriptors). |
 | `OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT` | off | exact `1` | all | Allow transport-file URLs on private, loopback or CGNAT hosts. Link-local, multicast and documentation ranges stay blocked. For self-hosted LAN swarms. |
@@ -330,19 +330,19 @@ See [Private Peer Mode](Private-Peer-Mode).
 
 ### Resolver relay
 
-From `edge`, `outpace serve` can also answer the open resolver API for your other devices,
+From v1.5.0, `outpace serve` can also answer the open resolver API for your other devices,
 from its own sources: the catalog, `OUTPACE_RESOLVERS` and, for key names, the DHT. It also
 accepts key names broadcasters publish to it. It is off unless
 `OUTPACE_RESOLVER_BIND` is set. See [Running a relay](Resolvers#running-a-relay).
 
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
-| `OUTPACE_RESOLVER_BIND` | unset (off) | socket address | edge | Where the relay listens, separately from `OUTPACE_BIND`. Any address other than loopback (including `0.0.0.0`) fails startup unless tokens are set. Setting any other `OUTPACE_RESOLVER_*` relay setting without it is an error. Fails startup in private mode. |
-| `OUTPACE_RESOLVER_TOKENS` | unset | comma-separated bearer tokens, 16–512 RFC 6750 characters each | edge | Tokens the relay accepts as `Authorization: Bearer …`. Once any token is set, every lookup needs one, on loopback too. Give each user their own. At most 1024 in total. Never logged. |
-| `OUTPACE_RESOLVER_TOKENS_FILE` | unset | path | edge | More tokens, one per line; blank lines and lines starting with `#` are skipped. Combined with `OUTPACE_RESOLVER_TOKENS`. |
-| `OUTPACE_RESOLVER_RATE` | `120` | integer `32`–`100000` | edge | Names per minute each token may look up, with bursts up to the same number. Each name in a batch counts, and each [published key name](Resolvers#publishing-to-a-relay) counts as 4. Without tokens, all callers share one allowance. Over the limit: `429` with `Retry-After`. |
-| `OUTPACE_RESOLVER_CACHE_ENTRIES` | `1024` | integer `0`–`16384`, `0` = off | edge | Answers the relay keeps, in memory and in `<OUTPACE_DATA_DIR>/resolver-relay` (owner-only; memory only on Windows), also capped at 16 MiB. Served while fresh, and served stale only after their source fails. [Published key names](Resolvers#publishing-to-a-relay) are kept here too, at most until their pointer expires (they can be evicted earlier when the cache is full); with `0` the relay accepts none (`PUT` answers `501`). |
-| `OUTPACE_RESOLVER_ATTESTATION_KEY_FILE` | unset | path to a file holding a 64-hex ed25519 secret seed | edge | Sign a 24-hour attestation onto every content-id answer the relay serves, and list the public key in `/v1/info`. Clients that trust the key (`OUTPACE_RESOLVER_ATTESTERS`) then accept the relay's answers even through relays they don't trust. On Unix, startup fails if the file is readable by everyone or writable by anyone but its owner; group-readable is fine (Kubernetes: `defaultMode: 0400`). Other platforms don't check the file's permissions: restrict it to the daemon's account. |
+| `OUTPACE_RESOLVER_BIND` | unset (off) | socket address | 1.5.0 | Where the relay listens, separately from `OUTPACE_BIND`. Any address other than loopback (including `0.0.0.0`) fails startup unless tokens are set. Setting any other `OUTPACE_RESOLVER_*` relay setting without it is an error. Fails startup in private mode. |
+| `OUTPACE_RESOLVER_TOKENS` | unset | comma-separated bearer tokens, 16–512 RFC 6750 characters each | 1.5.0 | Tokens the relay accepts as `Authorization: Bearer …`. Once any token is set, every lookup needs one, on loopback too. Give each user their own. At most 1024 in total. Never logged. |
+| `OUTPACE_RESOLVER_TOKENS_FILE` | unset | path | 1.5.0 | More tokens, one per line; blank lines and lines starting with `#` are skipped. Combined with `OUTPACE_RESOLVER_TOKENS`. |
+| `OUTPACE_RESOLVER_RATE` | `120` | integer `32`–`100000` | 1.5.0 | Names per minute each token may look up, with bursts up to the same number. Each name in a batch counts, and each [published key name](Resolvers#publishing-to-a-relay) counts as 4. Without tokens, all callers share one allowance. Over the limit: `429` with `Retry-After`. |
+| `OUTPACE_RESOLVER_CACHE_ENTRIES` | `1024` | integer `0`–`16384`, `0` = off | 1.5.0 | Answers the relay keeps, in memory and in `<OUTPACE_DATA_DIR>/resolver-relay` (owner-only; memory only on Windows), also capped at 16 MiB. Served while fresh, and served stale only after their source fails. [Published key names](Resolvers#publishing-to-a-relay) are kept here too, at most until their pointer expires (they can be evicted earlier when the cache is full); with `0` the relay accepts none (`PUT` answers `501`). |
+| `OUTPACE_RESOLVER_ATTESTATION_KEY_FILE` | unset | path to a file holding a 64-hex ed25519 secret seed | 1.5.0 | Sign a 24-hour attestation onto every content-id answer the relay serves, and list the public key in `/v1/info`. Clients that trust the key (`OUTPACE_RESOLVER_ATTESTERS`) then accept the relay's answers even through relays they don't trust. On Unix, startup fails if the file is readable by everyone or writable by anyone but its owner; group-readable is fine (Kubernetes: `defaultMode: 0400`). Other platforms don't check the file's permissions: restrict it to the daemon's account. |
 
 ### Last-known-good descriptors
 
@@ -355,19 +355,19 @@ catalog isn't.
 
 - The saved copy is used **only** when the catalog can't be reached: a timeout, a refused or
   failed connection, or every catalog host answering with an error status such as `503`. A
-  reply that rejects the id, including "not found", never falls back. (edge) While the
+  reply that rejects the id, including "not found", never falls back. (from v1.5.0) While the
   catalog is remembered as down, with [resolvers](Resolvers) or [bundles](Resolvers#bundles) configured, a fresh
   answer from one of them within 2 seconds wins over the
   saved copy; after that the saved copy is used and the resolvers are cancelled. Their
   "not found" doesn't withhold it.
-- (edge) A catalog retry that gets a definitive answer (the id is unknown, protected or not a
+- (from v1.5.0) A catalog retry that gets a definitive answer (the id is unknown, protected or not a
   swarm) ends that start with the catalog's answer instead of the saved copy.
 - A fresh catalog answer always wins and replaces the saved copy, because live infohashes
   change.
 - The first start that falls back still waits for every catalog host to fail. Hosts that
   refuse connections fail at once; hosts that drop packets take about 6 seconds with the
   built-in list (see [Catalog hosts](#catalog-hosts)).
-- (edge) After that, Outpace remembers the outage for **every** content id, not only the one
+- (from v1.5.0) After that, Outpace remembers the outage for **every** content id, not only the one
   that failed. A start whose id has a saved copy uses it at once, without asking the catalog.
   An id with no saved copy still asks the catalog and waits for its answer, so the outage
   never fails a start that the catalog could have resolved.
@@ -388,7 +388,7 @@ catalog isn't.
   are never saved, and VOD files aren't included.
 - A descriptor served from the saved copy isn't used to make its infohash playable on its
   own (`ih:`). Only fresh catalog answers do that.
-- (edge) Each entry also keeps the catalog's original descriptor file when it is at most
+- (from v1.5.0) Each entry also keeps the catalog's original descriptor file when it is at most
   16 KiB, so [`outpace descriptors export`](Resolvers#making-one) can share it. Lookups never
   use it. Older versions treat a file with these entries as malformed and start a new one,
   so downgrading loses the saved descriptors once.
@@ -410,7 +410,7 @@ marks the start of a remembered outage, and `[resolve] catalog reachable again` 
 
 Outpace looks up content IDs and infohashes in the signed AceStream catalog. By default,
 it tries four built-in catalog hosts in a fixed order. If your network can't reach them, set
-`OUTPACE_CATALOG_HOSTS` (edge) to your own list, tried in the order given:
+`OUTPACE_CATALOG_HOSTS` (from v1.5.0) to your own list, tried in the order given:
 
 ```dotenv
 OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
@@ -436,7 +436,7 @@ OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
   the next host start at once. Recognized HLS replies and protection refusals end the lookup
   and go through the usual playback policy. VOD and `/server/api` metadata inspection use
   the first authenticated reply and decode its descriptor after host selection.
-- (edge) A lookup asks the hosts in order without waiting for each one to give up. It asks
+- (from v1.5.0) A lookup asks the hosts in order without waiting for each one to give up. It asks
   the first host, then the next one 0.75 seconds later if no answer has arrived, and so on,
   keeping the earlier requests open. A refused connection or rejected reply lets the next
   host start at once. A healthy host answers in well under a second, so a

@@ -137,12 +137,12 @@ Check the stream's `/status` while it stalls:
   Outpace waits at least 10 seconds before probing again. Failed rounds increase the
   wait across pool rebuilds. When successive rounds only see lagging windows, the
   wait grows to about 11 minutes, then 16 minutes. If a slot opens during a probe,
-  ordinary refill takes priority. From `edge` (not yet in a numbered release).
+  ordinary refill takes priority. From v1.5.0.
 - `lag.head_pieces` climbing steadily: Outpace is falling further behind the live edge.
   Its peers may be slow to deliver, or the cursor may be stuck waiting for a missing piece
   while the edge moves on. A small, steady value is normal. Treat a growing value as a reason
   to look at `bitrate` and `recovery` alongside it; it often comes before a drained buffer
-  and a stall. From `edge` (not yet in a numbered release).
+  and a stall. From v1.5.0.
 - `recovery.skipped_evicted_gaps` climbing: peers no longer had the pieces Outpace needed, so
   it skipped ahead. That shows up as a jump or glitch in the picture.
 - `bitrate` far below `metadata.bitrate`: not enough upload capacity in the swarm.
@@ -209,7 +209,7 @@ played before can still start:
 
 - Look for `[resolve] catalog unreachable; using the last-known-good descriptor stored <N>m
   ago` in the log. That start used the saved copy.
-- (edge) The first start during an outage waits for the catalog hosts to fail, about 6
+- (from v1.5.0) The first start during an outage waits for the catalog hosts to fail, about 6
   seconds when they drop packets. After that, `[resolve] catalog unavailable on every host`
   is logged and every channel with a saved copy starts from it at once. 30 seconds after the
   outage and then every minute while it lasts, one of those starts retries the catalog and
@@ -220,7 +220,7 @@ played before can still start:
 - The saved copy only helps if the swarm still uses the same infohash. If the start then
   stays in `connecting`, the channel has probably moved to a new swarm. Only a fresh catalog
   answer can fix that: try a VPN or `OUTPACE_PROXY` for the catalog requests (see
-  [Outbound Proxy](Outbound-Proxy)), or, on edge builds, list catalog endpoints your network
+  [Outbound Proxy](Outbound-Proxy)), or, from v1.5.0, list catalog endpoints your network
   can reach in [`OUTPACE_CATALOG_HOSTS`](Configuration#catalog-hosts). The list replaces the
   built-in hosts: put your endpoint first, and add the built-in hosts after it if you want
   them as backups.
@@ -233,7 +233,7 @@ played before can still start:
 - Keep the data directory on persistent storage (the container's `/var/lib/outpace` volume),
   or the saved descriptors are lost at each restart.
 
-(edge) To prepare a machine before a block, or to help one already behind it, share
+(from v1.5.0) To prepare a machine before a block, or to help one already behind it, share
 descriptors with a [bundle](Resolvers#bundles):
 
 1. On a machine that played the channels recently with a working catalog, run

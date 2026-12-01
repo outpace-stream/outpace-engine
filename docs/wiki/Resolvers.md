@@ -1,6 +1,6 @@
 # Resolvers
 
-From `edge` (not yet in a numbered release), Outpace can ask **open resolvers** that you
+From v1.5.0, Outpace can ask **open resolvers** that you
 configure for a stream's descriptor, alongside the AceStream catalog. A resolver is an HTTP
 service speaking the
 [open resolver protocol](https://github.com/outpace-stream/outpace-engine/blob/main/docs/protocol/open-resolver-v1.md):
@@ -91,7 +91,7 @@ Each entry is a URL followed by optional space-separated options:
 
 ## Key names
 
-(edge) A [key name](Broadcasting#key-names), `key:<public key>[/<label>]`, is a stream name a
+(from v1.5.0) A [key name](Broadcasting#key-names), `key:<public key>[/<label>]`, is a stream name a
 broadcaster owns. It needs no catalog and no trusted resolver: every answer must carry the
 owner's ed25519 signature, so any source may answer, and resolvers and bundles are only
 untrusted caches.
@@ -167,7 +167,7 @@ back to a direct connection.
 
 ## Bundles
 
-(edge) A **bundle** is a file of the same signed or self-checking records a resolver answers
+(from v1.5.0) A **bundle** is a file of the same signed or self-checking records a resolver answers
 with, for sharing descriptors offline. For example, copy a bundle from a machine that played
 your channels yesterday to one whose network blocks the catalog today. The format is
 [§6 of the protocol](https://github.com/outpace-stream/outpace-engine/blob/main/docs/protocol/open-resolver-v1.md#6-bundle-files);
@@ -186,8 +186,8 @@ outpace descriptors export --sign-key ~/.config/outpace-bundle.key --out channel
 `export` writes, with their provenance:
 
 - the [last-known-good descriptors](Configuration#last-known-good-descriptors) this machine
-  saved from the catalog, marked `"origin": "catalog"`. Only descriptors saved by an edge
-  build carry what a bundle needs; older ones are exported once the catalog answers for them
+  saved from the catalog, marked `"origin": "catalog"`. Only descriptors saved by v1.5.0
+  or later carry what a bundle needs; older ones are exported once the catalog answers for them
   again. On Windows the saved descriptors live in memory only, so an export there has none;
 - the entries of the bundles you imported as trusted, marked `"origin": "bundle"`. Entries of
   bundles imported with `--trust none` aren't re-exported, except self-checking ones.
@@ -294,7 +294,7 @@ Bundle lines name the source by its position, and each of its files by number.
 
 ## Running a relay
 
-From `edge`, any `outpace serve` can also be a resolver for your other devices: a **relay**.
+From v1.5.0, any `outpace serve` can also be a resolver for your other devices: a **relay**.
 Run it somewhere the catalog isn't blocked (a VPS, a friend's connection, a home server on
 another ISP) and point your devices' `OUTPACE_RESOLVERS` at it. It answers from its own
 sources: the AceStream catalog for content ids, and the resolvers and bundles in its own
