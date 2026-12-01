@@ -219,13 +219,25 @@ fn strong_etag(etag: &str) -> bool {
 /// commas outside quoted strings, so a comma inside another directive's quoted value never
 /// starts a directive (RFC 9111 §5.2). Several field lines are joined with `,` first.
 pub fn max_age(cache_control: &str) -> Option<Duration> {
+    seconds_directive(cache_control, "max-age").map(|age| age.min(MAX_TTL))
+}
+
+/// `stale-if-error` from a `Cache-Control` value (RFC 5861): how long after its `ttl` an
+/// answer may still be used once its source fails. A relay never uses an answer stale for
+/// longer than this (spec §7.2).
+pub fn stale_if_error(cache_control: &str) -> Option<Duration> {
+    seconds_directive(cache_control, "stale-if-error")
+}
+
+/// The delta-seconds value of directive `wanted`, split as described at [`max_age`].
+fn seconds_directive(cache_control: &str, wanted: &str) -> Option<Duration> {
     let directive = |directive: &str| -> Option<Duration> {
         let (name, value) = directive.trim().split_once('=')?;
-        if !name.trim().eq_ignore_ascii_case("max-age") {
+        if !name.trim().eq_ignore_ascii_case(wanted) {
             return None;
         }
         let seconds: u64 = value.trim().trim_matches('"').parse().ok()?;
-        Some(Duration::from_secs(seconds).min(MAX_TTL))
+        Some(Duration::from_secs(seconds))
     };
     let (mut quoted, mut escaped, mut start) = (false, false, 0);
     for (at, byte) in cache_control.bytes().enumerate() {
@@ -604,6 +616,11 @@ mod tests {
             Some(Duration::from_secs(5))
         );
         assert_eq!(max_age(r#"ext="a,max-age=600""#), None);
+        assert_eq!(
+            stale_if_error("private, max-age=60, stale-if-error=0"),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(stale_if_error("private, max-age=60"), None);
     }
 
     #[test]

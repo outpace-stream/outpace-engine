@@ -381,7 +381,21 @@ from the proxy, so that cap doesn't apply: the `timeouts` and `request_body` lim
 any rate limiting you add in Caddy, are what protect the relay from a single client.
 
 Caddy writes no access log unless a site has a `log` directive. Leave it out: request paths
-contain the names your users resolve, and the relay itself never logs them. On each client,
+contain the names your users resolve, and the relay itself never logs them. Caddy still logs
+a request that fails at the proxy (for example while the relay is restarting) at error level,
+with its URI. To keep names out of those logs too, exclude Caddy's request error logger in the
+global options:
+
+```caddyfile
+{
+    log default {
+        exclude http.log.error
+    }
+}
+```
+
+Merge this `log` block into the global options block above. It drops those error lines
+entirely, so watch the relay's own `[relay]` log for failures instead. On each client,
 add the relay to `OUTPACE_RESOLVERS` with its token:
 
 ```dotenv

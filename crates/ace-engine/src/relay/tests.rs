@@ -866,27 +866,34 @@ async fn the_cache_survives_a_restart_and_follows_the_configuration() {
     assert_eq!(get(&first, &path).await.status, StatusCode::OK);
     first.cache.flush();
     drop(first);
-    // The delayed write task holds the directory lock briefly.
-    tokio::time::sleep(Duration::from_millis(300)).await;
     // Restarted, with the catalog now blocked: the saved answer is still fresh.
-    let second = Arc::new(Relay::new(
-        &settings(),
-        Arc::default(),
-        Some(blocked_catalog()),
-        Some(&dir),
-    ));
+    let second = reopen(&dir, Some(blocked_catalog())).await;
     let reply = get(&second, &path).await;
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.body["stale"], false);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     second.cache.flush();
     drop(second);
-    tokio::time::sleep(Duration::from_millis(300)).await;
     // Restarted without the source that delivered it: the entry is dropped.
-    let third = Arc::new(Relay::new(&settings(), Arc::default(), None, Some(&dir)));
+    let third = reopen(&dir, None).await;
     assert_eq!(third.cache.len(), 0);
     drop(third);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A relay on `dir` once the previous owner's writer has let go of the directory lock: the
+/// cache must hold the lock, or a restore test would pass on an empty memory-only cache.
+#[cfg(unix)]
+async fn reopen(dir: &std::path::Path, catalog: Option<CatalogFetch>) -> Arc<Relay> {
+    for _ in 0..100 {
+        let relay = Relay::new(&settings(), Arc::default(), catalog.clone(), Some(dir));
+        if relay.cache.is_persistent() {
+            return Arc::new(relay);
+        }
+        drop(relay);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the cache directory stayed locked");
 }
 
 #[tokio::test]
@@ -1288,6 +1295,7 @@ async fn heads(addr: SocketAddr, requests: &[&str]) -> Vec<String> {
                     .map_or(0, |value| value.parse().unwrap());
                 while buffer.len() < end + 4 + length {
                     let read = stream.read(&mut chunk).await.unwrap();
+                    assert!(read > 0, "the connection closed inside a response body");
                     buffer.extend_from_slice(&chunk[..read]);
                 }
                 break head;
@@ -1427,4 +1435,537 @@ async fn a_slow_batch_returns_partial_results_within_its_deadline() {
         assert_eq!(result["reason"], "upstream_unavailable");
         assert_eq!(result["retry_after"], 0);
     }
+}
+
+/// A controllable relay clock per test, in Unix seconds.
+macro_rules! test_clock {
+    ($name:ident) => {
+        static $name: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(NOW);
+    };
+}
+
+fn set_name(text: &str) -> Name {
+    Name::parse(text).unwrap()
+}
+
+#[tokio::test]
+async fn every_source_has_a_slot_including_the_imported_bundles() {
+    // Four listed resolvers without the name, and imported bundles with it as the fifth source.
+    const SIGNED: &[u8] =
+        include_bytes!("../../../../tests/vectors/open-resolver/signed.resolver-bundle");
+    const SIGNER: &str = "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1";
+    let dir = std::env::temp_dir().join(format!(
+        "outpace-relay-imported-{:016x}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bundle = dir.join("a.resolver-bundle");
+    std::fs::write(&bundle, SIGNED).unwrap();
+    let mut fakes = Vec::new();
+    for _ in 0..4 {
+        fakes.push(Fake::start(|hit| not_found(&hit.path["/v1/resolve/".len()..], 60)).await);
+    }
+    let mut sources = upstreams(&fakes.iter().map(|fake| fake.addr).collect::<Vec<_>>());
+    let mut signer = [0u8; 32];
+    hex::decode_to_slice(SIGNER, &mut signer).unwrap();
+    sources.imported = vec![crate::resolvers::BundleConfig {
+        path: bundle,
+        signer: Some(signer),
+        trust: ace_resolve::SourceTrust {
+            vouches: true,
+            pinned: None,
+        },
+    }];
+    let relay = Arc::new(Relay::with_clock(
+        &settings(),
+        Arc::new(Resolvers::new(&sources).with_clock(|| NOW)),
+        None,
+        None,
+        || NOW,
+    ));
+    let reply = get(
+        &relay,
+        &format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID)),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    // A local bundle forwards nothing: the loop guard does not keep it from answering.
+    let request = axum::http::Request::get(format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID)))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header(
+            "open-resolver-via",
+            "0000000000000001,0000000000000002,0000000000000003,0000000000000004",
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = relay.router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+test_clock!(SUPERSEDED_NOW);
+
+#[tokio::test]
+async fn a_newer_pointer_that_is_not_kept_still_supersedes_the_kept_one() {
+    let seq7 = include_str!("../../../../tests/vectors/open-resolver/key-demo.json");
+    let seq8 = include_str!("../../../../tests/vectors/open-resolver/key-demo-seq8.json");
+    let older = RecordSet::decode(seq7.trim_end().as_bytes()).unwrap();
+    let newer = RecordSet::decode(seq8.trim_end().as_bytes()).unwrap();
+    let name = older.name.clone();
+    let step = Arc::new(AtomicUsize::new(0));
+    let state = Arc::clone(&step);
+    let fake = Fake::start(move |_| match state.load(Ordering::SeqCst) {
+        0 => found(&older, 1),
+        1 => found(&newer, 0),
+        _ => Reply::json(503, serde_json::json!({"status": "unavailable"})),
+    })
+    .await;
+    let relay = Arc::new(Relay::with_clock(
+        &settings(),
+        Arc::new(Resolvers::new(&upstreams(&[fake.addr])).with_clock(|| NOW)),
+        None,
+        None,
+        || SUPERSEDED_NOW.load(Ordering::SeqCst),
+    ));
+    let path = format!("/v1/resolve/{name}");
+    assert_eq!(get(&relay, &path).await.body["chain"][0]["seq"], 7);
+    // Both the relay's kept answer and the resolver client's cache run out.
+    SUPERSEDED_NOW.fetch_add(5, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    step.store(1, Ordering::SeqCst);
+    let newer_reply = get(&relay, &path).await;
+    assert_eq!(newer_reply.body["chain"][0]["seq"], 8);
+    assert_eq!(newer_reply.body["ttl"], 0);
+    // The source then fails: the relay never falls back to the superseded seq 7.
+    step.store(2, Ordering::SeqCst);
+    let reply = get(&relay, &path).await;
+    assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT, "{}", reply.body);
+}
+
+test_clock!(TIMEOUT_NOW);
+
+#[tokio::test]
+async fn a_source_that_times_out_still_lets_its_saved_answer_answer_stale() {
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = Arc::clone(&slow);
+    let payload = vector_payload();
+    let catalog: CatalogFetch = Arc::new(move |_| {
+        let (payload, slow) = (payload.clone(), state.load(Ordering::SeqCst));
+        Box::pin(async move {
+            if slow {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            Ok(payload)
+        })
+    });
+    let relay = Arc::new(
+        Relay::with_clock(&settings(), Arc::default(), Some(catalog), None, || {
+            TIMEOUT_NOW.load(Ordering::SeqCst)
+        })
+        .with_budget(Budget {
+            lookup: Duration::from_millis(300),
+            batch: Duration::from_secs(2),
+        }),
+    );
+    let path = format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID));
+    assert_eq!(get(&relay, &path).await.body["stale"], false);
+    TIMEOUT_NOW.fetch_add(CATALOG_TTL.as_secs() + 1, Ordering::SeqCst);
+    slow.store(true, Ordering::SeqCst);
+    let reply = get(&relay, &path).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["stale"], true);
+    assert_eq!(reply.body["ttl"], 0);
+}
+
+test_clock!(RACE_NOW);
+
+#[tokio::test]
+async fn the_fallback_reads_the_cache_again_after_waiting() {
+    let name = content_id(PLACEHOLDER_ID);
+    let answer = bare(&name);
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = Arc::clone(&failing);
+    let fake = Fake::start(move |_| {
+        if state.load(Ordering::SeqCst) {
+            let mut reply = Reply::json(503, serde_json::json!({"status": "unavailable"}));
+            reply.delay = Duration::from_millis(800);
+            reply
+        } else {
+            found(&answer, 1)
+        }
+    })
+    .await;
+    let relay = Arc::new(Relay::with_clock(
+        &settings(),
+        Arc::new(Resolvers::new(&upstreams(&[fake.addr]))),
+        None,
+        None,
+        || RACE_NOW.load(Ordering::SeqCst),
+    ));
+    let path = format!("/v1/resolve/{name}");
+    assert_eq!(get(&relay, &path).await.status, StatusCode::OK);
+    RACE_NOW.fetch_add(5, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    failing.store(true, Ordering::SeqCst);
+    // While this lookup waits on the failing source, another one keeps a fresh answer.
+    let waiting = tokio::spawn({
+        let relay = Arc::clone(&relay);
+        async move { get(&relay, &path).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let fresh = cache::Entry::new(
+        &bare(&content_id(PLACEHOLDER_ID)),
+        RACE_NOW.load(Ordering::SeqCst),
+        300,
+        None,
+        relay.resolvers.iter().next().unwrap().fingerprint(),
+        STALE_LIMIT,
+    );
+    relay
+        .cache
+        .put(set_name(&content_id(PLACEHOLDER_ID)), Arc::new(fresh));
+    let reply = waiting.await.unwrap();
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.body["stale"], false,
+        "the fresher answer, not the stale copy"
+    );
+}
+
+#[test]
+fn stale_use_stops_at_the_signed_expiry() {
+    let entry = cache::Entry::timing(1_000, 10, Some(2_000), STALE_LIMIT);
+    assert!(stale_allowed(&entry, 1_999));
+    assert!(!stale_allowed(&entry, 2_000));
+    assert!(!stale_allowed(&entry, 2_000 + CLOCK_SKEW));
+    let windowed = cache::Entry::timing(1_000, 10, None, 60);
+    assert!(stale_allowed(&windowed, 1_070));
+    assert!(!stale_allowed(&windowed, 1_071));
+}
+
+test_clock!(WINDOW_NOW);
+
+#[tokio::test]
+async fn an_upstream_stale_if_error_of_zero_is_respected() {
+    let name = content_id(PLACEHOLDER_ID);
+    let answer = bare(&name);
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = Arc::clone(&failing);
+    let fake = Fake::start(move |_| {
+        if state.load(Ordering::SeqCst) {
+            Reply::json(503, serde_json::json!({"status": "unavailable"}))
+        } else {
+            found(&answer, 1).header("cache-control", "private, max-age=1, stale-if-error=0")
+        }
+    })
+    .await;
+    let relay = Arc::new(Relay::with_clock(
+        &settings(),
+        Arc::new(Resolvers::new(&upstreams(&[fake.addr]))),
+        None,
+        None,
+        || WINDOW_NOW.load(Ordering::SeqCst),
+    ));
+    let path = format!("/v1/resolve/{name}");
+    assert_eq!(get(&relay, &path).await.status, StatusCode::OK);
+    WINDOW_NOW.fetch_add(2, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    failing.store(true, Ordering::SeqCst);
+    let reply = get(&relay, &path).await;
+    assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT, "{}", reply.body);
+}
+
+#[tokio::test]
+async fn weak_and_wildcard_validators_revalidate_a_current_answer_only() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let relay = relay(
+        &settings(),
+        &[],
+        Some(catalog_with(vector_payload(), calls)),
+    );
+    let path = format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID));
+    let first = get(&relay, &path).await;
+    let etag = header(&first, "etag").unwrap().to_owned();
+    for validator in [
+        format!("W/{etag}"),
+        "*".to_owned(),
+        format!("\"other\", {etag}"),
+    ] {
+        let request = axum::http::Request::get(&path)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("if-none-match", validator.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let response = relay.router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED, "{validator}");
+    }
+}
+
+#[tokio::test]
+async fn an_upstream_stale_answer_stays_stale_and_is_never_confirmed() {
+    let name = content_id(PLACEHOLDER_ID);
+    let answer = bare(&name);
+    let fake = Fake::start(move |_| {
+        let mut reply = found(&answer, 300);
+        let mut body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        body["stale"] = true.into();
+        reply.body = serde_json::to_vec(&body).unwrap();
+        reply
+    })
+    .await;
+    let relay = relay(&settings(), &[fake.addr], None);
+    let path = format!("/v1/resolve/{name}");
+    let reply = get(&relay, &path).await;
+    assert_eq!(reply.body["stale"], true);
+    assert_eq!(reply.body["ttl"], 0);
+    let request = axum::http::Request::get(&path)
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("if-none-match", header(&reply, "etag").unwrap())
+        .body(Body::empty())
+        .unwrap();
+    let response = relay.router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn batch_ttls_count_down_while_the_batch_runs() {
+    let payload = vector_payload();
+    let catalog: CatalogFetch = Arc::new(move |key| {
+        let payload = payload.clone();
+        Box::pin(async move {
+            if key[19] == 2 {
+                tokio::time::sleep(Duration::from_millis(2_100)).await;
+            }
+            Ok(payload)
+        })
+    });
+    let relay = Arc::new(
+        Relay::new(&settings(), Arc::default(), Some(catalog), None).with_budget(Budget {
+            lookup: Duration::from_secs(4),
+            batch: Duration::from_secs(8),
+        }),
+    );
+    let fast = content_id(&format!("{:040x}", 1));
+    let slow = content_id(&format!("{:040x}", 2));
+    let reply = post(&relay, serde_json::json!({ "names": [fast, slow] })).await;
+    let results = reply.body["results"].as_array().unwrap();
+    let fast_ttl = results[0]["ttl"].as_u64().unwrap();
+    assert!(fast_ttl <= CATALOG_TTL.as_secs() - 2, "{fast_ttl}");
+    // The last answer barely waited (rounded up to at most a second).
+    assert!(results[1]["ttl"].as_u64().unwrap() >= CATALOG_TTL.as_secs() - 1);
+}
+
+#[test]
+fn a_batch_body_never_passes_its_limit() {
+    let short = |index: usize| {
+        format!("{{\"status\":\"unavailable\",\"reason\":\"too_large\",\"i\":{index}}}")
+    };
+    let rows: Vec<(String, String)> = (0..8)
+        .map(|index| {
+            (
+                format!("{{\"big\":\"{}\"}}", "x".repeat(1_500)),
+                short(index),
+            )
+        })
+        .collect();
+    for limit in [8 * 600, 6_000, 9_000, 20_000] {
+        let body = fit_rows(rows.clone(), limit);
+        assert!(body.len() <= limit, "{} > {limit}", body.len());
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["results"].as_array().unwrap().len(), 8);
+    }
+    // With room, every full row is kept.
+    let body = fit_rows(rows, 1 << 20);
+    assert_eq!(body.matches("too_large").count(), 0);
+}
+
+#[tokio::test]
+async fn bundle_reads_stay_bounded_when_they_stall() {
+    const SIGNED: &[u8] =
+        include_bytes!("../../../../tests/vectors/open-resolver/signed.resolver-bundle");
+    const SIGNER: &str = "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1";
+    let dir = std::env::temp_dir().join(format!(
+        "outpace-relay-stall-{:016x}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bundle = dir.join("a.resolver-bundle");
+    std::fs::write(&bundle, SIGNED).unwrap();
+    let mut sources = upstreams(&[]);
+    let mut signer = [0u8; 32];
+    hex::decode_to_slice(SIGNER, &mut signer).unwrap();
+    sources.imported = vec![crate::resolvers::BundleConfig {
+        path: bundle,
+        signer: Some(signer),
+        trust: ace_resolve::SourceTrust {
+            vouches: true,
+            pinned: None,
+        },
+    }];
+    let resolvers = Arc::new(Resolvers::new(&sources).with_clock(|| NOW));
+    // Every bundle-read slot is taken, as by reads stuck on a stalled filesystem.
+    let held = Arc::clone(&resolvers.bundle_work)
+        .acquire_many_owned(resolvers.bundle_work.available_permits() as u32)
+        .await
+        .unwrap();
+    let relay = Arc::new(
+        Relay::with_clock(&settings(), Arc::clone(&resolvers), None, None, || NOW).with_budget(
+            Budget {
+                lookup: Duration::from_millis(300),
+                batch: Duration::from_secs(2),
+            },
+        ),
+    );
+    let path = format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID));
+    let began = std::time::Instant::now();
+    let reply = get(&relay, &path).await;
+    // No new read starts: the lookup gives up within its budget, and nothing piles up.
+    assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT, "{}", reply.body);
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert_eq!(resolvers.bundle_work.available_permits(), 0);
+    drop(held);
+    let reply = get(&relay, &path).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pinned_source_restores_only_answers_its_pins_attest() {
+    let dir =
+        std::env::temp_dir().join(format!("outpace-relay-pins-{:016x}", rand::random::<u64>()));
+    let name = content_id(PLACEHOLDER_ID);
+    let answer = bare(&name);
+    let fake = Fake::start(move |_| found(&answer, 300)).await;
+    let first = Arc::new(Relay::new(
+        &settings(),
+        Arc::new(Resolvers::new(&upstreams(&[fake.addr]))),
+        None,
+        Some(&dir),
+    ));
+    assert_eq!(
+        get(&first, &format!("/v1/resolve/{name}")).await.status,
+        StatusCode::OK
+    );
+    first.cache.flush();
+    drop(first);
+    // The same resolver, now pinning an attester: the unattested answer is not restored.
+    let pinned = ResolverSettings::parse(
+        Some(&format!(
+            "http://{} token-env=T attesters=8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            fake.addr
+        )),
+        None,
+        &|_| None,
+        &|_| Some(TOKEN.to_owned()),
+    )
+    .unwrap();
+    let mut restored = None;
+    for _ in 0..100 {
+        let relay = Relay::new(
+            &settings(),
+            Arc::new(Resolvers::new(&pinned)),
+            None,
+            Some(&dir),
+        );
+        if relay.cache.is_persistent() {
+            restored = Some(relay);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        restored
+            .expect("the cache directory stayed locked")
+            .cache
+            .len(),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn one_writer_keeps_every_change() {
+    let dir = std::env::temp_dir().join(format!(
+        "outpace-relay-writer-{:016x}",
+        rand::random::<u64>()
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let relay = Relay::new(
+        &settings(),
+        Arc::default(),
+        Some(catalog_with(vector_payload(), Arc::clone(&calls))),
+        Some(&dir),
+    );
+    let relay = Arc::new(relay);
+    // Changes keep arriving while the delayed writer runs.
+    for index in 1..=40u8 {
+        let id = format!("{:040x}", u128::from(index));
+        assert_eq!(
+            get(&relay, &format!("/v1/resolve/{}", content_id(&id)))
+                .await
+                .status,
+            StatusCode::OK
+        );
+        if index % 10 == 0 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+    drop(relay);
+    let reopened = reopen(&dir, Some(catalog_with(vector_payload(), calls))).await;
+    assert_eq!(reopened.cache.len(), 40);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_namespace_an_upstream_adds_is_offered_after_its_info_refreshes() {
+    // An upstream whose `/v1/info` first lists content ids only, then adds infohashes.
+    let wide = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = Arc::clone(&wide);
+    let infohash = format!("btih:{}", crate::resolvers::tests::VECTOR_BTIH);
+    let answer = bare(&infohash);
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let (state, answer) = (Arc::clone(&state), answer.clone());
+        async move {
+            let body = if request.uri().path() == "/v1/info" {
+                let namespaces = if state.load(Ordering::SeqCst) {
+                    serde_json::json!(["acestream", "btih"])
+                } else {
+                    serde_json::json!(["acestream"])
+                };
+                serde_json::json!({"protocol": "open-resolver", "version": 1, "namespaces": namespaces})
+            } else {
+                let mut body = answer.to_json();
+                body["status"] = "found".into();
+                body["ttl"] = 300.into();
+                body
+            };
+            axum::response::Response::builder()
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind(loopback()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let relay = relay(&settings(), &[addr], None);
+    let path = format!("/v1/resolve/{infohash}");
+    let until = |accepted: bool| {
+        let (relay, path) = (Arc::clone(&relay), path.clone());
+        async move {
+            for _ in 0..100 {
+                let reply = get(&relay, &path).await;
+                if (reply.status == StatusCode::OK) == accepted {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            false
+        }
+    };
+    assert!(until(false).await, "infohashes were never refused");
+    wide.store(true, Ordering::SeqCst);
+    assert!(until(true).await, "the added namespace was never offered");
 }

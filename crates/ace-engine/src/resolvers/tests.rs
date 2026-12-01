@@ -648,3 +648,33 @@ async fn a_per_lookup_refusal_keeps_the_answer_to_revalidate() {
     payload_of(resolve(&resolvers, &content_id()).await);
     assert_eq!(fake.hits()[2].if_none_match.as_deref(), Some("\"v1\""));
 }
+
+#[tokio::test]
+async fn recovery_never_replaces_a_newer_cached_answer() {
+    let fake = Fake::start(|_| Reply::json(503, serde_json::json!({}))).await;
+    let resolvers = Resolvers::new(&fake.settings(""));
+    let resolver = resolvers.iter().next().unwrap();
+    let name = content_id();
+    // Another lookup kept a fresh answer while this one, holding an older one, failed.
+    resolver.cache.lock().unwrap().put(
+        name.clone(),
+        Cached::Found {
+            set: Box::new(bare(&name.to_string())),
+            etag: Some("\"newer\"".to_owned()),
+            fresh_until: Instant::now() + Duration::from_secs(300),
+            ttl: Duration::from_secs(300),
+            stale_window: None,
+        },
+    );
+    resolver.keep_for_revalidation(
+        &name,
+        Some((
+            Box::new(bare(&name.to_string())),
+            "\"older\"".to_owned(),
+            Duration::from_secs(60),
+            None,
+        )),
+    );
+    let kept = resolver.cache.lock().unwrap().take(&name);
+    assert!(matches!(kept, Some(Cached::Found { etag: Some(etag), .. }) if etag == "\"newer\""));
+}

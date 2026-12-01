@@ -569,6 +569,12 @@ fn preflight_disk_cache_paths(config: &Config) -> Result<(), Box<dyn std::error:
                 .into(),
         );
     }
+    if cache.starts_with(crate::relay::cache_dir(&data)) {
+        return Err(
+            "OUTPACE_CACHE_DIR must not be inside the resolver relay's cache <OUTPACE_DATA_DIR>/resolver-relay"
+                .into(),
+        );
+    }
     ensure_disk_cache_is_dedicated(&cache)
 }
 
@@ -617,6 +623,16 @@ fn prepare_disk_cache_paths(config: &mut Config) -> Result<(), Box<dyn std::erro
             "OUTPACE_CACHE_DIR {} must not be inside {}, which keeps last-known-good descriptors",
             config.cache_dir.display(),
             descriptors.display()
+        )
+        .into());
+    }
+    // Nor the resolver relay's saved answers (#614).
+    let relay = crate::relay::cache_dir(&data_dir);
+    if cache_dir.starts_with(&relay) {
+        return Err(format!(
+            "OUTPACE_CACHE_DIR {} must not be inside {}, which keeps the resolver relay's answers",
+            config.cache_dir.display(),
+            relay.display()
         )
         .into());
     }
@@ -3144,6 +3160,32 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("last-known-good descriptors"));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn disk_cache_inside_the_relay_cache_is_rejected() {
+        let root =
+            std::env::temp_dir().join(format!("outpace-cache-in-relay-{}", rand::random::<u64>()));
+        for cache_dir in [
+            root.join("resolver-relay"),
+            root.join("resolver-relay/cache"),
+        ] {
+            let mut config = Config {
+                data_dir: root.clone(),
+                cache_type: CacheType::Disk,
+                cache_dir,
+                ..Config::default()
+            };
+            assert!(preflight_disk_cache_paths(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("resolver relay"));
+            assert!(prepare_disk_cache_paths(&mut config)
+                .unwrap_err()
+                .to_string()
+                .contains("resolver relay"));
         }
         let _ = std::fs::remove_dir_all(root);
     }

@@ -255,7 +255,15 @@ pub(super) async fn resolve(
     let files = std::sync::Arc::clone(&resolver.files);
     let source = resolver.label;
     let requested = name.clone();
+    // Held by the blocking read until it ends, even if this lookup is dropped meanwhile.
+    let Ok(permit) = std::sync::Arc::clone(&resolvers.bundle_work)
+        .acquire_owned()
+        .await
+    else {
+        return Outcome::Unavailable(Miss("bundle lookup failed"));
+    };
     let lookups = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         files
             .iter()
             .enumerate()
@@ -304,6 +312,8 @@ pub(super) async fn resolve(
                     vouch: accepted.vouch,
                     ttl: std::time::Duration::from_secs(ttl),
                     storable: false,
+                    stale: false,
+                    stale_window: None,
                 });
             }
             // Not misbehaviour: nobody the user trusts vouches for it (spec §7.2).

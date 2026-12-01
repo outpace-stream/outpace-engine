@@ -34,7 +34,7 @@ mod listen;
 
 pub use settings::RelaySettings;
 
-use crate::resolvers::{Relayed, Resolver, Resolvers, TransportRules, LOOP_MISS, MAX_RESOLVERS};
+use crate::resolvers::{Relayed, Resolver, Resolvers, TransportRules, LOOP_MISS, MAX_SOURCES};
 use ace_resolve::attest::AttestationKey;
 use ace_resolve::chain::{Combined, Ended};
 use ace_resolve::down::{DownMemory, Remembered, Timings};
@@ -66,6 +66,8 @@ pub const MAX_BATCH_NAMES: usize = 32;
 const MAX_BATCH_REQUEST_BYTES: usize = 16 * 1024;
 /// Largest batch response body (spec §5.4).
 const MAX_BATCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// The most a row other than a found answer takes: a name is at most 256 bytes.
+const MAX_SHORT_ROW: usize = 512;
 /// Longest request path read; a name is at most 256 bytes, percent-encoded at most three times
 /// that.
 const MAX_PATH_BYTES: usize = 1024;
@@ -95,6 +97,9 @@ impl Budget {
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The miss of a source a relay refused to forward to: about this lookup only.
 const LOOP: &str = LOOP_MISS.0;
+/// How far past the lookup deadline the whole chain may run: each source already stops at
+/// the deadline, so this only covers bookkeeping.
+const DEADLINE_SLACK: Duration = Duration::from_millis(250);
 /// Names of one batch looked up at once.
 const BATCH_FANOUT: usize = 4;
 /// How long a catalog answer may be reused. Live content ids can move to a new descriptor when
@@ -207,16 +212,14 @@ impl Relay {
         let key = settings.attestation.clone();
         let restore_resolvers = Arc::clone(&resolvers);
         let has_catalog = catalog.is_some();
-        let restore = move |set: &RecordSet, fetched: u64, ttl: u64, source: u64| {
-            restorable(
-                &restore_resolvers,
-                has_catalog,
-                set,
+        let restore = move |set: &RecordSet, fetched: u64, ttl: u64, source: u64, limit: u64| {
+            let kept = Kept {
                 fetched,
                 ttl,
                 source,
-                clock(),
-            )
+                stale_limit: limit,
+            };
+            restorable(&restore_resolvers, has_catalog, set, kept, clock())
         };
         let cache = Cache::open(
             cache_dir,
@@ -318,11 +321,22 @@ impl Relay {
             .collect()
     }
 
+    /// Ask each upstream's `/v1/info` again when due (at most hourly, in the background), so
+    /// a namespace an upstream adds is offered without a restart.
+    fn refresh_info(&self) {
+        for resolver in self.resolvers.iter() {
+            if !resolver.is_bundle() {
+                resolver.learn_info();
+            }
+        }
+    }
+
     /// A parsed name this relay serves, or the `400` to answer (given the batch index).
     fn check_name(
         &self,
         parsed: Result<Name, NameError>,
     ) -> Result<Name, fn(Option<usize>) -> Response> {
+        self.refresh_info();
         match parsed {
             Ok(name) if self.serves(name.namespace()) => Ok(name),
             Ok(_) | Err(NameError::UnsupportedNamespace) => Err(unsupported),
@@ -364,29 +378,35 @@ impl Relay {
                 retry_after: BUSY_RETRY_AFTER,
             };
         };
-        let catalog_epoch = self.catalog_down.epoch();
         let forward = via.forward(&self.id);
         // The catalog answers first when it is healthy; resolvers start a stagger later each,
-        // or at once when everything before them failed.
+        // or at once when everything before them failed. Every configured source has a slot,
+        // the imported bundles included, so stale fallback can find the one that answered.
         let offset = u32::from(self.catalog.is_some());
         let stagger = |index: usize| crate::resolvers::RESOLVER_STAGGER * (index as u32 + offset);
         let mut resolvers = self.resolvers.iter();
-        let upstream: [Option<Entry<RelaySource<'_>>>; MAX_RESOLVERS] =
+        let upstream: [Option<Entry<RelaySource<'_>>>; MAX_SOURCES] =
             std::array::from_fn(|index| {
                 let resolver = resolvers.next()?;
                 let source = RelaySource::Upstream {
                     relay: self,
                     resolver,
+                    deadline,
                 };
-                forward
-                    .is_some()
+                // The loop guard stops forwarding over HTTP; a local bundle forwards nothing.
+                (forward.is_some() || resolver.is_bundle())
                     .then(|| Entry::new(source, Start::After(stagger(index))))
             });
-        let catalog = self
-            .catalog
-            .as_ref()
-            .map(|_| Entry::new(RelaySource::Catalog { relay: self }, Start::Now));
-        let [r0, r1, r2, r3] = upstream;
+        let catalog = self.catalog.as_ref().map(|_| {
+            Entry::new(
+                RelaySource::Catalog {
+                    relay: self,
+                    deadline,
+                },
+                Start::Now,
+            )
+        });
+        let [r0, r1, r2, r3, r4] = upstream;
         // The relay's own check runs inside the chain, so an answer it rejects lets the other
         // sources go on.
         let check = |name: &Name, fetched: &Fetched| {
@@ -397,33 +417,38 @@ impl Relay {
                     "failed the relay's checks"
                 })
         };
-        let chain = Chain::new(name, [catalog, r0, r1, r2, r3]).resolve(check);
+        let chain = Chain::new(name, [catalog, r0, r1, r2, r3, r4]).resolve(check);
         let chain = FORWARDED_VIA.scope(forward.as_deref().map(Arc::from), chain);
-        let Ok(resolution) = tokio::time::timeout_at(deadline, chain).await else {
-            // A catalog that did not answer within the budget is down from the relay's point of
-            // view (ignored if it answered meanwhile).
-            if self.catalog.is_some() && name.namespace() == Namespace::AceStream {
-                self.catalog_down.note(catalog_epoch);
-            }
+        // Each source gives up at the deadline on its own (as unavailable), so the chain ends
+        // with every source's outcome and stale fallback still applies. This outer bound only
+        // backs that up.
+        let Ok(resolution) = tokio::time::timeout_at(deadline + DEADLINE_SLACK, chain).await else {
             return Answer::Upstream;
         };
         let now = (self.clock)();
         match resolution {
-            Resolution::Found(Answered { answer, .. }) => match self.build(name, answer, now) {
-                Some((entry, storable, keep_ttl)) => {
-                    let entry = Arc::new(entry);
-                    let ttl = if storable || keep_ttl { entry.ttl } else { 0 };
-                    if storable {
-                        self.cache.put(name.clone(), Arc::clone(&entry));
+            Resolution::Found(Answered { answer, .. }) => {
+                let stale = answer.stale;
+                match self.build(name, answer, now) {
+                    Some((entry, storable, keep_ttl)) => {
+                        let entry = Arc::new(entry);
+                        let ttl = if (storable || keep_ttl) && !stale {
+                            entry.ttl
+                        } else {
+                            0
+                        };
+                        if storable {
+                            self.cache.put(name.clone(), Arc::clone(&entry));
+                        } else {
+                            // A newer answer that may not be kept still supersedes the kept
+                            // one: never fall back to an older pointer later (spec §8).
+                            self.cache.remove(name);
+                        }
+                        Answer::Found { entry, ttl, stale }
                     }
-                    Answer::Found {
-                        entry,
-                        ttl,
-                        stale: false,
-                    }
+                    None => Answer::Upstream,
                 }
-                None => Answer::Upstream,
-            },
+            }
             Resolution::Failed(failed) => {
                 // Upstreams left out by the loop guard might have had the name.
                 let cut = via_cut(&forward, &self.resolvers, name.namespace());
@@ -436,8 +461,20 @@ impl Relay {
                     };
                 }
                 // Stale-if-error: only when the source that gave the cached answer was itself
-                // unavailable just now (spec §7.2).
-                if let Some(entry) = cached.filter(|entry| stale_allowed(entry, now)) {
+                // unavailable just now (spec §7.2). The cache is read again: another lookup may
+                // have kept a newer answer while this one waited.
+                let current = self.cache.get(name);
+                if let Some(entry) = &current {
+                    if let Some(ttl) = fresh_ttl(entry, now) {
+                        return Answer::Found {
+                            entry: Arc::clone(entry),
+                            ttl,
+                            stale: false,
+                        };
+                    }
+                }
+                let _ = cached;
+                if let Some(entry) = current.filter(|entry| stale_allowed(entry, now)) {
                     let unavailable = self
                         .source_index(entry.source)
                         .is_some_and(|index| matches!(failed.ended[index], Ended::Unavailable(_)));
@@ -498,6 +535,7 @@ impl Relay {
             storable,
             source,
             keep_ttl,
+            stale_window,
             ..
         } = fetched;
         if source != CATALOG_SOURCE {
@@ -527,14 +565,20 @@ impl Relay {
         };
         let ttl = checked.cap_ttl(ttl.as_secs().min(api::MAX_TTL.as_secs()), now);
         let storable = storable && ttl > 0 && !checked.in_skew_window(now);
+        let stale_limit =
+            stale_window.map_or(STALE_LIMIT, |window| window.as_secs().min(STALE_LIMIT));
         Some((
-            cache::Entry::new(&set, now, ttl, checked.expires_at, source),
+            cache::Entry::new(&set, now, ttl, checked.expires_at, source, stale_limit),
             storable,
             keep_ttl && ttl > 0 && !checked.in_skew_window(now),
         ))
     }
 
-    async fn catalog_lookup(&self, name: &Name) -> Outcome<Fetched, &'static str> {
+    async fn catalog_lookup(
+        &self,
+        name: &Name,
+        deadline: tokio::time::Instant,
+    ) -> Outcome<Fetched, &'static str> {
         let (Some(catalog), Name::AceStream(key)) = (&self.catalog, name) else {
             return Outcome::NotApplicable;
         };
@@ -548,7 +592,16 @@ impl Relay {
             epoch,
             held: remembered == Remembered::RetryDue,
         };
-        let result = catalog(*key).await;
+        let result = match tokio::time::timeout_at(deadline, catalog(*key)).await {
+            Ok(result) => result,
+            Err(_) => {
+                // No answer within the relay's budget: down from the relay's point of view
+                // (ignored if it answered another lookup meanwhile).
+                claim.reported();
+                self.catalog_down.note(epoch);
+                return Outcome::Unavailable("catalog timed out");
+            }
+        };
         claim.reported();
         match result {
             Ok(payload) => {
@@ -578,6 +631,8 @@ impl Relay {
                     ttl: CATALOG_TTL,
                     storable: true,
                     keep_ttl: false,
+                    stale: false,
+                    stale_window: None,
                     attested: false,
                     source: CATALOG_SOURCE,
                 })
@@ -622,17 +677,29 @@ impl Drop for RetryClaim<'_> {
     }
 }
 
+/// What the cache file says about an entry besides its record set.
+struct Kept {
+    fetched: u64,
+    ttl: u64,
+    source: u64,
+    stale_limit: u64,
+}
+
 /// Whether a restored cache entry is kept, and its expiry: its source is still configured and
 /// still accepts it, and it may still be served at least stale.
 fn restorable(
     resolvers: &Resolvers,
     has_catalog: bool,
     set: &RecordSet,
-    fetched: u64,
-    ttl: u64,
-    source: u64,
+    kept: Kept,
     now: u64,
 ) -> Option<Option<u64>> {
+    let Kept {
+        fetched,
+        ttl,
+        source,
+        stale_limit,
+    } = kept;
     if ttl == 0 || fetched > now + CLOCK_SKEW {
         return None;
     }
@@ -650,13 +717,14 @@ fn restorable(
         resolver.source_trust().clone()
     };
     let checked = verify_set(&set.name, set, &TransportRules, now).ok()?;
-    let timing = cache::Entry::timing(fetched, ttl, checked.expires_at);
+    let timing = cache::Entry::timing(fetched, ttl, checked.expires_at, stale_limit);
     if fresh_ttl(&timing, now).is_none() && !stale_allowed(&timing, now) {
         return None;
     }
     // A content id stays vouched for only by what vouched for it when it was fetched: a source
     // still trusted for content ids, or an attestation by a key still trusted.
-    if set.name.namespace() == Namespace::AceStream && !trust.vouches {
+    // A source that pins attesters vouches only through them, as on a live answer.
+    if set.name.namespace() == Namespace::AceStream && (!trust.vouches || trust.pinned.is_some()) {
         let attested = checked.attested.iter().any(|attested| {
             resolvers.attesters().contains(&attested.key)
                 || trust
@@ -682,21 +750,24 @@ fn fresh_ttl(entry: &cache::Entry, now: u64) -> Option<u64> {
 }
 
 /// Whether a cached answer may still be served after errors: never once its pointer or
-/// attestation has expired, and at most [`STALE_LIMIT`] after its ttl ran out.
+/// attestation has expired (the same boundary as fresh reuse; the clock-skew window is for a
+/// fresh answer only), and at most its stale limit after its ttl ran out: the source's
+/// `stale-if-error`, at most [`STALE_LIMIT`].
 fn stale_allowed(entry: &cache::Entry, now: u64) -> bool {
-    entry
-        .expires_at
-        .is_none_or(|x| now <= x.saturating_add(CLOCK_SKEW))
+    entry.expires_at.is_none_or(|x| now < x)
         && now
             <= entry
                 .fetched
                 .saturating_add(entry.ttl)
-                .saturating_add(STALE_LIMIT)
+                .saturating_add(entry.stale_limit.min(STALE_LIMIT))
 }
 
-/// Whether the loop guard kept upstreams that serve `namespace` from being asked.
+/// Whether the loop guard kept HTTP upstreams that serve `namespace` from being asked.
 fn via_cut(forward: &Option<String>, resolvers: &Resolvers, namespace: Namespace) -> bool {
-    forward.is_none() && resolvers.iter().any(|resolver| resolver.relays(namespace))
+    forward.is_none()
+        && resolvers
+            .iter()
+            .any(|resolver| !resolver.is_bundle() && resolver.relays(namespace))
 }
 
 fn info_document(namespaces: &[Namespace], key: Option<&AttestationKey>) -> String {
@@ -726,6 +797,10 @@ struct Fetched {
     storable: bool,
     /// Not stored, but clients may reuse it for its ttl (a bundle answer).
     keep_ttl: bool,
+    /// An upstream relay served it stale: passed on stale, with ttl 0.
+    stale: bool,
+    /// The source's `stale-if-error` window.
+    stale_window: Option<Duration>,
     /// A trusted attestation vouched for it (spec §7.2 attester trust).
     attested: bool,
     source: u64,
@@ -735,10 +810,12 @@ struct Fetched {
 enum RelaySource<'a> {
     Catalog {
         relay: &'a Relay,
+        deadline: tokio::time::Instant,
     },
     Upstream {
         relay: &'a Relay,
         resolver: &'a Resolver,
+        deadline: tokio::time::Instant,
     },
 }
 
@@ -769,19 +846,31 @@ impl Source for RelaySource<'_> {
 
     async fn resolve(self, name: &Name) -> Outcome<Fetched, &'static str> {
         match self {
-            Self::Catalog { relay } => relay.catalog_lookup(name).await,
-            Self::Upstream { relay, resolver } => {
-                match resolver.resolve_set(&relay.resolvers, name).await {
+            Self::Catalog { relay, deadline } => relay.catalog_lookup(name, deadline).await,
+            Self::Upstream {
+                relay,
+                resolver,
+                deadline,
+            } => {
+                let asked = resolver.resolve_set(&relay.resolvers, name);
+                let Ok(outcome) = tokio::time::timeout_at(deadline, asked).await else {
+                    return Outcome::Unavailable("upstream timed out");
+                };
+                match outcome {
                     Outcome::Found(Relayed {
                         set,
                         vouch,
                         ttl,
                         storable,
+                        stale,
+                        stale_window,
                     }) => Outcome::Found(Fetched {
                         set,
                         ttl,
                         storable,
                         keep_ttl: resolver.is_bundle(),
+                        stale,
+                        stale_window,
                         attested: vouch.is_attested(),
                         source: resolver.fingerprint(),
                     }),
@@ -1104,19 +1193,26 @@ fn per_lookup_body(name: &Name, reason: &str) -> String {
     body.to_string()
 }
 
+/// Whether `If-None-Match` matches `etag`: `*`, or any listed tag by weak comparison
+/// (RFC 9110 §13.1.2), so `W/"x"` matches `"x"`.
+fn none_match(request: &HeaderMap, etag: &str) -> bool {
+    let opaque = |tag: &str| tag.trim().trim_start_matches("W/").to_owned();
+    let ours = opaque(etag);
+    request
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|tag| tag.trim() == "*" || opaque(tag) == ours)
+}
+
 fn single(name: &Name, answer: Answer, request: &HeaderMap) -> Response {
     match answer {
         Answer::Found { entry, ttl, stale } => {
             let cache_control = HeaderValue::from_str(&format!("private, max-age={ttl}")).unwrap();
             let etag = HeaderValue::from_str(&entry.etag).unwrap();
             // A stale answer is never confirmed as current with a `304`.
-            let revalidated = !stale
-                && request
-                    .get_all(header::IF_NONE_MATCH)
-                    .iter()
-                    .filter_map(|value| value.to_str().ok())
-                    .flat_map(|value| value.split(','))
-                    .any(|tag| tag.trim() == &*entry.etag);
+            let revalidated = !stale && none_match(request, &entry.etag);
             let mut response = if revalidated {
                 let mut response = Response::new(Body::empty());
                 *response.status_mut() = StatusCode::NOT_MODIFIED;
@@ -1271,40 +1367,71 @@ async fn batch(
     // Owned names: a borrowed one makes the stream's future not `Send` for every lifetime. The
     // whole batch has one deadline; names not answered by then are unavailable for now.
     let deadline = tokio::time::Instant::now() + relay.budget.batch;
-    let answers: Vec<Answer> = futures::stream::iter(parsed.clone())
+    let answers: Vec<(Answer, tokio::time::Instant)> = futures::stream::iter(parsed.clone())
         .map(|name| async move {
-            tokio::time::timeout_at(deadline, relay.lookup(&name, via))
+            let answer = tokio::time::timeout_at(deadline, relay.lookup(&name, via))
                 .await
-                .unwrap_or(Answer::Upstream)
+                .unwrap_or(Answer::Upstream);
+            (answer, tokio::time::Instant::now())
         })
         .buffered(BATCH_FANOUT)
         .collect()
         .await;
-    let mut out = String::from("{\"results\":[");
-    for (index, (name, answer)) in parsed.iter().zip(answers).enumerate() {
+    let encoded = tokio::time::Instant::now();
+    let rows = parsed
+        .iter()
+        .zip(answers)
+        .map(|(name, (answer, answered))| {
+            let full = match answer {
+                Answer::Found { entry, ttl, stale } => {
+                    // The ttl counts down while the rest of the batch runs: never present an
+                    // answer as reusable for longer than it was when the batch is sent.
+                    let waited = encoded
+                        .saturating_duration_since(answered)
+                        .as_secs_f64()
+                        .ceil();
+                    found_body(&entry, ttl.saturating_sub(waited as u64), stale)
+                }
+                Answer::NotFound { negative_ttl } => not_found_body(name, negative_ttl),
+                Answer::Busy { retry_after } => unavailable_body(name, retry_after),
+                // A batch result is found, not found or unavailable (spec §5.4); per-lookup
+                // ones say why.
+                Answer::Upstream => per_lookup_body(name, "upstream_unavailable"),
+                Answer::HopLimit => per_lookup_body(name, "hop_limit"),
+                Answer::Unsupported => per_lookup_body(name, "unsupported_namespace"),
+            };
+            (full, per_lookup_body(name, "too_large"))
+        })
+        .collect::<Vec<_>>();
+    respond(
+        StatusCode::OK,
+        "no-store",
+        fit_rows(rows, MAX_BATCH_RESPONSE_BYTES),
+    )
+}
+
+/// The batch body for `rows` (each a full result and its short `too_large` stand-in) within
+/// `limit` bytes. Room for a short row for the current and every later name stays reserved, so
+/// a row that does not fit is replaced and the whole body never passes the limit.
+fn fit_rows(rows: Vec<(String, String)>, limit: usize) -> String {
+    const OPEN: &str = "{\"results\":[";
+    const CLOSE: &str = "]}";
+    let count = rows.len();
+    let mut out = String::from(OPEN);
+    for (index, (full, short)) in rows.into_iter().enumerate() {
         if index > 0 {
             out.push(',');
         }
-        let result = match answer {
-            Answer::Found { entry, ttl, stale } => found_body(&entry, ttl, stale),
-            Answer::NotFound { negative_ttl } => not_found_body(name, negative_ttl),
-            Answer::Busy { retry_after } => unavailable_body(name, retry_after),
-            // A batch result is found, not found or unavailable (spec §5.4); per-lookup ones
-            // say why.
-            Answer::Upstream => per_lookup_body(name, "upstream_unavailable"),
-            Answer::HopLimit => per_lookup_body(name, "hop_limit"),
-            Answer::Unsupported => per_lookup_body(name, "unsupported_namespace"),
-        };
-        // Past the response budget, a found answer is left for a single lookup.
-        let result = if out.len() + result.len() + 2 > MAX_BATCH_RESPONSE_BYTES {
-            per_lookup_body(name, "too_large")
+        let reserve = (count - index) * (MAX_SHORT_ROW + 1) + CLOSE.len();
+        let row = if out.len() + full.len() + reserve - MAX_SHORT_ROW > limit {
+            short
         } else {
-            result
+            full
         };
-        out.push_str(&result);
+        out.push_str(&row);
     }
-    out.push_str("]}");
-    respond(StatusCode::OK, "no-store", out)
+    out.push_str(CLOSE);
+    out
 }
 
 #[cfg(test)]

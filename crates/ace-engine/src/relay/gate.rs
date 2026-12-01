@@ -65,8 +65,11 @@ impl Gate {
         }
         let header = authorization.ok_or(Denied::Missing)?;
         // The scheme name is case-insensitive (RFC 9110 §11.1).
+        // One or more spaces separate the scheme from the credential (RFC 6750 §2.1).
         let token = match header.split_at_checked(7) {
-            Some((scheme, token)) if scheme.eq_ignore_ascii_case(b"bearer ") => token,
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case(b"bearer ") => {
+                rest.trim_ascii_start()
+            }
             _ => return Err(Denied::Invalid),
         };
         let digest: [u8; 32] = Sha256::digest(token).into();
@@ -127,6 +130,10 @@ mod tests {
         );
         assert_eq!(
             gate.authorize(Some(b"BEARER second-token-012345")),
+            Ok(Caller(1))
+        );
+        assert_eq!(
+            gate.authorize(Some(b"bEaReR   second-token-012345")),
             Ok(Caller(1))
         );
         assert_eq!(

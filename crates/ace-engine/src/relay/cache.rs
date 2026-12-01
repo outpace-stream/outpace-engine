@@ -29,7 +29,8 @@ use std::time::Duration;
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Bookkeeping counted per entry on top of its JSON.
 const ENTRY_OVERHEAD: usize = 128;
-const HEADER: &str = "OUTPACE-RELAY-CACHE-1\n";
+/// Version 2 adds each entry's stale limit; an older file is ignored and replaced.
+const HEADER: &str = "OUTPACE-RELAY-CACHE-2\n";
 const FILE: &str = "relay-cache-v1";
 const LOCK_FILE: &str = "relay-cache-v1.lock";
 /// How long after a change the file is rewritten, so a burst of lookups costs one write.
@@ -54,6 +55,9 @@ pub(super) struct Entry {
     pub(super) expires_at: Option<u64>,
     /// The fingerprint of the source that delivered it.
     pub(super) source: u64,
+    /// How long after its ttl it may still be served after errors: the source's
+    /// `stale-if-error`, at most the spec's 7 days (spec §7.2).
+    pub(super) stale_limit: u64,
 }
 
 impl Entry {
@@ -63,6 +67,7 @@ impl Entry {
         ttl: u64,
         expires_at: Option<u64>,
         source: u64,
+        stale_limit: u64,
     ) -> Self {
         let json = set.to_json().to_string();
         let digest = Sha256::digest(json.as_bytes());
@@ -73,11 +78,17 @@ impl Entry {
             ttl,
             expires_at,
             source,
+            stale_limit,
         }
     }
 
     /// An entry with only its timing, for checking whether one would still be usable.
-    pub(super) fn timing(fetched: u64, ttl: u64, expires_at: Option<u64>) -> Self {
+    pub(super) fn timing(
+        fetched: u64,
+        ttl: u64,
+        expires_at: Option<u64>,
+        stale_limit: u64,
+    ) -> Self {
         Self {
             json: Box::default(),
             etag: Box::default(),
@@ -85,6 +96,7 @@ impl Entry {
             ttl,
             expires_at,
             source: 0,
+            stale_limit,
         }
     }
 
@@ -94,7 +106,8 @@ impl Entry {
 }
 
 /// Why a restored entry is kept: the caller decides from the decoded set.
-pub(super) type Restore<'a> = &'a dyn Fn(&RecordSet, u64, u64, u64) -> Option<Option<u64>>;
+/// Its arguments are the set, fetch time, ttl, source and stale limit.
+pub(super) type Restore<'a> = &'a dyn Fn(&RecordSet, u64, u64, u64, u64) -> Option<Option<u64>>;
 
 #[derive(Default)]
 struct State {
@@ -104,7 +117,10 @@ struct State {
     by_use: BTreeMap<u64, Name>,
     bytes: usize,
     tick: u64,
+    /// A writer task is scheduled or running; it alone writes the file.
     write_scheduled: bool,
+    /// The cache changed since the writer took its last snapshot.
+    dirty: bool,
 }
 
 struct Inner {
@@ -207,6 +223,14 @@ impl Cache {
         }
     }
 
+    /// Whether the cache holds the directory's lock and writes the file.
+    #[cfg(test)]
+    pub(super) fn is_persistent(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|inner| inner.dir.lock().unwrap().is_some())
+    }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.0
@@ -264,10 +288,10 @@ impl Inner {
             return 0;
         };
         let mut kept = 0;
-        for (fetched, ttl, source, set) in entries {
-            if let Some(expires_at) = restore(&set, fetched, ttl, source) {
+        for (fetched, ttl, source, stale_limit, set) in entries {
+            if let Some(expires_at) = restore(&set, fetched, ttl, source, stale_limit) {
                 let name = set.name.clone();
-                let entry = Entry::new(&set, fetched, ttl, expires_at, source);
+                let entry = Entry::new(&set, fetched, ttl, expires_at, source, stale_limit);
                 if self.insert(name, Arc::new(entry)) {
                     kept += 1;
                 }
@@ -277,18 +301,27 @@ impl Inner {
         kept.min(self.state.lock().unwrap().map.len())
     }
 
+    /// Schedule the one writer. It stays the only writer until it has written a snapshot that
+    /// is current: changes made while it writes make it take another, so at most one blocking
+    /// thread ever works on the file.
     fn schedule_write(self: &Arc<Self>) {
         {
             let mut state = self.state.lock().unwrap();
+            state.dirty = true;
             if state.write_scheduled {
                 return;
             }
             state.write_scheduled = true;
         }
         let inner = Arc::clone(self);
-        let write = move || {
-            inner.state.lock().unwrap().write_scheduled = false;
+        let write = move || loop {
+            inner.state.lock().unwrap().dirty = false;
             inner.write();
+            let mut state = inner.state.lock().unwrap();
+            if !state.dirty {
+                state.write_scheduled = false;
+                return;
+            }
         };
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
@@ -312,8 +345,8 @@ impl Inner {
             out.push_str(HEADER);
             for (entry, _) in state.map.values() {
                 out.push_str(&format!(
-                    "{} {} {:016x} {}\n",
-                    entry.fetched, entry.ttl, entry.source, entry.json
+                    "{} {} {:016x} {} {}\n",
+                    entry.fetched, entry.ttl, entry.source, entry.stale_limit, entry.json
                 ));
             }
             out
@@ -335,17 +368,19 @@ impl Inner {
 }
 
 /// Every entry of a cache file, or `None` when any line is malformed.
-fn parse(bytes: &[u8]) -> Option<Vec<(u64, u64, u64, RecordSet)>> {
+#[allow(clippy::type_complexity)]
+fn parse(bytes: &[u8]) -> Option<Vec<(u64, u64, u64, u64, RecordSet)>> {
     let text = std::str::from_utf8(bytes).ok()?;
     let body = text.strip_prefix(HEADER)?;
     let mut entries = Vec::new();
     for line in body.split_terminator('\n') {
-        let mut fields = line.splitn(4, ' ');
+        let mut fields = line.splitn(5, ' ');
         let fetched = fields.next()?.parse().ok()?;
         let ttl = fields.next()?.parse().ok()?;
         let source = u64::from_str_radix(fields.next()?, 16).ok()?;
+        let stale_limit = fields.next()?.parse().ok()?;
         let set = RecordSet::decode(fields.next()?.as_bytes()).ok()?;
-        entries.push((fetched, ttl, source, set));
+        entries.push((fetched, ttl, source, stale_limit, set));
     }
     Some(entries)
 }

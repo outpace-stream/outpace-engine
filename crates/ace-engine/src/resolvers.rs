@@ -447,6 +447,11 @@ pub struct Relayed {
     /// Whether it may be stored: fresh, not in the clock-skew window, and with a positive ttl
     /// (a relay's stale answer, or one with ttl 0, is used once and never stored, spec §7.2).
     pub storable: bool,
+    /// An upstream relay served it stale (`"stale": true`): passed on as stale, never stored.
+    pub stale: bool,
+    /// The source's `stale-if-error` window, if it gave one: how long after its ttl the answer
+    /// may still be used once the source fails (spec §7.2).
+    pub stale_window: Option<Duration>,
 }
 
 /// Why a resolver gave no answer. Fixed strings only.
@@ -458,8 +463,15 @@ pub const LOOP_MISS: Miss = Miss("relay loop or hop limit");
 /// The miss of a lookup a relay could not answer from its own sources (`504`): about that
 /// lookup only, never the relay being down (#614).
 pub const UPSTREAM_MISS: Miss = Miss("the relay's sources gave no answer");
-/// How often what a resolver serves (`/v1/info`) is asked again, lazily on a lookup.
-const INFO_REFRESH: Duration = Duration::from_secs(60 * 60);
+/// Bundle reads that may run at once, across all bundle sources.
+const BUNDLE_WORK: usize = 4;
+/// How often what a resolver serves (`/v1/info`) is asked again, lazily on a lookup. Tests
+/// ask on every lookup, to see a change at once.
+const INFO_REFRESH: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(60 * 60)
+};
 
 impl fmt::Display for Miss {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -471,6 +483,10 @@ impl fmt::Display for Miss {
 pub struct Resolvers {
     list: Box<[Resolver]>,
     checker: Checker,
+    /// Bundle reads running on blocking threads. A permit lives inside the read until it
+    /// finishes, even after the lookup that started it gave up, so a stalled file cannot
+    /// pile up blocking work.
+    pub(crate) bundle_work: Arc<tokio::sync::Semaphore>,
     /// Unix seconds, for expiry checks.
     clock: fn() -> u64,
 }
@@ -536,6 +552,7 @@ impl Resolvers {
                 })
                 .collect(),
             checker: Checker::new(settings.attesters.clone()),
+            bundle_work: Arc::new(tokio::sync::Semaphore::new(BUNDLE_WORK)),
             clock: unix_now,
         }
     }
@@ -633,6 +650,9 @@ struct Cache {
     bytes: usize,
 }
 
+/// An expired answer taken for revalidation: the set, its validator, ttl and stale window.
+type Revalidate = (Box<RecordSet>, String, Duration, Option<Duration>);
+
 enum Cached {
     Found {
         set: Box<RecordSet>,
@@ -641,6 +661,8 @@ enum Cached {
         fresh_until: Instant,
         /// The ttl the resolver gave, to cap a revalidated answer.
         ttl: Duration,
+        /// The resolver's `stale-if-error`, if any.
+        stale_window: Option<Duration>,
     },
     NotFound {
         until: Instant,
@@ -657,6 +679,10 @@ impl Cached {
 }
 
 impl Cache {
+    fn holds(&self, name: &Name) -> bool {
+        self.entries.iter().any(|(cached, _)| cached == name)
+    }
+
     fn take(&mut self, name: &Name) -> Option<Cached> {
         let index = self.entries.iter().position(|(cached, _)| cached == name)?;
         let (_, cached) = self.entries.remove(index)?;
@@ -916,6 +942,7 @@ impl Resolver {
                 set,
                 etag,
                 fresh_until,
+                stale_window,
                 ..
             }) if now < fresh_until => {
                 // Re-checked on every use: a pointer or attestation may have expired since.
@@ -925,12 +952,19 @@ impl Resolver {
                     *set,
                     fresh_until - now,
                     Some(etag),
+                    stale_window,
                 ) {
                     Ok(answer) => Outcome::Found(answer),
                     Err(refused) => self.refused(refused),
                 };
             }
-            Some(Cached::Found { set, etag, ttl, .. }) => etag.map(|etag| (set, etag, ttl)),
+            Some(Cached::Found {
+                set,
+                etag,
+                ttl,
+                stale_window,
+                ..
+            }) => etag.map(|etag| (set, etag, ttl, stale_window)),
             Some(Cached::NotFound { until }) if now < until => {
                 self.cache
                     .lock()
@@ -962,7 +996,7 @@ impl Resolver {
         let Some(url) = self.url(&format!("v1/resolve/{name}")) else {
             return Outcome::Unavailable(Miss("invalid request URL"));
         };
-        let etag = revalidate.as_ref().map(|(_, etag, _)| etag.as_str());
+        let etag = revalidate.as_ref().map(|(_, etag, _, _)| etag.as_str());
         // A relay forwarding this lookup names the relays it passed (spec §8).
         let via = crate::relay::forwarded_via();
         let mut request = self.request(&url, etag, api::MAX_RESPONSE_BYTES, deadline);
@@ -983,6 +1017,7 @@ impl Resolver {
                 return Outcome::Unavailable(Miss("unreachable"));
             }
         };
+        let window = reply.cache_control.as_deref().and_then(api::stale_if_error);
         let outcome = api::classify(
             name,
             api::Reply {
@@ -1004,19 +1039,20 @@ impl Resolver {
                 } = *found;
                 // A relay's stale answer is used once, never stored (spec §7.2).
                 let keep = (!stale).then_some(etag);
-                match self.accept_and_store(resolvers, name, set, ttl, keep) {
-                    Ok(answer) => Outcome::Found(answer),
+                match self.accept_and_store(resolvers, name, set, ttl, keep, window) {
+                    Ok(answer) => Outcome::Found(Relayed { stale, ..answer }),
                     Err(refused) => self.refused(refused),
                 }
             }
             api::Outcome::NotModified { ttl } => {
                 self.down.clear();
-                let Some((set, etag, given)) = revalidate else {
+                let Some((set, etag, given, given_window)) = revalidate else {
                     return Outcome::Unavailable(Miss("304 without a cached answer"));
                 };
-                // The 304's fresh `max-age`, else the ttl the answer had.
+                // The 304's fresh `max-age` and `stale-if-error`, else what the answer had.
                 let ttl = ttl.unwrap_or(given);
-                match self.accept_and_store(resolvers, name, *set, ttl, Some(Some(etag))) {
+                let window = window.or(given_window);
+                match self.accept_and_store(resolvers, name, *set, ttl, Some(Some(etag)), window) {
                     Ok(answer) => Outcome::Found(answer),
                     Err(refused) => self.refused(refused),
                 }
@@ -1089,21 +1125,22 @@ impl Resolver {
 
     /// Put back an expired answer taken for revalidation when the lookup got no answer, so the
     /// next lookup can still revalidate it with its `ETag`.
-    fn keep_for_revalidation(
-        &self,
-        name: &Name,
-        revalidate: Option<(Box<RecordSet>, String, Duration)>,
-    ) {
-        if let Some((set, etag, ttl)) = revalidate {
-            self.cache.lock().unwrap().put(
-                name.clone(),
-                Cached::Found {
-                    set,
-                    etag: Some(etag),
-                    fresh_until: Instant::now(),
-                    ttl,
-                },
-            );
+    /// A newer answer another lookup stored meanwhile is never replaced.
+    fn keep_for_revalidation(&self, name: &Name, revalidate: Option<Revalidate>) {
+        if let Some((set, etag, ttl, stale_window)) = revalidate {
+            let mut cache = self.cache.lock().unwrap();
+            if !cache.holds(name) {
+                cache.put(
+                    name.clone(),
+                    Cached::Found {
+                        set,
+                        etag: Some(etag),
+                        fresh_until: Instant::now(),
+                        ttl,
+                        stale_window,
+                    },
+                );
+            }
         }
     }
 
@@ -1129,6 +1166,7 @@ impl Resolver {
         set: RecordSet,
         ttl: Duration,
         keep: Option<Option<String>>,
+        stale_window: Option<Duration>,
     ) -> Result<Relayed, Refused> {
         let now = (resolvers.clock)();
         let accepted =
@@ -1145,6 +1183,7 @@ impl Resolver {
                     etag: etag.clone(),
                     fresh_until: Instant::now() + reuse,
                     ttl: reuse,
+                    stale_window,
                 },
             );
         }
@@ -1153,6 +1192,8 @@ impl Resolver {
             vouch: accepted.vouch,
             ttl: reuse,
             storable: storable && keep.is_some(),
+            stale: false,
+            stale_window,
         })
     }
 

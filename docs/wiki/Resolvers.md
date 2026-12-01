@@ -320,8 +320,10 @@ OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
   every name in a batch counts, and over the limit the relay answers `429` with
   `Retry-After`. Batches hold at most 32 names in at most 16 KiB, sent within 10 seconds.
 - **Time.** One lookup, waiting for a free slot included, gets an answer within 6.5 seconds,
-  `504` at worst, so a client (which waits 8 seconds) never gives up on the relay first. A
-  batch gets at most 40 seconds; names not answered by then come back unavailable.
+  `504` at worst, so a client's normal 8-second request never gives up on the relay first.
+  The one shorter wait is the first request after a client skipped the relay for a while,
+  which gets 2 seconds and may time out on a slow lookup. A batch gets at most 40 seconds;
+  names not answered by then come back unavailable.
 - **Connections.** At most 256 connections at once, counted apart from the playback API,
   and at most 16 from one address other than loopback; more wait (or, past the per-address
   cap, are closed). A connection serves at most 100 requests, and an error reply (`400`,
@@ -346,13 +348,16 @@ OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
   they are served; an answer that fails is never passed on.
 - **With an attestation key** (`OUTPACE_RESOLVER_ATTESTATION_KEY_FILE`, a 64-hex ed25519
   secret seed), the relay also signs a 24-hour attestation onto every content-id answer it
-  serves and lists the public key in its `/v1/info`. A client that lists that key in
+  serves and lists the public key in its `/v1/info`. The one exception is an upstream answer
+  that already carries four attestations, the most a chain may hold: it is passed on as it
+  came, and a client that trusts only the relay's key can't accept it on that key. A client that lists that key in
   `OUTPACE_RESOLVER_ATTESTERS` then accepts the relay's answers even through a relay or
   resolver it doesn't trust (`trust=none`). A key in `/v1/info` is never trusted on its own.
   To make a seed: `(umask 077; openssl rand -hex 32 > /etc/outpace/relay-attestation.key)`.
-  The daemon refuses to start if the file is readable by everyone or writable by anyone but
-  its owner; group-readable (`0640`, `0440`) is fine. In Kubernetes, mount the secret with
-  `defaultMode: 0400`.
+  On Unix the daemon refuses to start if the file is readable by everyone or writable by
+  anyone but its owner; group-readable (`0640`, `0440`) is fine. In Kubernetes, mount the
+  secret with `defaultMode: 0400`. Elsewhere (Windows) the file's permissions are not checked:
+  restrict it to the daemon's account yourself.
 - **Outcomes.** Found; not found (`404`) only when every source it asked said so; or
   unavailable when a source it needed couldn't answer: `504 upstream_unavailable`, about
   that one lookup. The relay keeps `503` with `Retry-After` for its own overload (all its
@@ -363,14 +368,18 @@ OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
   catalog or a resolver that may vouch for them, and what each resolver's own `/v1/info`
   lists (asked again at most hourly).
 - **Bundles** among its sources answer like resolvers, but their answers are never kept in
-  the relay's cache, so deleting a bundle stops its answers at once.
+  the relay's cache, so deleting a bundle stops the relay answering from it at once. Clients
+  that already got a bundle answer may still reuse it for its `ttl`, up to 5 minutes.
 
 ### Cache
 
 - The relay keeps up to `OUTPACE_RESOLVER_CACHE_ENTRIES` answers (default 1024, at most
   16 MiB), in memory and in `<OUTPACE_DATA_DIR>/resolver-relay`, a directory only the daemon's
   user can read. Kept answers survive a restart, but only while the source that gave them is
-  still configured and still trusted for them.
+  still configured and still trusted for them. Where that private directory isn't available
+  (Windows), or can't be opened, answers are kept in memory only and a restart starts empty.
+- A source's `stale-if-error` limits how long its answers may be served stale; without one,
+  the limit is 7 days.
 - A kept answer is served while its `ttl` lasts. After that, it is served **stale**
   (`"stale": true`, `ttl` 0) only when the source that gave it is unavailable, for at most 7
   days after its `ttl` ran out, and never once a signature in it has expired.

@@ -1257,7 +1257,9 @@ other relays.
   that trusts the relay's attestation key accepts from any source. It never wraps such an
   answer in another origin. Outpace serves an empty chain by default, and attests every
   `acestream:` answer it serves (whatever its source, for 24 hours) when its operator
-  configures an attestation key.
+  configures an attestation key, except an upstream answer that already carries four
+  attestations (the chain limit, [§3.6](#36-record-sets-and-chains)): that one is passed on as
+  it came, without the relay's own.
 - **Loop prevention.** A relay that forwards a lookup to a resolver sends the request
   header `Open-Resolver-Via` with the comma-separated relay ids it received in that header
   (if any) followed by its own. A relay id is 16 lowercase hex digits chosen at random when
