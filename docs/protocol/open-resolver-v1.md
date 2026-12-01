@@ -2,9 +2,11 @@
 
 Status: **draft specification**, issue #613 (epic #610). Outpace implements the client
 side of the HTTP API (`GET /v1/resolve/{name}`, `GET /v1/info`), the record codec and the
-checks of §7.1 in its `ace-resolve` crate (#613), and bundle files (§6) as a streaming
+checks of §7.1 in its `ace-resolve` crate (#613); bundle files (§6) as a streaming
 validator, an index and a writer (#615), with `outpace descriptors export|import` and
-`file://` sources. Relay mode (#614) and `key:` names (#616) are built on the same code.
+`file://` sources; and the server side as a relay (§8) in `outpace serve` (#614). `key:`
+names (#616) are built on the same code; the relay publishes them through `PUT` (§5.5) and
+looks them up in the DHT itself (#667).
 
 The protocol turns a **name** into a **descriptor** that the client can check. It is
 designed by Outpace but does not depend on it: any project can run a resolver, write a
@@ -618,10 +620,11 @@ outcomes:
 |---|---|---|---|
 | found | `200` | `found` | A record set that passed the resolver's own checks. |
 | not found | `404` | `not_found` | **Definitive**: every source the resolver consults answered and none has the name. Includes `negative_ttl`. |
-| unavailable | `503` | `unavailable` | The resolver cannot answer definitively now, for example because an upstream timed out or failed. Includes `Retry-After`. |
+| unavailable | `503` | `unavailable` | The resolver cannot answer definitively now because it is itself overloaded or shutting down. Includes `Retry-After`. |
+| unavailable (relay) | `504` | `unavailable` | A relay works, but its sources gave no answer for this lookup (they failed or timed out). Includes `"reason": "upstream_unavailable"` and `retry_after` 0, no `Retry-After` ([§8](#8-relay-behaviour)). |
 
-A resolver that has no answer while one of its sources is unreachable answers `503`,
-not `404`. A not-found answer is a promise that asking again before `negative_ttl`
+A resolver that has no answer while one of its sources is unreachable answers `503`
+(`504` for a relay, whose sources are its upstreams), not `404`. A not-found answer is a promise that asking again before `negative_ttl`
 expires will not help.
 
 A resolver never returns a record set that fails the checks a client would run. Data
@@ -682,6 +685,12 @@ the same rule ([§7.2](#72-source-chain)). Past `x + S` it is not served at all.
 
 The response also carries a `Retry-After` header with the same number of seconds.
 
+A `503` with `Retry-After` says the resolver itself is overloaded or going away, and a
+client remembers it as an outage ([§7.2](#72-source-chain)). A relay that works but whose own
+sources gave no answer for this one lookup answers `504` instead, with the same body plus
+`"reason": "upstream_unavailable"`, `retry_after` 0 and no `Retry-After` header
+([§8](#8-relay-behaviour)). Clients treat a `504` as unavailable for that lookup only.
+
 **Headers:**
 
 | outcome | `Cache-Control` | other |
@@ -722,7 +731,11 @@ Request (at most **16 KiB**):
 
   The results are in request order, one per name. Each is a `found`, `not_found` or
   `unavailable` object, exactly as in [§5.3](#53-get-v1resolvename), with
-  `retry_after` in place of the header.
+  `retry_after` in place of the header. An `unavailable` result about that name's lookup
+  only carries a `reason`: `upstream_unavailable` (as a single `504`), `hop_limit` (as a
+  single `508`), `unsupported_namespace` (no source applied to that name, as a single
+  `400`; it has no `retry_after`) or `too_large` (left out to keep within the response
+  limit; ask for it singly). Such results are never remembered as the resolver being down.
 - When the body would otherwise exceed 4 MiB, a resolver MAY omit `content` from
   `found` results and give `"content_ref": "sha256:<hex>"` instead. The client fetches
   that hash with `GET /v1/resolve/sha256:<hex>` and checks it as usual. Only a resolver
@@ -733,22 +746,43 @@ Request (at most **16 KiB**):
   `ttl` or `negative_ttl` governs reuse.
 - A resolver counts every name in a batch towards its rate limits.
 
-### 5.5 `PUT /v1/records/{name}` (reserved)
+### 5.5 `PUT /v1/records/{name}`
 
-Reserved for publishing self-certifying records. It is **not part of v1 conformance**;
-#616 implements it. The shape is fixed now so that it never changes the v1 API:
+Publishes a self-certifying record set to a resolver. It is optional: a resolver that
+implements it lists `records-put` in `/v1/info` `features` ([§5.6](#56-get-v1info)). One
+that does not answers `501` with `not_implemented`.
 
-- Only names whose checks need no trust in the sender are accepted, which in v1 means
-  only `key:` names. Any other namespace gets `403` with `not_self_certifying`.
-- The body is a record set for the name. `content` MAY be omitted when the resolver
-  already holds that content hash; otherwise it is required (`409` with
-  `content_required`).
-- The resolver runs every check in [§7.1](#71-checking-an-answer) on arrival. A
-  pointer whose `seq` is lower than the stored one, or equal to it with a different
-  `v`, gets `409` with `stale_sequence`. Success is `204`.
-- A token is required, and resolvers SHOULD rate-limit writes per token and per key.
-- A resolver that does not implement it answers `501` with `not_implemented`, and does
-  not list `records-put` in `/v1/info` `features`.
+- The path suffix is the name, sent and decoded as in [§5.3](#53-get-v1resolvename).
+  Only names whose checks need no trust in the sender are accepted, which in v1 means only
+  `key:` names. Any other supported namespace gets `403` with `not_self_certifying`; an
+  invalid name or an unknown namespace gets the `400` of [§5.7](#57-errors-and-rate-limits).
+- The body is a record set for that name ([§3.6](#36-record-sets-and-chains)), with
+  `Content-Type: application/json`, at most **2 MiB** (the single response limit). A body
+  for another name, or that is not a record set, gets `400` with `invalid_request`; a larger
+  body gets `413` with `too_large`.
+- `content` MAY be omitted when the resolver already holds that content hash, for example
+  when the publisher re-signs a pointer to the same content. Otherwise it is required:
+  `409` with `content_required`.
+- The resolver runs every check in [§7.1](#71-checking-an-answer) on arrival. A record set
+  that fails one gets `400` with `invalid_request`. So does a pointer whose `x` is not after
+  the resolver's current time: a pointer in its skew window may answer the lookup that
+  fetched it, but is never stored.
+- A pointer whose `seq` is lower than the one the resolver holds or has accepted for the
+  name, or equal to it with a different `v`, gets `409` with `stale_sequence`. Sending the
+  pointer it holds again is a refresh, not a conflict.
+- Success is `204` with `Cache-Control: no-store`. The resolver then serves the record set
+  for the name, with `provenance.origin` `publisher` and `hops` 0, whatever provenance the
+  body claimed (provenance is never a credential, [§7.3](#73-provenance)). It keeps it at
+  most until the pointer's `x`, in a bounded store from which it MAY evict it earlier, and
+  serves it with a `ttl` capped as for any `key:` answer ([§5.3](#53-get-v1resolvename)).
+- Writes need the same authentication as lookups ([§5.1](#51-transport-and-authentication)),
+  and a resolver that accepts them from beyond loopback MUST require a token. Resolvers
+  SHOULD rate-limit writes per token and per key, and answer `429` with `Retry-After` past
+  the limit.
+
+A resolver is still an untrusted cache for `key:` names: a client checks a published record
+set like any other answer, and the publisher keeps writing its pointers to the DHT
+([§7.4](#74-key-names-in-the-dht)), which holds the newest `seq`.
 
 ### 5.6 `GET /v1/info`
 
@@ -771,12 +805,15 @@ Reserved for publishing self-certifying records. It is **not part of v1 conforma
 
 - `namespaces` and `media_types` list what this resolver answers. A client does not
   send it names in other namespaces. A resolver that uses `content_ref` lists `sha256`.
+  A relay may list `acestream` and still answer `400 unsupported_namespace` for a
+  particular lookup, when its only sources for content ids are ones whose answers count
+  only with an attestation by a trusted key, and none came with one.
 - `attestation_keys` is empty when the resolver does not attest. It may list more than
   one key during a key rollover.
 - `limits` lists this resolver's limits. A resolver MAY lower any limit, but never
   below one batch name, and never raise one above this specification.
 - `features` lists optional capabilities by token. v1 defines `records-put`
-  ([§5.5](#55-put-v1recordsname-reserved)).
+  ([§5.5](#55-put-v1recordsname)).
 - A resolver MAY serve `/v1/info` without a token. It reveals no names.
 
 ### 5.7 Errors and rate limits
@@ -793,12 +830,14 @@ considered.
 | `400` | `unsupported_namespace` | valid syntax, but the resolver does not serve the namespace |
 | `400` | `invalid_request` | malformed JSON, duplicate batch names, wrong content type |
 | `401` | `unauthorized` | missing or invalid token ([§5.1](#51-transport-and-authentication)) |
-| `403` | `forbidden`, `not_self_certifying` | token lacks permission; reserved `PUT` on a vouched name |
+| `403` | `forbidden`, `not_self_certifying` | token lacks permission; `PUT` ([§5.5](#55-put-v1recordsname)) of a name that is not self-certifying |
 | `404` | `not_found` (no `status` member) | unknown path; the client treats it as unavailable |
-| `409` | `stale_sequence`, `content_required` | reserved `PUT` only |
+| `409` | `stale_sequence`, `content_required` | `PUT` only ([§5.5](#55-put-v1recordsname)) |
 | `413` | `too_large`, `too_many_names` | request body or batch over the limits |
 | `429` | `rate_limited` | rate limit reached |
-| `501` | `not_implemented` | reserved endpoint not implemented |
+| `501` | `not_implemented` | an optional endpoint (`PUT`) not implemented |
+| `504` | `upstream_unavailable` (in an `unavailable` body) | a relay's own sources gave no answer for this lookup ([§8](#8-relay-behaviour)) |
+| `508` | `loop_detected`, `hop_limit` | a relay received a lookup it had already forwarded, or refuses to forward one that passed too many relays ([§8](#8-relay-behaviour)) |
 
 Rate limiting is signalled with `429` and `Retry-After`. Resolvers MAY add the IETF
 `RateLimit-Policy` and `RateLimit` headers. Clients treat `429` as **unavailable** for
@@ -817,6 +856,7 @@ How a client maps responses:
 | `400` `unsupported_namespace` | this source does not apply to the name |
 | any answer for a vouched name from a source that does not apply | does not count toward the combined outcome |
 | `401`, `403` | unavailable; reported as a configuration error |
+| `504`, `508` | unavailable for this lookup only; never remembered as the source being down ([§8](#8-relay-behaviour)) |
 | `429`, `503`, any other status, timeouts, TLS or parse errors | unavailable |
 
 ### 5.8 Versioning and extensions
@@ -1082,7 +1122,10 @@ choices.
   smallest negative TTL among the applicable sources.
 - **Outage memory.** A client remembers, for the whole process, that a source is down
   and for how long (honouring `Retry-After`). It skips or delays that source instead of
-  waiting through its timeout on every lookup.
+  waiting through its timeout on every lookup. A `504` or `508` is not an outage: a `504`
+  says a relay's sources failed for one lookup, and a `508` refuses one lookup whose
+  `Open-Resolver-Via` ([§8](#8-relay-behaviour)) its sender controls. Neither is remembered;
+  each still counts as unavailable for that lookup.
 - **Saved copies only after errors.** A source's cached answers past their `ttl` may be
   used only when no fresh attempt gave an acceptable answer and that source's own fresh
   attempt was unavailable ("stale-if-error"). A definitive not-found from a *different*
@@ -1222,6 +1265,20 @@ other relays.
   It runs the same checks as a client ([§7.1](#71-checking-an-answer)) before caching
   or serving, so it does not spread bad data. Clients still check everything end to
   end and never rely on that.
+- **`key:` names from the DHT.** A relay MAY look `key:` names up in the DHT itself, as a
+  client does ([§7.4](#74-key-names-in-the-dht)), so it answers them with no upstream. Such
+  an answer is the relay's own lookup: origin `dht` and `hops` 0. The relay fetches the
+  content the pointer names from the same sources a client would, and asks its upstream
+  resolvers for it only when the loop guard below lets it forward. A DHT lookup that found
+  nothing among nodes that answered counts as a definitive not-found from that source.
+  Because a publisher re-signs its pointer when its content changes, a relay SHOULD keep
+  such answers only briefly (Outpace: 5 minutes, and 60 seconds for a not-found).
+- **Published records.** A relay that implements `PUT` ([§5.5](#55-put-v1recordsname))
+  serves a published record set from its cache. Since the DHT may already hold a newer
+  pointer, a relay SHOULD treat a published record as fresh only briefly (Outpace: 5
+  minutes), then ask its sources again: a higher `seq` from any of them replaces the
+  record, and when none has one, the published record answers again until its pointer
+  expires. It never answers not-found while it holds an unexpired published record.
 - **Sequence and expiry.** A relay never serves a pointer older than the highest `seq`
   it has seen for the name, and never serves an expired pointer or attestation, even
   from a stale cache.
@@ -1229,12 +1286,53 @@ other relays.
   attestations through unchanged, MAY add its own (up to the chain limit of four), and
   keeps the upstream's `provenance.origin` unchanged, adding 1 to `hops`. It never
   claims an origin its own source did not claim.
+- **Answers from a source outside this protocol.** When the relay's source is not a
+  resolver or bundle, for example the AceStream catalog, the relay itself is the voucher.
+  It serves a record set with `provenance.origin` naming that source (`catalog`) and
+  `hops` 0, and either an empty chain, which a client accepts only under source trust in
+  the relay, or an attestation of its own with `o` set to the same origin, which a client
+  that trusts the relay's attestation key accepts from any source. It never wraps such an
+  answer in another origin. Outpace serves an empty chain by default, and attests every
+  `acestream:` answer it serves (whatever its source, for 24 hours) when its operator
+  configures an attestation key, except an upstream answer that already carries four
+  attestations (the chain limit, [§3.6](#36-record-sets-and-chains)): that one is passed on as
+  it came, without the relay's own.
+- **Loop prevention.** A relay that forwards a lookup to a resolver sends the request
+  header `Open-Resolver-Via` with the comma-separated relay ids it received in that header
+  (if any) followed by its own. A relay id is 16 lowercase hex digits chosen at random when
+  the relay starts; it identifies nothing beyond that process. A relay that receives a
+  lookup whose `Open-Resolver-Via` lists its own id answers `508` with `loop_detected`
+  without looking the name up. A relay that receives 4 or more ids, or a malformed value,
+  answers from its other sources and its cache without forwarding; when it has no answer
+  that way, it answers `508` with `hop_limit` rather than `404` or `503`, because the
+  resolvers it skipped might have had the name. A relay whose own lookup ended without an
+  answer because an upstream answered `508` answers `508` with `hop_limit` too, so the
+  refusal travels back to whoever sent the ids.
+- **Loop refusals are not outages.** Whoever sends a lookup chooses its
+  `Open-Resolver-Via`, and can forge ids to make any relay down the chain refuse it. So an
+  unavailable answer caused by the loop guard or the hop limit, whether a `508` received or
+  one given, concerns only that lookup: it counts as that source being unavailable for this
+  lookup's stale-if-error, so a saved copy from that source may answer, and no client or
+  relay ever records it in its outage memory ([§7.2](#72-source-chain)). A relay treats a
+  `508` as a sign of its own misconfiguration only when the header it sent held its own id
+  alone, that is when the lookup started with it. A client that is not a relay does not
+  send the header, and a resolver that does not forward ignores it.
 - **Outcomes.** Found if any upstream gives an acceptable answer. Not found only if
   every upstream answered definitively (its `negative_ttl` is at most the smallest
   upstream one). Otherwise unavailable, unless a stale cached answer is still within
   every expiry and the stale limits of [§7.2](#72-source-chain); it is then served with
   `"stale": true` and `ttl` 0. A relay never caches such an answer from its own
   upstream ([§7.2](#72-source-chain)), so a relay chain cannot extend the stale limit.
+- **Whose failure.** An unavailable answer caused by the relay's sources (they failed,
+  timed out, refused, rate-limited the relay, or gave answers it could not use) is a
+  `504` with `"reason": "upstream_unavailable"` and no `Retry-After`: the relay works, and
+  one user's lookup must not make clients skip it for everyone. A relay keeps `503` with
+  `Retry-After`, and `429`, for its own overload: its own queue, its rate limit for the
+  caller, its own shutdown. It never passes an upstream's `429` or `Retry-After` on; it
+  backs off that upstream itself. A relay answers within a bounded time, shorter than a
+  client's own request deadline, so its `504` arrives before the client gives up on it.
+  A current answer's `Cache-Control` carries the relay's effective `stale-if-error`: the
+  delivering source's window, at most 7 days, never past the answer's signed expiry.
 - **Fetch times.** A relay records when it fetched each cached answer and measures its
   stale limits from that time, never from when it last served the answer.
 - **Bounded.** The cache is bounded in entries and bytes, and batch fan-out to
@@ -1259,15 +1357,18 @@ other relays.
   address. The key itself is public, and the target links lookups for the same name.
 - **No names in logs.** This applies to resolvers, relays and clients at default
   verbosity.
+- **Relay chains.** `Open-Resolver-Via` ([§8](#8-relay-behaviour)) tells an upstream how many
+  relays a lookup passed. Its ids are random per relay process and carry no address or
+  name, but they do link the lookups one relay forwards while it runs.
 - **Cache probes.** A relay's cache is shared by its users. Response time, `ttl`,
   `stale` and found versus not-found can reveal whether another user recently resolved
   a name. Relays SHOULD give tokens only to users who may learn this about each other.
   They MAY add jitter or answer from the cache only for names the same token asked for
   before.
-- **Write probes.** On a resolver that implements the reserved `PUT`, a
-  `content_required` error reveals that the resolver does not hold a content hash, and
-  its absence reveals that it does. `PUT` therefore requires a token with write
-  permission, and its answers are rate-limited like lookups.
+- **Write probes.** On a resolver that implements `PUT`, a `content_required` error
+  reveals that the resolver does not hold a content hash, and its absence reveals that it
+  does. `PUT` therefore requires a token beyond loopback (a resolver MAY grant write
+  permission to only some tokens), and its answers are rate-limited like lookups.
 - **Bundles are personal data.** A bundle shows what its creator watched. Sharing one
   shares that.
 
@@ -1530,6 +1631,9 @@ contain nothing but these synthetic values.
 | DHT `get` for a `key:` name | bounded in time and queries (Outpace: 8 s for the pointer, the walk's query cap, stop after 4 agreeing replies) |
 | fetching the content a DHT pointer names | bounded (Outpace: 10 s, all remote sources at once) |
 | DHT republish | well within the ~2 h BEP 44 item lifetime (Outpace: every 45 min) |
+| `PUT` body | 2 MiB (one record set) |
+| `PUT` writes | rate-limited per token and per key (Outpace: 4 lookups' worth of the token's budget each, and 30 per minute per key) |
+| a published record | kept at most until its pointer's `x`, in the relay's bounded cache (Outpace: fresh for 5 min, then the relay asks its sources again) |
 | attestation `a` | 1024 bytes; validity at most 30 days; SHOULD be at most 24 hours for live mappings |
 | attestations per chain | 4 |
 | bencode nesting in `v` and `a` | 8 |

@@ -851,6 +851,96 @@ fn with_config_sets_buffer_and_hls_config() {
     );
 }
 
+#[test]
+fn defaulting_constructors_share_buffer_hls_history_and_admission_defaults() {
+    let history = crate::config::HlsHistoryConfig::default();
+    let defaults = [
+        StreamManager::new(ProviderRegistry::new()),
+        StreamManager::with_session_limit(ProviderRegistry::new(), 0),
+    ];
+    for mgr in defaults {
+        assert_eq!(mgr.buffer(), 256);
+        assert_eq!(mgr.hls_config(), HlsConfig::default());
+        assert_eq!(mgr.history_context().0, history);
+        assert_eq!(mgr.admission_status(), (0, None));
+        assert!(mgr.normalizer.is_none() && mgr.live_normalizer.is_none());
+        assert_eq!(mgr.grace, Duration::from_secs(30));
+    }
+
+    let limited = StreamManager::with_session_limit(ProviderRegistry::new(), 3);
+    assert_eq!(limited.buffer(), 256);
+    assert_eq!(limited.hls_config(), HlsConfig::default());
+    assert_eq!(limited.admission_status(), (0, Some(3)));
+
+    let hls = HlsConfig {
+        segment_packets: 64,
+        ..HlsConfig::default()
+    };
+    let history = crate::config::HlsHistoryConfig {
+        max_seconds: 60,
+        ..history
+    };
+    let with_history =
+        StreamManager::with_history_config(ProviderRegistry::new(), 12, hls, history);
+    assert_eq!(with_history.buffer(), 12);
+    assert_eq!(with_history.hls_config(), hls);
+    assert_eq!(with_history.history_context().0, history);
+    assert_eq!(with_history.admission_status(), (0, None));
+}
+
+#[test]
+fn live_normalizer_supersedes_hls_only_normalizer_in_audio_constructors() {
+    let prepared = |path: &str| crate::hls_audio::PreparedNormalizer {
+        executable: path.into(),
+    };
+    let executable =
+        |n: &Option<crate::hls_audio::PreparedNormalizer>| n.as_ref().map(|n| n.executable.clone());
+
+    let hls_only = StreamManager::with_admission_config(
+        ProviderRegistry::new(),
+        16,
+        HlsConfig::default(),
+        Some(prepared("/hls-only")),
+        2,
+    );
+    assert_eq!(
+        executable(&hls_only.normalizer),
+        Some(std::path::PathBuf::from("/hls-only"))
+    );
+    assert!(hls_only.live_normalizer.is_none());
+    assert_eq!(hls_only.admission_status(), (0, Some(2)));
+
+    let both = StreamManager::with_audio_config(
+        ProviderRegistry::new(),
+        16,
+        HlsConfig::default(),
+        Some(prepared("/hls-only")),
+        Some(prepared("/live")),
+        0,
+    );
+    assert!(both.normalizer.is_none());
+    assert_eq!(
+        executable(&both.live_normalizer),
+        Some(std::path::PathBuf::from("/live"))
+    );
+
+    let both_with_history = StreamManager::with_history_and_audio_config(
+        ProviderRegistry::new(),
+        16,
+        HlsConfig::default(),
+        crate::config::HlsHistoryConfig::default(),
+        Some(prepared("/hls-only")),
+        Some(prepared("/live")),
+        5,
+    );
+    assert!(both_with_history.normalizer.is_none());
+    assert_eq!(
+        executable(&both_with_history.live_normalizer),
+        Some(std::path::PathBuf::from("/live"))
+    );
+    assert_eq!(both_with_history.admission_status(), (0, Some(5)));
+}
+
 #[tokio::test]
 async fn admission_pending_refuses_until_canceled_open_finishes() {
     let started = Arc::new(Notify::new());
