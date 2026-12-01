@@ -281,7 +281,10 @@ OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
   `https://`, except to loopback.
 - **Limits.** Each token may look up `OUTPACE_RESOLVER_RATE` names a minute (default 120);
   every name in a batch counts, and over the limit the relay answers `429` with
-  `Retry-After`. Batches hold at most 32 names in at most 16 KiB.
+  `Retry-After`. Batches hold at most 32 names in at most 16 KiB, sent within 10 seconds.
+- **Connections.** At most 256 connections at once, counted apart from the playback API;
+  more wait until one closes. Request headers must arrive within 10 seconds, and a connection
+  with nothing moving for 60 seconds is closed. One lookup runs at most 30 seconds.
 - **Nothing to browse.** The relay answers lookups of names a client already has
   (`GET /v1/resolve/{name}`, `POST /v1/resolve`) and `GET /v1/info`. There is no list, search
   or view of its cache. `PUT /v1/records/…` is reserved and answers `501`.
@@ -304,7 +307,12 @@ OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
   resolver it doesn't trust (`trust=none`). A key in `/v1/info` is never trusted on its own.
   To make a seed: `openssl rand -hex 32 > /etc/outpace/relay-attestation.key`.
 - **Outcomes.** Found; not found (`404`) only when every source it asked said so; or
-  unavailable (`503`, `Retry-After: 30`) when a source it needed couldn't answer.
+  unavailable (`503`, `Retry-After: 30`) when a source it needed couldn't answer. A name in a
+  namespace no source can answer gets `400 unsupported_namespace`, and `/v1/info` lists only
+  the namespaces its sources answer: content ids when it has the catalog or a resolver that
+  may vouch for them, and what each resolver's own `/v1/info` lists.
+- **Bundles** among its sources answer like resolvers, but their answers are never kept in
+  the relay's cache, so deleting a bundle stops its answers at once.
 
 ### Cache
 
@@ -326,12 +334,17 @@ OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
 A relay's `OUTPACE_RESOLVERS` can list other relays. Each relay names itself in an
 `Open-Resolver-Via` header when it forwards a lookup: a relay that sees its own name answers
 `508 loop_detected` (so pointing a relay at itself fails fast), and one that sees four relays
-already answers without forwarding.
+already answers without forwarding, or with `508 hop_limit` when it has nothing to answer
+with.
+
+A `508` is about that one lookup: whoever asked chose its `Open-Resolver-Via`, so neither
+relays nor Outpace clients ever skip a resolver because of one. A relay logs it as its own
+misconfiguration only when the lookup started with it.
 
 ```text
 [relay] serving the open resolver API: tokens=required catalog=yes upstream_resolvers=1 attestation_key=none namespaces=sha256+btih+key+acestream
 [relay] catalog unreachable; answering from upstream resolvers and cached answers for a while
-[resolver] resolver=1 unavailable: http 508 (a relay loop: it forwards lookups back to this relay); skipping it for a while
+[resolver] resolver=1 refused a lookup this relay forwarded: a relay loop or too many relays in a row (check its OUTPACE_RESOLVERS)
 ```
 
 ## Related pages

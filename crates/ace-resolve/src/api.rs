@@ -60,6 +60,10 @@ pub enum Unavailable {
     Status(u16),
     /// A reply whose body breaks the protocol.
     Malformed,
+    /// `508`: a relay refused to forward this lookup (`loop_detected`, `hop_limit`). It is about
+    /// this one lookup, whose `Open-Resolver-Via` a caller may have forged, never about the
+    /// source being down: it is never remembered as an outage (spec §8).
+    Loop,
 }
 
 impl fmt::Display for Unavailable {
@@ -69,6 +73,7 @@ impl fmt::Display for Unavailable {
             Self::Unauthorized => f.write_str("unauthorized"),
             Self::Status(status) => write!(f, "http {status}"),
             Self::Malformed => f.write_str("malformed reply"),
+            Self::Loop => f.write_str("relay loop or hop limit"),
         }
     }
 }
@@ -141,6 +146,7 @@ pub fn classify(requested: &Name, reply: Reply<'_>) -> Outcome {
         },
         401 | 403 => Outcome::Unavailable(Unavailable::Unauthorized),
         429 | 503 => busy(),
+        508 => Outcome::Unavailable(Unavailable::Loop),
         status => Outcome::Unavailable(Unavailable::Status(status)),
     }
 }
@@ -471,6 +477,10 @@ mod tests {
                 Outcome::Unavailable(Unavailable::Unauthorized)
             );
         }
+        assert_eq!(
+            classify(&placeholder, reply(508, "")),
+            Outcome::Unavailable(Unavailable::Loop)
+        );
         for status in [301, 302, 500, 502] {
             assert_eq!(
                 classify(&placeholder, reply(status, "")),

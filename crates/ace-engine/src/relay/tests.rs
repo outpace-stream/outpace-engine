@@ -784,8 +784,10 @@ async fn a_relay_that_forwards_to_itself_detects_the_loop() {
         &format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID)),
     )
     .await;
-    // The inner request names this relay and is refused at once: no fan-out, no timeout.
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    // The inner request names this relay and is refused at once: no fan-out, no timeout. The
+    // refusal is about this lookup, so the relay passes `508 hop_limit` on and remembers nothing.
+    assert_eq!(reply.status, StatusCode::LOOP_DETECTED);
+    assert_eq!(reply.body["error"]["code"], "hop_limit");
     assert!(
         began.elapsed() < Duration::from_secs(4),
         "{:?}",
@@ -801,7 +803,7 @@ async fn a_relay_that_forwards_to_itself_detects_the_loop() {
         .body(Body::empty())
         .unwrap();
     let response = relay.router().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::LOOP_DETECTED);
     // And one naming this relay is refused.
     let request = axum::http::Request::get(format!("/v1/resolve/{}", content_id(OTHER_ID)))
         .header("authorization", format!("Bearer {TOKEN}"))
@@ -815,8 +817,7 @@ async fn a_relay_that_forwards_to_itself_detects_the_loop() {
 
 #[tokio::test]
 async fn an_attestation_key_attests_every_content_id_answer() {
-    let mut settings = settings();
-    settings.attestation_seed = Some(settings::Seed([2; 32]));
+    let settings = settings().with_attestation_seed([2; 32]);
     let calls = Arc::new(AtomicUsize::new(0));
     let relay = Arc::new(Relay::with_clock(
         &settings,
@@ -979,4 +980,248 @@ async fn relay_cache_hit_measurement() {
         calls.load(Ordering::SeqCst)
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Regression (#632 review): a token holder forging `Open-Resolver-Via` must not make a relay
+/// remember its upstream as down for everyone else.
+#[tokio::test]
+async fn a_forged_via_never_marks_an_upstream_down() {
+    // A → B → C, where C answers from its catalog.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = relay(
+        &settings(),
+        &[],
+        Some(catalog_with(vector_payload(), Arc::clone(&calls))),
+    );
+    let (c_addr, _stop_c) = listen(c).await;
+    let b = relay(&settings(), &[c_addr], None);
+    let (b_addr, _stop_b) = listen(b).await;
+    let a = relay(&settings(), &[b_addr], None);
+    let path = format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID));
+    // Three made-up relays: A forwards with four, so B may not forward to C.
+    let request = axum::http::Request::get(&path)
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header(
+            "open-resolver-via",
+            "00000000000000a1,00000000000000a2,00000000000000a3",
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = a.router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::LOOP_DETECTED);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // An honest lookup right after goes through: B was not remembered down.
+    let honest = get(&a, &path).await;
+    assert_eq!(honest.status, StatusCode::OK, "{}", honest.body);
+    assert_eq!(honest.body["provenance"]["hops"], 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn info_lists_only_what_some_source_answers() {
+    // An upstream that may not vouch for content ids and no client-wide attester keys: it is
+    // never asked for content ids, and with no catalog the relay does not offer them.
+    let fake = Fake::start(|_| Reply::json(503, serde_json::json!({}))).await;
+    let untrusted = ResolverSettings::parse(
+        Some(&format!("http://{} trust=none", fake.addr)),
+        None,
+        &|_| None,
+        &|_| None,
+    )
+    .unwrap();
+    let relay = Arc::new(Relay::new(
+        &settings(),
+        Arc::new(Resolvers::new(&untrusted)),
+        None,
+        None,
+    ));
+    let info = get(&relay, "/v1/info").await;
+    assert_eq!(
+        info.body["namespaces"],
+        serde_json::json!(["sha256", "btih", "key"])
+    );
+    let reply = get(
+        &relay,
+        &format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID)),
+    )
+    .await;
+    assert_eq!(reply.body["error"]["code"], "unsupported_namespace");
+    // With an attester key set it is asked, but an unattested answer from it does not apply:
+    // no source applied, so the namespace is unsupported, not unavailable.
+    let name = content_id(PLACEHOLDER_ID);
+    let answering = Fake::start(move |_| found(&bare(&name), 300)).await;
+    let attested_only = ResolverSettings::parse(
+        Some(&format!("http://{} trust=none", answering.addr)),
+        Some("8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"),
+        &|_| None,
+        &|_| None,
+    )
+    .unwrap();
+    let relay = Arc::new(Relay::new(
+        &settings(),
+        Arc::new(Resolvers::new(&attested_only)),
+        None,
+        None,
+    ));
+    let reply = get(
+        &relay,
+        &format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID)),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.body["error"]["code"], "unsupported_namespace");
+}
+
+#[test]
+fn an_attestation_key_file_others_can_read_is_refused() {
+    let env = |name: &str| -> Result<Option<String>, String> {
+        Ok(match name {
+            "OUTPACE_RESOLVER_BIND" => Some("127.0.0.1:8653".to_owned()),
+            "OUTPACE_RESOLVER_ATTESTATION_KEY_FILE" => Some("key".to_owned()),
+            _ => None,
+        })
+    };
+    let seed = "02".repeat(32);
+    let read = |_: &str| Some(seed.clone());
+    for mode in [0o100644, 0o100640, 0o100604] {
+        let refused = RelaySettings::parse_with(&env, &read, &|_| Some(mode)).unwrap_err();
+        assert!(refused.contains("chmod 600"), "{refused}");
+        assert!(!refused.contains("0202"), "{refused}");
+    }
+    let accepted = RelaySettings::parse_with(&env, &read, &|_| Some(0o100600))
+        .unwrap()
+        .unwrap();
+    assert!(accepted.attestation.is_some());
+}
+
+#[tokio::test]
+async fn bundle_answers_are_relayed_but_never_kept() {
+    const SIGNED: &[u8] =
+        include_bytes!("../../../../tests/vectors/open-resolver/signed.resolver-bundle");
+    const SIGNER: &str = "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1";
+    let dir = std::env::temp_dir().join(format!(
+        "outpace-relay-bundle-{:016x}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a.resolver-bundle");
+    std::fs::write(&path, SIGNED).unwrap();
+    let text = path.to_str().unwrap().replace('\\', "/");
+    let url = match text.strip_prefix('/') {
+        Some(rest) => format!("file:///{rest}"),
+        None => format!("file:///{text}"),
+    };
+    let sources = ResolverSettings::parse(
+        Some(&format!("{url} signer={SIGNER}")),
+        None,
+        &|_| None,
+        &|_| None,
+    )
+    .unwrap();
+    let relay = Arc::new(Relay::with_clock(
+        &settings(),
+        Arc::new(Resolvers::new(&sources).with_clock(|| NOW)),
+        None,
+        None,
+        || NOW,
+    ));
+    let path_name = format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID));
+    let reply = get(&relay, &path_name).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["ttl"], 300);
+    assert_eq!(reply.body["provenance"]["hops"], 1);
+    assert_eq!(relay.cache.len(), 0);
+    // Deleting the bundle revokes its answers at once: nothing kept can answer stale.
+    std::fs::remove_dir_all(&dir).unwrap();
+    let reply = get(&relay, &path_name).await;
+    assert_ne!(reply.status, StatusCode::OK);
+}
+
+/// Serve `relay` on loopback within `limits`.
+async fn listen_with(
+    relay: Relay,
+    limits: listen::Limits,
+) -> (SocketAddr, tokio::sync::watch::Sender<bool>) {
+    let listener = tokio::net::TcpListener::bind(loopback()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, cancel) = tokio::sync::watch::channel(false);
+    tokio::spawn(Arc::new(relay.with_limits(limits)).serve(listener, cancel));
+    (addr, stop)
+}
+
+/// Read from `stream` until it closes or `limit` passes; `true` when it closed.
+async fn closes_within(stream: &mut tokio::net::TcpStream, limit: Duration) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = [0u8; 1024];
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        match tokio::time::timeout_at(deadline, stream.read(&mut buffer)).await {
+            Err(_) => return false,
+            Ok(Ok(0) | Err(_)) => return true,
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn slow_headers_and_idle_connections_are_closed() {
+    use tokio::io::AsyncWriteExt;
+    let limits = listen::Limits {
+        connections: 8,
+        header: Duration::from_millis(300),
+        idle: Duration::from_millis(600),
+    };
+    let relay = Relay::new(&settings(), Arc::default(), Some(blocked_catalog()), None);
+    let (addr, _stop) = listen_with(relay, limits).await;
+    // Headers that never finish.
+    let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
+    slow.write_all(b"GET /v1/info HTTP/1.1\r\nhost: relay\r\n")
+        .await
+        .unwrap();
+    assert!(closes_within(&mut slow, Duration::from_secs(3)).await);
+    // A connection that sends nothing at all.
+    let mut idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+    assert!(closes_within(&mut idle, Duration::from_secs(3)).await);
+    // A prompt request is still served.
+    let mut prompt = tokio::net::TcpStream::connect(addr).await.unwrap();
+    prompt
+        .write_all(b"GET /v1/info HTTP/1.1\r\nhost: relay\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut prompt, &mut reply)
+        .await
+        .unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 200"));
+}
+
+#[tokio::test]
+async fn connections_over_the_cap_wait_for_a_free_slot() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let limits = listen::Limits {
+        connections: 2,
+        header: Duration::from_secs(5),
+        idle: Duration::from_secs(5),
+    };
+    let relay = Relay::new(&settings(), Arc::default(), Some(blocked_catalog()), None);
+    let (addr, _stop) = listen_with(relay, limits).await;
+    let first = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _second = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // Let the relay accept both.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut third = tokio::net::TcpStream::connect(addr).await.unwrap();
+    third
+        .write_all(b"GET /v1/info HTTP/1.1\r\nhost: relay\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buffer = [0u8; 256];
+    let waited = tokio::time::timeout(Duration::from_millis(500), third.read(&mut buffer)).await;
+    assert!(waited.is_err(), "served beyond the connection cap");
+    // A slot frees up: the waiting connection is served.
+    drop(first);
+    let read = tokio::time::timeout(Duration::from_secs(3), third.read(&mut buffer))
+        .await
+        .expect("served once a slot is free")
+        .unwrap();
+    assert!(buffer[..read].starts_with(b"HTTP/1.1 200"));
 }

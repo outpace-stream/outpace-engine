@@ -18,9 +18,11 @@
 //!   persisted; after its sources fail, a cached answer is served stale (`"stale": true`, ttl 0)
 //!   within the spec's limits. Stale and ttl-0 answers are never stored.
 //! - **Bounded.** Per-token rate limits, bounded batches and request bodies, a bounded number
-//!   of lookups at once, and a loop guard: a relay names itself in `Open-Resolver-Via` when it
-//!   forwards, refuses a request that already names it (`508 loop_detected`) and stops
-//!   forwarding after [`MAX_VIA`] relays.
+//!   of connections ([`listen`]: header-read and idle timeouts) and of lookups at once, and a
+//!   loop guard: a relay names itself in `Open-Resolver-Via` when it forwards, refuses a request
+//!   that already names it (`508 loop_detected`) and stops forwarding after [`MAX_VIA`] relays
+//!   (`508 hop_limit`). A `508` concerns one lookup whose header its sender chose, so it is
+//!   never remembered as an upstream being down.
 //! - **Private.** No names, tokens, hashes or caller addresses are logged, and nothing
 //!   enumerates: only single and batch lookups and `/v1/info` exist.
 
@@ -28,10 +30,11 @@ pub mod settings;
 
 mod cache;
 mod gate;
+mod listen;
 
 pub use settings::RelaySettings;
 
-use crate::resolvers::{Relayed, Resolver, Resolvers, TransportRules, MAX_RESOLVERS};
+use crate::resolvers::{Relayed, Resolver, Resolvers, TransportRules, LOOP_MISS, MAX_RESOLVERS};
 use ace_resolve::attest::AttestationKey;
 use ace_resolve::chain::{Combined, Ended};
 use ace_resolve::down::{DownMemory, Remembered, Timings};
@@ -72,6 +75,13 @@ pub const MAX_VIA: usize = 4;
 /// Lookups running at once; more wait up to [`QUEUE_WAIT`], then get `503`.
 const MAX_LOOKUPS: usize = 32;
 const QUEUE_WAIT: Duration = Duration::from_secs(5);
+/// The longest one lookup runs through the sources. Shorter than the listener's idle timeout,
+/// so a waiting request is never cut.
+const LOOKUP_DEADLINE: Duration = Duration::from_secs(30);
+/// How long a batch request body may take to arrive.
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The miss of a source a relay refused to forward to: about this lookup only.
+const LOOP: &str = LOOP_MISS.0;
 /// Names of one batch looked up at once.
 const BATCH_FANOUT: usize = 4;
 /// How long a catalog answer may be reused. Live content ids can move to a new descriptor when
@@ -140,11 +150,9 @@ pub struct Relay {
     catalog_down: DownMemory,
     gate: Gate,
     cache: Cache,
-    key: Option<AttestationKey>,
-    /// Which namespaces some source can answer, in [`Namespace`] order.
-    serves: [bool; 4],
-    info: Box<str>,
+    key: Option<Arc<AttestationKey>>,
     lookups: tokio::sync::Semaphore,
+    limits: listen::Limits,
     clock: fn() -> u64,
 }
 
@@ -153,15 +161,6 @@ impl std::fmt::Debug for Relay {
         f.debug_struct("Relay")
             .field("bind", &self.bind)
             .finish_non_exhaustive()
-    }
-}
-
-fn namespace_index(namespace: Namespace) -> usize {
-    match namespace {
-        Namespace::Sha256 => 0,
-        Namespace::Btih => 1,
-        Namespace::Key => 2,
-        Namespace::AceStream => 3,
     }
 }
 
@@ -191,15 +190,7 @@ impl Relay {
         cache_dir: Option<&Path>,
         clock: fn() -> u64,
     ) -> Self {
-        let key = settings
-            .attestation_seed
-            .as_ref()
-            .map(|seed| AttestationKey::from_seed(&seed.0));
-        let mut serves = [false; 4];
-        serves[namespace_index(Namespace::AceStream)] = catalog.is_some();
-        if !resolvers.is_empty() {
-            serves = [true; 4];
-        }
+        let key = settings.attestation.clone();
         let restore_resolvers = Arc::clone(&resolvers);
         let has_catalog = catalog.is_some();
         let restore = move |set: &RecordSet, fetched: u64, ttl: u64, source: u64| {
@@ -219,7 +210,6 @@ impl Relay {
             cache::MAX_BYTES,
             &restore,
         );
-        let info = info_document(&serves, key.as_ref());
         Self {
             bind: settings.bind,
             id: format!("{:016x}", rand::random::<u64>()).into(),
@@ -229,9 +219,8 @@ impl Relay {
             gate: Gate::new(&settings.tokens, settings.rate_per_minute),
             cache,
             key,
-            serves,
-            info,
             lookups: tokio::sync::Semaphore::new(MAX_LOOKUPS),
+            limits: listen::Limits::DEFAULT,
             clock,
         }
     }
@@ -250,33 +239,34 @@ impl Relay {
             self.key
                 .as_ref()
                 .map_or_else(|| "none".to_owned(), |key| hex::encode(&key.public()[..4])),
-            NAMESPACES
+            self.namespaces()
                 .iter()
-                .filter(|ns| self.serves[namespace_index(**ns)])
                 .map(|ns| ns.token())
                 .collect::<Vec<_>>()
                 .join("+"),
         );
     }
 
+    /// Use `limits` for the listener's connections.
+    #[cfg(test)]
+    pub(crate) fn with_limits(mut self, limits: listen::Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// Serve `/v1` on `listener` until `cancel` turns true, then write the cache.
     pub async fn serve(
         self: Arc<Self>,
         listener: tokio::net::TcpListener,
-        mut cancel: tokio::sync::watch::Receiver<bool>,
+        cancel: tokio::sync::watch::Receiver<bool>,
     ) {
-        let served = axum::serve(listener, self.router())
-            .with_graceful_shutdown(async move {
-                while !*cancel.borrow_and_update() {
-                    if cancel.changed().await.is_err() {
-                        break;
-                    }
-                }
-            })
-            .await;
-        if let Err(error) = served {
-            crate::alog!("[relay] listener stopped: {}", error.kind());
+        // Learn what each upstream serves, so `/v1/info` lists only what can be answered.
+        for resolver in self.resolvers.iter() {
+            if !resolver.is_bundle() {
+                resolver.learn_info();
+            }
         }
+        listen::serve(listener, self.router(), self.limits, cancel).await;
         let cache = self.cache.clone();
         let _ = tokio::task::spawn_blocking(move || cache.flush()).await;
     }
@@ -288,8 +278,22 @@ impl Relay {
             .with_state(Arc::clone(self))
     }
 
+    /// Whether some source can answer `namespace`: the catalog for content ids, each resolver
+    /// for what its `/v1/info` lists (everything until it answers), each bundle source for
+    /// what bundles hold.
     fn serves(&self, namespace: Namespace) -> bool {
-        self.serves[namespace_index(namespace)]
+        (self.catalog.is_some() && namespace == Namespace::AceStream)
+            || self
+                .resolvers
+                .iter()
+                .any(|resolver| resolver.relays(namespace))
+    }
+
+    fn namespaces(&self) -> Vec<Namespace> {
+        NAMESPACES
+            .into_iter()
+            .filter(|namespace| self.serves(*namespace))
+            .collect()
     }
 
     /// A parsed name this relay serves, or the `400` to answer (given the batch index).
@@ -299,14 +303,7 @@ impl Relay {
     ) -> Result<Name, fn(Option<usize>) -> Response> {
         match parsed {
             Ok(name) if self.serves(name.namespace()) => Ok(name),
-            Ok(_) | Err(NameError::UnsupportedNamespace) => Err(|index| {
-                error(
-                    StatusCode::BAD_REQUEST,
-                    "unsupported_namespace",
-                    "this resolver does not serve the namespace",
-                    index,
-                )
-            }),
+            Ok(_) | Err(NameError::UnsupportedNamespace) => Err(unsupported),
             Err(_) => Err(|index| {
                 error(
                     StatusCode::BAD_REQUEST,
@@ -320,6 +317,10 @@ impl Relay {
 
     /// Look `name` up: a fresh cached answer, else the source chain, else a stale cached
     /// answer.
+    ///
+    /// Concurrent misses for one name are not coalesced: each runs the chain. They are bounded
+    /// by the rate limits and [`MAX_LOOKUPS`], and the resolver clients' own answer caches
+    /// absorb repeated upstream questions.
     async fn lookup(&self, name: &Name, via: &Via) -> Answer {
         let now = (self.clock)();
         let cached = self.cache.get(name);
@@ -357,16 +358,29 @@ impl Relay {
             .as_ref()
             .map(|_| Entry::new(RelaySource::Catalog { relay: self }, Start::Now));
         let [r0, r1, r2, r3] = upstream;
-        let chain = Chain::new(name, [catalog, r0, r1, r2, r3]).resolve(|_, _| Ok(()));
-        let resolution = FORWARDED_VIA
-            .scope(forward.as_deref().map(Arc::from), chain)
-            .await;
+        // The relay's own check runs inside the chain, so an answer it rejects lets the other
+        // sources go on.
+        let check = |name: &Name, fetched: &Fetched| {
+            verify_set(name, &fetched.set, &TransportRules, (self.clock)())
+                .map(|_| ())
+                .map_err(|error| {
+                    crate::alog!("[relay] an answer failed the relay's own checks: {error}");
+                    "failed the relay's checks"
+                })
+        };
+        let chain = Chain::new(name, [catalog, r0, r1, r2, r3]).resolve(check);
+        let chain = FORWARDED_VIA.scope(forward.as_deref().map(Arc::from), chain);
+        let Ok(resolution) = tokio::time::timeout(LOOKUP_DEADLINE, chain).await else {
+            return Answer::Unavailable {
+                retry_after: RETRY_AFTER,
+            };
+        };
         let now = (self.clock)();
         match resolution {
             Resolution::Found(Answered { answer, .. }) => match self.build(name, answer, now) {
-                Some((entry, storable)) => {
+                Some((entry, storable, keep_ttl)) => {
                     let entry = Arc::new(entry);
-                    let ttl = if storable { entry.ttl } else { 0 };
+                    let ttl = if storable || keep_ttl { entry.ttl } else { 0 };
                     if storable {
                         self.cache.put(name.clone(), Arc::clone(&entry));
                     }
@@ -405,6 +419,26 @@ impl Relay {
                         };
                     }
                 }
+                // A lookup the loop guard kept from some upstream, here or further up the
+                // chain, says nothing about the sources being down: whoever asked may have
+                // forged its `Open-Resolver-Via`. Answer `508 hop_limit`, which no client or
+                // relay remembers as an outage (spec §8).
+                let looped = failed
+                    .ended
+                    .iter()
+                    .any(|ended| matches!(ended, Ended::Unavailable(Some(miss)) if *miss == LOOP));
+                if cut || looped {
+                    return Answer::HopLimit;
+                }
+                // No source applied at all: the name's namespace is not one this relay can
+                // answer after all (spec §5.7), not an outage.
+                let applied = failed
+                    .ended
+                    .iter()
+                    .any(|ended| !matches!(ended, Ended::Absent | Ended::NotApplicable));
+                if !applied {
+                    return Answer::Unsupported;
+                }
                 Answer::Unavailable {
                     retry_after: RETRY_AFTER,
                 }
@@ -425,12 +459,15 @@ impl Relay {
 
     /// The record set the relay serves for an accepted answer: provenance kept and one hop
     /// added, the relay's own attestation for a content id, checked once more.
-    fn build(&self, name: &Name, fetched: Fetched, now: u64) -> Option<(cache::Entry, bool)> {
+    /// Also returns whether it may be stored, and whether its ttl stands for clients even
+    /// though it is not stored (a bundle answer).
+    fn build(&self, name: &Name, fetched: Fetched, now: u64) -> Option<(cache::Entry, bool, bool)> {
         let Fetched {
             mut set,
             ttl,
             storable,
             source,
+            keep_ttl,
             ..
         } = fetched;
         if source != CATALOG_SOURCE {
@@ -463,6 +500,7 @@ impl Relay {
         Some((
             cache::Entry::new(&set, now, ttl, checked.expires_at, source),
             storable,
+            keep_ttl && ttl > 0 && !checked.in_skew_window(now),
         ))
     }
 
@@ -509,6 +547,7 @@ impl Relay {
                     },
                     ttl: CATALOG_TTL,
                     storable: true,
+                    keep_ttl: false,
                     attested: false,
                     source: CATALOG_SOURCE,
                 })
@@ -629,12 +668,8 @@ fn via_cut(forward: &Option<String>, resolvers: &Resolvers, namespace: Namespace
     forward.is_none() && resolvers.iter().any(|resolver| resolver.relays(namespace))
 }
 
-fn info_document(serves: &[bool; 4], key: Option<&AttestationKey>) -> Box<str> {
-    let namespaces: Vec<&str> = NAMESPACES
-        .iter()
-        .filter(|ns| serves[namespace_index(**ns)])
-        .map(|ns| ns.token())
-        .collect();
+fn info_document(namespaces: &[Namespace], key: Option<&AttestationKey>) -> String {
+    let namespaces: Vec<&str> = namespaces.iter().map(|ns| ns.token()).collect();
     let keys: Vec<String> = key.iter().map(|key| hex::encode(key.public())).collect();
     serde_json::json!({
         "protocol": "open-resolver",
@@ -651,7 +686,6 @@ fn info_document(serves: &[bool; 4], key: Option<&AttestationKey>) -> Box<str> {
         "features": [],
     })
     .to_string()
-    .into()
 }
 
 /// An accepted answer from one of the relay's sources.
@@ -659,6 +693,8 @@ struct Fetched {
     set: RecordSet,
     ttl: Duration,
     storable: bool,
+    /// Not stored, but clients may reuse it for its ttl (a bundle answer).
+    keep_ttl: bool,
     /// A trusted attestation vouched for it (spec §7.2 attester trust).
     attested: bool,
     source: u64,
@@ -714,6 +750,7 @@ impl Source for RelaySource<'_> {
                         set,
                         ttl,
                         storable,
+                        keep_ttl: resolver.is_bundle(),
                         attested: vouch.is_attested(),
                         source: resolver.fingerprint(),
                     }),
@@ -721,6 +758,7 @@ impl Source for RelaySource<'_> {
                         ttl,
                         reason: "not found upstream",
                     },
+                    Outcome::Unavailable(miss) if miss == LOOP_MISS => Outcome::Unavailable(LOOP),
                     Outcome::Unavailable(_) => Outcome::Unavailable("upstream unavailable"),
                     Outcome::NotApplicable => Outcome::NotApplicable,
                 }
@@ -746,6 +784,10 @@ enum Answer {
     Unavailable {
         retry_after: u64,
     },
+    /// The loop guard kept the lookup from an upstream that might have the name: `508`.
+    HopLimit,
+    /// No source applies to the name: `400 unsupported_namespace`.
+    Unsupported,
 }
 
 /// The `Open-Resolver-Via` of a request: the relays it has passed.
@@ -910,7 +952,8 @@ async fn handle(State(relay): State<Arc<Relay>>, request: Request) -> Response {
     }
     // `/v1/info` reveals no names and needs no token (spec §5.6).
     if let Route::Info = route {
-        return respond(StatusCode::OK, "no-cache", relay.info.to_string());
+        let info = info_document(&relay.namespaces(), relay.key.as_deref());
+        return respond(StatusCode::OK, "no-cache", info);
     }
     let caller = match relay.gate.authorize(
         request
@@ -1010,12 +1053,14 @@ fn single(name: &Name, answer: Answer, request: &HeaderMap) -> Response {
         Answer::Found { entry, ttl, stale } => {
             let cache_control = HeaderValue::from_str(&format!("private, max-age={ttl}")).unwrap();
             let etag = HeaderValue::from_str(&entry.etag).unwrap();
-            let revalidated = request
-                .get_all(header::IF_NONE_MATCH)
-                .iter()
-                .filter_map(|value| value.to_str().ok())
-                .flat_map(|value| value.split(','))
-                .any(|tag| tag.trim() == &*entry.etag);
+            // A stale answer is never confirmed as current with a `304`.
+            let revalidated = !stale
+                && request
+                    .get_all(header::IF_NONE_MATCH)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .flat_map(|value| value.split(','))
+                    .any(|tag| tag.trim() == &*entry.etag);
             let mut response = if revalidated {
                 let mut response = Response::new(Body::empty());
                 *response.status_mut() = StatusCode::NOT_MODIFIED;
@@ -1051,7 +1096,23 @@ fn single(name: &Name, answer: Answer, request: &HeaderMap) -> Response {
                 .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
             response
         }
+        Answer::HopLimit => error(
+            StatusCode::LOOP_DETECTED,
+            "hop_limit",
+            "the lookup passed too many relays to be forwarded",
+            None,
+        ),
+        Answer::Unsupported => unsupported(None),
     }
+}
+
+fn unsupported(index: Option<usize>) -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        "unsupported_namespace",
+        "this resolver does not serve the namespace",
+        index,
+    )
 }
 
 async fn batch(
@@ -1074,13 +1135,29 @@ async fn batch(
             None,
         );
     }
-    let Ok(body) = axum::body::to_bytes(body, MAX_BATCH_REQUEST_BYTES).await else {
-        return error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "too_large",
-            "the request body is over 16 KiB",
-            None,
-        );
+    let body = match tokio::time::timeout(
+        BODY_TIMEOUT,
+        axum::body::to_bytes(body, MAX_BATCH_REQUEST_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => {
+            return error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "the request body is over 16 KiB",
+                None,
+            )
+        }
+        Err(_) => {
+            return error(
+                StatusCode::REQUEST_TIMEOUT,
+                "invalid_request",
+                "the request body did not arrive in time",
+                None,
+            )
+        }
     };
     #[derive(serde::Deserialize)]
     struct Request {
@@ -1145,6 +1222,8 @@ async fn batch(
             Answer::Found { entry, ttl, stale } => found_body(&entry, ttl, stale),
             Answer::NotFound { negative_ttl } => not_found_body(name, negative_ttl),
             Answer::Unavailable { retry_after } => unavailable_body(name, retry_after),
+            // A batch result is found, not found or unavailable (spec §5.4).
+            Answer::HopLimit | Answer::Unsupported => unavailable_body(name, RETRY_AFTER),
         };
         // Past the response budget, a found answer is left for a single lookup.
         let result = if out.len() + result.len() + 2 > MAX_BATCH_RESPONSE_BYTES {

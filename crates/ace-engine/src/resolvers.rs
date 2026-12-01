@@ -453,6 +453,9 @@ pub struct Relayed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Miss(pub &'static str);
 
+/// The miss of a lookup a relay refused to forward (`508`): about that lookup only (#614).
+pub const LOOP_MISS: Miss = Miss("relay loop or hop limit");
+
 impl fmt::Display for Miss {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
@@ -515,6 +518,7 @@ impl Resolvers {
                     cache: Mutex::default(),
                     info: Arc::default(),
                     info_requested: AtomicBool::new(false),
+                    loop_logged: AtomicBool::new(false),
                     // Spec §9: a resolver whose content-id answers nothing can vouch for is
                     // never told which content ids the user starts.
                     asks_content_ids: config.trust.vouches || !settings.attesters.is_empty(),
@@ -691,6 +695,8 @@ pub struct Resolver {
     cache: Mutex<Cache>,
     info: Arc<Mutex<Option<api::Info>>>,
     info_requested: AtomicBool,
+    /// Whether a relay loop through this resolver was logged (once per process).
+    loop_logged: AtomicBool,
     /// Whether any content-id answer from it could be accepted: it is trusted for them, or a
     /// client-wide attester key could vouch for one.
     asks_content_ids: bool,
@@ -738,6 +744,11 @@ impl Resolver {
     /// `/v1/info` lists (all of them until it answers), minus content ids when nothing could
     /// vouch for its answers to them.
     pub fn relays(&self, namespace: Namespace) -> bool {
+        // A bundle source answers what bundles hold: content ids and infohashes.
+        if self.is_bundle() {
+            return self.serves(namespace)
+                && (namespace != Namespace::AceStream || self.asks_content_ids);
+        }
         (namespace != Namespace::AceStream || self.asks_content_ids)
             && self
                 .info
@@ -803,7 +814,7 @@ impl Resolver {
 
     /// Learn what the resolver answers from `/v1/info`, once per process, in the background:
     /// lookups never wait for it.
-    fn learn_info(&self) {
+    pub(crate) fn learn_info(&self) {
         if self.info_requested.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -991,6 +1002,21 @@ impl Resolver {
                 self.down.clear();
                 Outcome::NotApplicable
             }
+            // A relay refused to forward this one lookup. Its `Open-Resolver-Via` may have been
+            // forged by whoever asked us, so it never marks the resolver down for everyone else
+            // (spec §8). Only when the lookup started here (we sent our own id alone) is it this
+            // relay's own configuration that loops.
+            api::Outcome::Unavailable(api::Unavailable::Loop) => {
+                self.down.abandon_retry(epoch);
+                let ours = via.as_deref().is_some_and(|via| !via.contains(','));
+                if ours && !self.loop_logged.swap(true, Ordering::Relaxed) {
+                    crate::alog!(
+                        "[resolver] resolver={} refused a lookup this relay forwarded: a relay loop or too many relays in a row (check its OUTPACE_RESOLVERS)",
+                        self.label
+                    );
+                }
+                Outcome::Unavailable(LOOP_MISS)
+            }
             api::Outcome::Unavailable(why) => {
                 let new = match why {
                     api::Unavailable::Busy { retry_after } => {
@@ -1002,9 +1028,6 @@ impl Resolver {
                     let hint = match why {
                         api::Unavailable::Unauthorized => {
                             " (token missing, invalid or not permitted: check its token)"
-                        }
-                        api::Unavailable::Status(508) => {
-                            " (a relay loop: it forwards lookups back to this relay)"
                         }
                         _ => "",
                     };

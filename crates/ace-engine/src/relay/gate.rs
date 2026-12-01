@@ -64,10 +64,11 @@ impl Gate {
             return Ok(Caller(0));
         }
         let header = authorization.ok_or(Denied::Missing)?;
-        let token = header
-            .strip_prefix(b"Bearer ")
-            .or_else(|| header.strip_prefix(b"bearer "))
-            .ok_or(Denied::Invalid)?;
+        // The scheme name is case-insensitive (RFC 9110 §11.1).
+        let token = match header.split_at_checked(7) {
+            Some((scheme, token)) if scheme.eq_ignore_ascii_case(b"bearer ") => token,
+            _ => return Err(Denied::Invalid),
+        };
         let digest: [u8; 32] = Sha256::digest(token).into();
         let mut found = None;
         for (index, known) in self.tokens.iter().enumerate() {
@@ -123,6 +124,10 @@ mod tests {
         assert_eq!(
             gate.authorize(Some(b"Bearer wrong-token-0123456")),
             Err(Denied::Invalid)
+        );
+        assert_eq!(
+            gate.authorize(Some(b"BEARER second-token-012345")),
+            Ok(Caller(1))
         );
         assert_eq!(
             gate.authorize(Some(b"Basic second-token-012345")),

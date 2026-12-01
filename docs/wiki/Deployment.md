@@ -334,8 +334,12 @@ From `edge`, a daemon can also serve the open resolver API to your other devices
 ([Running a relay](Resolvers#running-a-relay)). The relay speaks plain HTTP, so keep it on
 loopback and let a reverse proxy add HTTPS. Caddy gets and renews the certificate itself.
 
-Run Outpace with the relay on loopback and tokens set, even though the bind is loopback: once
-the proxy forwards to it, it faces the internet, and without tokens anyone could use it.
+> **Never put a relay without tokens behind a public proxy.** A loopback bind lets the relay
+> start without tokens, but once a proxy forwards to it, it faces the internet: anyone could
+> use it, and see what your users looked up recently through its shared cache. Always set
+> `OUTPACE_RESOLVER_TOKENS` or `OUTPACE_RESOLVER_TOKENS_FILE` on a proxied relay.
+
+Run Outpace with the relay on loopback and tokens set:
 
 ```dotenv
 OUTPACE_RESOLVER_BIND=127.0.0.1:8653
@@ -347,7 +351,20 @@ example from `openssl rand -base64 33`), and should be readable only by the daem
 Then a `Caddyfile`:
 
 ```caddyfile
+{
+    servers {
+        timeouts {
+            read_header 10s
+            read_body 10s
+            idle 2m
+        }
+    }
+}
+
 resolver.example.net {
+    request_body {
+        max_size 16KB
+    }
     # Only the protocol's paths; everything else gets a plain 404 from Caddy.
     @v1 path /v1/*
     handle @v1 {

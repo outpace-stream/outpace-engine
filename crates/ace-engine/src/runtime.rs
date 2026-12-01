@@ -956,8 +956,12 @@ pub async fn build_runtime(
     } else {
         broadcast_trackers_from_env()
     };
+    // Only playback (the `ace` network) and the relay ask resolvers.
+    let ace = config.networks.iter().any(|n| n == "ace");
     let resolvers = Arc::new(crate::resolvers::Resolvers::new(&config.resolvers));
-    resolvers.log_configuration();
+    if ace || config.relay.is_some() {
+        resolvers.log_configuration();
+    }
     // Relay mode (#614): the open resolver API on its own listener, bound when serving starts.
     // Private mode never gets here with a relay (it is refused with the other private checks).
     let relay = config.relay.as_ref().map(|settings| {

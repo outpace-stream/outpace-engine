@@ -295,13 +295,15 @@ pub(super) async fn resolve(
         {
             Ok(accepted) => {
                 log_answer(source, index + 1, &file.config, &set, accepted.vouch);
-                // A relay (#614) may reuse a bundle answer briefly: the file can change.
+                // A relay (#614) tells its clients they may reuse a bundle answer briefly, but
+                // never keeps it itself: deleting a bundle must revoke its answers at once, and
+                // a kept copy could be served stale after that.
                 let ttl = accepted.checked.cap_ttl(RELAY_TTL.as_secs(), now);
                 return Outcome::Found(Relayed {
                     set: *set,
                     vouch: accepted.vouch,
                     ttl: std::time::Duration::from_secs(ttl),
-                    storable: ttl > 0 && !accepted.checked.in_skew_window(now),
+                    storable: false,
                 });
             }
             // Not misbehaviour: nobody the user trusts vouches for it (spec §7.2).

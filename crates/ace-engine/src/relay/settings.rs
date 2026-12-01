@@ -1,8 +1,10 @@
 //! The relay's settings (`OUTPACE_RESOLVER_*`), read once at startup.
 
+use ace_resolve::attest::AttestationKey;
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 /// Default `OUTPACE_RESOLVER_RATE`: names per minute per token.
 pub const DEFAULT_RATE: u32 = 120;
@@ -15,19 +17,9 @@ pub const MAX_CACHE_ENTRIES: usize = 16_384;
 /// Most tokens the relay accepts.
 pub const MAX_TOKENS: usize = 1024;
 
-/// The 32-byte seed of the relay's attestation key. `Debug` never shows it.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Seed(pub(crate) [u8; 32]);
-
-impl fmt::Debug for Seed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[redacted]")
-    }
-}
-
 /// Relay mode: `outpace serve` also answers the open resolver API `/v1` on its own listener.
 /// Off unless `OUTPACE_RESOLVER_BIND` is set.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct RelaySettings {
     pub bind: SocketAddr,
     /// SHA-256 of each accepted bearer token; the tokens themselves are not kept.
@@ -36,8 +28,22 @@ pub struct RelaySettings {
     pub rate_per_minute: u32,
     /// Cached answers kept, on disk and in memory. 0 disables the cache.
     pub cache_entries: usize,
-    pub(crate) attestation_seed: Option<Seed>,
+    /// The relay's attestation key, built once from its seed; the seed itself is not kept.
+    pub(crate) attestation: Option<Arc<AttestationKey>>,
 }
+
+impl PartialEq for RelaySettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.bind == other.bind
+            && self.tokens == other.tokens
+            && self.rate_per_minute == other.rate_per_minute
+            && self.cache_entries == other.cache_entries
+            && self.attestation.as_ref().map(|key| key.public())
+                == other.attestation.as_ref().map(|key| key.public())
+    }
+}
+
+impl Eq for RelaySettings {}
 
 impl fmt::Debug for RelaySettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -46,7 +52,7 @@ impl fmt::Debug for RelaySettings {
             .field("tokens", &self.tokens.len())
             .field("rate_per_minute", &self.rate_per_minute)
             .field("cache_entries", &self.cache_entries)
-            .field("attestation_key", &self.attestation_seed.is_some())
+            .field("attestation_key", &self.attestation.is_some())
             .finish()
     }
 }
@@ -59,7 +65,7 @@ impl RelaySettings {
             tokens: Vec::new(),
             rate_per_minute: DEFAULT_RATE,
             cache_entries: DEFAULT_CACHE_ENTRIES,
-            attestation_seed: None,
+            attestation: None,
         }
     }
 
@@ -70,8 +76,11 @@ impl RelaySettings {
     }
 
     /// Sign every content-id answer with the attestation key whose seed is `seed`.
-    pub fn with_attestation_seed(mut self, seed: [u8; 32]) -> Self {
-        self.attestation_seed = Some(Seed(seed));
+    pub fn with_attestation_seed(mut self, mut seed: [u8; 32]) -> Self {
+        self.attestation = Some(Arc::new(AttestationKey::from_seed(&seed)));
+        // Best effort: the key zeroizes its own copy on drop; clear this one now.
+        seed.fill(0);
+        std::hint::black_box(&seed);
         self
     }
 
@@ -125,16 +134,29 @@ impl RelaySettings {
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must be valid UTF-8")),
         };
-        Self::parse(&|name| read(name), &|path| {
-            std::fs::read_to_string(path).ok()
-        })
+        Self::parse_with(
+            &|name| read(name),
+            &|path| std::fs::read_to_string(path).ok(),
+            &file_mode,
+        )
     }
 
     /// Parse the settings; `env` reads a variable and `read_file` a file.
-    #[allow(clippy::type_complexity)]
     pub fn parse(
         env: &dyn Fn(&str) -> Result<Option<String>, String>,
         read_file: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, String> {
+        Self::parse_with(env, read_file, &|_| None)
+    }
+
+    /// [`Self::parse`], with `mode` giving a file's Unix permission bits (`None` where there
+    /// are none). A key file others can read is refused; a token file others can read is
+    /// logged.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn parse_with(
+        env: &dyn Fn(&str) -> Result<Option<String>, String>,
+        read_file: &dyn Fn(&str) -> Option<String>,
+        mode: &dyn Fn(&str) -> Option<u32>,
     ) -> Result<Option<Self>, String> {
         let others = [
             "OUTPACE_RESOLVER_TOKENS",
@@ -168,6 +190,11 @@ impl RelaySettings {
             }
         }
         if let Some(path) = env("OUTPACE_RESOLVER_TOKENS_FILE")? {
+            if mode(path.trim()).is_some_and(|mode| mode & 0o077 != 0) {
+                crate::alog!(
+                    "[relay] warning: OUTPACE_RESOLVER_TOKENS_FILE can be read by other users; make it readable by the daemon's user only (chmod 600)"
+                );
+            }
             let text = read_file(path.trim())
                 .ok_or("cannot read OUTPACE_RESOLVER_TOKENS_FILE".to_owned())?;
             for (index, line) in text.lines().enumerate() {
@@ -191,16 +218,38 @@ impl RelaySettings {
             })?;
         }
         if let Some(path) = env("OUTPACE_RESOLVER_ATTESTATION_KEY_FILE")? {
+            if mode(path.trim()).is_some_and(|mode| mode & 0o077 != 0) {
+                return Err(
+                    "OUTPACE_RESOLVER_ATTESTATION_KEY_FILE can be read or written by other users: make it private to the daemon's user (chmod 600)"
+                        .to_owned(),
+                );
+            }
             let text = read_file(path.trim())
                 .ok_or("cannot read OUTPACE_RESOLVER_ATTESTATION_KEY_FILE".to_owned())?;
             let seed = parse_seed(text.trim()).ok_or(
                 "OUTPACE_RESOLVER_ATTESTATION_KEY_FILE must hold a 64-hex ed25519 secret seed"
                     .to_owned(),
             )?;
-            settings.attestation_seed = Some(Seed(seed));
+            settings = settings.with_attestation_seed(seed);
         }
         settings.validate()?;
         Ok(Some(settings))
+    }
+}
+
+/// A file's permission bits, on Unix.
+fn file_mode(path: &str) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|metadata| metadata.permissions().mode())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 

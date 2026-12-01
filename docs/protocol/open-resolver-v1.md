@@ -800,7 +800,7 @@ considered.
 | `413` | `too_large`, `too_many_names` | request body or batch over the limits |
 | `429` | `rate_limited` | rate limit reached |
 | `501` | `not_implemented` | reserved endpoint not implemented |
-| `508` | `loop_detected` | a relay received a lookup it had already forwarded ([§8](#8-relay-behaviour)) |
+| `508` | `loop_detected`, `hop_limit` | a relay received a lookup it had already forwarded, or refuses to forward one that passed too many relays ([§8](#8-relay-behaviour)) |
 
 Rate limiting is signalled with `429` and `Retry-After`. Resolvers MAY add the IETF
 `RateLimit-Policy` and `RateLimit` headers. Clients treat `429` as **unavailable** for
@@ -819,6 +819,7 @@ How a client maps responses:
 | `400` `unsupported_namespace` | this source does not apply to the name |
 | any answer for a vouched name from a source that does not apply | does not count toward the combined outcome |
 | `401`, `403` | unavailable; reported as a configuration error |
+| `508` | unavailable for this lookup only; never remembered as the source being down ([§8](#8-relay-behaviour)) |
 | `429`, `503`, any other status, timeouts, TLS or parse errors | unavailable |
 
 ### 5.8 Versioning and extensions
@@ -1084,7 +1085,9 @@ choices.
   smallest negative TTL among the applicable sources.
 - **Outage memory.** A client remembers, for the whole process, that a source is down
   and for how long (honouring `Retry-After`). It skips or delays that source instead of
-  waiting through its timeout on every lookup.
+  waiting through its timeout on every lookup. A `508` is not an outage: it refuses one
+  lookup whose `Open-Resolver-Via` ([§8](#8-relay-behaviour)) its sender controls, and is never
+  remembered.
 - **Saved copies only after errors.** A source's cached answers past their `ttl` may be
   used only when no fresh attempt gave an acceptable answer and that source's own fresh
   attempt was unavailable ("stale-if-error"). A definitive not-found from a *different*
@@ -1176,10 +1179,19 @@ other relays.
   the relay starts; it identifies nothing beyond that process. A relay that receives a
   lookup whose `Open-Resolver-Via` lists its own id answers `508` with `loop_detected`
   without looking the name up. A relay that receives 4 or more ids, or a malformed value,
-  answers from its other sources and its cache without forwarding, and reports a not-found
-  reached that way as unavailable, because the resolvers it skipped might have had the
-  name. A client that is not a relay does not send the header, and a resolver that does not
-  forward ignores it. A client maps `508` like any other error status: unavailable.
+  answers from its other sources and its cache without forwarding; when it has no answer
+  that way, it answers `508` with `hop_limit` rather than `404` or `503`, because the
+  resolvers it skipped might have had the name. A relay whose own lookup ended without an
+  answer because an upstream answered `508` answers `508` with `hop_limit` too, so the
+  refusal travels back to whoever sent the ids.
+- **Loop refusals are not outages.** Whoever sends a lookup chooses its
+  `Open-Resolver-Via`, and can forge ids to make any relay down the chain refuse it. So an
+  unavailable answer caused by the loop guard or the hop limit, whether a `508` received or
+  one given, concerns only that lookup: no client or relay records it in its outage memory
+  ([§7.2](#72-source-chain)), and it never withholds or extends a saved copy. A relay treats a
+  `508` as a sign of its own misconfiguration only when the header it sent held its own id
+  alone, that is when the lookup started with it. A client that is not a relay does not
+  send the header, and a resolver that does not forward ignores it.
 - **Outcomes.** Found if any upstream gives an acceptable answer. Not found only if
   every upstream answered definitively (its `negative_ttl` is at most the smallest
   upstream one). Otherwise unavailable, unless a stale cached answer is still within

@@ -8,8 +8,10 @@
 //! so serving an entry never extends how long it may be used.
 //!
 //! The file lives under [`ace_swarm::private_dir`] (no-follow walk, owner-only modes, a writer
-//! lock, atomic replacement) with a constant name. It is rewritten by one writer a few seconds
-//! after a change, and on shutdown. It is read once at startup, and every entry is decoded with
+//! lock, atomic replacement) with a constant name. It is rewritten whole by one writer a few
+//! seconds after a change, and on shutdown: at most one write per [`WRITE_DELAY`], each the size
+//! of the cache (about 3 MiB for 1024 typical answers, at most 16 MiB). That is cheap at the
+//! rate-limited lookup rates a relay sees; an append log would add compaction for little gain. It is read once at startup, and every entry is decoded with
 //! the strict record codec and checked again before it is kept. Platforms without the private
 //! directory keep the cache in memory only.
 
@@ -17,7 +19,7 @@ use ace_resolve::record::RecordSet;
 use ace_resolve::Name;
 use ace_swarm::private_dir::{resolve_ancestors, PrivateDir};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -98,6 +100,8 @@ pub(super) type Restore<'a> = &'a dyn Fn(&RecordSet, u64, u64, u64) -> Option<Op
 struct State {
     /// Each entry with the tick it was last used, for least-recently-used eviction.
     map: HashMap<Name, (Arc<Entry>, u64)>,
+    /// The same entries by last use: the least recently used is the first.
+    by_use: BTreeMap<u64, Name>,
     bytes: usize,
     tick: u64,
     write_scheduled: bool,
@@ -160,8 +164,11 @@ impl Cache {
         state.tick += 1;
         let tick = state.tick;
         let (entry, used) = state.map.get_mut(name)?;
-        *used = tick;
-        Some(Arc::clone(entry))
+        let previous = std::mem::replace(used, tick);
+        let entry = Arc::clone(entry);
+        state.by_use.remove(&previous);
+        state.by_use.insert(tick, name.clone());
+        Some(entry)
     }
 
     pub(super) fn put(&self, name: Name, entry: Arc<Entry>) {
@@ -180,8 +187,9 @@ impl Cache {
         let removed = {
             let mut state = inner.state.lock().unwrap();
             match state.map.remove(name) {
-                Some((entry, _)) => {
+                Some((entry, used)) => {
                     state.bytes -= entry.bytes();
+                    state.by_use.remove(&used);
                     true
                 }
                 None => false,
@@ -216,16 +224,12 @@ impl Inner {
             return false;
         }
         let mut state = self.state.lock().unwrap();
-        if let Some((old, _)) = state.map.remove(&name) {
+        if let Some((old, used)) = state.map.remove(&name) {
             state.bytes -= old.bytes();
+            state.by_use.remove(&used);
         }
         while state.map.len() >= self.capacity || state.bytes + bytes > self.max_bytes {
-            let Some(oldest) = state
-                .map
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(name, _)| name.clone())
-            else {
+            let Some((_, oldest)) = state.by_use.pop_first() else {
                 break;
             };
             if let Some((evicted, _)) = state.map.remove(&oldest) {
@@ -235,6 +239,7 @@ impl Inner {
         state.tick += 1;
         let tick = state.tick;
         state.bytes += bytes;
+        state.by_use.insert(tick, name.clone());
         state.map.insert(name, (entry, tick));
         true
     }

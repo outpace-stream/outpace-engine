@@ -597,3 +597,22 @@ fn settings_parse_and_reject_unsafe_entries() {
         Ok(Default::default())
     );
 }
+
+#[tokio::test]
+async fn a_relay_loop_refusal_is_never_remembered_as_down() {
+    let fake = Fake::start(|_| {
+        Reply::json(
+            508,
+            serde_json::json!({"error": {"code": "hop_limit", "message": "too many relays"}}),
+        )
+    })
+    .await;
+    let resolvers = Resolvers::new(&fake.settings(""));
+    for _ in 0..2 {
+        let outcome = resolve(&resolvers, &content_id()).await;
+        assert!(matches!(outcome, Outcome::Unavailable(miss) if miss == LOOP_MISS));
+    }
+    // Each lookup asked again: the refusal was about that lookup, not an outage.
+    assert_eq!(fake.hits().len(), 2);
+    assert!(!resolvers.iter().next().unwrap().down.is_remembered());
+}
