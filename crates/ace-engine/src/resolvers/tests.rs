@@ -616,3 +616,35 @@ async fn a_relay_loop_refusal_is_never_remembered_as_down() {
     assert_eq!(fake.hits().len(), 2);
     assert!(!resolvers.iter().next().unwrap().down.is_remembered());
 }
+
+#[tokio::test]
+async fn a_per_lookup_refusal_keeps_the_answer_to_revalidate() {
+    use std::sync::atomic::AtomicUsize;
+    let name = format!("acestream:{PLACEHOLDER_ID}");
+    let answer = bare(&name);
+    let step = Arc::new(AtomicUsize::new(0));
+    let state = Arc::clone(&step);
+    let fake = Fake::start(move |hit| match state.load(Ordering::SeqCst) {
+        0 => found(&answer, 1).header("etag", "\"v1\""),
+        1 => Reply::json(
+            504,
+            serde_json::json!({"status": "unavailable", "reason": "upstream_unavailable"}),
+        ),
+        _ if hit.if_none_match.as_deref() == Some("\"v1\"") => {
+            Reply::json(304, serde_json::json!({})).header("cache-control", "private, max-age=60")
+        }
+        _ => Reply::json(500, serde_json::json!({})),
+    })
+    .await;
+    let resolvers = Resolvers::new(&fake.settings(""));
+    payload_of(resolve(&resolvers, &content_id()).await);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    step.store(1, Ordering::SeqCst);
+    let outcome = resolve(&resolvers, &content_id()).await;
+    assert!(matches!(outcome, Outcome::Unavailable(miss) if miss == UPSTREAM_MISS));
+    assert!(!resolvers.iter().next().unwrap().down.is_remembered());
+    // The expired answer was kept: the next lookup revalidates it.
+    step.store(2, Ordering::SeqCst);
+    payload_of(resolve(&resolvers, &content_id()).await);
+    assert_eq!(fake.hits()[2].if_none_match.as_deref(), Some("\"v1\""));
+}

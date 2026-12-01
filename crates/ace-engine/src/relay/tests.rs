@@ -407,7 +407,7 @@ async fn unusable_catalog_descriptors_and_misses_are_definitive_not_found() {
 }
 
 #[tokio::test]
-async fn an_unavailable_upstream_is_unavailable_and_remembered() {
+async fn unavailable_sources_give_a_per_lookup_504() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
     let catalog: CatalogFetch = Arc::new(move |_| {
@@ -422,14 +422,17 @@ async fn an_unavailable_upstream_is_unavailable_and_remembered() {
     let path = format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID));
     for _ in 0..2 {
         let reply = get(&relay, &path).await;
-        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        // The relay itself works: `504`, about this lookup, with no `Retry-After` for a client
+        // to remember it by.
+        assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(reply.body["status"], "unavailable");
+        assert_eq!(reply.body["reason"], "upstream_unavailable");
         assert_eq!(reply.body["name"], content_id(PLACEHOLDER_ID));
-        assert_eq!(reply.body["retry_after"], RETRY_AFTER);
-        assert_eq!(header(&reply, "retry-after"), Some("30"));
+        assert_eq!(reply.body["retry_after"], 0);
+        assert_eq!(header(&reply, "retry-after"), None);
         assert_eq!(header(&reply, "cache-control"), Some("no-store"));
     }
-    // Both sources are remembered down: neither is asked a second time.
+    // The relay remembers its own sources down: neither is asked a second time.
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(fake.hits().len(), 1);
 }
@@ -1083,15 +1086,19 @@ fn an_attestation_key_file_others_can_read_is_refused() {
     };
     let seed = "02".repeat(32);
     let read = |_: &str| Some(seed.clone());
-    for mode in [0o100644, 0o100640, 0o100604] {
+    // World-readable, or writable by anyone but the owner: refused.
+    for mode in [0o100644, 0o100604, 0o100660, 0o100602, 0o100620] {
         let refused = RelaySettings::parse_with(&env, &read, &|_| Some(mode)).unwrap_err();
         assert!(refused.contains("chmod 600"), "{refused}");
         assert!(!refused.contains("0202"), "{refused}");
     }
-    let accepted = RelaySettings::parse_with(&env, &read, &|_| Some(0o100600))
-        .unwrap()
-        .unwrap();
-    assert!(accepted.attestation.is_some());
+    // Owner-only or group-readable (a secret mount's 0440/0640): accepted.
+    for mode in [0o100600, 0o100400, 0o100640, 0o100440] {
+        let accepted = RelaySettings::parse_with(&env, &read, &|_| Some(mode))
+            .unwrap()
+            .unwrap();
+        assert!(accepted.attestation.is_some());
+    }
 }
 
 #[tokio::test]
@@ -1168,8 +1175,9 @@ async fn slow_headers_and_idle_connections_are_closed() {
     use tokio::io::AsyncWriteExt;
     let limits = listen::Limits {
         connections: 8,
+        per_peer: 8,
         header: Duration::from_millis(300),
-        idle: Duration::from_millis(600),
+        idle: Duration::from_secs(30),
     };
     let relay = Relay::new(&settings(), Arc::default(), Some(blocked_catalog()), None);
     let (addr, _stop) = listen_with(relay, limits).await;
@@ -1179,9 +1187,6 @@ async fn slow_headers_and_idle_connections_are_closed() {
         .await
         .unwrap();
     assert!(closes_within(&mut slow, Duration::from_secs(3)).await);
-    // A connection that sends nothing at all.
-    let mut idle = tokio::net::TcpStream::connect(addr).await.unwrap();
-    assert!(closes_within(&mut idle, Duration::from_secs(3)).await);
     // A prompt request is still served.
     let mut prompt = tokio::net::TcpStream::connect(addr).await.unwrap();
     prompt
@@ -1200,6 +1205,7 @@ async fn connections_over_the_cap_wait_for_a_free_slot() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let limits = listen::Limits {
         connections: 2,
+        per_peer: 2,
         header: Duration::from_secs(5),
         idle: Duration::from_secs(5),
     };
@@ -1224,4 +1230,194 @@ async fn connections_over_the_cap_wait_for_a_free_slot() {
         .expect("served once a slot is free")
         .unwrap();
     assert!(buffer[..read].starts_with(b"HTTP/1.1 200"));
+}
+
+#[tokio::test]
+async fn an_idle_keep_alive_connection_is_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let limits = listen::Limits {
+        connections: 8,
+        per_peer: 8,
+        header: Duration::from_secs(30),
+        idle: Duration::from_millis(400),
+    };
+    let relay = Relay::new(&settings(), Arc::default(), Some(blocked_catalog()), None);
+    let (addr, _stop) = listen_with(relay, limits).await;
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // One complete keep-alive request, then nothing: the idle timeout, not the header timeout,
+    // ends the connection.
+    stream
+        .write_all(b"GET /v1/info HTTP/1.1\r\nhost: relay\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buffer = [0u8; 4096];
+    let read = stream.read(&mut buffer).await.unwrap();
+    assert!(buffer[..read].starts_with(b"HTTP/1.1 200"));
+    assert!(closes_within(&mut stream, Duration::from_secs(3)).await);
+}
+
+/// Send `requests` on one connection and return each raw response head.
+async fn heads(addr: SocketAddr, requests: &[&str]) -> Vec<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut heads = Vec::new();
+    for request in requests {
+        if stream.write_all(request.as_bytes()).await.is_err() {
+            break;
+        }
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head = loop {
+            let read = stream.read(&mut chunk).await.unwrap();
+            if read == 0 {
+                return heads;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .map_or(0, |value| value.parse().unwrap());
+                while buffer.len() < end + 4 + length {
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    buffer.extend_from_slice(&chunk[..read]);
+                }
+                break head;
+            }
+        };
+        heads.push(head);
+    }
+    heads
+}
+
+#[tokio::test]
+async fn error_replies_and_long_lived_connections_are_closed() {
+    let relay = Relay::new(&settings(), Arc::default(), Some(blocked_catalog()), None);
+    let (addr, _stop) = listen_with(relay, listen::Limits::DEFAULT).await;
+    // A request without a token gets its `401` and the connection closes: no keep-alive slot.
+    let path = format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID));
+    let unauthenticated = format!("GET {path} HTTP/1.1\r\nhost: relay\r\n\r\n");
+    let heads = heads(addr, &[&unauthenticated, &unauthenticated]).await;
+    assert_eq!(heads.len(), 1, "{heads:?}");
+    assert!(heads[0].starts_with("http/1.1 401"));
+    assert!(heads[0].contains("connection: close"));
+    // Cheap keep-alive requests end after MAX_REQUESTS.
+    let info = "GET /v1/info HTTP/1.1\r\nhost: relay\r\n\r\n";
+    let many = vec![info; listen::MAX_REQUESTS + 1];
+    let heads = self::heads(addr, &many).await;
+    assert_eq!(heads.len(), listen::MAX_REQUESTS);
+    assert!(heads.last().unwrap().contains("connection: close"));
+    assert!(!heads[0].contains("connection: close"));
+}
+
+/// Regression (#632 re-review): a relay's upstream failing for one lookup must not make a
+/// downstream relay skip it for every user.
+#[tokio::test]
+async fn an_upstream_failure_behind_a_relay_never_marks_the_relay_down() {
+    // B has a working catalog and a dead upstream C; A asks B.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let b = relay(
+        &settings(),
+        &[dead_addr],
+        Some(catalog_with(vector_payload(), Arc::clone(&calls))),
+    );
+    let (b_addr, _stop_b) = listen(b).await;
+    let a = relay(&settings(), &[b_addr], None);
+    // Only C could answer an infohash for B, and C is dead: B answers `504`, and so does A.
+    let infohash = format!("/v1/resolve/btih:{}", crate::resolvers::tests::VECTOR_BTIH);
+    let reply = get(&a, &infohash).await;
+    assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT, "{}", reply.body);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // A did not remember B down: the next content id goes through B to its catalog.
+    let reply = get(&a, &format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID))).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_relay_answers_within_its_budget_and_is_not_remembered_down() {
+    // B's only source is slow until switched; B's budget is short.
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let state = Arc::clone(&slow);
+    let name = content_id(PLACEHOLDER_ID);
+    let fake = Fake::start(move |_| {
+        let mut reply = found(&bare(&name), 300);
+        if state.load(Ordering::SeqCst) {
+            reply.delay = Duration::from_secs(5);
+        }
+        reply
+    })
+    .await;
+    let b = Relay::new(
+        &settings(),
+        Arc::new(Resolvers::new(&upstreams(&[fake.addr]))),
+        None,
+        None,
+    )
+    .with_budget(Budget {
+        lookup: Duration::from_millis(300),
+        batch: Duration::from_secs(2),
+    });
+    let (b_addr, _stop_b) = listen(Arc::new(b)).await;
+    let a = relay(&settings(), &[b_addr], None);
+    let path = format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID));
+    let began = std::time::Instant::now();
+    let reply = get(&a, &path).await;
+    assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT, "{}", reply.body);
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+    // The source recovers: A asks B again at once and gets the answer.
+    slow.store(false, Ordering::SeqCst);
+    let reply = get(&a, &path).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+}
+
+#[tokio::test]
+async fn a_slow_batch_returns_partial_results_within_its_deadline() {
+    let payload = vector_payload();
+    let catalog: CatalogFetch = Arc::new(move |key| {
+        let payload = payload.clone();
+        Box::pin(async move {
+            if key[19] % 2 == 1 {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            Ok(payload)
+        })
+    });
+    let relay = Arc::new(
+        Relay::new(&settings(), Arc::default(), Some(catalog), None).with_budget(Budget {
+            lookup: Duration::from_millis(300),
+            batch: Duration::from_millis(700),
+        }),
+    );
+    let names: Vec<String> = (0..16u8)
+        .map(|index| content_id(&format!("{:040x}", u128::from(index) + 1)))
+        .collect();
+    let began = std::time::Instant::now();
+    let reply = post(&relay, serde_json::json!({ "names": names })).await;
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(reply.status, StatusCode::OK);
+    let results = reply.body["results"].as_array().unwrap();
+    assert_eq!(results.len(), names.len());
+    assert!(results.iter().any(|result| result["status"] == "found"));
+    let unavailable: Vec<_> = results
+        .iter()
+        .filter(|result| result["status"] == "unavailable")
+        .collect();
+    assert!(!unavailable.is_empty());
+    for result in unavailable {
+        assert_eq!(result["reason"], "upstream_unavailable");
+        assert_eq!(result["retry_after"], 0);
+    }
 }

@@ -30,7 +30,7 @@ axum = "0.8"
 # The resolver relay's own accept loop (#614): header-read timeout and a connection cap. Both
 # are already linked through axum, so the binary gains no crate.
 hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "service"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 # The HTTP Host guard is a plain tower layer; both crates already come in through axum.
 tower-layer = "0.3"
 tower-service = "0.3"

@@ -455,6 +455,11 @@ pub struct Miss(pub &'static str);
 
 /// The miss of a lookup a relay refused to forward (`508`): about that lookup only (#614).
 pub const LOOP_MISS: Miss = Miss("relay loop or hop limit");
+/// The miss of a lookup a relay could not answer from its own sources (`504`): about that
+/// lookup only, never the relay being down (#614).
+pub const UPSTREAM_MISS: Miss = Miss("the relay's sources gave no answer");
+/// How often what a resolver serves (`/v1/info`) is asked again, lazily on a lookup.
+const INFO_REFRESH: Duration = Duration::from_secs(60 * 60);
 
 impl fmt::Display for Miss {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -517,7 +522,7 @@ impl Resolvers {
                     down: DownMemory::new(DOWN_TIMINGS),
                     cache: Mutex::default(),
                     info: Arc::default(),
-                    info_requested: AtomicBool::new(false),
+                    info_asked: Mutex::new(None),
                     loop_logged: AtomicBool::new(false),
                     // Spec §9: a resolver whose content-id answers nothing can vouch for is
                     // never told which content ids the user starts.
@@ -694,7 +699,8 @@ pub struct Resolver {
     down: DownMemory,
     cache: Mutex<Cache>,
     info: Arc<Mutex<Option<api::Info>>>,
-    info_requested: AtomicBool,
+    /// When `/v1/info` was last asked.
+    info_asked: Mutex<Option<Instant>>,
     /// Whether a relay loop through this resolver was logged (once per process).
     loop_logged: AtomicBool,
     /// Whether any content-id answer from it could be accepted: it is trusted for them, or a
@@ -812,11 +818,15 @@ impl Resolver {
         }
     }
 
-    /// Learn what the resolver answers from `/v1/info`, once per process, in the background:
-    /// lookups never wait for it.
+    /// Learn what the resolver answers from `/v1/info` in the background, at most once per
+    /// [`INFO_REFRESH`]: lookups never wait for it.
     pub(crate) fn learn_info(&self) {
-        if self.info_requested.swap(true, Ordering::AcqRel) {
-            return;
+        {
+            let mut asked = self.info_asked.lock().unwrap();
+            if asked.is_some_and(|at| at.elapsed() < INFO_REFRESH) {
+                return;
+            }
+            *asked = Some(Instant::now());
         }
         let Some(url) = self.url("v1/info") else {
             return;
@@ -942,6 +952,7 @@ impl Resolver {
                         self.label
                     );
                 }
+                self.keep_for_revalidation(name, revalidate);
                 return Outcome::Unavailable(Miss("unreachable"));
             }
         };
@@ -1006,8 +1017,15 @@ impl Resolver {
             // forged by whoever asked us, so it never marks the resolver down for everyone else
             // (spec §8). Only when the lookup started here (we sent our own id alone) is it this
             // relay's own configuration that loops.
-            api::Outcome::Unavailable(api::Unavailable::Loop) => {
+            //
+            // Likewise a relay that is up but whose own sources gave no answer (`504`): its
+            // sources being down for one name says nothing about the relay for the next one.
+            api::Outcome::Unavailable(why) if why.is_per_lookup() => {
                 self.down.abandon_retry(epoch);
+                self.keep_for_revalidation(name, revalidate);
+                if why != api::Unavailable::Loop {
+                    return Outcome::Unavailable(UPSTREAM_MISS);
+                }
                 let ours = via.as_deref().is_some_and(|via| !via.contains(','));
                 if ours && !self.loop_logged.swap(true, Ordering::Relaxed) {
                     crate::alog!(
@@ -1018,6 +1036,7 @@ impl Resolver {
                 Outcome::Unavailable(LOOP_MISS)
             }
             api::Outcome::Unavailable(why) => {
+                self.keep_for_revalidation(name, revalidate);
                 let new = match why {
                     api::Unavailable::Busy { retry_after } => {
                         self.down.note_for(epoch, retry_after.unwrap_or_default())
@@ -1038,6 +1057,26 @@ impl Resolver {
                 }
                 Outcome::Unavailable(Miss("unavailable"))
             }
+        }
+    }
+
+    /// Put back an expired answer taken for revalidation when the lookup got no answer, so the
+    /// next lookup can still revalidate it with its `ETag`.
+    fn keep_for_revalidation(
+        &self,
+        name: &Name,
+        revalidate: Option<(Box<RecordSet>, String, Duration)>,
+    ) {
+        if let Some((set, etag, ttl)) = revalidate {
+            self.cache.lock().unwrap().put(
+                name.clone(),
+                Cached::Found {
+                    set,
+                    etag: Some(etag),
+                    fresh_until: Instant::now(),
+                    ttl,
+                },
+            );
         }
     }
 

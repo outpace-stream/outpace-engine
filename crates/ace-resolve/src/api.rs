@@ -64,6 +64,17 @@ pub enum Unavailable {
     /// this one lookup, whose `Open-Resolver-Via` a caller may have forged, never about the
     /// source being down: it is never remembered as an outage (spec §8).
     Loop,
+    /// `504`: a relay is up, but its own sources gave no answer for this lookup
+    /// (`upstream_unavailable`). Never remembered as an outage of the relay (spec §8).
+    Upstream,
+}
+
+impl Unavailable {
+    /// Whether this is about one lookup only, never the source being down (spec §7.2): such
+    /// a reply never enters the outage memory.
+    pub fn is_per_lookup(&self) -> bool {
+        matches!(self, Self::Loop | Self::Upstream)
+    }
 }
 
 impl fmt::Display for Unavailable {
@@ -74,6 +85,7 @@ impl fmt::Display for Unavailable {
             Self::Status(status) => write!(f, "http {status}"),
             Self::Malformed => f.write_str("malformed reply"),
             Self::Loop => f.write_str("relay loop or hop limit"),
+            Self::Upstream => f.write_str("the relay's sources gave no answer"),
         }
     }
 }
@@ -146,6 +158,7 @@ pub fn classify(requested: &Name, reply: Reply<'_>) -> Outcome {
         },
         401 | 403 => Outcome::Unavailable(Unavailable::Unauthorized),
         429 | 503 => busy(),
+        504 => Outcome::Unavailable(Unavailable::Upstream),
         508 => Outcome::Unavailable(Unavailable::Loop),
         status => Outcome::Unavailable(Unavailable::Status(status)),
     }
@@ -481,6 +494,12 @@ mod tests {
             classify(&placeholder, reply(508, "")),
             Outcome::Unavailable(Unavailable::Loop)
         );
+        assert_eq!(
+            classify(&placeholder, reply(504, "")),
+            Outcome::Unavailable(Unavailable::Upstream)
+        );
+        assert!(Unavailable::Upstream.is_per_lookup() && Unavailable::Loop.is_per_lookup());
+        assert!(!Unavailable::Busy { retry_after: None }.is_per_lookup());
         for status in [301, 302, 500, 502] {
             assert_eq!(
                 classify(&placeholder, reply(status, "")),

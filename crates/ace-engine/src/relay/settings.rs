@@ -78,7 +78,8 @@ impl RelaySettings {
     /// Sign every content-id answer with the attestation key whose seed is `seed`.
     pub fn with_attestation_seed(mut self, mut seed: [u8; 32]) -> Self {
         self.attestation = Some(Arc::new(AttestationKey::from_seed(&seed)));
-        // Best effort: the key zeroizes its own copy on drop; clear this one now.
+        // Best effort only: the key zeroizes its own copy on drop; clear this one now. Copies
+        // the compiler made on the way here are out of reach.
         seed.fill(0);
         std::hint::black_box(&seed);
         self
@@ -218,15 +219,22 @@ impl RelaySettings {
             })?;
         }
         if let Some(path) = env("OUTPACE_RESOLVER_ATTESTATION_KEY_FILE")? {
-            if mode(path.trim()).is_some_and(|mode| mode & 0o077 != 0) {
+            // World-readable, or writable by anyone but its owner: refused. Group-readable is
+            // allowed, as secret mounts often are (0440, 0640).
+            if mode(path.trim()).is_some_and(|mode| mode & 0o026 != 0) {
                 return Err(
-                    "OUTPACE_RESOLVER_ATTESTATION_KEY_FILE can be read or written by other users: make it private to the daemon's user (chmod 600)"
+                    "OUTPACE_RESOLVER_ATTESTATION_KEY_FILE can be read by everyone or written by other users: make it private to the daemon's user (chmod 600)"
                         .to_owned(),
                 );
             }
             let text = read_file(path.trim())
                 .ok_or("cannot read OUTPACE_RESOLVER_ATTESTATION_KEY_FILE".to_owned())?;
-            let seed = parse_seed(text.trim()).ok_or(
+            let seed = parse_seed(text.trim());
+            // Best effort: clear the hex text now; the key zeroizes its own copy on drop.
+            let mut text = text.into_bytes();
+            text.fill(0);
+            std::hint::black_box(&text);
+            let seed = seed.ok_or(
                 "OUTPACE_RESOLVER_ATTESTATION_KEY_FILE must hold a 64-hex ed25519 secret seed"
                     .to_owned(),
             )?;

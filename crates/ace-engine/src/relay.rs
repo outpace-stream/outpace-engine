@@ -72,12 +72,25 @@ const MAX_PATH_BYTES: usize = 1024;
 /// Most relays a lookup may pass: a relay that receives a request naming this many does not
 /// forward it.
 pub const MAX_VIA: usize = 4;
-/// Lookups running at once; more wait up to [`QUEUE_WAIT`], then get `503`.
+/// Lookups running at once; more wait for a slot within their budget, then get `503`.
 const MAX_LOOKUPS: usize = 32;
-const QUEUE_WAIT: Duration = Duration::from_secs(5);
-/// The longest one lookup runs through the sources. Shorter than the listener's idle timeout,
-/// so a waiting request is never cut.
-const LOOKUP_DEADLINE: Duration = Duration::from_secs(30);
+/// Time limits on the relay's own work.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Budget {
+    /// One lookup, from waiting for a slot to its answer. Below a client's 8 s request
+    /// deadline, so a relay always answers (`504` at worst) before its clients give up.
+    pub(crate) lookup: Duration,
+    /// A whole batch; names not answered by then are unavailable for this lookup. Below the
+    /// listener's idle timeout, so a batch is never cut mid-request.
+    pub(crate) batch: Duration,
+}
+
+impl Budget {
+    pub(crate) const DEFAULT: Self = Self {
+        lookup: Duration::from_millis(6_500),
+        batch: Duration::from_secs(40),
+    };
+}
 /// How long a batch request body may take to arrive.
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The miss of a source a relay refused to forward to: about this lookup only.
@@ -89,8 +102,8 @@ const BATCH_FANOUT: usize = 4;
 pub const CATALOG_TTL: Duration = Duration::from_secs(300);
 /// The negative ttl of a not-found answer when no source gave one.
 const DEFAULT_NEGATIVE_TTL: u64 = 300;
-/// The `Retry-After` of an unavailable answer.
-const RETRY_AFTER: u64 = 30;
+/// The `Retry-After` of a `503` when the relay's own lookup slots are full.
+const BUSY_RETRY_AFTER: u64 = 1;
 /// How long the relay's own attestations are valid (the spec's recommendation for live
 /// mappings).
 const ATTESTATION_VALIDITY: u64 = 24 * 60 * 60;
@@ -153,6 +166,7 @@ pub struct Relay {
     key: Option<Arc<AttestationKey>>,
     lookups: tokio::sync::Semaphore,
     limits: listen::Limits,
+    budget: Budget,
     clock: fn() -> u64,
 }
 
@@ -221,6 +235,7 @@ impl Relay {
             key,
             lookups: tokio::sync::Semaphore::new(MAX_LOOKUPS),
             limits: listen::Limits::DEFAULT,
+            budget: Budget::DEFAULT,
             clock,
         }
     }
@@ -251,6 +266,13 @@ impl Relay {
     #[cfg(test)]
     pub(crate) fn with_limits(mut self, limits: listen::Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Use `budget` for lookups and batches.
+    #[cfg(test)]
+    pub(crate) fn with_budget(mut self, budget: Budget) -> Self {
+        self.budget = budget;
         self
     }
 
@@ -333,9 +355,16 @@ impl Relay {
                 };
             }
         }
-        let Ok(Ok(_permit)) = tokio::time::timeout(QUEUE_WAIT, self.lookups.acquire()).await else {
-            return Answer::Unavailable { retry_after: 1 };
+        // The whole lookup, waiting for a slot included, fits in one budget.
+        let deadline = tokio::time::Instant::now() + self.budget.lookup;
+        let Ok(Ok(_permit)) = tokio::time::timeout_at(deadline, self.lookups.acquire()).await
+        else {
+            // The relay's own overload: the one case for `503` and `Retry-After`.
+            return Answer::Busy {
+                retry_after: BUSY_RETRY_AFTER,
+            };
         };
+        let catalog_epoch = self.catalog_down.epoch();
         let forward = via.forward(&self.id);
         // The catalog answers first when it is healthy; resolvers start a stagger later each,
         // or at once when everything before them failed.
@@ -370,10 +399,13 @@ impl Relay {
         };
         let chain = Chain::new(name, [catalog, r0, r1, r2, r3]).resolve(check);
         let chain = FORWARDED_VIA.scope(forward.as_deref().map(Arc::from), chain);
-        let Ok(resolution) = tokio::time::timeout(LOOKUP_DEADLINE, chain).await else {
-            return Answer::Unavailable {
-                retry_after: RETRY_AFTER,
-            };
+        let Ok(resolution) = tokio::time::timeout_at(deadline, chain).await else {
+            // A catalog that did not answer within the budget is down from the relay's point of
+            // view (ignored if it answered meanwhile).
+            if self.catalog.is_some() && name.namespace() == Namespace::AceStream {
+                self.catalog_down.note(catalog_epoch);
+            }
+            return Answer::Upstream;
         };
         let now = (self.clock)();
         match resolution {
@@ -390,9 +422,7 @@ impl Relay {
                         stale: false,
                     }
                 }
-                None => Answer::Unavailable {
-                    retry_after: RETRY_AFTER,
-                },
+                None => Answer::Upstream,
             },
             Resolution::Failed(failed) => {
                 // Upstreams left out by the loop guard might have had the name.
@@ -439,9 +469,9 @@ impl Relay {
                 if !applied {
                     return Answer::Unsupported;
                 }
-                Answer::Unavailable {
-                    retry_after: RETRY_AFTER,
-                }
+                // The relay works; its sources gave no answer for this name. A `504` that no
+                // client or relay remembers as the relay being down (spec §8).
+                Answer::Upstream
             }
         }
     }
@@ -612,11 +642,12 @@ fn restorable(
             pinned: None,
         })?
     } else {
-        resolvers
+        // Bundle answers are never kept; an entry claiming one is not restored either.
+        let resolver = resolvers
             .iter()
-            .find(|resolver| resolver.fingerprint() == source)?
-            .source_trust()
-            .clone()
+            .find(|resolver| resolver.fingerprint() == source)
+            .filter(|resolver| !resolver.is_bundle())?;
+        resolver.source_trust().clone()
     };
     let checked = verify_set(&set.name, set, &TransportRules, now).ok()?;
     let timing = cache::Entry::timing(fetched, ttl, checked.expires_at);
@@ -781,9 +812,13 @@ enum Answer {
     NotFound {
         negative_ttl: u64,
     },
-    Unavailable {
+    /// The relay's own lookup slots are full: `503` with `Retry-After`.
+    Busy {
         retry_after: u64,
     },
+    /// The relay's sources gave no answer for this lookup: `504 upstream_unavailable`, about
+    /// this lookup only.
+    Upstream,
     /// The loop guard kept the lookup from an upstream that might have the name: `508`.
     HopLimit,
     /// No source applies to the name: `400 unsupported_namespace`.
@@ -868,11 +903,18 @@ fn error(status: StatusCode, code: &str, message: &str, index: Option<usize>) ->
     if let Some(index) = index {
         object["index"] = index.into();
     }
-    respond(
+    let mut response = respond(
         status,
         "no-store",
         serde_json::json!({ "error": object }).to_string(),
-    )
+    );
+    // A client that sent a bad or unauthorised request gets no keep-alive to hold a slot with.
+    if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
 }
 
 fn unauthorized(denied: Denied) -> Response {
@@ -1048,6 +1090,20 @@ fn unavailable_body(name: &Name, retry_after: u64) -> String {
     .to_string()
 }
 
+/// An unavailable answer about this lookup only (spec §5.4, §8): `reason` says why, and it is
+/// never remembered as the relay being down. Unsupported names carry no retry hint.
+fn per_lookup_body(name: &Name, reason: &str) -> String {
+    let mut body = serde_json::json!({
+        "status": "unavailable",
+        "name": name.to_string(),
+        "reason": reason,
+    });
+    if reason != "unsupported_namespace" {
+        body["retry_after"] = 0.into();
+    }
+    body.to_string()
+}
+
 fn single(name: &Name, answer: Answer, request: &HeaderMap) -> Response {
     match answer {
         Answer::Found { entry, ttl, stale } => {
@@ -1085,7 +1141,12 @@ fn single(name: &Name, answer: Answer, request: &HeaderMap) -> Response {
             );
             response
         }
-        Answer::Unavailable { retry_after } => {
+        Answer::Upstream => respond(
+            StatusCode::GATEWAY_TIMEOUT,
+            "no-store",
+            per_lookup_body(name, "upstream_unavailable"),
+        ),
+        Answer::Busy { retry_after } => {
             let mut response = respond(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no-store",
@@ -1207,9 +1268,15 @@ async fn batch(
     if let Err(wait) = relay.gate.take(caller, parsed.len()) {
         return rate_limited(wait);
     }
-    // Owned names: a borrowed one makes the stream's future not `Send` for every lifetime.
+    // Owned names: a borrowed one makes the stream's future not `Send` for every lifetime. The
+    // whole batch has one deadline; names not answered by then are unavailable for now.
+    let deadline = tokio::time::Instant::now() + relay.budget.batch;
     let answers: Vec<Answer> = futures::stream::iter(parsed.clone())
-        .map(|name| async move { relay.lookup(&name, via).await })
+        .map(|name| async move {
+            tokio::time::timeout_at(deadline, relay.lookup(&name, via))
+                .await
+                .unwrap_or(Answer::Upstream)
+        })
         .buffered(BATCH_FANOUT)
         .collect()
         .await;
@@ -1221,13 +1288,16 @@ async fn batch(
         let result = match answer {
             Answer::Found { entry, ttl, stale } => found_body(&entry, ttl, stale),
             Answer::NotFound { negative_ttl } => not_found_body(name, negative_ttl),
-            Answer::Unavailable { retry_after } => unavailable_body(name, retry_after),
-            // A batch result is found, not found or unavailable (spec §5.4).
-            Answer::HopLimit | Answer::Unsupported => unavailable_body(name, RETRY_AFTER),
+            Answer::Busy { retry_after } => unavailable_body(name, retry_after),
+            // A batch result is found, not found or unavailable (spec §5.4); per-lookup ones
+            // say why.
+            Answer::Upstream => per_lookup_body(name, "upstream_unavailable"),
+            Answer::HopLimit => per_lookup_body(name, "hop_limit"),
+            Answer::Unsupported => per_lookup_body(name, "unsupported_namespace"),
         };
         // Past the response budget, a found answer is left for a single lookup.
         let result = if out.len() + result.len() + 2 > MAX_BATCH_RESPONSE_BYTES {
-            unavailable_body(name, 1)
+            per_lookup_body(name, "too_large")
         } else {
             result
         };
