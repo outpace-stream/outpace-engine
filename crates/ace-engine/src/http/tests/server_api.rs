@@ -10,17 +10,11 @@ async fn control_api_json(
     query: &str,
 ) -> (StatusCode, serde_json::Value) {
     let resp = router(state)
-        .oneshot(
-            Request::get(format!("{path}?{query}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request(format!("{path}?{query}"), None))
         .await
         .unwrap();
     let status = resp.status();
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(resp).await;
     let json = if body.is_empty() {
         serde_json::Value::Null
     } else {
@@ -46,18 +40,12 @@ async fn get_version_success_bytes_include_the_healthcheck_spacing_on_both_alias
         ("/webui/api/service", "method=get_version"),
     ] {
         let response = router(ace_compat_state(0))
-            .oneshot(
-                Request::get(format!("{path}?{query}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(get_request(format!("{path}?{query}"), None))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
+        let body = response_bytes(response).await;
         let text = std::str::from_utf8(&body).unwrap();
         assert!(text.contains("\"error\": null"), "{path}: {text}");
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();

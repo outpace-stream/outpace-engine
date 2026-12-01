@@ -2,9 +2,7 @@ use super::*;
 use crate::acestream_search::{offline_service, SearchError};
 
 async fn request(app: Router, path: &str) -> Response {
-    app.oneshot(Request::get(path).body(Body::empty()).unwrap())
-        .await
-        .unwrap()
+    app.oneshot(get_request(path, None)).await.unwrap()
 }
 #[tokio::test]
 async fn services_and_legacy_http_flags_are_independent() {
@@ -28,8 +26,7 @@ async fn services_and_legacy_http_flags_are_independent() {
                 }
             );
             if services {
-                let body: serde_json::Value =
-                    serde_json::from_slice(&response_bytes(response).await).unwrap();
+                let body: serde_json::Value = response_json(response).await;
                 assert_eq!(
                     body,
                     json!({"result":{"total":0,"results":[]},"error":null})
@@ -76,7 +73,7 @@ async fn search_failure_is_distinct_from_empty_and_does_not_break_known_inputs()
     let app = router(state);
     let response = request(app.clone(), "/search").await;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    let body: serde_json::Value = serde_json::from_slice(&response_bytes(response).await).unwrap();
+    let body: serde_json::Value = response_json(response).await;
     assert!(body["result"].is_null());
     assert_eq!(body["error"], "search_upstream_unavailable");
     assert_eq!(

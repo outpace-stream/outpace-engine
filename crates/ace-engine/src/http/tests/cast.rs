@@ -27,9 +27,7 @@ async fn send(
         .await
         .unwrap();
     let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
+    let bytes = response_bytes_limited(response, usize::MAX).await;
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
@@ -279,9 +277,7 @@ async fn typed_start_errors_map_to_cast_codes_without_diagnostics() {
     ] {
         let response = super::super::cast::stream_error(error);
         assert_eq!(response.status(), status, "{code}");
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
+        let bytes = response_bytes_limited(response, usize::MAX).await;
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["error"], code);
         assert_ne!(json["message"], "d", "provider diagnostics stay in the log");

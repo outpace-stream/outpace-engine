@@ -41,19 +41,12 @@ async fn configured() -> (axum::Router, Arc<SupportService>, Arc<StreamManager>)
     )
 }
 async fn json(response: axum::response::Response) -> serde_json::Value {
-    let body = axum::body::to_bytes(response.into_body(), 16384)
-        .await
-        .unwrap();
-    serde_json::from_slice(&body).unwrap()
+    response_json_limited(response, 16384).await
 }
 #[tokio::test]
 async fn native_support_defaults_off_and_unknown_declarations_are_not_created() {
     let app = router(state());
-    let response = app
-        .clone()
-        .oneshot(Request::get("/support").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let response = send_get(&app, "/support").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(json(response).await, serde_json::json!([]));
     let response = app
@@ -69,11 +62,7 @@ async fn native_support_defaults_off_and_unknown_declarations_are_not_created() 
 #[tokio::test]
 async fn native_support_commands_are_declared_only_idempotent_and_private() {
     let (app, service, manager) = configured().await;
-    let response = app
-        .clone()
-        .oneshot(Request::get("/support").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let response = send_get(&app, "/support").await;
     let listed = json(response).await;
     assert_eq!(listed[0]["name"], "synthetic");
     let encoded = listed.to_string();

@@ -38,15 +38,7 @@ async fn stream_ts_starts_on_keyframe_when_joining_mid_gop() {
     // the session's pump is tied to the session's lifetime.
     let app = router(fixture_state(4136));
     // Join the stream mid-GOP (a non-keyframe video packet between the two keyframes).
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::get("/streams/fix/x.ts")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = send_get(&app, "/streams/fix/x.ts").await;
     assert_eq!(resp.status(), StatusCode::OK);
 
     // Collect a few KB of the served body.
@@ -109,7 +101,7 @@ fn stream_ts_resets_keyframe_gate_after_lag() {
 #[tokio::test]
 async fn healthz_ok() {
     let resp = router(state())
-        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .oneshot(get_request("/healthz", None))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -118,13 +110,11 @@ async fn healthz_ok() {
 #[tokio::test]
 async fn networks_lists_registered() {
     let resp = router(state())
-        .oneshot(Request::get("/networks").body(Body::empty()).unwrap())
+        .oneshot(get_request("/networks", None))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(resp).await;
     assert!(String::from_utf8_lossy(&body).contains("\"test\""));
 }
 
@@ -134,15 +124,7 @@ async fn stream_ts_serves_mpegts_first_frame() {
     // Stream the real fixture from the start; the gate locks on its leading keyframe.
     // Keep `app` alive so the session/pump survives while we read the body.
     let app = router(fixture_state(0));
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::get("/streams/fix/somechannel.ts")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = send_get(&app, "/streams/fix/somechannel.ts").await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[header::CONTENT_TYPE], "video/mp2t");
     assert!(!resp.headers().contains_key("icy-name"));
@@ -159,11 +141,7 @@ async fn stream_ts_serves_mpegts_first_frame() {
 #[tokio::test]
 async fn stream_metadata_title_header_is_absent_without_metadata() {
     let resp = router(state())
-        .oneshot(
-            Request::get("/streams/test/somechannel.ts")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/streams/test/somechannel.ts", None))
         .await
         .unwrap();
 
@@ -184,7 +162,7 @@ async fn ace_compat_routes_are_404_by_default() {
         "/ace/c/session/0.ts",
     ] {
         let resp = router(fixture_state(0))
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .oneshot(get_request(path, None))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
@@ -194,11 +172,7 @@ async fn ace_compat_routes_are_404_by_default() {
 #[tokio::test]
 async fn unknown_network_returns_404() {
     let resp = router(state())
-        .oneshot(
-            Request::get("/streams/nope/x.ts")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/streams/nope/x.ts", None))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
@@ -209,25 +183,13 @@ async fn extensionless_stream_is_a_direct_mpegts_alias() {
     let st = state();
     let app = router(st.clone());
 
-    let extensionless = app
-        .clone()
-        .oneshot(
-            Request::get("/streams/test/channel")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let extensionless = send_get(&app, "/streams/test/channel").await;
     assert_eq!(extensionless.status(), StatusCode::OK);
     assert_eq!(extensionless.headers()[header::CONTENT_TYPE], "video/mp2t");
     assert!(!extensionless.headers().contains_key(header::LOCATION));
 
     let explicit = app
-        .oneshot(
-            Request::get("/streams/test/channel.ts")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/streams/test/channel.ts", None))
         .await
         .unwrap();
     assert_eq!(explicit.status(), StatusCode::OK);
@@ -251,7 +213,7 @@ async fn unsupported_dotted_suffixes_return_404_without_starting_sessions() {
     ] {
         let st = state();
         let resp = router(st.clone())
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .oneshot(get_request(path, None))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
@@ -263,11 +225,7 @@ async fn unsupported_dotted_suffixes_return_404_without_starting_sessions() {
 async fn empty_ts_id_returns_404_without_starting_a_session() {
     let st = state();
     let resp = router(st.clone())
-        .oneshot(
-            Request::get("/streams/test/.ts")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/streams/test/.ts", None))
         .await
         .unwrap();
 
@@ -280,31 +238,16 @@ async fn status_404_until_started_then_reports() {
     let st = fixture_state(0);
     let app = router(st.clone());
     // Not started yet.
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::get("/streams/fix/chan/status")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = send_get(&app, "/streams/fix/chan/status").await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     // Start it, then status reports it with clean keys.
     st.manager.get_or_start("fix", "chan").await.unwrap();
     let resp = app
-        .oneshot(
-            Request::get("/streams/fix/chan/status")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/streams/fix/chan/status", None))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let value: serde_json::Value = response_json(resp).await;
     assert_eq!(value["metadata"]["bitrate"], 800_000);
     assert_eq!(value["metadata"]["title"], "Synthetic Demo Channel");
     assert_eq!(value["bitrate"], 0, "measured bitrate keeps its meaning");
@@ -320,11 +263,7 @@ async fn m3u8_playlist_omits_icy_headers() {
     // on any path (direct `.ts` or HLS) any more; the title travels via the MPEG-TS SDT
     // `service_name` instead.
     let resp = router(fixture_state(0))
-        .oneshot(
-            Request::get("/streams/fix/chan.m3u8")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/streams/fix/chan.m3u8", None))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -339,9 +278,7 @@ async fn m3u8_playlist_omits_icy_headers() {
             .any(|k| k.as_str().starts_with("icy-")),
         "HLS manifest must not carry icy-* headers (breaks VLC HLS playback)"
     );
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(resp).await;
     let body = String::from_utf8_lossy(&body);
     assert!(body.starts_with("#EXTM3U"));
     assert!(body.lines().any(|line| !line.starts_with('#')));
@@ -383,18 +320,12 @@ async fn normalization_http_native_terminal_failure_is_retryable_and_private() {
     );
 
     let response = app
-        .oneshot(
-            Request::get("/streams/fix/terminal.m3u8")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/streams/fix/terminal.m3u8", None))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()[header::RETRY_AFTER], "1");
-    let body = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .unwrap();
+    let body = response_bytes_limited(response, 4096).await;
     assert!(
         body.is_empty(),
         "terminal details must not reach HTTP clients"
@@ -434,10 +365,7 @@ async fn normalization_http_starting_recovering_and_stopped_are_retryable() {
             "{state}"
         );
         assert_eq!(response.headers()[header::RETRY_AFTER], "1", "{state}");
-        assert!(axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(response_bytes_limited(*response, 4096).await.is_empty());
     }
 }
 
@@ -465,9 +393,7 @@ async fn normalization_http_playlist_wait_returns_retryable_response_at_request_
     .unwrap_err();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()[header::RETRY_AFTER], "1");
-    let body = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .unwrap();
+    let body = response_bytes_limited(*response, 4096).await;
     assert!(body.is_empty());
 }
 
@@ -576,10 +502,7 @@ async fn normalization_http_ready_to_recovery_cannot_serve_old_playlist_or_reset
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(hook_called.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(response.headers()[header::RETRY_AFTER], "1");
-    assert!(axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(response_bytes_limited(*response, 4096).await.is_empty());
     assert!(started.elapsed() >= Duration::from_millis(280));
     assert!(started.elapsed() < Duration::from_millis(450));
 }
@@ -618,13 +541,10 @@ async fn list_streams_reports_active() {
     let st = fixture_state(0);
     st.manager.get_or_start("fix", "abc").await.unwrap();
     let resp = router(st)
-        .oneshot(Request::get("/streams").body(Body::empty()).unwrap())
+        .oneshot(get_request("/streams", None))
         .await
         .unwrap();
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let value: serde_json::Value = response_json(resp).await;
     assert_eq!(value["streams"][0]["id"], "abc");
     assert_eq!(
         value["streams"][0]["metadata"],
@@ -672,32 +592,16 @@ async fn native_content_id_aliases_share_playback_status_and_delete() {
     let canonical = format!("cid:{UNRESOLVED_IH}");
     let mut responses = Vec::new();
     for id in [upper.clone(), canonical.clone()] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(format!("/streams/ace/{id}.ts"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = send_get(&app, format!("/streams/ace/{id}.ts")).await;
         assert_eq!(response.status(), StatusCode::OK);
         responses.push(response);
     }
     assert_eq!(st.manager.list().await.len(), 1);
     assert!(st.manager.get("ace", &canonical).await.is_some());
     for id in [upper.clone(), format!("cid:{upper}")] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(format!("/streams/ace/{id}/status"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = send_get(&app, format!("/streams/ace/{id}/status")).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let status: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+        let status: serde_json::Value = response_json(response).await;
         assert_eq!(status["id"], canonical);
         assert_eq!(status["clients"], 2);
     }
@@ -720,27 +624,15 @@ async fn native_content_id_hls_aliases_share_segments_and_delete() {
     let app = router(st.clone());
     let upper = UNRESOLVED_IH.to_ascii_uppercase();
     let canonical = format!("cid:{UNRESOLVED_IH}");
-    let response = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/streams/ace/{upper}.m3u8"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = send_get(&app, format!("/streams/ace/{upper}.m3u8")).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let playlist = body_text(response).await;
+    let playlist = response_text(response).await;
     let segment = playlist_segment_path(&playlist);
     assert!(segment.starts_with(&format!("/streams/ace/{canonical}/seg/")));
     let alias_segment = segment.replace(&canonical, &upper);
     let mut bodies = Vec::new();
     for path in [segment, alias_segment.as_str()] {
-        let response = app
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = send_get(&app, path).await;
         assert_eq!(response.status(), StatusCode::OK);
         bodies.push(response_bytes(response).await);
     }
@@ -762,41 +654,18 @@ async fn native_infohash_hls_emits_roundtrippable_explicit_urls() {
     let st = native_ace_fixture_state();
     let app = router(st);
     let explicit = format!("ih:{UNRESOLVED_IH}");
-    let response = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/streams/ace/{explicit}.m3u8"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = send_get(&app, format!("/streams/ace/{explicit}.m3u8")).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let playlist = body_text(response).await;
+    let playlist = response_text(response).await;
     let path = playlist_segment_path(&playlist);
     assert!(path.starts_with(&format!("/streams/ace/{explicit}/seg/")));
-    let response = app
-        .clone()
-        .oneshot(Request::get(path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let response = send_get(&app, path).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let response = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/streams/ace/{explicit}/status"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+    let response = send_get(&app, format!("/streams/ace/{explicit}/status")).await;
+    let status: serde_json::Value = response_json(response).await;
     assert_eq!(status["id"], explicit);
-    let response = app
-        .oneshot(Request::get("/streams").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let list: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+    let response = app.oneshot(get_request("/streams", None)).await.unwrap();
+    let list: serde_json::Value = response_json(response).await;
     assert_eq!(list["streams"][0]["id"], explicit);
 }
 
@@ -811,11 +680,7 @@ async fn native_malformed_explicit_identifiers_do_not_start_sessions() {
             format!("/streams/ace/{id}/status"),
             format!("/streams/ace/{id}/seg/0.ts"),
         ] {
-            let response = app
-                .clone()
-                .oneshot(Request::get(path).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
+            let response = send_get(&app, path).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
         let response = app
@@ -837,15 +702,7 @@ async fn native_explicit_infohash_uses_a_separate_session_key() {
     let st = native_ace_fixture_state();
     let app = router(st.clone());
     let upper = UNRESOLVED_IH.to_ascii_uppercase();
-    let response = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/streams/ace/ih:{upper}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = send_get(&app, format!("/streams/ace/ih:{upper}")).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(st.manager.get("ace", UNRESOLVED_IH).await.is_some());
     assert!(st
@@ -853,15 +710,7 @@ async fn native_explicit_infohash_uses_a_separate_session_key() {
         .get("ace", &format!("cid:{UNRESOLVED_IH}"))
         .await
         .is_none());
-    let status = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/streams/ace/ih:{upper}/status"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let status = send_get(&app, format!("/streams/ace/ih:{upper}/status")).await;
     assert_eq!(status.status(), StatusCode::OK);
     let deleted = app
         .oneshot(
@@ -907,13 +756,13 @@ async fn native_routes_refuse_an_explicit_infohash_without_a_descriptor() {
         format!("/streams/ace/ih:{UNRESOLVED_IH}.m3u8"),
     ] {
         let resp = router(ace_provider_state())
-            .oneshot(Request::get(path.as_str()).body(Body::empty()).unwrap())
+            .oneshot(get_request(path.as_str(), None))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{path}");
         let content_type = resp.headers()[header::CONTENT_TYPE].to_str().unwrap();
         assert_eq!(content_type, "application/json", "{path}");
-        let body: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        let body: serde_json::Value = response_json(resp).await;
         assert_eq!(body["error"]["code"], "unresolvable", "{path}: {body}");
         let message = body["error"]["message"].as_str().unwrap();
         assert!(
@@ -932,13 +781,9 @@ async fn compat_routes_admit_cold_infohashes_for_resolution_at_playback_open() {
         format!("/ace/getstream?format=json&infohash={UNRESOLVED_IH}"),
         format!("/ace/getstream?format=json&magnet=magnet%3A%3Fxt%3Durn%3Abtih%3A{UNRESOLVED_IH}"),
     ] {
-        let resp = app
-            .clone()
-            .oneshot(Request::get(query.as_str()).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let resp = send_get(&app, query.as_str()).await;
         assert_eq!(resp.status(), StatusCode::OK, "{query}");
-        let json: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        let json: serde_json::Value = response_json(resp).await;
         assert!(json["error"].is_null(), "{query}: {json}");
         assert_eq!(json["response"]["infohash"], UNRESOLVED_IH);
         assert!(json["response"]["playback_url"].is_string());
@@ -954,13 +799,10 @@ async fn compat_manifest_requires_successful_cold_lookup_before_minting_urls() {
     let state = ace_provider_state();
     let sessions = state.ace_sessions.clone();
     let response = router(state)
-        .oneshot(
-            Request::get(format!(
-                "/ace/manifest.m3u8?format=json&infohash={UNRESOLVED_IH}"
-            ))
-            .body(Body::empty())
-            .unwrap(),
-        )
+        .oneshot(get_request(
+            format!("/ace/manifest.m3u8?format=json&infohash={UNRESOLVED_IH}"),
+            None,
+        ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -976,14 +818,13 @@ async fn compat_getstream_mints_urls_for_an_infohash_with_a_verified_descriptor(
     let ih = infohash_hex(&info.infohash);
     // JSON mode only mints URLs; it never opens the stream, so this stays offline.
     let resp = router(state)
-        .oneshot(
-            Request::get(format!("/ace/getstream?format=json&infohash={ih}").as_str())
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request(
+            format!("/ace/getstream?format=json&infohash={ih}").as_str(),
+            None,
+        ))
         .await
         .unwrap();
-    let json: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+    let json: serde_json::Value = response_json(resp).await;
     assert!(json["error"].is_null(), "{json}");
     assert_eq!(json["response"]["infohash"], ih);
 }
@@ -1002,25 +843,15 @@ async fn admission_http_native_live_hls_vod_return_503_retry_after() {
         "/vod/fix/extra",
         "/vod/fix/extra/manifest.m3u8",
     ] {
-        let response = app
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = send_get(&app, path).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
         assert_eq!(response.headers()["retry-after"], "1");
     }
     let response = app
-        .oneshot(
-            Request::get("/streams/fix/held/status")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/streams/fix/held/status", None))
         .await
         .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), 10000)
-        .await
-        .unwrap();
+    let body = response_bytes_limited(response, 10000).await;
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["occupied_sessions"], 1);
     assert_eq!(value["max_sessions"], 1);
@@ -1072,9 +903,7 @@ async fn native_delete_reports_unconfirmed_cleanup_as_server_error() {
         .await
         .unwrap();
     let status = response.status();
-    let body = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .unwrap();
+    let body = response_bytes_limited(response, 4096).await;
     let occupancy = manager.admission_status().0;
     let shutdown = manager.shutdown().await;
     drop(held);

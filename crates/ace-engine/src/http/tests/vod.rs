@@ -27,7 +27,7 @@ async fn vod_response_streams_body_with_content_length() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[header::CONTENT_LENGTH], "5");
     assert_eq!(resp.headers()[header::ACCEPT_RANGES], "bytes");
-    let body = axum::body::to_bytes(resp.into_body(), 64).await.unwrap();
+    let body = response_bytes_limited(resp, 64).await;
     assert_eq!(&body[..], b"abcde");
 }
 
@@ -159,15 +159,13 @@ fn memvod_router(data: Vec<u8>) -> Router {
 async fn vod_without_range_serves_200_and_advertises_accept_ranges() {
     let data: Vec<u8> = (0..20u8).collect();
     let resp = memvod_router(data.clone())
-        .oneshot(Request::get("/vod/memvod/x").body(Body::empty()).unwrap())
+        .oneshot(get_request("/vod/memvod/x", None))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[header::ACCEPT_RANGES], "bytes");
     assert_eq!(resp.headers()[header::CONTENT_LENGTH], "20");
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(resp).await;
     assert_eq!(&body[..], &data[..]);
 }
 
@@ -187,9 +185,7 @@ async fn vod_range_serves_206_partial_content() {
     assert_eq!(resp.headers()[header::CONTENT_RANGE], "bytes 5-9/20");
     assert_eq!(resp.headers()[header::CONTENT_LENGTH], "5");
     assert_eq!(resp.headers()[header::ACCEPT_RANGES], "bytes");
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(resp).await;
     assert_eq!(&body[..], &data[5..=9]);
 }
 
@@ -207,9 +203,7 @@ async fn vod_suffix_range_serves_the_last_bytes() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(resp.headers()[header::CONTENT_RANGE], "bytes 16-19/20");
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(resp).await;
     assert_eq!(&body[..], &data[16..=19]);
 }
 
@@ -258,11 +252,7 @@ fn memvod_hls_router(data: Vec<u8>, seg_packets: usize) -> Router {
 async fn vod_manifest_serves_a_terminated_vod_playlist() {
     // 1500 bytes over 564-byte (3-packet) segments => 3 segments.
     let resp = memvod_hls_router(vec![0u8; 1500], 3)
-        .oneshot(
-            Request::get("/vod/memvod/x/manifest.m3u8")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/vod/memvod/x/manifest.m3u8", None))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -270,9 +260,7 @@ async fn vod_manifest_serves_a_terminated_vod_playlist() {
         resp.headers()[header::CONTENT_TYPE],
         "application/vnd.apple.mpegurl"
     );
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(resp).await;
     let text = std::str::from_utf8(&body).unwrap();
     assert!(text.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
     assert!(text.contains("/vod/memvod/x/seg/0.ts"));
@@ -286,19 +274,13 @@ async fn vod_hls_segment_serves_its_verified_byte_range_as_ts() {
     let data: Vec<u8> = (0..255u8).cycle().take(1500).collect();
     // Segment 1 covers bytes [564, 1128).
     let resp = memvod_hls_router(data.clone(), 3)
-        .oneshot(
-            Request::get("/vod/memvod/x/seg/1.ts")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/vod/memvod/x/seg/1.ts", None))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[header::CONTENT_TYPE], "video/mp2t");
     assert_eq!(resp.headers()[header::CONTENT_LENGTH], "564");
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(resp).await;
     assert_eq!(&body[..], &data[564..1128]);
 }
 
@@ -307,29 +289,19 @@ async fn vod_hls_final_segment_is_clamped_to_the_last_byte() {
     let data: Vec<u8> = (0..255u8).cycle().take(1500).collect();
     // 1500 bytes => final segment 2 covers [1128, 1500): 372 bytes.
     let resp = memvod_hls_router(data.clone(), 3)
-        .oneshot(
-            Request::get("/vod/memvod/x/seg/2.ts")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/vod/memvod/x/seg/2.ts", None))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[header::CONTENT_LENGTH], "372");
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(resp).await;
     assert_eq!(&body[..], &data[1128..1500]);
 }
 
 #[tokio::test]
 async fn vod_hls_segment_past_the_end_404s() {
     let resp = memvod_hls_router(vec![0u8; 1500], 3)
-        .oneshot(
-            Request::get("/vod/memvod/x/seg/99.ts")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/vod/memvod/x/seg/99.ts", None))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
@@ -403,16 +375,9 @@ fn nospace_router(full_on_open: bool) -> (Router, Arc<std::sync::atomic::AtomicU
 }
 
 async fn json_error(router: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
-    let resp = router
-        .clone()
-        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let resp = send_get(router, uri).await;
     let status = resp.status();
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    (status, serde_json::from_slice(&body).unwrap())
+    (status, response_json(resp).await)
 }
 
 #[tokio::test]
@@ -553,9 +518,7 @@ async fn get(app: &Router, uri: &str, range: Option<&str>) -> (StatusCode, Heade
         .await
         .unwrap();
     let (status, headers) = (resp.status(), resp.headers().clone());
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(resp).await;
     (status, headers, body)
 }
 
