@@ -172,9 +172,12 @@ async fn a_missing_or_wrong_token_is_refused_but_info_is_open() {
     assert_eq!(info.status, StatusCode::OK);
     assert_eq!(info.body["protocol"], "open-resolver");
     assert_eq!(info.body["version"], 1);
-    assert_eq!(info.body["namespaces"], serde_json::json!(["acestream"]));
+    assert_eq!(
+        info.body["namespaces"],
+        serde_json::json!(["key", "acestream"])
+    );
     assert_eq!(info.body["limits"]["max_batch_names"], 32);
-    assert_eq!(info.body["features"], serde_json::json!([]));
+    assert_eq!(info.body["features"], serde_json::json!(["records-put"]));
 }
 
 #[test]
@@ -681,7 +684,7 @@ async fn batches_are_bounded_and_answered_in_order() {
 }
 
 #[tokio::test]
-async fn nothing_enumerates_and_publishing_is_reserved() {
+async fn nothing_enumerates_and_publishing_takes_only_key_names() {
     let calls = Arc::new(AtomicUsize::new(0));
     let relay = relay(
         &settings(),
@@ -724,7 +727,7 @@ async fn nothing_enumerates_and_publishing_is_reserved() {
     )
     .await;
     assert!(!query.body.to_string().contains(PLACEHOLDER_ID));
-    // Reserved and unknown methods.
+    // Publishing takes only self-certifying names; unknown methods are refused.
     let put = call(
         &relay,
         Method::PUT,
@@ -733,8 +736,8 @@ async fn nothing_enumerates_and_publishing_is_reserved() {
         Some("{}".into()),
     )
     .await;
-    assert_eq!(put.status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(put.body["error"]["code"], "not_implemented");
+    assert_eq!(put.status, StatusCode::FORBIDDEN);
+    assert_eq!(put.body["error"]["code"], "not_self_certifying");
     for (method, path) in [
         (
             Method::DELETE,
@@ -2070,9 +2073,10 @@ async fn info_asks_the_upstreams_again() {
             false
         }
     };
-    assert!(until(serde_json::json!(["acestream"])).await);
+    // `key` is the relay's own: publishers may put records for it.
+    assert!(until(serde_json::json!(["key", "acestream"])).await);
     wide.store(true, Ordering::SeqCst);
-    assert!(until(serde_json::json!(["btih", "acestream"])).await);
+    assert!(until(serde_json::json!(["btih", "key", "acestream"])).await);
 }
 
 #[tokio::test]
@@ -2261,3 +2265,5 @@ async fn a_steady_stream_of_changes_writes_at_most_once_per_delay() {
     drop(relay);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+mod records;

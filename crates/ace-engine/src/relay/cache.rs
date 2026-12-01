@@ -58,6 +58,8 @@ pub(super) struct Entry {
     /// How long after its ttl it may still be served after errors: the source's
     /// `stale-if-error`, at most the spec's 7 days (spec §7.2).
     pub(super) stale_limit: u64,
+    /// A `key:` answer's pointer `seq`.
+    pub(super) seq: Option<u64>,
 }
 
 impl Entry {
@@ -71,6 +73,10 @@ impl Entry {
     ) -> Self {
         let json = set.to_json().to_string();
         let digest = Sha256::digest(json.as_bytes());
+        let seq = match set.chain.as_slice() {
+            [ace_resolve::record::ChainRecord::Pointer(pointer)] => Some(pointer.seq),
+            _ => None,
+        };
         Self {
             etag: format!("\"{}\"", hex::encode(&digest[..16])).into(),
             json: json.into(),
@@ -79,6 +85,7 @@ impl Entry {
             expires_at,
             source,
             stale_limit,
+            seq,
         }
     }
 
@@ -97,6 +104,7 @@ impl Entry {
             expires_at,
             source: 0,
             stale_limit,
+            seq: None,
         }
     }
 
@@ -177,6 +185,11 @@ impl Cache {
             }
         }
         Self(Some(inner))
+    }
+
+    /// Whether the cache keeps anything (a capacity above 0).
+    pub(super) fn is_enabled(&self) -> bool {
+        self.0.is_some()
     }
 
     pub(super) fn get(&self, name: &Name) -> Option<Arc<Entry>> {
