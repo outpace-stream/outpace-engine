@@ -223,8 +223,9 @@ impl Cache {
         }
     }
 
-    /// Whether the cache holds the directory's lock and writes the file.
-    #[cfg(test)]
+    /// Whether the cache holds the directory's lock and writes the file (Unix only: the
+    /// private directory exists nowhere else).
+    #[cfg(all(test, unix))]
     pub(super) fn is_persistent(&self) -> bool {
         self.0
             .as_ref()
