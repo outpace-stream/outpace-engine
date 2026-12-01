@@ -157,6 +157,10 @@ have been tuned against real swarms.
 | `OUTPACE_MAX_PIECE_ADVANCE` | `256` | 1–16384 | all | Pieces scheduled in one forward step. |
 | `OUTPACE_MAX_REASM_PIECES_AHEAD` | `512` | at least `OUTPACE_MAX_PIECE_ADVANCE`, at most 65536 | all | Pieces accepted ahead of the playback cursor. |
 
+After a public stream has delivered media, a sole stale upstream can trigger a fresh discovery
+pass during the rebuild once any earlier pass has finished and the upstream is the only known
+candidate on retry cooldown. Another such pass requires new media output.
+
 ## HLS
 
 See [HLS Output](HLS-Output) for how these interact.
