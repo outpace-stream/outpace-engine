@@ -102,10 +102,15 @@ pub(super) struct UpstreamView {
 
 impl UpstreamView {
     pub(super) fn covers(self, freshness: Freshness) -> bool {
+        self.covers_at(freshness.next_needed, freshness.eviction_floor())
+    }
+
+    fn covers_at(&self, next_needed: u64, floor: u64) -> bool {
         self.unchoked
             && self.produced_output
-            && self.max_piece >= freshness.eviction_floor().max(freshness.next_needed)
-            && self.min_piece <= freshness.next_needed
+            && self.max_piece >= floor
+            && self.max_piece >= next_needed
+            && self.min_piece <= next_needed
     }
 }
 
@@ -301,9 +306,13 @@ impl UpstreamRefresh {
     ) -> Option<u64> {
         self.admitted
             .retain(|&(id, _)| peers.iter().any(|peer| peer.id == id));
+        let floor = freshness.eviction_floor();
         let victim = peers
             .iter()
-            .filter(|peer| self.victim_lags(now, freshness, peer))
+            .filter(|peer| peer.max_piece < floor)
+            .filter(|peer| {
+                now.saturating_duration_since(self.tenure_start(peer.id)) >= MIN_UPSTREAM_TENURE
+            })
             .min_by_key(|peer| {
                 (
                     peer.unchoked,
@@ -315,7 +324,7 @@ impl UpstreamRefresh {
             })?;
         peers
             .iter()
-            .any(|peer| peer.id != victim.id && peer.covers(freshness))
+            .any(|peer| peer.id != victim.id && peer.covers_at(freshness.next_needed, floor))
             .then_some(victim.id)
     }
 }
