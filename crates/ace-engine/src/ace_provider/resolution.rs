@@ -528,7 +528,9 @@ impl AceProvider {
         if crate::key_names::is_key_id(id) {
             return self.resolve_key_live_traced(id).await;
         }
-        if is_bare_hex40(id) {
+        // A bare 40-hex id is a swarm infohash, or a content id missing its `cid:` prefix
+        // (#165): the two are indistinguishable by shape.
+        if crate::hex_id::is_hex40(id) {
             return self
                 .resolve_infohash_traced(id, catalog_infohash_info(id))
                 .await;
@@ -953,7 +955,7 @@ impl AceProvider {
                 .await
                 .map_err(|failure| failure.error)?;
             (payload.as_ref().clone(), provenance)
-        } else if id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        } else if crate::hex_id::is_hex40(id) {
             return Err(ProviderError::Backend(
                 "a bare infohash is not a VOD target (no descriptor with piece hashes)".into(),
             ));
@@ -1124,12 +1126,6 @@ fn disabled_content_id_fallback(catalog_error: &ResolveError) -> ProviderError {
     }
 }
 
-/// Whether `id` is a bare 40-hex string: a swarm infohash, or a content id missing its `cid:`
-/// prefix (#165). The two are indistinguishable by shape.
-fn is_bare_hex40(id: &str) -> bool {
-    id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// The user-facing reason a bare 40-hex id cannot be opened (#164), with the `cid:` hint for a
 /// content id pasted without its prefix (#165).
 fn unresolved_infohash_message(id: &str) -> String {
@@ -1147,6 +1143,9 @@ mod engine_alias_tests;
 
 #[cfg(test)]
 mod resolver_tests;
+
+#[cfg(test)]
+mod relay_tests;
 
 #[cfg(test)]
 mod classified_tests {
