@@ -80,6 +80,8 @@ See [Releases and Versions](Releases-and-Versions) for publication status.
 | [`OUTPACE_PROXY_MODE`](Configuration#outbound-proxy) | `off` | 1.2.0 | `off`, `on` or `fallback` (proxy only after a live start finds no peers). |
 | [`OUTPACE_REQUEST_CHECK_INTERVAL_MS`](Configuration#live-recovery-advanced) | `1000` | all | How often outstanding piece requests are checked. |
 | [`OUTPACE_REQUEST_TIMEOUT_MS`](Configuration#live-recovery-advanced) | `1500` | all | Wait for a piece before asking another peer. |
+| [`OUTPACE_RESOLVERS`](Configuration#discovery-trackers-and-resolution) | unset | edge | Your own [open resolvers](Resolvers), asked for content ids and infohashes after the catalog, the first a second later and each next one a second after that: comma-separated `https://` URLs, each with optional `token-file=`, `token-env=`, `trust=` and `attesters=` options, at most 4. Also takes `file:///path` [bundle files](Resolvers#bundle-files-as-sources) with `signer=`, `trust=` (default `none` without `signer=`) and `attesters=`. The project runs none. |
+| [`OUTPACE_RESOLVER_ATTESTERS`](Configuration#discovery-trackers-and-resolution) | unset | edge | Trusted resolver attestation keys, comma-separated 64-hex ed25519 public keys, for resolvers and bundles. See [Resolvers](Resolvers#what-is-checked). |
 | [`OUTPACE_RTMP_BIND`](Configuration#network-and-listeners) | `127.0.0.1:1935` | all | RTMP ingest address. The container sets `0.0.0.0:1935`. |
 | [`OUTPACE_SEED_DEBUG`](Configuration#diagnostics) | unset | all | Log every inbound seeding message. Very verbose. |
 | [`OUTPACE_SEED_RETENTION_SECS`](Configuration#storage-and-cache) | `45` | all | Seconds of recent pieces kept per live stream. |

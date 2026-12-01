@@ -39,6 +39,7 @@ fn row(stored_at: u64) -> String {
         &Stored {
             at: stored_at,
             info: info(7),
+            transport: None,
         },
     )
 }
@@ -63,7 +64,11 @@ fn private_file(path: &Path, bytes: &[u8]) {
 fn rows_round_trip_including_a_real_source_key() {
     let time = now();
     for info in [info(7), signed_info()] {
-        let stored = Stored { at: time, info };
+        let stored = Stored {
+            at: time,
+            info,
+            transport: None,
+        };
         let row = encode_row(&KEY, &stored);
         assert!(row.len() < 2048, "typical rows stay small: {}", row.len());
         let (key, restored) = parse_row(&row, time).unwrap().unwrap();
@@ -84,7 +89,11 @@ fn bounded_parser_rejects_corrupt_hostile_and_oversized_files() {
             "duplicate id behind an expired row",
             file(&[row(time - MAX_AGE_SECS - 1), row(time)]),
         ),
-        ("extra field", file(&[format!("{} x", row(time))])),
+        (
+            "non-hex eleventh field",
+            file(&[format!("{} x", row(time))]),
+        ),
+        ("twelfth field", file(&[format!("{} 00 00", row(time))])),
         (
             "missing field",
             file(&[row(time).rsplit_once(' ').unwrap().0.into()]),
@@ -102,13 +111,27 @@ fn bounded_parser_rejects_corrupt_hostile_and_oversized_files() {
             "zero bitrate",
             file(&[row(time).replace(" 1000000 ", " 0 ")]),
         ),
-        ("long line", file(&["a".repeat(MAX_ENTRY_BYTES + 1)])),
+        ("long line", file(&["a".repeat(MAX_READ_ENTRY_BYTES + 1)])),
+        (
+            "long descriptor part before a transport",
+            file(&[{
+                let mut stored = Stored {
+                    at: time,
+                    info: info(7),
+                    transport: None,
+                };
+                stored.info.metadata.title = Some("t".repeat(200));
+                stored.info.trackers = vec!["u".repeat(MAX_ITEM_BYTES); MAX_LIST_ITEMS];
+                format!("{} 00ff", encode_row(&KEY, &stored))
+            }]),
+        ),
         (
             "too many trackers",
             file(&[{
                 let mut stored = Stored {
                     at: time,
                     info: info(7),
+                    transport: None,
                 };
                 stored.info.trackers = vec!["u".into(); MAX_LIST_ITEMS + 1];
                 encode_row(&KEY, &stored)
@@ -124,12 +147,13 @@ fn bounded_parser_rejects_corrupt_hostile_and_oversized_files() {
             &Stored {
                 at: time,
                 info: info(7),
+                transport: None,
             },
         ));
     }
     cases.push(("too many rows", file(&too_many)));
     let mut oversized = HEADER.as_bytes().to_vec();
-    oversized.resize(MAX_FILE_BYTES + 1, b'\n');
+    oversized.resize(MAX_READ_FILE_BYTES + 1, b'\n');
     cases.push(("oversized file", oversized));
     let mut non_utf8 = file(&[row(time)]);
     non_utf8.extend_from_slice(b"\xff\n");
@@ -155,6 +179,7 @@ fn trim_keeps_the_most_recently_stored_entries() {
             Stored {
                 at,
                 info: info(marker),
+                transport: None,
             },
         );
     }
@@ -601,4 +626,223 @@ async fn a_cancelled_reopening_lookup_still_writes_what_it_owes() {
     assert!(store.lookup(KEY).await.is_none(), "evicted on disk");
     drop(store);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn kept_transports_live_in_their_own_file_and_leave_the_descriptors_file_unchanged() {
+    let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(1_048_576);
+    let signed = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
+    let time = now();
+    let with = Stored {
+        at: time,
+        info: signed.clone(),
+        transport: Some(transport.clone().into()),
+    };
+    let without = Stored {
+        transport: None,
+        ..with.clone()
+    };
+    // Byte-compatible with versions that predate kept transports: the same ten-field rows
+    // under the same header, which those versions parse as a whole.
+    let entries = HashMap::from([(KEY, with.clone())]);
+    let plain = HashMap::from([(KEY, without)]);
+    assert_eq!(encode(&entries), encode(&plain));
+    assert_eq!(encode_row(&KEY, &with).split(' ').count(), 10);
+    let mut restored = parse(&encode(&entries), time).unwrap();
+    assert!(restored[&KEY].transport.is_none());
+    // The transports file round-trips and attaches by id; one without a row is dropped.
+    let mut transports = parse_transports(&encode_transports(&entries)).unwrap();
+    transports.insert([0x02; 20], Arc::from(&b"orphan"[..]));
+    attach_transports(&mut restored, transports);
+    assert_eq!(restored.len(), 1);
+    assert_eq!(
+        restored[&KEY].transport.as_deref(),
+        Some(transport.as_slice())
+    );
+    assert_eq!(restored[&KEY].info, signed);
+    assert_eq!(
+        encode_transports(&plain),
+        TRANSPORT_HEADER.as_bytes(),
+        "no transport, no rows"
+    );
+}
+
+#[test]
+fn rows_with_a_pre_release_transport_field_are_still_read() {
+    let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(1_048_576);
+    let signed = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
+    // Loads keep it unchecked; padded so the legacy row is longer than a ten-field line may be.
+    let mut transport = transport;
+    transport.resize(MAX_ENTRY_BYTES / 2 + 1, 0);
+    let time = now();
+    let other = [0x02; 20];
+    let plain = encode_row(
+        &other,
+        &Stored {
+            at: time,
+            info: info(7),
+            transport: None,
+        },
+    );
+    let stored = Stored {
+        at: time,
+        info: signed.clone(),
+        transport: None,
+    };
+    // Written by an earlier #630 build: the transport as an eleventh field, next to ten-field
+    // rows, in a file larger than the ten-field limits allow per line.
+    let legacy = format!("{} {}", encode_row(&KEY, &stored), hex::encode(&transport));
+    assert!(legacy.len() > MAX_ENTRY_BYTES);
+    let entries = parse(&file(&[legacy, plain]), time).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[&KEY].info, signed);
+    assert_eq!(
+        entries[&KEY].transport.as_deref(),
+        Some(transport.as_slice())
+    );
+    assert!(entries[&other].transport.is_none());
+    // The next write is ten-field rows plus the transports file.
+    let rewritten = encode(&entries);
+    assert!(String::from_utf8(rewritten.clone())
+        .unwrap()
+        .lines()
+        .skip(1)
+        .all(|row| row.split(' ').count() == 10));
+    let mut reread = parse(&rewritten, time).unwrap();
+    attach_transports(
+        &mut reread,
+        parse_transports(&encode_transports(&entries)).unwrap(),
+    );
+    assert_eq!(
+        reread[&KEY].transport.as_deref(),
+        Some(transport.as_slice())
+    );
+}
+
+#[test]
+fn a_malformed_transports_file_is_rejected_as_a_whole() {
+    let header = TRANSPORT_HEADER.as_bytes();
+    let file = |rows: &[&str]| {
+        let mut bytes = header.to_vec();
+        for row in rows {
+            bytes.extend_from_slice(row.as_bytes());
+            bytes.push(b'\n');
+        }
+        bytes
+    };
+    let id = hex::encode(KEY);
+    assert_eq!(
+        parse_transports(&file(&[&format!("{id} 00ff")]))
+            .unwrap()
+            .len(),
+        1
+    );
+    let huge = format!("{id} {}", "00".repeat(MAX_TRANSPORT_BYTES + 1));
+    for bad in [
+        b"OUTPACE-DESCRIPTORS-1\n".to_vec(),
+        file(&[&format!("{id} 00ff"), &format!("{id} 00ff")]),
+        file(&[&format!("{id} -")]),
+        file(&[&format!("{id} ")]),
+        file(&[&format!("{id}00ff")]),
+        file(&[&format!("{id} 0g")]),
+        file(&[&huge]),
+    ] {
+        assert!(parse_transports(&bad).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_saved_transport_survives_a_restart_and_a_downgrade_keeps_the_descriptors() {
+    let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(1_048_576);
+    let signed = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
+    let key = [0x5d; 20];
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 8);
+    note_catalog_transport(key, &transport);
+    store.record(key, &signed);
+    store.settled().await;
+    drop(store);
+    let exported = read_for_export(&dir).unwrap();
+    assert_eq!(exported.rows.len(), 1);
+    assert_eq!(&*exported.rows[0].transport, transport.as_slice());
+    // An older version reads only the descriptors file; it holds no transport bytes.
+    let descriptors = std::fs::read(dir.join(FILE)).unwrap();
+    assert!(parse(&descriptors, now()).unwrap().contains_key(&key));
+    assert!(!String::from_utf8(descriptors)
+        .unwrap()
+        .contains(&hex::encode(&transport[..32])));
+    // A corrupt transports file costs only the transports.
+    private_file(&dir.join(TRANSPORT_FILE), b"junk");
+    let store = DescriptorFallback::new(&dir, 8);
+    assert_eq!(store.lookup(key).await.unwrap().0, signed);
+    drop(store);
+    let exported = read_for_export(&dir).unwrap();
+    assert_eq!((exported.rows.len(), exported.without_transport), (0, 1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_a_noted_transport_that_decodes_to_the_recorded_descriptor_is_kept() {
+    let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(1_048_576);
+    let key = [0x5a; 20];
+    let signed = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
+    note_catalog_transport(key, &transport);
+    assert!(catalog_transport(&key, &signed).is_some());
+    assert!(
+        catalog_transport(&key, &info(7)).is_none(),
+        "another descriptor"
+    );
+    assert!(
+        catalog_transport(&[0x5b; 20], &signed).is_none(),
+        "another id"
+    );
+    note_catalog_transport([0x5c; 20], &vec![0; MAX_TRANSPORT_BYTES + 1]);
+    assert!(RECENT_TRANSPORTS
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(seen, _)| *seen != [0x5c; 20]));
+}
+
+/// The healthy-path cost of keeping the catalog transport: `record()` of a fresh catalog answer
+/// with and without a noted transport, and bytes per row. Bounded, local, release mode:
+/// `cargo test --release -p ace-engine --lib record_transport_measurement -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn record_transport_measurement() {
+    const RUNS: u32 = 2000;
+    let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(1_048_576);
+    let signed = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
+    // In memory only (an empty directory disables disk), so only `record()` itself is timed.
+    let measure = |note: bool| {
+        let mut total = Duration::ZERO;
+        for run in 0..RUNS {
+            let store = DescriptorFallback(Some(Arc::new(Inner {
+                path: PathBuf::from("/nonexistent/outpace-measure"),
+                capacity: 8,
+                state: Mutex::default(),
+                io: Mutex::new(Io::Unavailable(Instant::now())),
+                outage: DownMemory::default(),
+                tasks: Arc::default(),
+            })));
+            let key = (run as u64).to_be_bytes().repeat(3)[..20]
+                .try_into()
+                .unwrap();
+            if note {
+                note_catalog_transport(key, &transport);
+            }
+            let began = Instant::now();
+            store.record(key, &signed);
+            total += began.elapsed();
+        }
+        total / RUNS
+    };
+    let without = measure(false);
+    let with = measure(true);
+    eprintln!(
+        "record(): without transport {without:?}, with transport {with:?}; transports file +{} B per entry; in memory +{} B per entry",
+        40 + 1 + 2 * transport.len() + 1,
+        transport.len()
+    );
 }

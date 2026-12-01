@@ -1,8 +1,10 @@
 # Open Resolver Protocol, version 1 (spec)
 
-Status: **draft specification**, issue #613 (epic #610). No implementation ships with
-this document. Outpace's client source (#613), relay mode (#614), bundles (#615) and
-`key:` names (#616) are built on it.
+Status: **draft specification**, issue #613 (epic #610). Outpace implements the client
+side of the HTTP API (`GET /v1/resolve/{name}`, `GET /v1/info`), the record codec and the
+checks of §7.1 in its `ace-resolve` crate (#613), and bundle files (§6) as a streaming
+validator, an index and a writer (#615), with `outpace descriptors export|import` and
+`file://` sources. Relay mode (#614) and `key:` names (#616) are built on the same code.
 
 The protocol turns a **name** into a **descriptor** that the client can check. It is
 designed by Outpace but does not depend on it: any project can run a resolver, write a
@@ -280,6 +282,8 @@ and bundle lines.
 
 - UTF-8 without a byte order mark. Duplicate member names make the document invalid.
 - Nesting depth is at most 8.
+- An object has at most 256 members. Decoders reject a larger object, so unknown
+  members cost a client a bounded amount of work.
 - Integers are JSON numbers without fraction or exponent, in the range
   `0 ..= 2^53 - 1`. Other numbers make the document invalid.
 - **base64** means RFC 4648 §4 (standard alphabet, `=` padding), with no whitespace or
@@ -650,7 +654,8 @@ unknown ones.
 This is a record set ([§3.6](#36-record-sets-and-chains)) plus:
 
 - `status`;
-- `ttl`, in `0 ..= 86,400`, how long the answer may be reused;
+- `ttl`, in `0 ..= 86,400`, how long the answer may be reused. Clients clamp a larger
+  value to 86,400;
 - `stale` (optional, default `false`): `true` when a relay serves a cached answer because
   its upstream sources failed ([§8](#8-relay-behaviour)).
 
@@ -871,8 +876,10 @@ including the last; there are no CRs and no blank lines.
    {"format":"open-resolver-bundle","version":1,"created":1796083200}
    ```
 
-   `format` and `version` are required. `created` (Unix seconds) is optional and
-   informational.
+   `format` and `version` are required. `created` (Unix seconds) is optional, but a
+   bundle without it never vouches on its own for an `acestream:` entry (§6.3). A writer
+   sets `created` no later than the time any `acestream:` entry it vouches for was
+   resolved: re-exporting an entry keeps its original time, never the export time.
 2. **Entries**, zero to 16,384 lines, each a record set ([§3.6](#36-record-sets-and-chains))
    of at most 2 MiB, in any order.
 3. **Signature**, optional, and the last line if present:
@@ -944,6 +951,26 @@ entries are evaluated independently of the bundle signature ([§7.2](#72-source-
   Their vouched entries then carry the provenance "unsigned bundle", and implementations
   SHOULD warn. Such entries are usable only if the user trusts that bundle as a source
   for `acestream:`, or if an entry carries an attestation by a key the user trusts.
+  Implementations SHOULD NOT trust such a bundle as a source by default: the user opts in
+  explicitly (in Outpace, `--trust acestream` or `trust=acestream`).
+- A bundle vouches on its own for an `acestream:` entry only while
+  `created` ≤ now + 300 s and now ≤ `created` + 30 days (2,592,000 s), the age limit of a
+  saved catalog descriptor. Outside that window, or without `created`, the entry is
+  treated as expired unless an attestation by a trusted key vouches for it. Self-checking
+  and self-certifying entries are unaffected. A writer leaves out entries it could no
+  longer vouch for.
+- An entry whose checks fail for any reason other than time rejects the bundle, even when
+  the entry has also expired: an implementation evaluates every check of every pointer and
+  attestation and reports `Expired` only when nothing else is wrong.
+- An entry carrying an expired attestation is expired, even from a bundle the user trusts
+  for `acestream:` on its own: an attestation states its own validity, and a client never
+  serves a set whose attestation it can see has lapsed. Such an entry does not answer; the
+  bundle stays valid. A writer that wants the mapping to rest on the bundle alone leaves
+  the chain empty.
+- Re-importing: an import of a file with the same bytes as an earlier import replaces it,
+  in whatever trust mode. Under an expected key, an import replaces the earlier import by
+  the same key, and SHOULD refuse one whose `created` is older than the stored bundle's
+  unless the user forces it, so a replayed old bundle cannot roll mappings back.
   An importer configured with an expected key requires a valid signature by that key.
 - Bundles are user data. They are never committed to a repository and never contain
   real identifiers in public fixtures.
@@ -1056,8 +1083,11 @@ choices.
 - **Outage memory.** A client remembers, for the whole process, that a source is down
   and for how long (honouring `Retry-After`). It skips or delays that source instead of
   waiting through its timeout on every lookup.
-- **Saved copies only after errors.** Cached answers past their `ttl` may be used only
-  when every fresh attempt is unavailable ("stale-if-error"). Every cached answer
+- **Saved copies only after errors.** A source's cached answers past their `ttl` may be
+  used only when no fresh attempt gave an acceptable answer and that source's own fresh
+  attempt was unavailable ("stale-if-error"). A definitive not-found from a *different*
+  source does not withhold them: it speaks only for that source, and letting it would let
+  any one source deny a name that another source vouched for ([§10](#10-security-considerations)). Every cached answer
   records when it was fetched. A stale answer is never used once its pointer or
   attestation has expired ([§3.2](#32-common-json-rules)). A stale vouched answer (`acestream:`) is also limited to the
   smaller of the source's `stale-if-error` value and **7 days** (604,800 seconds) after
@@ -1392,7 +1422,9 @@ SHA-256(first three lines)  07f29b872a3a2ab59ad63eb30262e9cccbd9584159bf8232cf1b
 Read with the bundle signer's key configured as the expected key, the `acestream:`
 entry is vouched for as "bundle signed by `ed4928c6…37d1`". Read without an expected
 key, the signature still verifies but proves only integrity, and the entry has
-"unsigned bundle" provenance ([§6.2](#62-signature)).
+"unsigned bundle" provenance ([§6.2](#62-signature)). The header's `created` is the
+vector `now`, so the bundle vouches on its own for that entry until `now` + 30 days
+([§6.3](#63-reading-rules)); the entry's attestation expires sooner, a day after `now`.
 
 Negative checks: removing the last entry leaves the signature over different bytes, and
 verification fails. Removing the signature line yields an unsigned bundle, which an
@@ -1419,6 +1451,7 @@ contain nothing but these synthetic values.
 | payload | 1 MiB decoded |
 | live source key (`pubkey`) | 2048 bytes; RSA modulus 512–8192 bits |
 | JSON nesting | 8 |
+| JSON object members | 256 |
 | single response body | 2 MiB |
 | batch request | 32 names, 16 KiB |
 | batch response | 4 MiB (only a resolver that serves `sha256` may elide content via `content_ref`) |
@@ -1431,6 +1464,7 @@ contain nothing but these synthetic values.
 | bundle entry line | 2 MiB |
 | bundle entries | 16,384 |
 | bundle file | 64 MiB |
+| bundle vouching on its own for `acestream:` | 30 days after `created`, plus `S` before it |
 
 ## 13. References
 

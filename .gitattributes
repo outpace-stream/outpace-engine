@@ -1,0 +1,2 @@
+# Bundles are byte-exact: their signature covers every byte, LF line ends included.
+*.resolver-bundle -text

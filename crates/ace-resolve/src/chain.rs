@@ -5,11 +5,16 @@
 //!   concurrently.
 //! - The first **acceptable** answer wins and cancels the rest: it passes the caller's check
 //!   for the namespace, and for a vouched namespace (`acestream:`) it comes from a source
-//!   trusted for it. An unacceptable answer is ignored, not fatal.
+//!   trusted for it or carries an attestation by a trusted key ([`Source::attested`]). An
+//!   unacceptable answer is ignored, not fatal.
 //! - A source remembered as down ([`DownMemory`]) is skipped when a saved copy can answer
 //!   instead, and retried at most once per backoff window within [`RETRY_BUDGET`].
-//! - Saved copies answer only after errors: once their source was unavailable, never after a
-//!   definitive not-found, and before any fallback source starts.
+//! - Saved copies answer only after errors: once their source was unavailable (an outage or a
+//!   retry that timed out), never after a definitive not-found or refusal, and before any
+//!   fallback source starts. They belong to one entry: another entry's not-found does not
+//!   withhold them, because it speaks only for that source. A copy read because its source is
+//!   remembered down waits at most [`SAVED_COPY_HOLD`] for a fresh answer from the other
+//!   sources, then answers and cancels them.
 //! - Every answer carries its [`Provenance`]. A saved copy keeps the provenance of the source
 //!   that delivered it, marked [`Freshness::Saved`]; callers store an answer only in stores of
 //!   the same or lower trust, never a more trusted one ([`Provenance::is_fresh_from`]).
@@ -27,6 +32,12 @@ use std::marker::PhantomData;
 use std::task::Poll;
 use std::time::Duration;
 use tokio::time::Instant;
+
+/// How long a saved copy, read because its source is remembered down, waits for another
+/// source's fresh answer before it answers. Longer than [`RETRY_BUDGET`], so the source's own
+/// retry always finishes first; without it, slow or unreachable other sources would hold the
+/// copy back for their whole deadlines.
+pub const SAVED_COPY_HOLD: Duration = Duration::from_secs(2);
 
 /// Whether an answer is fresh from its source or a saved copy of an earlier answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,7 +230,8 @@ impl<'a, S: Source, const N: usize> Chain<'a, S, NoSavedCopies<S::Answer, S::Err
 /// What a started entry produced.
 enum Done<A, E> {
     Answer(Outcome<A, E>),
-    Retried(Option<A>),
+    /// `None`: the retry gave no outcome within its budget.
+    Retried(Option<Outcome<A, E>>),
 }
 
 impl<'a, S, C, const N: usize> Chain<'a, S, C, N>
@@ -268,7 +280,9 @@ where
             !vouched || trust >= Trust::Trusted
         };
         let accept = |index: usize, answer: &S::Answer| -> Result<(), Ended<S::Error>> {
-            if !applies(index) {
+            // A source not trusted for a vouched name still applies to an answer that a
+            // trusted attester vouches for (spec §7.2).
+            if !applies(index) && !S::attested(answer) {
                 return Err(Ended::NotApplicable);
             }
             check(name, answer).map_err(Ended::Rejected)
@@ -295,17 +309,43 @@ where
         let mut is_running = [false; N];
         // A saved copy read for a source remembered as down, served if nothing fresh wins.
         let mut held: Option<Saved<S::Answer>> = None;
+        // When the held copy stops waiting for fresh answers.
+        let mut held_until: Option<Instant> = None;
         let mut copies_consulted = false;
 
         loop {
-            // Start every entry that is due.
             let now = Instant::now();
+            // A held copy whose wait is over answers, once its own source is unavailable.
+            if let (Some(stale), Some(at)) = (stale.as_ref(), held_until) {
+                if now >= at
+                    && !is_running[stale.entry]
+                    && matches!(ended[stale.entry], Ended::Unavailable(_))
+                {
+                    held_until = None;
+                    if let Some(copy) = held.take() {
+                        copies_consulted = true;
+                        if accept(stale.entry, &copy.answer).is_ok() {
+                            return Resolution::Found(Answered {
+                                provenance: provenance(
+                                    stale.entry,
+                                    Freshness::Saved { age: copy.age },
+                                ),
+                                answer: copy.answer,
+                            });
+                        }
+                    }
+                }
+            }
+            // Start every entry that is due.
             let mut deadline: Option<Instant> = None;
             for index in 0..N {
                 let Some((_, start)) = &waiting[index] else {
                     continue;
                 };
-                let earlier_done = (0..index).all(|j| waiting[j].is_none() && !is_running[j]);
+                // While a saved copy is held, every staggered entry starts at once: the hold
+                // is short, and a later entry must not lose its turn to a hung earlier one.
+                let earlier_done = held_until.is_some()
+                    || (0..index).all(|j| waiting[j].is_none() && !is_running[j]);
                 let due = match *start {
                     Start::Now => true,
                     Start::After(delay) => {
@@ -347,10 +387,12 @@ where
                                         Ended::NotApplicable
                                     };
                                     held = Some(copy);
+                                    held_until = Some(now + SAVED_COPY_HOLD);
                                     continue;
                                 }
                                 Remembered::RetryDue => {
                                     held = Some(copy);
+                                    held_until = Some(now + SAVED_COPY_HOLD);
                                     is_running[index] = true;
                                     running.push(Either::Right(retry_entry(index, source)));
                                     continue;
@@ -425,9 +467,14 @@ where
                 }
             }
 
-            // Wait for the next result or the next staggered start.
+            // Wait for the next result, the next staggered start or the end of the hold. A hold
+            // already over waits for its source's retry to end instead.
+            let wake = match (deadline, held_until.filter(|at| *at > now)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let mut timer = std::pin::pin!(async {
-                match deadline {
+                match wake {
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending().await,
                 }
@@ -444,8 +491,7 @@ where
             };
             is_running[index] = false;
             let outcome = match done {
-                Done::Answer(outcome) => outcome,
-                Done::Retried(Some(answer)) => Outcome::Found(answer),
+                Done::Answer(outcome) | Done::Retried(Some(outcome)) => outcome,
                 Done::Retried(None) => {
                     ended[index] = if applies(index) {
                         Ended::Unavailable(None)
@@ -466,6 +512,7 @@ where
                     Err(ended) => ended,
                 },
                 _ if !applies(index) => Ended::NotApplicable,
+                Outcome::NotApplicable => Ended::NotApplicable,
                 Outcome::NotFound { ttl, reason } => Ended::NotFound { ttl, reason },
                 Outcome::Unavailable(reason) => Ended::Unavailable(Some(reason)),
             };

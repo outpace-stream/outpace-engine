@@ -18,7 +18,9 @@ sha1 = "0.11"
 # BEP-44 item signatures (the same version ace-wire already links).
 ed25519-dalek = "3"
 base64ct = { version = "1.8", features = ["alloc"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+# `socks`: open resolver requests through `OUTPACE_PROXY` (no new crate: hyper-util's proxy
+# connector is already built for reqwest).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks"] }
 # Preserve the ring TLS provider so musl builds do not need AWS-LC's CMake toolchain.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # Retain bundled trust roots for portable binaries without a system CA store.

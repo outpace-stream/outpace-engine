@@ -558,6 +558,11 @@ config_with_root_redaction! {
     /// is the built-in public hosts; private mode never contacts the catalog.
     #[serde(skip)]
     pub catalog_hosts: ace_swarm::catalog_hosts::CatalogHosts,
+    /// The user's open resolvers and trusted attester keys (`OUTPACE_RESOLVERS`,
+    /// `OUTPACE_RESOLVER_ATTESTERS`, #613). Empty by default: the project runs no resolver.
+    /// Skipped by serde so a serialized config cannot carry tokens; `Debug` redacts them.
+    #[serde(skip)]
+    pub resolvers: crate::resolvers::ResolverSettings,
 }
 
 /// The descriptor fallback store's directory under the data directory.
@@ -641,6 +646,7 @@ impl Default for Config {
             acestream_identity: AcestreamIdentitySettings::default(),
             proxy: Default::default(),
             catalog_hosts: Default::default(),
+            resolvers: Default::default(),
         }
     }
 }

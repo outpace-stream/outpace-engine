@@ -73,7 +73,12 @@ dependencies = [
 name = "ace-resolve"
 version = "1.4.0"
 dependencies = [
+ "base64ct",
+ "ed25519-dalek",
  "futures-util",
+ "serde",
+ "serde_json",
+ "sha1",
  "sha2",
  "tokio",
 ]
