@@ -187,9 +187,9 @@ With Compose, forward it through `compose.override.yml`; see
 | `piece_length` | power of two, 65536–1048576 | `65536` |
 | `quality` | `auto`, `SD` or `HD` | `auto` |
 | `categories` | up to 32 distinct labels of 1–128 bytes | `["other"]` |
-| `register` | `true` or `false` (edge) | `false` |
-| `key_name` | `true` or `false` (edge) | `false` |
-| `key_label` | a [key name](#key-names) label, or `null`/`""` for none (edge); implies `key_name` | The broadcast name in lowercase |
+| `register` | `true` or `false` (from v1.5.0) | `false` |
+| `key_name` | `true` or `false` (from v1.5.0) | `false` |
+| `key_label` | a [key name](#key-names) label, or `null`/`""` for none (from v1.5.0); implies `key_name` | The broadcast name in lowercase |
 
 Unknown fields, wrong types and out-of-range values stop startup with
 `invalid_broadcast_options`.
@@ -238,7 +238,7 @@ Registering a broadcast with the catalog, as the original engine does when you a
 content id, gives it a catalog `acestream://` link that stock clients can play. You can choose
 which broadcasts to register:
 
-- **One broadcast (edge):** run `outpace broadcast <name> --register`, call
+- **One broadcast (from v1.5.0):** run `outpace broadcast <name> --register`, call
   `POST /broadcast/<name>/register` on a running daemon, or set `"register": true` in the name's
   [profile](#broadcast-profiles).
 - **Every public broadcast (from v1.3.0):** set `OUTPACE_BROADCAST_CATALOG_REGISTER=1`.
@@ -281,7 +281,7 @@ curl -X POST http://127.0.0.1:6878/broadcast/my-channel/register
 
 ## Key names
 
-(edge) A **key name** is a stream name your daemon owns and nobody can delist:
+(from v1.5.0) A **key name** is a stream name your daemon owns and nobody can delist:
 
 ```text
 key:<public key>/<label>

@@ -21,7 +21,7 @@ So:
 - Treat RTMP (`1935`) and SRT the same way. Anyone who can reach RTMP can publish to any
   broadcast name.
 - Only the peer port (TCP 8621) is meant to be public.
-- (edge) The [resolver relay](Resolvers#running-a-relay) listener, `OUTPACE_RESOLVER_BIND`, is
+- (from v1.5.0) The [resolver relay](Resolvers#running-a-relay) listener, `OUTPACE_RESOLVER_BIND`, is
   off unless you set it. It is the one listener built to face the internet, and only with
   bearer tokens: on any address other than loopback the daemon refuses to start without
   `OUTPACE_RESOLVER_TOKENS` or `OUTPACE_RESOLVER_TOKENS_FILE`. Put HTTPS in front of it with
@@ -330,7 +330,7 @@ is often simpler than proxy authentication.
 
 ### A resolver relay behind Caddy
 
-From `edge`, a daemon can also serve the open resolver API to your other devices
+From v1.5.0, a daemon can also serve the open resolver API to your other devices
 ([Running a relay](Resolvers#running-a-relay)). The relay speaks plain HTTP, so keep it on
 loopback and let a reverse proxy add HTTPS. Caddy gets and renews the certificate itself.
 

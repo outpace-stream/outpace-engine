@@ -102,9 +102,9 @@ outpace broadcast my-channel --key-name
 | --- | --- |
 | `<name>` | 1–64 ASCII letters, digits, `.`, `_` or `-`. Not `.` or `..`. |
 | `--public-host HOST` | Host name or address used in the printed URLs. Defaults to the bind address. A host name is also added to the HTTP API's [allowed host names](Configuration#allowed-host-names) for this run. |
-| `--register` | (edge) Register this broadcast with the AceStream catalog so stock AceStream clients can play it. This publishes the descriptor (trackers, public key) to the catalog operator and **cannot be undone**. The choice is saved with the broadcast and kept on later runs without the flag; only deleting the broadcast clears it. See [Registering with the AceStream catalog](Broadcasting#registering-with-the-acestream-catalog). |
-| `--key-name` | (edge) Give this broadcast a [key name](Broadcasting#key-names), `key:<public key>/<label>`, published in the BitTorrent DHT and kept across restarts. The key is created in the data directory on first use. |
-| `--key-label LABEL` | (edge) The key name's label; implies `--key-name`. Defaults to the broadcast name in lowercase. An empty value gives the bare `key:<public key>`. |
+| `--register` | (from v1.5.0) Register this broadcast with the AceStream catalog so stock AceStream clients can play it. This publishes the descriptor (trackers, public key) to the catalog operator and **cannot be undone**. The choice is saved with the broadcast and kept on later runs without the flag; only deleting the broadcast clears it. See [Registering with the AceStream catalog](Broadcasting#registering-with-the-acestream-catalog). |
+| `--key-name` | (from v1.5.0) Give this broadcast a [key name](Broadcasting#key-names), `key:<public key>/<label>`, published in the BitTorrent DHT and kept across restarts. The key is created in the data directory on first use. |
+| `--key-label LABEL` | (from v1.5.0) The key name's label; implies `--key-name`. Defaults to the broadcast name in lowercase. An empty value gives the bare `key:<public key>`. |
 
 On standard error it prints:
 
@@ -142,7 +142,7 @@ See [Deployment](Deployment#windows-service) for settings, data and logs.
 
 ## `outpace descriptors`
 
-(edge) Exports and imports descriptor [bundles](Resolvers#bundles), to share the channels one
+(from v1.5.0) Exports and imports descriptor [bundles](Resolvers#bundles), to share the channels one
 machine can resolve with another whose network blocks the catalog.
 
 ```bash
