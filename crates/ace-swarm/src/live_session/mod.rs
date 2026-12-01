@@ -744,8 +744,8 @@ pub(super) struct TransportRecovery {
 
 // Each typed receipt owns its endpoint reservation, including queued discovered transports.
 pub(super) enum PoolRefill {
-    ReservedDiscovered(ConnectedUpstream),
-    Learned(ConnectedUpstream),
+    ReservedDiscovered(ConnectedUpstream, Instant),
+    Learned(ConnectedUpstream, Instant),
     /// A peer that dialled us, offered by the listener (#589). It holds no reservation.
     Inbound(inbound::InboundOffer),
 }
@@ -766,6 +766,7 @@ enum PoolWake {
     Refill(Option<PoolRefill>),
     Discovery(Option<SocketAddrV4>),
     ConnectCompletion(Option<Result<CandidateConnectCompletion, tokio::task::JoinError>>),
+    ProbeCompletion(Result<ConnectedUpstream, SocketAddrV4>),
     CandidateRetry,
 }
 

@@ -24,9 +24,11 @@ fn receive_pool_refill(
     _candidates: &mut SessionCandidates,
 ) -> Option<(ConnectedUpstream, Option<inbound::InboundReturn>)> {
     match refill {
-        PoolRefill::Learned(upstream) | PoolRefill::ReservedDiscovered(upstream) => learned_pending
-            .remove(&upstream.addr)
-            .then_some((upstream, None)),
+        PoolRefill::Learned(upstream, _) | PoolRefill::ReservedDiscovered(upstream, _) => {
+            learned_pending
+                .remove(&upstream.addr)
+                .then_some((upstream, None))
+        }
         PoolRefill::Inbound(offer) => offer.claim().map(|(upstream, back)| (upstream, Some(back))),
     }
 }
@@ -62,7 +64,9 @@ pub(super) async fn activate_upstream_peer_with_policy(
         reachability,
         replacing,
     } = inputs;
-    let activation::Prepared { upstream, permit } = activation::prepare_with_policy(
+    let activation::Prepared {
+        upstream, permit, ..
+    } = activation::prepare_with_policy(
         activation::Start {
             cursor: start,
             head: continuity.trusted_head(),
@@ -106,7 +110,8 @@ fn commit_upstream_peer(
     let peer_max = upstream.window.max_piece.max(0) as u64;
     // Only successful writes consume the old provisional transport. A failed candidate
     // leaves its runtime, gossip reader, and request slots intact.
-    let replaced = replacing.and_then(|(peers, id)| drop_peer_runtime(id, peers, continuity));
+    let replaced =
+        replacing.and_then(|(peers, id)| pool_support::retire_peer_runtime(id, peers, continuity));
     continuity.register_active_peer(peer_id, upstream.addr, upstream.window);
     continuity.refresh_trusted_head();
     continuity.set_peer_unchoked(peer_id, upstream.unchoked);
@@ -114,7 +119,9 @@ fn commit_upstream_peer(
         continuity.recovery_event(RecoveryEvent::UpstreamReconnect);
     }
     continuity.has_admitted_pool = true;
-    continuity.admitted_upstreams += 1;
+    if replaced.is_none() {
+        continuity.admitted_upstreams += 1;
+    }
     continuity.publish_upstreams();
     let (command_tx, command_rx) = mpsc::channel(64);
     #[cfg(test)]
