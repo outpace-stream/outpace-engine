@@ -1,6 +1,6 @@
 //! Open resolvers in the resolution chain (#613): a blocked catalog no longer costs its whole
 //! deadline when a resolver answers, a healthy catalog still answers first, and resolver
-//! answers never enter the catalog-only stores.
+//! answers never enter the catalog-only stores. Bundle sources (#615) take the same path.
 
 use super::*;
 use crate::resolvers::tests::{bare, found, not_found, Fake, Reply, PLACEHOLDER_ID, VECTOR_BTIH};
@@ -393,5 +393,116 @@ fn resolution_future_size_measurement() {
         std::mem::size_of_val(&step),
         std::mem::size_of_val(&traced),
         std::mem::size_of_val(&infohash)
+    );
+}
+
+/// A provider whose only extra source is the spec's signed bundle (§11.6) as a `file://`
+/// entry, checked at the vectors' `now`. Returns the provider and the bundle's directory.
+fn bundle_provider(descriptors: Option<std::path::PathBuf>) -> (AceProvider, std::path::PathBuf) {
+    const SIGNED: &[u8] =
+        include_bytes!("../../../../../tests/vectors/open-resolver/signed.resolver-bundle");
+    const SIGNER: &str = "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1";
+    let dir = std::env::temp_dir().join(format!(
+        "outpace-bundle-chain-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("signed.resolver-bundle");
+    std::fs::write(&path, SIGNED).unwrap();
+    let settings = crate::resolvers::ResolverSettings::parse(
+        Some(&format!("file://{} signer={SIGNER}", path.display())),
+        None,
+        &|_| None,
+        &|_| None,
+    )
+    .unwrap();
+    let mut provider = AceProvider::new(Arc::new(Identity::generate()), 0);
+    if let Some(descriptors) = descriptors {
+        provider = provider.with_descriptor_fallback(descriptors, 8);
+    }
+    let resolvers = Resolvers::new(&settings).with_clock(|| 1_796_083_200);
+    (provider.with_resolvers(Arc::new(resolvers)), dir)
+}
+
+#[tokio::test]
+async fn a_bundle_answers_a_content_id_with_bundle_provenance_when_the_catalog_cannot() {
+    let (provider, dir) = bundle_provider(None);
+    let began = StdInstant::now();
+    let (resolved, provenance) = provider
+        .resolve_content_id_traced(PLACEHOLDER_ID, async {
+            Err(ResolveError::CatalogNetwork("catalog connect failed"))
+        })
+        .await
+        .unwrap();
+    assert!(began.elapsed() < RESOLVER_STAGGER, "{:?}", began.elapsed());
+    assert_eq!(provenance.source, "bundle");
+    let ResolvedContentId::Resolver { info, .. } = resolved else {
+        panic!("expected a bundle answer");
+    };
+    assert_eq!(hex::encode(info.infohash), VECTOR_BTIH);
+    // Never promoted into the catalog-only stores.
+    assert!(provider.resolve_cache.get(PLACEHOLDER_ID).is_none());
+    assert!(provider.verified_info_for_infohash(VECTOR_BTIH).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_healthy_catalog_answers_before_a_bundle_is_read() {
+    let (provider, dir) = bundle_provider(None);
+    let (_, provenance) = provider
+        .resolve_content_id_traced(PLACEHOLDER_ID, async {
+            Ok(ace_swarm::resolve::stream_info_from_transport(
+                &crate::ace_provider::test_support::synthetic_live_transport(524_288).0,
+            )
+            .unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(provenance.source, "catalog");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// The saved-descriptor store is Unix-only.
+#[cfg(unix)]
+#[tokio::test]
+async fn bundle_answers_never_enter_the_saved_descriptors() {
+    let descriptors = crate::ace_provider::descriptor_fallback::tests::temp_dir();
+    let (provider, dir) = bundle_provider(Some(descriptors.clone()));
+    provider
+        .resolve_content_id_with_catalog(PLACEHOLDER_ID, async {
+            Err(ResolveError::CatalogNetwork("catalog connect failed"))
+        })
+        .await
+        .unwrap();
+    provider.descriptor_fallback.settled().await;
+    assert_eq!(provider.descriptor_fallback.len_for_test(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(descriptors);
+}
+
+/// Startup with the catalog blocked and a bundle configured: how long a content-id start waits
+/// for its descriptor (stagger plus the first lookup's validating pass). Bounded, local, release:
+/// `cargo test --release -p ace-engine --lib bundle_startup_measurement -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn bundle_startup_measurement() {
+    const RUNS: u32 = 20;
+    let mut total = Duration::ZERO;
+    for _ in 0..RUNS {
+        // A fresh provider and bundle source each run: the file is validated every time.
+        let (provider, dir) = bundle_provider(None);
+        let began = StdInstant::now();
+        provider
+            .resolve_content_id_with_catalog(PLACEHOLDER_ID, blocked_catalog())
+            .await
+            .unwrap();
+        total += began.elapsed();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    eprintln!(
+        "catalog blocked: with a bundle mean {:?} over {RUNS} runs (stagger {:?})",
+        total / RUNS,
+        RESOLVER_STAGGER
     );
 }

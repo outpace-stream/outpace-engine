@@ -318,8 +318,8 @@ See [Private Peer Mode](Private-Peer-Mode).
 | --- | --- | --- | --- | --- |
 | `OUTPACE_ACE_PEERS` | unset | comma-separated `IPv4:port` | all | Extra bootstrap peers tried on every live stream. In public mode malformed entries are skipped silently; in private mode they must be in the allowlist. For a content-id lookup through `OUTPACE_BEP9_CONTENT_ID_FALLBACK` they are not extra: when set, only they are asked, instead of trackers and the DHT. |
 | `OUTPACE_CATALOG_HOSTS` | the built-in hosts | comma-separated `host[:port]`, at most 8 entries | edge | Catalog endpoints tried in order for content-id and infohash lookups. See [Catalog hosts](#catalog-hosts). |
-| `OUTPACE_RESOLVERS` | unset | comma-separated entries, at most 4: `https://` URL (plain `http://` only to loopback) then optional `token-file=PATH`, `token-env=NAME`, `trust=acestream\|none`, `attesters=KEY[+KEY]` | edge | Open resolvers you run or trust, asked for content ids and infohashes after the catalog, the first one second later and each next one a second after that, so a blocked catalog no longer fails the start. The project runs none and sends nothing unless you set this. Fails startup in private mode. See [Resolvers](Resolvers). |
-| `OUTPACE_RESOLVER_ATTESTERS` | unset | comma-separated 64-hex ed25519 public keys | edge | Attestation keys trusted for content-id answers from any configured resolver, whatever its `trust=` or `attesters=`. Keys a resolver lists in its `/v1/info` are never trusted on their own. Unset, a `trust=none` resolver is asked for infohashes only. Needs `OUTPACE_RESOLVERS`. |
+| `OUTPACE_RESOLVERS` | unset | comma-separated entries, at most 4: `https://` URL (plain `http://` only to loopback) then optional `token-file=PATH`, `token-env=NAME`, `trust=acestream\|none`, `attesters=KEY[+KEY]`; or `file:///path` then optional `signer=KEY`, `trust=`, `attesters=` | edge | Open resolvers you run or trust, asked for content ids and infohashes after the catalog, the first one second later and each next one a second after that, so a blocked catalog no longer fails the start. `file://` entries read a [bundle](Resolvers#bundles) in place; without `signer=` they default to `trust=none`. The project runs none and sends nothing unless you set this. Fails startup in private mode. See [Resolvers](Resolvers). |
+| `OUTPACE_RESOLVER_ATTESTERS` | unset | comma-separated 64-hex ed25519 public keys | edge | Attestation keys trusted for content-id answers from any configured resolver or [bundle](Resolvers#bundles), whatever its `trust=` or `attesters=`. Keys a resolver lists in its `/v1/info` are never trusted on their own. Unset, a `trust=none` resolver is asked for infohashes only. Needs `OUTPACE_RESOLVERS` or an imported bundle. |
 | `OUTPACE_BEP9_CONTENT_ID_FALLBACK` | `false` | boolean | all | If the catalog can't resolve a content id, ask peers for its metadata. Needed to play an Outpace broadcast's `acestream://` link from a **different** daemon. Peers come from the built-in tracker, the `udp://` entries of `OUTPACE_TRACKERS` and the DHT, or only from `OUTPACE_ACE_PEERS` when that is set (only from the allowed peers in private mode). Up to four are tried at once. See [Broadcasting](Broadcasting#watching-a-broadcast). |
 | `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` | `64` | integer `0`–`512`, `0` = off | 1.4.0 | How many content ids keep their last good catalog descriptor, so they still play while the catalog is unreachable. See [Last-known-good descriptors](#last-known-good-descriptors). |
 | `OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT` | off | exact `1` | all | Allow transport-file URLs on private, loopback or CGNAT hosts. Link-local, multicast and documentation ranges stay blocked. For self-hosted LAN swarms. |
@@ -337,9 +337,9 @@ catalog isn't.
 - The saved copy is used **only** when the catalog can't be reached: a timeout, a refused or
   failed connection, or every catalog host answering with an error status such as `503`. A
   reply that rejects the id, including "not found", never falls back. (edge) While the
-  catalog is remembered as down, with [resolvers](Resolvers) configured, a fresh resolver
-  answer within 2 seconds wins over the
-  saved copy; after that the saved copy is used and the resolvers are cancelled. A resolver's
+  catalog is remembered as down, with [resolvers](Resolvers) or [bundles](Resolvers#bundles) configured, a fresh
+  answer from one of them within 2 seconds wins over the
+  saved copy; after that the saved copy is used and the resolvers are cancelled. Their
   "not found" doesn't withhold it.
 - (edge) A catalog retry that gets a definitive answer (the id is unknown, protected or not a
   swarm) ends that start with the catalog's answer instead of the saved copy.
@@ -369,9 +369,13 @@ catalog isn't.
   are never saved, and VOD files aren't included.
 - A descriptor served from the saved copy isn't used to make its infohash playable on its
   own (`ih:`). Only fresh catalog answers do that.
-- The default of `64` covers a typical channel list in about 64 KiB of disk. Each entry is
-  limited to 8 KiB, so the file stays at about 4 MiB or less even at the `512` maximum. Set `0` to
-  turn the fallback off. Private peer mode never uses it. With
+- (edge) Each entry also keeps the catalog's original descriptor file when it is at most
+  16 KiB, so [`outpace descriptors export`](Resolvers#making-one) can share it. Lookups never
+  use it. Older versions treat a file with these entries as malformed and start a new one,
+  so downgrading loses the saved descriptors once.
+- The default of `64` covers a typical channel list in a few hundred KiB of disk. Each entry
+  is limited to 8 KiB plus the kept descriptor file (stored as hex, at most 32 KiB), so the
+  file stays under about 20 MiB even at the `512` maximum. Set `0` to turn the fallback off. Private peer mode never uses it. With
   `OUTPACE_BEP9_CONTENT_ID_FALLBACK` on, a saved descriptor is tried before asking peers.
 - The file is private to the daemon user (`0600` in a `0700` directory). Outpace ignores it
   if it is malformed, a symlink, or readable by others. A malformed file is replaced after

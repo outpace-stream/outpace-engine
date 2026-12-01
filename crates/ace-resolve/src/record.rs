@@ -614,23 +614,33 @@ pub fn verify_set(
                 });
             }
             let name = requested.to_string();
-            for record in &set.chain {
+            // An expired attestation must not hide a bad one after it: every attestation gets
+            // every other check, and `Expired` is returned only once all of them pass (§6.3).
+            let mut expired = false;
+            for (index, record) in set.chain.iter().enumerate() {
                 let ChainRecord::Attestation(attestation) = record else {
                     return Err(VerifyError::ChainShape);
                 };
-                if checked
-                    .attested
-                    .iter()
-                    .any(|seen| seen.key == attestation.key)
-                {
+                if set.chain[..index].iter().any(|seen| {
+                    matches!(seen, ChainRecord::Attestation(seen) if seen.key == attestation.key)
+                }) {
                     return Err(VerifyError::ChainShape);
                 }
-                let (issued, expires) = check_attestation(&name, attestation, content, now)?;
+                let (issued, expires) = match check_attestation(&name, attestation, content, now) {
+                    Err(VerifyError::Expired) => {
+                        expired = true;
+                        continue;
+                    }
+                    checked => checked?,
+                };
                 checked.expires_at = Some(checked.expires_at.map_or(expires, |x| x.min(expires)));
                 checked.attested.push(Attested {
                     key: attestation.key,
                     issued,
                 });
+            }
+            if expired {
+                return Err(VerifyError::Expired);
             }
         }
     }
@@ -674,7 +684,11 @@ fn strict_key(key: &[u8; 32]) -> Result<VerifyingKey, VerifyError> {
     Ok(verifying)
 }
 
-fn verify_strict(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Result<(), VerifyError> {
+pub(crate) fn verify_strict(
+    key: &[u8; 32],
+    message: &[u8],
+    signature: &[u8; 64],
+) -> Result<(), VerifyError> {
     strict_key(key)?
         .verify_strict(message, &Signature::from_bytes(signature))
         .map_err(|_| VerifyError::BadSignature)
@@ -724,11 +738,6 @@ fn check_pointer(
     let locator: Option<[u8; 20]> = fixed(value.get(b"b"))?;
     let swarm: Option<[u8; 20]> = fixed(value.get(b"i"))?;
     verify_strict(key, &pointer.signing_input(label), &pointer.signature)?;
-    if now > expires.saturating_add(CLOCK_SKEW)
-        || expires > now.saturating_add(MAX_VALIDITY + CLOCK_SKEW)
-    {
-        return Err(VerifyError::Expired);
-    }
     if content.hash.0 != target || content.media_type.as_bytes() != media_type {
         return Err(VerifyError::WrongName);
     }
@@ -741,6 +750,13 @@ fn check_pointer(
         if rules.btih(&content.media_type, &content.payload) != Some(swarm) {
             return Err(VerifyError::HintMismatch);
         }
+    }
+    // Time checks last: `Expired` then means every other check passed, so a bundle reader can
+    // keep an expired entry without keeping a malformed one (spec §6.3).
+    if now > expires.saturating_add(CLOCK_SKEW)
+        || expires > now.saturating_add(MAX_VALIDITY + CLOCK_SKEW)
+    {
+        return Err(VerifyError::Expired);
     }
     Ok(expires)
 }
@@ -783,11 +799,12 @@ fn check_attestation(
     {
         return Err(VerifyError::WrongName);
     }
-    if issued > now.saturating_add(CLOCK_SKEW)
-        || now > expires.saturating_add(CLOCK_SKEW)
-        || issued >= expires
-        || expires > issued.saturating_add(MAX_VALIDITY)
-    {
+    // A validity range that no clock can make valid is malformed; only the checks against
+    // `now` give `Expired`, and they come last (spec §6.3).
+    if issued >= expires || expires > issued.saturating_add(MAX_VALIDITY) {
+        return Err(VerifyError::Malformed);
+    }
+    if issued > now.saturating_add(CLOCK_SKEW) || now > expires.saturating_add(CLOCK_SKEW) {
         return Err(VerifyError::Expired);
     }
     Ok((issued, expires))

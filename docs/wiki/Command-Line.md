@@ -1,6 +1,6 @@
 # Command Line
 
-Outpace is one executable with three commands. Daemon behaviour is configured with `OUTPACE_*`
+Outpace is one executable with a few commands. Daemon behaviour is configured with `OUTPACE_*`
 environment variables, not flags; see [Configuration](Configuration) and the
 [A–Z list](Environment-Variables).
 
@@ -8,6 +8,9 @@ environment variables, not flags; see [Configuration](Configuration) and the
 outpace [serve]                         run the daemon (the default)
 outpace play [--vod] [--peer IP:PORT]... <input>
 outpace broadcast [--public-host HOST] <name>
+outpace descriptors export [--out FILE] [--sign-key FILE]
+outpace descriptors import [--signer KEY] [--trust acestream|none] [--force] <file>
+outpace healthcheck [--addr IP:PORT] [--timeout SECONDS]
 outpace --version | --help | <command> --help
 ```
 
@@ -131,6 +134,29 @@ This command exists only in Windows builds:
 | `outpace service run` | The entry point the Service Control Manager starts. Not for running by hand. |
 
 See [Deployment](Deployment#windows-service) for settings, data and logs.
+
+## `outpace descriptors`
+
+(edge) Exports and imports descriptor [bundles](Resolvers#bundles), to share the channels one
+machine can resolve with another whose network blocks the catalog.
+
+```bash
+outpace descriptors export --sign-key bundle.key --out channels.resolver-bundle
+outpace descriptors import channels.resolver-bundle --signer <64-hex public key>
+```
+
+| Command and option | Meaning |
+| --- | --- |
+| `export` | Writes the saved catalog descriptors and the trusted imported bundles' entries as one bundle, to standard output by default. Prints a summary on standard error. |
+| `export --out FILE` | Write to `FILE` instead, replaced in one step so a failed export leaves an earlier one intact. Mode `0600` on Linux and macOS; on Windows it takes the folder's permissions. Prints how long its content ids answer on their own. |
+| `export --sign-key FILE` | Sign with the ed25519 seed in `FILE`: 32 raw bytes, or 64 hex characters. Prints the public key to give to importers. |
+| `import FILE` | Checks the whole bundle and copies it into `<data dir>/bundles/` (at most 8). Stores nothing if any part fails. Importing the same file again replaces the earlier import. Restart `outpace serve` afterwards. |
+| `import --signer KEY` | Require a valid signature by this 64-hex ed25519 public key, and trust the bundle for content ids. It replaces the same signer's earlier import. |
+| `import --trust acestream\|none` | Whether the bundle vouches for content ids on its own. Defaults to `acestream` with `--signer` and `none` without it; an unsigned `--trust acestream` import warns that the file's maker decides what its content ids play. See [Resolvers](Resolvers#importing-one). |
+| `import --force` | Import a bundle from the same signer even though it is older than the one already imported. |
+
+Both read only `OUTPACE_DATA_DIR`, and start nothing.
+Errors exit with code 1 and name a line number, never an id.
 
 ## `outpace healthcheck`
 

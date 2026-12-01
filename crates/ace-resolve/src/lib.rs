@@ -12,6 +12,7 @@
 //! - [`trust`]: which valid answers are usable: source trust, trusted attesters, and the
 //!   replay and sequence memory.
 //! - [`api`]: the client side of the HTTP API `/v1`, without the HTTP: what a reply means.
+//! - [`bundle`]: bundle files (spec §6): a streaming validator and index, and a writer.
 //! - [`json`], [`bencode`]: the strict encodings records use.
 //! - [`source`]: the [`Source`] trait, whose answers are found, not found (with a negative TTL)
 //!   or unavailable.
@@ -23,6 +24,7 @@
 
 pub mod api;
 pub mod bencode;
+pub mod bundle;
 pub mod chain;
 pub mod down;
 pub mod json;

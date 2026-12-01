@@ -574,8 +574,9 @@ fn settings_parse_and_reject_unsafe_entries() {
         .collect::<Vec<_>>()
         .join(",");
     assert!(parse(&many).unwrap_err().contains("more than"));
-    // Attesters need resolvers and valid keys.
-    assert!(ResolverSettings::parse(None, Some(RESOLVER_KEY), &files, &envs).is_err());
+    // Attesters need valid keys; that they need a source is checked once the imported
+    // bundles are known (`with_imported`).
+    assert!(ResolverSettings::parse(None, Some(RESOLVER_KEY), &files, &envs).is_ok());
     assert!(ResolverSettings::parse(
         Some("https://a.example.invalid"),
         Some("not-a-key"),

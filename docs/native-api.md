@@ -392,7 +392,8 @@ An active stream status response has stable field names and numeric counters:
 
 `resolution` says which source answered the descriptor lookup when the stream started:
 `source` is one of `catalog`, `peer` (opt-in raw-hash BEP-9 fallback), `resolver` (an open
-resolver configured in `OUTPACE_RESOLVERS`), `broadcast` (this
+resolver configured in `OUTPACE_RESOLVERS`), `bundle` (a bundle file in `OUTPACE_RESOLVERS` or
+imported with `outpace descriptors import`), `broadcast` (this
 daemon's own broadcast), `local` (`local:` descriptors) or `transport-url`; `namespace` is
 `acestream` (content id), `btih` (bare infohash) or `null` for selectors that are not names.
 `saved_age_s` is non-null only when the catalog was unreachable and the saved

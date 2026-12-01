@@ -70,7 +70,7 @@ New here? Start with the [FAQ](FAQ) or [Getting Started](Getting-Started).
 | Tune HLS or fix audio for a player | [HLS Output](HLS-Output) |
 | Rewind a live stream | [Timeshift](Timeshift) |
 | Play descriptors that point at an HLS origin | [Managed HLS Origins](Managed-HLS-Origins) |
-| Resolve content ids through your own resolver when the catalog is blocked | [Resolvers](Resolvers) |
+| Resolve content ids through your own resolver, or a bundle copied from another machine, when the catalog is blocked | [Resolvers](Resolvers) |
 | Publish your own stream | [Broadcasting](Broadcasting) |
 | Understand upload and inbound peers | [Seeding and Peers](Seeding-and-Peers) |
 | Present the official engine's identity on the network | [Engine Camouflage](Engine-Camouflage) |
