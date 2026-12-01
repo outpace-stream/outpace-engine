@@ -5,7 +5,7 @@ can build yourself. All three run the same program: `outpace serve` starts the d
 
 ## Choose a version
 
-- **Releases** (`vX.Y.Z` tags) are the stable choice. The latest is **v1.4.0**. Every release
+- **Releases** (`vX.Y.Z` tags) are the stable choice. The latest is **v1.5.0**. Every release
   from 1.0.0 on is stable; the older 0.x tags were development builds and aren't supported.
 - **`edge`** follows `main` and includes features newer than the latest release. It is
   `linux/amd64` only and changes with every merge. Don't use it where you need predictable
@@ -39,7 +39,7 @@ Download, verify and install on Linux or macOS. Set `target` to the row for your
 the table above:
 
 ```bash
-version=1.4.0
+version=1.5.0
 target=x86_64-unknown-linux-musl   # e.g. aarch64-apple-darwin on Apple silicon
 artifact="outpace-${version}-${target}.tar.gz"
 base="https://github.com/outpace-stream/outpace-engine/releases/download/v${version}"
@@ -78,7 +78,7 @@ x86_64 needs v1.2.1 or newer.
 
 ```bash
 pkg install curl
-version=1.4.0
+version=1.5.0
 case "$(dpkg --print-architecture)" in
   aarch64) target=aarch64-linux-android ;;
   arm) target=armv7-linux-androideabi ;;
@@ -312,7 +312,7 @@ The image is `ghcr.io/outpace-stream/outpace-engine`.
 
 | Tag | What it is | Architectures |
 | --- | --- | --- |
-| `1.4.0` (any `X.Y.Z`) | A release. Pin this in production. | `linux/amd64`, `linux/arm64`, `linux/arm/v7` |
+| `1.5.0` (any `X.Y.Z`) | A release. Pin this in production. | `linux/amd64`, `linux/arm64`, `linux/arm/v7` |
 | `latest` | The most recent release. | same as releases |
 | `X.Y.Z-minimal`, `minimal` | The same release in a minimal `scratch` image. | `linux/amd64`, `linux/arm64`, `linux/arm/v7` |
 | `edge` | The current `main` branch. | `linux/amd64` only |
@@ -337,7 +337,7 @@ docker run -d --name outpace --restart unless-stopped \
   -p 127.0.0.1:1935:1935 \
   -p 8621:8621/tcp \
   -v outpace-data:/var/lib/outpace \
-  ghcr.io/outpace-stream/outpace-engine:1.4.0
+  ghcr.io/outpace-stream/outpace-engine:1.5.0
 ```
 
 Publish HTTP and RTMP on `127.0.0.1` unless a firewall or authenticating proxy protects them.
@@ -369,7 +369,7 @@ production layout with a health check, log rotation and safe port bindings:
 ```bash
 curl -LO https://raw.githubusercontent.com/outpace-stream/outpace-engine/main/compose.yml
 curl -L -o .env https://raw.githubusercontent.com/outpace-stream/outpace-engine/main/.env.example
-# edit OUTPACE_IMAGE in .env to the release you want, e.g. ghcr.io/outpace-stream/outpace-engine:1.4.0
+# edit OUTPACE_IMAGE in .env to the release you want, e.g. ghcr.io/outpace-stream/outpace-engine:1.5.0
 docker compose up -d --wait
 ```
 
@@ -385,7 +385,7 @@ macOS) and [rustup](https://rustup.rs). The repository pins its Rust version in
 ```bash
 git clone https://github.com/outpace-stream/outpace-engine.git outpace
 cd outpace
-git checkout v1.4.0          # or stay on main for the newest features
+git checkout v1.5.0          # or stay on main for the newest features
 cargo build --release --locked -p ace-engine --bin outpace
 ./target/release/outpace --version
 ```
@@ -442,7 +442,7 @@ If you turn normalisation on:
 - The published image doesn't contain FFmpeg. Build a derived image, for example:
 
 ```dockerfile
-FROM ghcr.io/outpace-stream/outpace-engine:1.4.0
+FROM ghcr.io/outpace-stream/outpace-engine:1.5.0
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*

@@ -51,7 +51,7 @@ The `.deb` package installs the binary, an unprivileged `outpace` user and the s
 an ARM64 board:
 
 ```sh
-version=1.4.0
+version=1.5.0
 curl -LO "https://github.com/outpace-stream/outpace-engine/releases/download/v${version}/outpace_${version}_arm64.deb"
 sudo apt install "./outpace_${version}_arm64.deb"
 outpace --version
