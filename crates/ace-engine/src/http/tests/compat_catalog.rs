@@ -1262,7 +1262,7 @@ async fn compat_catalog_cold_direct_open_fetches_once() {
         }) as BoxFuture<'static, Result<StreamInfo, ResolveError>>
     });
     let path = format!("/ace/getstream?content_id={SYNTHETIC_CID}");
-    let request = Request::get(path).body(Body::empty()).unwrap();
+    let request = get_request(path, None);
     let mut request_task = tokio::spawn(crate::ace_provider::with_catalog_fetch_for_test(
         fetch,
         async move {
@@ -1361,7 +1361,7 @@ async fn compat_catalog_gate_disabled_never_fetches() {
         future
     });
     let path = format!("/ace/getstream?format=json&content_id={SYNTHETIC_CID}");
-    let request = Request::get(path).body(Body::empty()).unwrap();
+    let request = get_request(path, None);
     let response = tokio::time::timeout(Duration::from_secs(5), async {
         crate::ace_provider::with_catalog_fetch_for_test(fetch, router(state).oneshot(request))
             .await
@@ -1370,7 +1370,7 @@ async fn compat_catalog_gate_disabled_never_fetches() {
     .await
     .expect("resolution-disabled compat route exceeded its 5-second watchdog");
     assert_eq!(response.status(), StatusCode::OK);
-    let body: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+    let body: serde_json::Value = response_json(response).await;
     assert!(body["error"].is_null(), "{body}");
     assert!(body["response"]["playback_url"].is_string(), "{body}");
 }
@@ -1648,11 +1648,10 @@ async fn protection_refusals_never_mint_compat_leases_even_with_fallback() {
                 Ok(info)
             })
         });
-        let request = Request::get(format!(
-            "/ace/getstream?format=json&content_id={SYNTHETIC_CID}"
-        ))
-        .body(Body::empty())
-        .unwrap();
+        let request = get_request(
+            format!("/ace/getstream?format=json&content_id={SYNTHETIC_CID}"),
+            None,
+        );
         let response = tokio::time::timeout(
             Duration::from_secs(5),
             crate::ace_provider::with_catalog_fetch_for_test(fetch, router(state).oneshot(request)),
@@ -1660,7 +1659,7 @@ async fn protection_refusals_never_mint_compat_leases_even_with_fallback() {
         .await
         .unwrap()
         .unwrap();
-        let body: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+        let body: serde_json::Value = response_json(response).await;
         assert_eq!(body["response"], serde_json::Value::Null);
         assert_eq!(
             body["error"],
@@ -1715,18 +1714,9 @@ async fn search_selection_plays_verified_synthetic_media_with_explicit_infohash(
     state.search=Some(crate::acestream_search::offline_service(Ok(serde_json::to_vec(&json!({"total":1,"time":0.0,"results":[{"name":"Synthetic Live","items":[{"n":"Synthetic Live","i":hash}]}]})).unwrap())));
     let manager = state.manager.clone();
     let app = router(state);
-    let response = app
-        .clone()
-        .oneshot(
-            Request::get("/search?query=Synthetic")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = send_get(&app, "/search?query=Synthetic").await;
     assert_eq!(response.status(), StatusCode::OK);
-    let result: serde_json::Value =
-        serde_json::from_slice(&response_bytes(response).await).unwrap();
+    let result: serde_json::Value = response_json(response).await;
     let selected = result["result"]["results"][0]["items"][0]["infohash"]
         .as_str()
         .unwrap();
@@ -1743,11 +1733,7 @@ async fn search_selection_plays_verified_synthetic_media_with_explicit_infohash(
     ));
     let outcome = tokio::time::timeout(Duration::from_secs(5), async {
         let response = app
-            .oneshot(
-                Request::get(format!("/streams/ace/ih:{selected}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(get_request(format!("/streams/ace/ih:{selected}"), None))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -2012,9 +1998,7 @@ async fn refused_local_engine_alias_names_nothing_and_starts_nothing() {
         .unwrap();
         let status = response.status();
         assert_ne!(status, StatusCode::FOUND, "{path}: never handed off");
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
+        let body = response_bytes(response).await;
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("local engine alias"), "{path}: {text}");
         assert!(!text.contains("127.0.0.1"), "{path}: {text}");

@@ -1,5 +1,4 @@
 use super::*;
-use axum::body::to_bytes;
 
 fn private_state() -> AppState {
     private_state_with_descriptors(Default::default())
@@ -45,7 +44,7 @@ async fn private_policy_status_reports_boundary_without_endpoint_disclosure() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let raw = to_bytes(response.into_body(), 4096).await.unwrap();
+    let raw = response_bytes_limited(response, 4096).await;
     let data: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(data["mode"], "private");
     assert_eq!(data["allowed_peer_count"], 1);
@@ -66,7 +65,7 @@ async fn private_policy_status_reports_boundary_without_endpoint_disclosure() {
         )
         .await
         .unwrap();
-    let raw = to_bytes(response.into_body(), 4096).await.unwrap();
+    let raw = response_bytes_limited(response, 4096).await;
     let data: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(data["result"]["peer_policy"]["mode"], "private");
     assert!(!std::str::from_utf8(&raw).unwrap().contains("127.0.0.1"));
@@ -87,7 +86,7 @@ async fn private_catalog_refusals_remain_explicit_on_native_routes() {
             .await
             .unwrap();
         let status = response.status();
-        let raw = to_bytes(response.into_body(), 4096).await.unwrap();
+        let raw = response_bytes_limited(response, 4096).await;
         let occupancy = manager.admission_status().0;
         manager.shutdown().await;
         assert_eq!(occupancy, 0);
@@ -128,11 +127,11 @@ async fn private_vod_alias_refuses_live_hls_and_compat_playback_with_422() {
                 "/streams/ace/local:fixture.ts".into()
             };
             let response = router(state)
-                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .oneshot(get_request(path, None))
                 .await
                 .unwrap();
             let status = response.status();
-            let raw = to_bytes(response.into_body(), 4096).await.unwrap();
+            let raw = response_bytes_limited(response, 4096).await;
             manager.shutdown().await;
             assert_eq!(manager.admission_status().0, 0);
             assert_eq!(

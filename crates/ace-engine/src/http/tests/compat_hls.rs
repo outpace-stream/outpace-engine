@@ -7,15 +7,7 @@ async fn ace_manifest_redirects_to_stable_authenticated_native_hls_view() {
     let manager = state.manager.clone();
     let app = router(state);
 
-    let start = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/manifest.m3u8?infohash={id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let start = send_get(&app, format!("/ace/manifest.m3u8?infohash={id}")).await;
     assert_eq!(start.status(), StatusCode::FOUND);
     assert_eq!(start.headers()[header::CACHE_CONTROL], "no-store");
     let playback = start.headers()[header::LOCATION]
@@ -38,11 +30,7 @@ async fn ace_manifest_redirects_to_stable_authenticated_native_hls_view() {
         "one HLS lease pins one native session subscriber"
     );
 
-    let compat_segment = app
-        .clone()
-        .oneshot(Request::get(&segment_path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let compat_segment = send_get(&app, &segment_path).await;
     assert_eq!(compat_segment.status(), StatusCode::OK);
     assert_eq!(compat_segment.headers()[header::CONTENT_TYPE], "video/mp2t");
     assert_eq!(compat_segment.headers()[header::CACHE_CONTROL], "no-store");
@@ -58,12 +46,10 @@ async fn compatibility_hls_segments_are_absolute_and_survive_proxy_base_rewrite(
 
     let redirect = app
         .clone()
-        .oneshot(
-            Request::get(format!("/ace/manifest.m3u8?infohash={id}"))
-                .header(header::HOST, "proxy-engine.example:6900")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request(
+            format!("/ace/manifest.m3u8?infohash={id}"),
+            Some("proxy-engine.example:6900"),
+        ))
         .await
         .unwrap();
     assert_eq!(redirect.status(), StatusCode::FOUND);
@@ -101,33 +87,26 @@ async fn compatibility_hls_segments_are_absolute_and_survive_proxy_base_rewrite(
     assert!(rewritten_path.starts_with("/ace/c/"));
     let retained = app
         .clone()
-        .oneshot(
-            Request::get(rewritten_path)
-                .header(header::HOST, "proxy-engine.example:6900")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request(
+            rewritten_path,
+            Some("proxy-engine.example:6900"),
+        ))
         .await
         .unwrap();
     assert_eq!(retained.status(), StatusCode::OK);
-    let retained = axum::body::to_bytes(retained.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let retained = response_bytes(retained).await;
     assert_eq!(retained, expected_segment(rewritten_path, &pkg));
 
     let json_response = app
         .clone()
-        .oneshot(
-            Request::get(format!("/ace/manifest.m3u8?format=json&infohash={id}"))
-                .header(header::HOST, "proxy-engine.example:6900")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request(
+            format!("/ace/manifest.m3u8?format=json&infohash={id}"),
+            Some("proxy-engine.example:6900"),
+        ))
         .await
         .unwrap();
     assert_eq!(json_response.status(), StatusCode::OK);
-    let envelope: serde_json::Value =
-        serde_json::from_str(&response_text(json_response).await).unwrap();
+    let envelope: serde_json::Value = response_json(json_response).await;
     let json_playback = envelope["response"]["playback_url"]
         .as_str()
         .unwrap()
@@ -142,18 +121,14 @@ async fn compatibility_hls_segments_are_absolute_and_survive_proxy_base_rewrite(
     let json_catchall_suffix = proxied_json_segment.strip_prefix(&proxy_base).unwrap();
     let rewritten_json_path = json_catchall_suffix;
     let json_retained = app
-        .oneshot(
-            Request::get(rewritten_json_path)
-                .header(header::HOST, "proxy-engine.example:6900")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request(
+            rewritten_json_path,
+            Some("proxy-engine.example:6900"),
+        ))
         .await
         .unwrap();
     assert_eq!(json_retained.status(), StatusCode::OK);
-    let json_retained = axum::body::to_bytes(json_retained.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let json_retained = response_bytes(json_retained).await;
     assert_eq!(json_retained, expected_segment(rewritten_json_path, &pkg));
 }
 
@@ -161,25 +136,14 @@ async fn compatibility_hls_segments_are_absolute_and_survive_proxy_base_rewrite(
 async fn ace_hls_cold_playlist_200_contains_a_segment() {
     let id = "0123456789abcdef0123456789abcdef01234567";
     let app = router(ace_hls_state(Duration::from_secs(60), 8));
-    let start = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/manifest.m3u8?infohash={id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let start = send_get(&app, format!("/ace/manifest.m3u8?infohash={id}")).await;
     let playback = start.headers()[header::LOCATION]
         .to_str()
         .unwrap()
         .strip_prefix("http://127.0.0.1:6878")
         .unwrap();
 
-    let response = app
-        .oneshot(Request::get(playback).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let response = app.oneshot(get_request(playback, None)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
@@ -237,9 +201,7 @@ async fn normalization_http_compat_terminal_failure_is_retryable_and_private() {
     .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()[header::RETRY_AFTER], "1");
-    let body = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .unwrap();
+    let body = response_bytes_limited(response, 4096).await;
     assert!(body.is_empty(), "failure category must not be exposed");
     let retry = manager.get_or_start_hls("hlsfix", id).await.unwrap();
     assert!(
@@ -273,10 +235,7 @@ async fn ace_hls_stop_cancels_a_stalled_playlist_wait_with_404() {
         crate::hls::HlsFailure::ChildExit,
     );
 
-    let stopped = app
-        .oneshot(Request::get(stop_path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let stopped = app.oneshot(get_request(stop_path, None)).await.unwrap();
     assert_eq!(stopped.status(), StatusCode::OK);
     let response = tokio::time::timeout(Duration::from_millis(100), request)
         .await
@@ -391,15 +350,7 @@ async fn ace_hls_playlist_and_segment_reads_do_not_refresh_native_activity() {
     let manager = state.manager.clone();
     let app = router(state);
 
-    let start = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/manifest.m3u8?infohash={id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let start = send_get(&app, format!("/ace/manifest.m3u8?infohash={id}")).await;
     let playback = start.headers()[header::LOCATION]
         .to_str()
         .unwrap()
@@ -412,19 +363,11 @@ async fn ace_hls_playlist_and_segment_reads_do_not_refresh_native_activity() {
     let stale = Instant::now() - Duration::from_secs(60);
 
     pkg.set_last_access_for_test(stale);
-    let playlist = app
-        .clone()
-        .oneshot(Request::get(&playback).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let playlist = send_get(&app, &playback).await;
     assert_eq!(playlist.status(), StatusCode::OK);
     assert_eq!(pkg.last_access_for_test(), Some(stale));
 
-    let segment = app
-        .clone()
-        .oneshot(Request::get(&segment_path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let segment = send_get(&app, &segment_path).await;
     assert_eq!(segment.status(), StatusCode::OK);
     assert_eq!(pkg.last_access_for_test(), Some(stale));
 }
@@ -439,15 +382,7 @@ async fn live_hls_segment_carries_sdt_service_name() {
     let manager = state.manager.clone();
     let app = router(state);
 
-    let start = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/manifest.m3u8?infohash={id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let start = send_get(&app, format!("/ace/manifest.m3u8?infohash={id}")).await;
     let playback = start.headers()[header::LOCATION]
         .to_str()
         .unwrap()
@@ -457,15 +392,9 @@ async fn live_hls_segment_carries_sdt_service_name() {
     let playlist = wait_for_hls_playlist(&app, &playback).await;
     let segment_path = playlist_segment_path(&playlist).to_owned();
 
-    let seg = app
-        .clone()
-        .oneshot(Request::get(&segment_path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let seg = send_get(&app, &segment_path).await;
     assert_eq!(seg.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(seg.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(seg).await;
     assert_eq!(
         ace_media::mpegts::read_sdt_service_name(&body).as_deref(),
         Some("Synthetic Demo Channel")
@@ -480,18 +409,14 @@ async fn ace_manifest_json_returns_documented_hls_control_urls() {
     let app = router(ace_hls_state(Duration::from_secs(60), 8));
     let response = app
         .clone()
-        .oneshot(
-            Request::get(format!(
-                "/ace/manifest.m3u8?format=json&id={id}&use_api_events=1"
-            ))
-            .header(header::HOST, "localhost:6900")
-            .body(Body::empty())
-            .unwrap(),
-        )
+        .oneshot(get_request(
+            format!("/ace/manifest.m3u8?format=json&id={id}&use_api_events=1"),
+            Some("localhost:6900"),
+        ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let value: serde_json::Value = serde_json::from_str(&response_text(response).await).unwrap();
+    let value: serde_json::Value = response_json(response).await;
     assert_eq!(value["error"], serde_json::Value::Null);
     assert_eq!(value["response"]["infohash"], id);
     assert_eq!(value["response"]["is_live"], 1);
@@ -528,15 +453,7 @@ async fn ace_and_native_hls_return_the_same_retained_segment_bytes() {
     let manager = state.manager.clone();
     let app = router(state);
 
-    let start = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/manifest.m3u8?infohash={id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let start = send_get(&app, format!("/ace/manifest.m3u8?infohash={id}")).await;
     let playback = start.headers()[header::LOCATION]
         .to_str()
         .unwrap()
@@ -545,15 +462,7 @@ async fn ace_and_native_hls_return_the_same_retained_segment_bytes() {
     let playlist = wait_for_hls_playlist(&app, playback).await;
     let compat_path = playlist_segment_path(&playlist);
     let compat_packager = manager.get_hls("hlsfix", id).await.unwrap();
-    let native_manifest = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/streams/hlsfix/{id}.m3u8"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let native_manifest = send_get(&app, format!("/streams/hlsfix/{id}.m3u8")).await;
     assert_eq!(native_manifest.status(), StatusCode::OK);
     let native_playlist = response_text(native_manifest).await;
     assert!(
@@ -569,20 +478,8 @@ async fn ace_and_native_hls_return_the_same_retained_segment_bytes() {
         .unwrap()
         .strip_suffix(".ts")
         .unwrap();
-    let compat = app
-        .clone()
-        .oneshot(Request::get(compat_path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let native = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/streams/hlsfix/{id}/seg/{seq}.ts"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let compat = send_get(&app, compat_path).await;
+    let native = send_get(&app, format!("/streams/hlsfix/{id}/seg/{seq}.ts")).await;
     assert_eq!(compat.status(), StatusCode::OK);
     assert_eq!(native.status(), StatusCode::OK);
     let retained = response_bytes(compat).await;
@@ -595,22 +492,14 @@ async fn ace_and_native_hls_return_the_same_retained_segment_bytes() {
         tokio::time::Instant::now() + Duration::from_secs(30),
         true,
     );
-    let recovering_segment = app
-        .clone()
-        .oneshot(Request::get(compat_path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let recovering_segment = send_get(&app, compat_path).await;
     assert_eq!(recovering_segment.status(), StatusCode::OK);
     assert_eq!(response_bytes(recovering_segment).await, retained);
     compat_packager.fail_generation(
         crate::hls::GenerationId(1),
         crate::hls::HlsFailure::ChildExit,
     );
-    let failed_segment = app
-        .clone()
-        .oneshot(Request::get(compat_path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let failed_segment = send_get(&app, compat_path).await;
     assert_eq!(failed_segment.status(), StatusCode::OK);
     assert_eq!(response_bytes(failed_segment).await, retained);
     assert_eq!(manager.list().await.len(), 1);
@@ -624,17 +513,14 @@ async fn ace_manifest_rejects_unknown_format_without_starting_work() {
     let manager = state.manager.clone();
     let app = router(state);
     let response = app
-        .oneshot(
-            Request::get(format!(
-                "/ace/manifest.m3u8?format=mp4&infohash={id}&transcode_audio=1"
-            ))
-            .body(Body::empty())
-            .unwrap(),
-        )
+        .oneshot(get_request(
+            format!("/ace/manifest.m3u8?format=mp4&infohash={id}&transcode_audio=1"),
+            None,
+        ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let value: serde_json::Value = serde_json::from_str(&response_text(response).await).unwrap();
+    let value: serde_json::Value = response_json(response).await;
     assert_eq!(value["response"], serde_json::Value::Null);
     assert_eq!(value["error"], "unsupported format");
     assert!(manager.list().await.is_empty());
@@ -649,16 +535,8 @@ async fn ace_hls_stop_revokes_only_one_client_pin() {
     let app = router(state);
 
     async fn mint(app: &Router, id: &str) -> serde_json::Value {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(format!("/ace/manifest.m3u8?format=json&infohash={id}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        serde_json::from_str(&response_text(response).await).unwrap()
+        let response = send_get(app, format!("/ace/manifest.m3u8?format=json&infohash={id}")).await;
+        response_json(response).await
     }
     let a = mint(&app, id).await;
     let b = mint(&app, id).await;
@@ -672,15 +550,7 @@ async fn ace_hls_stop_revokes_only_one_client_pin() {
         .unwrap()
         .strip_prefix("http://127.0.0.1:6878")
         .unwrap();
-    let stopped = app
-        .clone()
-        .oneshot(
-            Request::get(format!("{stop_a}?method=stop"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let stopped = send_get(&app, format!("{stop_a}?method=stop")).await;
     assert_eq!(stopped.status(), StatusCode::OK);
     assert_eq!(
         manager.get("hlsfix", id).await.unwrap().subscriber_count(),
@@ -693,11 +563,7 @@ async fn ace_hls_stop_revokes_only_one_client_pin() {
         .strip_prefix("http://127.0.0.1:6878")
         .unwrap();
     assert_eq!(
-        app.clone()
-            .oneshot(Request::get(a_playback).body(Body::empty()).unwrap())
-            .await
-            .unwrap()
-            .status(),
+        send_get(&app, a_playback).await.status(),
         StatusCode::NOT_FOUND
     );
     let b_playback = b["response"]["playback_url"]
@@ -721,15 +587,7 @@ async fn ace_hls_churn_keeps_one_reaper_and_capacity_bounded_pins() {
     let mut tokens = Vec::new();
 
     for _ in 0..100 {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(format!("/ace/manifest.m3u8?infohash={id}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let response = send_get(&app, format!("/ace/manifest.m3u8?infohash={id}")).await;
         assert_eq!(response.status(), StatusCode::FOUND);
         let token = response.headers()[header::LOCATION]
             .to_str()
@@ -780,15 +638,7 @@ async fn ace_hls_rejects_forged_future_evicted_and_expired_segments() {
     let manager = state.manager.clone();
     let app = router(state);
 
-    let first = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/manifest.m3u8?infohash={id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let first = send_get(&app, format!("/ace/manifest.m3u8?infohash={id}")).await;
     let first_playback = first.headers()[header::LOCATION]
         .to_str()
         .unwrap()
@@ -798,54 +648,31 @@ async fn ace_hls_rejects_forged_future_evicted_and_expired_segments() {
     let first_playlist = wait_for_hls_playlist(&app, &first_playback).await;
     let first_segment = playlist_segment_path(&first_playlist).to_owned();
     assert_eq!(
-        app.clone()
-            .oneshot(
-                Request::get(
-                    "/ace/c/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff/0.ts"
-                )
-                .body(Body::empty())
-                .unwrap()
-            )
-            .await
-            .unwrap()
-            .status(),
+        send_get(
+            &app,
+            "/ace/c/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff/0.ts"
+        )
+        .await
+        .status(),
         StatusCode::NOT_FOUND
     );
     let token = first_segment.split('/').nth(3).unwrap();
     assert_eq!(
-        app.clone()
-            .oneshot(
-                Request::get(format!("/ace/c/{token}/18446744073709551615.ts"))
-                    .body(Body::empty())
-                    .unwrap()
-            )
+        send_get(&app, format!("/ace/c/{token}/18446744073709551615.ts"))
             .await
-            .unwrap()
             .status(),
         StatusCode::NOT_FOUND
     );
 
     // Capacity one: a second client evicts and drops the first client's pin.
-    let second = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/manifest.m3u8?infohash={id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let second = send_get(&app, format!("/ace/manifest.m3u8?infohash={id}")).await;
     assert_eq!(second.status(), StatusCode::FOUND);
     assert_eq!(
         manager.get("hlsfix", id).await.unwrap().subscriber_count(),
         1
     );
     assert_eq!(
-        app.clone()
-            .oneshot(Request::get(&first_segment).body(Body::empty()).unwrap())
-            .await
-            .unwrap()
-            .status(),
+        send_get(&app, &first_segment).await.status(),
         StatusCode::NOT_FOUND
     );
 
@@ -860,19 +687,11 @@ async fn ace_hls_rejects_forged_future_evicted_and_expired_segments() {
 
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(
-        app.clone()
-            .oneshot(Request::get(&second_playback).body(Body::empty()).unwrap())
-            .await
-            .unwrap()
-            .status(),
+        send_get(&app, &second_playback).await.status(),
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        app.clone()
-            .oneshot(Request::get(&second_segment).body(Body::empty()).unwrap())
-            .await
-            .unwrap()
-            .status(),
+        send_get(&app, &second_segment).await.status(),
         StatusCode::NOT_FOUND
     );
     assert_eq!(
@@ -885,15 +704,7 @@ async fn ace_hls_rejects_forged_future_evicted_and_expired_segments() {
 async fn ace_hls_returns_404_after_a_segment_leaves_the_native_window() {
     let id = "0123456789abcdef0123456789abcdef01234567";
     let app = router(ace_hls_state(Duration::from_secs(60), 8));
-    let start = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/manifest.m3u8?infohash={id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let start = send_get(&app, format!("/ace/manifest.m3u8?infohash={id}")).await;
     let playback = start.headers()[header::LOCATION]
         .to_str()
         .unwrap()
@@ -925,7 +736,7 @@ async fn ace_hls_returns_404_after_a_segment_leaves_the_native_window() {
     }
 
     assert_eq!(
-        app.oneshot(Request::get(old_segment).body(Body::empty()).unwrap())
+        app.oneshot(get_request(old_segment, None))
             .await
             .unwrap()
             .status(),
