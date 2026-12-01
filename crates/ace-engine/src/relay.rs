@@ -1416,6 +1416,10 @@ fn parse_path_name(raw: &str) -> Option<String> {
     while at < bytes.len() {
         if bytes[at] == b'%' {
             let hex = raw.get(at + 1..at + 3)?;
+            // `from_str_radix` alone would accept a sign (`%+1`), so check the digits first.
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             out.push(u8::from_str_radix(hex, 16).ok()?);
             at += 3;
         } else {

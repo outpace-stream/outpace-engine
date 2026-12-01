@@ -1129,7 +1129,12 @@ fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>, ResolveError> {
         let line_end = find_crlf(body).ok_or(ResolveError::Catalog("bad chunk size"))?;
         let size_line = std::str::from_utf8(&body[..line_end])
             .map_err(|_| ResolveError::Catalog("bad chunk size"))?;
-        let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16)
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        // `from_str_radix` alone would accept a sign (`+3`), so check the digits first.
+        if !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ResolveError::Catalog("bad chunk size"));
+        }
+        let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| ResolveError::Catalog("bad chunk size"))?;
         body = &body[line_end + 2..];
 
@@ -2588,6 +2593,13 @@ mod tests {
     fn http_response_body_decodes_chunked_catalog_response() {
         let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n4\r\ndefg\r\n0\r\n\r\n";
         assert_eq!(http_response_body(response).unwrap(), b"abcdefg");
+    }
+
+    #[test]
+    fn http_response_body_rejects_signed_chunk_size() {
+        let response =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+3\r\nabc\r\n0\r\n\r\n";
+        assert!(http_response_body(response).is_err());
     }
 
     #[test]
