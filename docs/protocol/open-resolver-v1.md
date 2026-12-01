@@ -619,10 +619,11 @@ outcomes:
 |---|---|---|---|
 | found | `200` | `found` | A record set that passed the resolver's own checks. |
 | not found | `404` | `not_found` | **Definitive**: every source the resolver consults answered and none has the name. Includes `negative_ttl`. |
-| unavailable | `503` | `unavailable` | The resolver cannot answer definitively now, for example because an upstream timed out or failed. Includes `Retry-After`. |
+| unavailable | `503` | `unavailable` | The resolver cannot answer definitively now because it is itself overloaded or shutting down. Includes `Retry-After`. |
+| unavailable (relay) | `504` | `unavailable` | A relay works, but its sources gave no answer for this lookup (they failed or timed out). Includes `"reason": "upstream_unavailable"` and `retry_after` 0, no `Retry-After` ([§8](#8-relay-behaviour)). |
 
-A resolver that has no answer while one of its sources is unreachable answers `503`,
-not `404`. A not-found answer is a promise that asking again before `negative_ttl`
+A resolver that has no answer while one of its sources is unreachable answers `503`
+(`504` for a relay, whose sources are its upstreams), not `404`. A not-found answer is a promise that asking again before `negative_ttl`
 expires will not help.
 
 A resolver never returns a record set that fails the checks a client would run. Data
@@ -1284,7 +1285,8 @@ other relays.
   every upstream answered definitively (its `negative_ttl` is at most the smallest
   upstream one). Otherwise unavailable, unless a stale cached answer is still within
   every expiry and the stale limits of [§7.2](#72-source-chain); it is then served with
-  `"stale": true` and `ttl` 0.
+  `"stale": true` and `ttl` 0. A relay never caches such an answer from its own
+  upstream ([§7.2](#72-source-chain)), so a relay chain cannot extend the stale limit.
 - **Whose failure.** An unavailable answer caused by the relay's sources (they failed,
   timed out, refused, rate-limited the relay, or gave answers it could not use) is a
   `504` with `"reason": "upstream_unavailable"` and no `Retry-After`: the relay works, and
@@ -1292,8 +1294,9 @@ other relays.
   `Retry-After`, and `429`, for its own overload: its own queue, its rate limit for the
   caller, its own shutdown. It never passes an upstream's `429` or `Retry-After` on; it
   backs off that upstream itself. A relay answers within a bounded time, shorter than a
-  client's own request deadline, so its `504` arrives before the client gives up on it. A relay never caches such an answer from its own
-  upstream ([§7.2](#72-source-chain)), so a relay chain cannot extend the stale limit.
+  client's own request deadline, so its `504` arrives before the client gives up on it.
+  A current answer's `Cache-Control` carries the relay's effective `stale-if-error`: the
+  delivering source's window, at most 7 days, never past the answer's signed expiry.
 - **Fetch times.** A relay records when it fetched each cached answer and measures its
   stale limits from that time, never from when it last served the answer.
 - **Bounded.** The cache is bounded in entries and bytes, and batch fan-out to

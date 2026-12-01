@@ -130,6 +130,9 @@ struct Inner {
     /// The open private directory, or `None` when it could not be opened.
     dir: Mutex<Option<PrivateDir>>,
     write_failed: AtomicBool,
+    /// Files written, for tests.
+    #[cfg(all(test, unix))]
+    writes: std::sync::atomic::AtomicUsize,
 }
 
 /// The cache; disabled (stores nothing) with a capacity of 0.
@@ -154,6 +157,8 @@ impl Cache {
             state: Mutex::default(),
             dir: Mutex::new(None),
             write_failed: AtomicBool::new(false),
+            #[cfg(all(test, unix))]
+            writes: std::sync::atomic::AtomicUsize::new(0),
         });
         if let Some(dir) = dir {
             match PrivateDir::open(&resolve_ancestors(dir), LOCK_FILE) {
@@ -221,6 +226,14 @@ impl Cache {
         if let Some(inner) = &self.0 {
             inner.write();
         }
+    }
+
+    /// How many times the file was written (Unix only, as the file is).
+    #[cfg(all(test, unix))]
+    pub(super) fn writes(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |inner| inner.writes.load(Ordering::Relaxed))
     }
 
     /// Whether the cache holds the directory's lock and writes the file (Unix only: the
@@ -314,24 +327,38 @@ impl Inner {
             }
             state.write_scheduled = true;
         }
-        let inner = Arc::clone(self);
-        let write = move || loop {
+        // One write: take the snapshot's changes, write, and say whether more came meanwhile.
+        let once = |inner: &Inner| -> bool {
             inner.state.lock().unwrap().dirty = false;
             inner.write();
             let mut state = inner.state.lock().unwrap();
-            if !state.dirty {
-                state.write_scheduled = false;
-                return;
+            if state.dirty {
+                return true;
             }
+            state.write_scheduled = false;
+            false
         };
+        let inner = Arc::clone(self);
         match tokio::runtime::Handle::try_current() {
+            // Every write, the first and each follow-up, waits WRITE_DELAY first, so a steady
+            // stream of changes costs at most one write per WRITE_DELAY.
             Ok(handle) => {
                 handle.spawn(async move {
-                    tokio::time::sleep(WRITE_DELAY).await;
-                    let _ = tokio::task::spawn_blocking(write).await;
+                    loop {
+                        tokio::time::sleep(WRITE_DELAY).await;
+                        let writer = Arc::clone(&inner);
+                        match tokio::task::spawn_blocking(move || once(&writer)).await {
+                            Ok(true) => continue,
+                            Ok(false) => return,
+                            Err(_) => {
+                                inner.state.lock().unwrap().write_scheduled = false;
+                                return;
+                            }
+                        }
+                    }
                 });
             }
-            Err(_) => write(),
+            Err(_) => while once(&inner) {},
         }
     }
 
@@ -353,6 +380,8 @@ impl Inner {
             out
         };
         let limit = HEADER.len() + self.max_bytes + self.capacity * ENTRY_OVERHEAD;
+        #[cfg(all(test, unix))]
+        self.writes.fetch_add(1, Ordering::Relaxed);
         match dir.write(FILE, snapshot.as_bytes(), limit) {
             Ok(()) => self.write_failed.store(false, Ordering::Relaxed),
             Err(failure) => {

@@ -328,7 +328,13 @@ async fn catalog_answers_are_the_relays_own_and_cached() {
     assert_eq!(first.body["stale"], false);
     assert_eq!(
         header(&first, "cache-control"),
-        Some(format!("private, max-age={}", CATALOG_TTL.as_secs()).as_str())
+        Some(
+            format!(
+                "private, max-age={}, stale-if-error={STALE_LIMIT}",
+                CATALOG_TTL.as_secs()
+            )
+            .as_str()
+        )
     );
     let etag = header(&first, "etag").unwrap().to_owned();
     assert!(etag.starts_with('"') && etag.ends_with('"'));
@@ -1968,4 +1974,290 @@ async fn a_namespace_an_upstream_adds_is_offered_after_its_info_refreshes() {
     assert!(until(false).await, "infohashes were never refused");
     wide.store(true, Ordering::SeqCst);
     assert!(until(true).await, "the added namespace was never offered");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn restored_content_ids_need_the_current_attestation_key() {
+    let dir = std::env::temp_dir().join(format!(
+        "outpace-relay-rekey-{:016x}",
+        rand::random::<u64>()
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let open = |seed: [u8; 32], dir: &std::path::Path| {
+        Relay::new(
+            &settings().with_attestation_seed(seed),
+            Arc::default(),
+            Some(catalog_with(vector_payload(), Arc::clone(&calls))),
+            Some(dir),
+        )
+    };
+    let first = Arc::new(open([2; 32], &dir));
+    assert_eq!(
+        get(
+            &first,
+            &format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID))
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    first.cache.flush();
+    drop(first);
+    let reopen_with = |seed: [u8; 32]| {
+        let dir = dir.clone();
+        async move {
+            for _ in 0..100 {
+                let relay = open(seed, &dir);
+                if relay.cache.is_persistent() {
+                    return relay;
+                }
+                drop(relay);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("the cache directory stayed locked");
+        }
+    };
+    // A rotated key: the answer kept under the old one is dropped, to be fetched and attested
+    // again.
+    let rotated = reopen_with([3; 32]).await;
+    assert_eq!(rotated.cache.len(), 0);
+    drop(rotated);
+    // The same key: it is restored.
+    let same = reopen_with([2; 32]).await;
+    assert_eq!(same.cache.len(), 1);
+    drop(same);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn info_asks_the_upstreams_again() {
+    let wide = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = Arc::clone(&wide);
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let state = Arc::clone(&state);
+        async move {
+            let namespaces = if state.load(Ordering::SeqCst) {
+                serde_json::json!(["acestream", "btih"])
+            } else {
+                serde_json::json!(["acestream"])
+            };
+            let body = if request.uri().path() == "/v1/info" {
+                serde_json::json!({"protocol": "open-resolver", "version": 1, "namespaces": namespaces})
+            } else {
+                serde_json::json!({"error": {"code": "not_found"}})
+            };
+            axum::response::Response::builder()
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind(loopback()).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    // Only `/v1/info` is ever asked of this relay.
+    let relay = relay(&settings(), &[addr], None);
+    let until = |wanted: serde_json::Value| {
+        let relay = Arc::clone(&relay);
+        async move {
+            for _ in 0..100 {
+                if get(&relay, "/v1/info").await.body["namespaces"] == wanted {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            false
+        }
+    };
+    assert!(until(serde_json::json!(["acestream"])).await);
+    wide.store(true, Ordering::SeqCst);
+    assert!(until(serde_json::json!(["btih", "acestream"])).await);
+}
+
+#[tokio::test]
+async fn every_via_field_line_counts() {
+    // An upstream that would answer, if the loop guard let the lookup through.
+    let name = content_id(PLACEHOLDER_ID);
+    let answer = bare(&name);
+    let fake = Fake::start(move |_| found(&answer, 300)).await;
+    let relay = relay(&settings(), &[fake.addr], None);
+    let path = format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID));
+    let send = |lines: Vec<String>| {
+        let (relay, path) = (Arc::clone(&relay), path.clone());
+        async move {
+            let mut request =
+                axum::http::Request::get(&path).header("authorization", format!("Bearer {TOKEN}"));
+            for line in lines {
+                request = request.header("open-resolver-via", line);
+            }
+            let response = relay
+                .router()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (
+                status,
+                body["error"]["code"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        }
+    };
+    // This relay's id on a second field line is still a loop.
+    let looped = send(vec!["0000000000000001".into(), relay.id.to_string()]).await;
+    assert_eq!(looped, (StatusCode::LOOP_DETECTED, "loop_detected".into()));
+    // A malformed second line stops forwarding, like a list at the limit.
+    let malformed = send(vec!["0000000000000001".into(), "not-a-relay-id".into()]).await;
+    assert!(!matches!(malformed.1.as_str(), "loop_detected"));
+    let lines = send(vec![
+        "0000000000000001,0000000000000002".into(),
+        "0000000000000003,0000000000000004".into(),
+    ])
+    .await;
+    assert_eq!(lines.0, StatusCode::LOOP_DETECTED);
+    assert_eq!(lines.1, "hop_limit");
+}
+
+#[test]
+fn if_none_match_reads_quoted_entity_tags() {
+    let headers = |value: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(value).unwrap());
+        headers
+    };
+    let etag = "\"abc\"";
+    assert!(none_match(&headers("\"abc\""), etag));
+    assert!(none_match(&headers("W/\"abc\""), etag));
+    assert!(none_match(&headers("\"x,y\", W/\"abc\""), etag));
+    assert!(none_match(&headers("*"), etag));
+    // A comma inside a tag is part of it; `*` counts only as the whole value.
+    assert!(!none_match(&headers("\"abc,def\""), etag));
+    assert!(!none_match(&headers("\"x\", *"), etag));
+    assert!(!none_match(&headers("abc"), etag));
+    assert_eq!(
+        entity_tags("\"a,b\" , W/\"c\""),
+        Some(vec!["\"a,b\"", "\"c\""])
+    );
+    assert_eq!(entity_tags("\"a\" \"b\""), None);
+}
+
+#[tokio::test]
+async fn current_answers_say_how_long_they_may_serve_after_errors() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let relay = relay(
+        &settings(),
+        &[],
+        Some(catalog_with(vector_payload(), calls)),
+    );
+    let path = format!("/v1/resolve/{}", content_id(PLACEHOLDER_ID));
+    let reply = get(&relay, &path).await;
+    let control = header(&reply, "cache-control").unwrap().to_owned();
+    assert!(
+        control.contains(&format!("stale-if-error={STALE_LIMIT}")),
+        "{control}"
+    );
+    // The same on a `304`.
+    let request = axum::http::Request::get(&path)
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("if-none-match", header(&reply, "etag").unwrap())
+        .body(Body::empty())
+        .unwrap();
+    let response = relay.router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    let control = response.headers()["cache-control"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(control.contains("stale-if-error="), "{control}");
+    // An upstream's shorter window is passed on.
+    let name = content_id(OTHER_ID);
+    let answer = bare(&name);
+    let fake = Fake::start(move |_| {
+        found(&answer, 300).header("cache-control", "private, max-age=300, stale-if-error=60")
+    })
+    .await;
+    let relay = relay_with(&[fake.addr]);
+    let reply = get(&relay, &format!("/v1/resolve/{name}")).await;
+    let control = header(&reply, "cache-control").unwrap();
+    assert!(control.contains("stale-if-error=60"), "{control}");
+}
+
+fn relay_with(upstream: &[SocketAddr]) -> Arc<Relay> {
+    relay(&settings(), upstream, None)
+}
+
+test_clock!(BATCH_EXPIRY_NOW);
+
+#[tokio::test]
+async fn a_batch_row_whose_signature_expired_meanwhile_is_unavailable() {
+    let payload = vector_payload();
+    let catalog: CatalogFetch = Arc::new(move |_| {
+        let payload = payload.clone();
+        Box::pin(async move {
+            // The slow name: the clock moves past the kept answer's expiry meanwhile.
+            BATCH_EXPIRY_NOW.fetch_add(5, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(payload)
+        })
+    });
+    let relay = Arc::new(Relay::with_clock(
+        &settings(),
+        Arc::default(),
+        Some(catalog),
+        None,
+        || BATCH_EXPIRY_NOW.load(Ordering::SeqCst),
+    ));
+    let kept = content_id(PLACEHOLDER_ID);
+    let entry = cache::Entry::new(
+        &bare(&kept),
+        NOW,
+        300,
+        Some(NOW + 2),
+        CATALOG_SOURCE,
+        STALE_LIMIT,
+    );
+    relay.cache.put(set_name(&kept), Arc::new(entry));
+    let slow = content_id(OTHER_ID);
+    let reply = post(&relay, serde_json::json!({ "names": [kept, slow] })).await;
+    let results = reply.body["results"].as_array().unwrap();
+    assert_eq!(results[0]["status"], "unavailable", "{}", reply.body);
+    assert_eq!(results[1]["status"], "found");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_steady_stream_of_changes_writes_at_most_once_per_delay() {
+    let dir =
+        std::env::temp_dir().join(format!("outpace-relay-pace-{:016x}", rand::random::<u64>()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let relay = Arc::new(Relay::new(
+        &settings(),
+        Arc::default(),
+        Some(catalog_with(vector_payload(), calls)),
+        Some(&dir),
+    ));
+    let began = std::time::Instant::now();
+    for index in 1..=60u8 {
+        let id = format!("{:040x}", u128::from(index));
+        get(&relay, &format!("/v1/resolve/{}", content_id(&id))).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let elapsed = began.elapsed();
+    let bound = (elapsed.as_millis() / 50) as usize + 1;
+    assert!(
+        relay.cache.writes() <= bound,
+        "{} writes in {elapsed:?}",
+        relay.cache.writes()
+    );
+    assert!(relay.cache.writes() >= 1);
+    drop(relay);
+    let _ = std::fs::remove_dir_all(&dir);
 }

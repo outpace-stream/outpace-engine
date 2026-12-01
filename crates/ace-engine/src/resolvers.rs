@@ -653,6 +653,22 @@ struct Cache {
 /// An expired answer taken for revalidation: the set, its validator, ttl and stale window.
 type Revalidate = (Box<RecordSet>, String, Duration, Option<Duration>);
 
+/// An expired answer a lookup took for revalidation, put back when the lookup ends without
+/// replacing it, even when the lookup is dropped midway.
+struct HeldForRevalidation<'a> {
+    resolver: &'a Resolver,
+    name: &'a Name,
+    held: Option<Revalidate>,
+}
+
+impl Drop for HeldForRevalidation<'_> {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.resolver.keep_for_revalidation(self.name, Some(held));
+        }
+    }
+}
+
 enum Cached {
     Found {
         set: Box<RecordSet>,
@@ -977,6 +993,14 @@ impl Resolver {
             }
             Some(Cached::NotFound { .. }) | None => None,
         };
+        // Whatever ends this lookup without a new answer (an outage, an early return, or the
+        // lookup being dropped, as at a relay's deadline), the expired answer goes back for
+        // the next lookup to revalidate.
+        let mut revalidate = HeldForRevalidation {
+            resolver: self,
+            name,
+            held: revalidate,
+        };
         let remembered = self.down.remembered();
         if remembered == Remembered::Outage {
             return Outcome::Unavailable(Miss("remembered down"));
@@ -996,7 +1020,10 @@ impl Resolver {
         let Some(url) = self.url(&format!("v1/resolve/{name}")) else {
             return Outcome::Unavailable(Miss("invalid request URL"));
         };
-        let etag = revalidate.as_ref().map(|(_, etag, _, _)| etag.as_str());
+        let etag = revalidate
+            .held
+            .as_ref()
+            .map(|(_, etag, _, _)| etag.as_str());
         // A relay forwarding this lookup names the relays it passed (spec §8).
         let via = crate::relay::forwarded_via();
         let mut request = self.request(&url, etag, api::MAX_RESPONSE_BYTES, deadline);
@@ -1013,7 +1040,6 @@ impl Resolver {
                         self.label
                     );
                 }
-                self.keep_for_revalidation(name, revalidate);
                 return Outcome::Unavailable(Miss("unreachable"));
             }
         };
@@ -1031,6 +1057,8 @@ impl Resolver {
         match outcome {
             api::Outcome::Found(found) => {
                 self.down.clear();
+                // A new answer replaces the expired one.
+                revalidate.held = None;
                 let api::Found {
                     set,
                     ttl,
@@ -1046,7 +1074,7 @@ impl Resolver {
             }
             api::Outcome::NotModified { ttl } => {
                 self.down.clear();
-                let Some((set, etag, given, given_window)) = revalidate else {
+                let Some((set, etag, given, given_window)) = revalidate.held.take() else {
                     return Outcome::Unavailable(Miss("304 without a cached answer"));
                 };
                 // The 304's fresh `max-age` and `stale-if-error`, else what the answer had.
@@ -1059,6 +1087,7 @@ impl Resolver {
             }
             api::Outcome::NotFound { ttl } => {
                 self.down.clear();
+                revalidate.held = None;
                 if !ttl.is_zero() {
                     self.cache.lock().unwrap().put(
                         name.clone(),
@@ -1085,7 +1114,6 @@ impl Resolver {
             // sources being down for one name says nothing about the relay for the next one.
             api::Outcome::Unavailable(why) if why.is_per_lookup() => {
                 self.down.abandon_retry(epoch);
-                self.keep_for_revalidation(name, revalidate);
                 if why != api::Unavailable::Loop {
                     return Outcome::Unavailable(UPSTREAM_MISS);
                 }
@@ -1099,7 +1127,6 @@ impl Resolver {
                 Outcome::Unavailable(LOOP_MISS)
             }
             api::Outcome::Unavailable(why) => {
-                self.keep_for_revalidation(name, revalidate);
                 let new = match why {
                     api::Unavailable::Busy { retry_after } => {
                         self.down.note_for(epoch, retry_after.unwrap_or_default())

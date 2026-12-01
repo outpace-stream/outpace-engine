@@ -678,3 +678,33 @@ async fn recovery_never_replaces_a_newer_cached_answer() {
     let kept = resolver.cache.lock().unwrap().take(&name);
     assert!(matches!(kept, Some(Cached::Found { etag: Some(etag), .. }) if etag == "\"newer\""));
 }
+
+#[tokio::test]
+async fn a_lookup_dropped_midway_puts_its_expired_answer_back() {
+    let name = format!("acestream:{PLACEHOLDER_ID}");
+    let answer = bare(&name);
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = Arc::clone(&slow);
+    let fake = Fake::start(move |_| {
+        let mut reply = found(&answer, 1).header("etag", "\"v1\"");
+        if state.load(Ordering::SeqCst) {
+            reply.delay = Duration::from_secs(5);
+        }
+        reply
+    })
+    .await;
+    let resolvers = Resolvers::new(&fake.settings(""));
+    payload_of(resolve(&resolvers, &content_id()).await);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    slow.store(true, Ordering::SeqCst);
+    // A relay's deadline drops the lookup while it waits on the resolver.
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(200),
+        resolve(&resolvers, &content_id()),
+    )
+    .await;
+    assert!(dropped.is_err());
+    let resolver = resolvers.iter().next().unwrap();
+    let kept = resolver.cache.lock().unwrap().take(&content_id());
+    assert!(matches!(kept, Some(Cached::Found { etag: Some(etag), .. }) if etag == "\"v1\""));
+}

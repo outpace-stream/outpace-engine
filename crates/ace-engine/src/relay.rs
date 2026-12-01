@@ -210,6 +210,7 @@ impl Relay {
         clock: fn() -> u64,
     ) -> Self {
         let key = settings.attestation.clone();
+        let own_key = key.as_ref().map(|key| key.public());
         let restore_resolvers = Arc::clone(&resolvers);
         let has_catalog = catalog.is_some();
         let restore = move |set: &RecordSet, fetched: u64, ttl: u64, source: u64, limit: u64| {
@@ -219,6 +220,17 @@ impl Relay {
                 source,
                 stale_limit: limit,
             };
+            // With an attestation key, a content-id answer is served only as this relay
+            // attests it now: one kept without (or under a rotated key) is dropped and fetched
+            // again, rather than served without the current key's attestation.
+            if let (Some(public), Name::AceStream(_)) = (own_key, &set.name) {
+                let attested = set.chain.iter().any(|record| {
+                    matches!(record, ChainRecord::Attestation(attestation) if attestation.key == public)
+                });
+                if !attested && set.chain.len() < MAX_ATTESTATIONS {
+                    return None;
+                }
+            }
             restorable(&restore_resolvers, has_catalog, set, kept, clock())
         };
         let cache = Cache::open(
@@ -924,32 +936,47 @@ struct Via {
 }
 
 impl Via {
-    fn parse(value: Option<&HeaderValue>) -> Self {
-        let Some(value) = value else {
+    /// Every `Open-Resolver-Via` field line counts, as one comma-separated list (RFC 9110
+    /// §5.3). A malformed value or too many relays stop forwarding; ids that look valid still
+    /// count for loop detection.
+    fn parse(headers: &HeaderMap) -> Self {
+        let mut lines = headers
+            .get_all(ace_swarm::http_fetch::VIA_HEADER)
+            .iter()
+            .peekable();
+        if lines.peek().is_none() {
             return Self {
                 list: String::new(),
                 count: 0,
                 exhausted: false,
             };
-        };
-        let text = value.to_str().unwrap_or_default();
-        let ids: Vec<&str> = text.split(',').map(str::trim).collect();
-        let valid = text.len() <= MAX_VIA * 18
-            && ids.len() <= MAX_VIA
-            && ids
-                .iter()
-                .all(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()));
-        if !valid {
-            return Self {
-                list: String::new(),
-                count: MAX_VIA,
-                exhausted: true,
-            };
         }
+        let mut ids: Vec<&str> = Vec::new();
+        let mut valid = true;
+        let mut length = 0;
+        for line in lines {
+            let Ok(text) = line.to_str() else {
+                valid = false;
+                continue;
+            };
+            length += text.len() + 1;
+            for id in text.split(',').map(str::trim) {
+                if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if ids.len() < MAX_VIA + 1 {
+                        ids.push(id);
+                    } else {
+                        valid = false;
+                    }
+                } else {
+                    valid = false;
+                }
+            }
+        }
+        let valid = valid && length <= MAX_VIA * 18 + 1 && ids.len() <= MAX_VIA;
         Self {
             list: ids.join(","),
-            count: ids.len(),
-            exhausted: ids.len() >= MAX_VIA,
+            count: if valid { ids.len() } else { MAX_VIA },
+            exhausted: !valid || ids.len() >= MAX_VIA,
         }
     }
 
@@ -1083,6 +1110,9 @@ async fn handle(State(relay): State<Arc<Relay>>, request: Request) -> Response {
     }
     // `/v1/info` reveals no names and needs no token (spec §5.6).
     if let Route::Info = route {
+        // A downstream relay learns what this one serves here: refresh what the upstreams
+        // serve first (throttled), so a namespace an upstream added shows up.
+        relay.refresh_info();
         let info = info_document(&relay.namespaces(), relay.key.as_deref());
         return respond(StatusCode::OK, "no-cache", info);
     }
@@ -1095,7 +1125,7 @@ async fn handle(State(relay): State<Arc<Relay>>, request: Request) -> Response {
         Ok(caller) => caller,
         Err(denied) => return unauthorized(denied),
     };
-    let via = Via::parse(request.headers().get(ace_swarm::http_fetch::VIA_HEADER));
+    let via = Via::parse(request.headers());
     if via.names(&relay.id) {
         return error(
             StatusCode::LOOP_DETECTED,
@@ -1124,7 +1154,7 @@ async fn handle(State(relay): State<Arc<Relay>>, request: Request) -> Response {
                 return rate_limited(wait);
             }
             let answer = relay.lookup(&name, &via).await;
-            single(&name, answer, request.headers())
+            single(&name, answer, request.headers(), (relay.clock)())
         }
         Route::Batch => {
             let (parts, body) = request.into_parts();
@@ -1193,23 +1223,68 @@ fn per_lookup_body(name: &Name, reason: &str) -> String {
     body.to_string()
 }
 
-/// Whether `If-None-Match` matches `etag`: `*`, or any listed tag by weak comparison
-/// (RFC 9110 §13.1.2), so `W/"x"` matches `"x"`.
+/// Whether `If-None-Match` matches `etag` (RFC 9110 §13.1.2): a field value that is exactly
+/// `*`, or any listed entity tag by weak comparison, so `W/"x"` matches `"x"`. Entity tags are
+/// read as quoted strings, so a comma inside one is part of the tag; a malformed list matches
+/// nothing.
 fn none_match(request: &HeaderMap, etag: &str) -> bool {
-    let opaque = |tag: &str| tag.trim().trim_start_matches("W/").to_owned();
-    let ours = opaque(etag);
+    let ours = etag.trim().trim_start_matches("W/");
     request
         .get_all(header::IF_NONE_MATCH)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|tag| tag.trim() == "*" || opaque(tag) == ours)
+        .any(|value| {
+            value.trim() == "*" || entity_tags(value).is_some_and(|tags| tags.contains(&ours))
+        })
 }
 
-fn single(name: &Name, answer: Answer, request: &HeaderMap) -> Response {
+/// The opaque tags (quotes included) of an `If-None-Match` list, or `None` when malformed.
+fn entity_tags(value: &str) -> Option<Vec<&str>> {
+    let mut tags = Vec::new();
+    let mut rest = value;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', ',']);
+        if rest.is_empty() {
+            return Some(tags);
+        }
+        rest = rest.strip_prefix("W/").unwrap_or(rest);
+        let body = rest.strip_prefix('"')?;
+        let end = body.find('"')?;
+        tags.push(&rest[..end + 2]);
+        rest = &body[end + 1..];
+        // Tags are separated by a comma, with optional whitespace.
+        let after = rest.trim_start_matches([' ', '\t']);
+        if !after.is_empty() && !after.starts_with(',') {
+            return None;
+        }
+        rest = after;
+    }
+}
+
+/// How long after `ttl` (from `now`) a client may use `entry` once this relay fails: its
+/// stale limit, never past its signed expiry.
+fn stale_if_error(entry: &cache::Entry, ttl: u64, now: u64) -> u64 {
+    let limit = entry.stale_limit.min(STALE_LIMIT);
+    match entry.expires_at {
+        Some(x) => limit.min(x.saturating_sub(now.saturating_add(ttl))),
+        None => limit,
+    }
+}
+
+fn single(name: &Name, answer: Answer, request: &HeaderMap, now: u64) -> Response {
     match answer {
         Answer::Found { entry, ttl, stale } => {
-            let cache_control = HeaderValue::from_str(&format!("private, max-age={ttl}")).unwrap();
+            // A current answer says how long it may serve after errors (spec §7.2); a stale one
+            // is used once, so it says nothing more.
+            let cache_control = if stale {
+                format!("private, max-age={ttl}")
+            } else {
+                format!(
+                    "private, max-age={ttl}, stale-if-error={}",
+                    stale_if_error(&entry, ttl, now)
+                )
+            };
+            let cache_control = HeaderValue::from_str(&cache_control).unwrap();
             let etag = HeaderValue::from_str(&entry.etag).unwrap();
             // A stale answer is never confirmed as current with a `304`.
             let revalidated = !stale && none_match(request, &entry.etag);
@@ -1378,11 +1453,16 @@ async fn batch(
         .collect()
         .await;
     let encoded = tokio::time::Instant::now();
+    let now = (relay.clock)();
     let rows = parsed
         .iter()
         .zip(answers)
         .map(|(name, (answer, answered))| {
             let full = match answer {
+                // An answer whose signature expired while the batch ran is no longer usable.
+                Answer::Found { entry, .. } if entry.expires_at.is_some_and(|x| now >= x) => {
+                    per_lookup_body(name, "upstream_unavailable")
+                }
                 Answer::Found { entry, ttl, stale } => {
                     // The ttl counts down while the rest of the batch runs: never present an
                     // answer as reusable for longer than it was when the batch is sent.

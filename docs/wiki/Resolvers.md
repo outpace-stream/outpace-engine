@@ -319,8 +319,11 @@ OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
 - **Limits.** Each token may look up `OUTPACE_RESOLVER_RATE` names a minute (default 120);
   every name in a batch counts, and over the limit the relay answers `429` with
   `Retry-After`. Batches hold at most 32 names in at most 16 KiB, sent within 10 seconds.
-- **Time.** One lookup, waiting for a free slot included, gets an answer within 6.5 seconds,
-  `504` at worst, so a client's normal 8-second request never gives up on the relay first.
+- **Time.** One lookup, waiting for a free slot included, gets an answer within 6.5 seconds
+  (plus at most 250 ms of bookkeeping), so a client's normal 8-second request never gives up
+  on the relay first. If all its lookup slots stay busy for that long, the answer is `503`
+  with `Retry-After` (the relay itself is overloaded); if its sources fail or don't answer in
+  time, it is `504 upstream_unavailable`, about that lookup only.
   The one shorter wait is the first request after a client skipped the relay for a while,
   which gets 2 seconds and may time out on a slow lookup. A batch gets at most 40 seconds;
   names not answered by then come back unavailable.
@@ -379,7 +382,8 @@ OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
   still configured and still trusted for them. Where that private directory isn't available
   (Windows), or can't be opened, answers are kept in memory only and a restart starts empty.
 - A source's `stale-if-error` limits how long its answers may be served stale; without one,
-  the limit is 7 days.
+  the limit is 7 days. The relay tells its own clients the same limit in `Cache-Control`
+  (`stale-if-error=`), never past the answer's signed expiry.
 - A kept answer is served while its `ttl` lasts. After that, it is served **stale**
   (`"stale": true`, `ttl` 0) only when the source that gave it is unavailable, for at most 7
   days after its `ttl` ran out, and never once a signature in it has expired.
