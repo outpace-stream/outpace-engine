@@ -38,16 +38,16 @@ pub(super) fn native_stream_id<'a>(
         return crate::key_names::engine_id(id).map(Cow::Owned);
     }
     if let Some(hex) = id.strip_prefix("ih:") {
-        return ace_normalized_hex_id(hex)
+        return normalize_hex40(hex)
             .map(Cow::Owned)
             .ok_or("ih: requires a 40-character hexadecimal infohash");
     }
     if let Some(hex) = id.strip_prefix("cid:") {
-        return ace_normalized_hex_id(hex)
+        return normalize_hex40(hex)
             .map(|hex| Cow::Owned(format!("cid:{hex}")))
             .ok_or("cid: requires a 40-character hexadecimal content id");
     }
-    Ok(match ace_normalized_hex_id(id) {
+    Ok(match normalize_hex40(id) {
         Some(hex) => Cow::Owned(format!("cid:{hex}")),
         None => Cow::Borrowed(id),
     })
@@ -57,7 +57,7 @@ pub(super) fn native_stream_id<'a>(
 /// originating in compat sessions whose internal infohash key has no prefix.
 pub(super) fn native_public_stream_id<'a>(network: &str, id: &'a str) -> Cow<'a, str> {
     if network == "ace" {
-        if let Some(hex) = ace_normalized_hex_id(id) {
+        if let Some(hex) = normalize_hex40(id) {
             return Cow::Owned(format!("ih:{hex}"));
         }
     }
