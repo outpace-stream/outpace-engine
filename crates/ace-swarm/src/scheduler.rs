@@ -490,6 +490,11 @@ impl ActivePeers {
         }
     }
 
+    /// Latest complete window advertised by this peer.
+    pub(crate) fn observed_window(&self, id: u64) -> Option<(u64, u64)> {
+        self.peers.get(&id)?.observed_bounds
+    }
+
     /// Bounds advertised by currently unchoked peers; invalid signed windows stay unknown.
     pub fn coverage_bounds(&self) -> Option<(u64, u64)> {
         self.peers

@@ -1025,6 +1025,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
             addr: candidate,
             peer_id: 4,
             replacement: None,
+            probe: false,
             inbound: false,
             write: Box::pin(async move {
                 wait.await.unwrap();
@@ -1042,6 +1043,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
                         yourip: None,
                     },
                     permit: admission.acquire().await,
+                    deferred: Vec::new(),
                 })
             }),
         });

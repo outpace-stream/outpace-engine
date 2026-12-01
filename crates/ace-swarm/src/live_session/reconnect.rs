@@ -28,14 +28,14 @@ struct Candidate {
     failures: u32,
     admissions: u64,
     explorations: u64,
+    last_probe: Option<Instant>,
     retry_at: Instant,
     /// Set for a peer that served bytes failing source verification; no later
     /// retry bookkeeping may make it eligible before this.
     rejected_until: Option<Instant>,
     /// Set by [`SessionCandidates::cool_down`] (#601): a window behind the live edge.
     /// Like a rejection, later retry bookkeeping (a productive-output reset, say) cannot
-    /// make the peer eligible before it; only [`SessionCandidates::release_cool_down`]
-    /// lifts it.
+    /// make the peer eligible before it.
     held_until: Option<Instant>,
 }
 
@@ -117,6 +117,7 @@ impl SessionCandidates {
             failures: 0,
             admissions: 0,
             explorations: 0,
+            last_probe: None,
             retry_at: rejected_until.unwrap_or(now),
             rejected_until,
             held_until: None,
@@ -222,32 +223,30 @@ impl SessionCandidates {
         }
     }
 
-    /// End a [`Self::cool_down`] early: the peer may be dialled from `now`. A rejection
-    /// cooldown still holds.
-    pub(super) fn release_cool_down(&mut self, addr: SocketAddrV4, now: Instant) {
-        if let Some(c) = self.entries.iter_mut().find(|c| c.addr == addr) {
-            c.held_until = None;
-            if c.retry_at > now {
-                c.retry_after(now);
-            }
-        }
-    }
-
-    /// Whether some candidate may be dialled now that the pool could take: permitted by
-    /// the peer policy, not pending, and not on the host of an `active` upstream (one
-    /// host, one pool connection), so a freed slot has somewhere to go.
-    pub(super) fn has_untried(
+    /// Full-pool exploration survives productive output, which resets ordinary refill
+    /// exploration. Try the least recently probed independent endpoint first.
+    pub(super) fn next_probe(
         &self,
         now: Instant,
-        active: &HashSet<SocketAddrV4>,
-        pending: &HashSet<SocketAddrV4>,
-    ) -> bool {
-        self.entries.iter().any(|c| {
-            c.retry_at <= now
-                && !pending.contains(&c.addr)
-                && !active.iter().any(|a| a.ip() == c.addr.ip())
-                && self.policy.permits(c.addr)
-        })
+        round_start: Instant,
+        inactive_host: impl Fn(SocketAddrV4) -> bool,
+    ) -> Option<SocketAddrV4> {
+        self.entries
+            .iter()
+            .filter(|c| {
+                c.retry_at <= now
+                    && c.last_probe.is_none_or(|last| last < round_start)
+                    && self.policy.permits(c.addr)
+                    && inactive_host(c.addr)
+            })
+            .min_by_key(|c| (c.last_probe, c.kind))
+            .map(|c| c.addr)
+    }
+
+    pub(super) fn mark_probed(&mut self, addr: SocketAddrV4, now: Instant) {
+        if let Some(candidate) = self.entries.iter_mut().find(|c| c.addr == addr) {
+            candidate.last_probe = Some(now);
+        }
     }
 
     pub(super) fn failed(&mut self, addr: SocketAddrV4, now: Instant) {
@@ -358,25 +357,26 @@ mod tests {
     }
 
     #[test]
-    fn has_untried_skips_pending_cooling_and_active_hosts() {
-        // Candidates learned below are dialable from the moment they are learned.
+    fn probes_skip_active_cooling_and_already_tested_peers_after_output() {
         let now = Instant::now() + Duration::from_secs(1);
-        let other = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 9), 7000);
+        let other = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 7000);
+        let alternative = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 2), 7000);
         let mut candidates = SessionCandidates::default();
         candidates.learn(addr(2), CandidateKind::Pex);
-        let active = HashSet::from([addr(1)]);
-        let none = HashSet::new();
-        assert!(
-            !candidates.has_untried(now, &active, &none),
-            "a second socket on an active upstream's host"
+        candidates.learn(other, CandidateKind::Source);
+        candidates.learn(alternative, CandidateKind::Pex);
+        let inactive = |addr: SocketAddrV4| *addr.ip() != Ipv4Addr::LOCALHOST;
+        assert_eq!(candidates.next_probe(now, now, inactive), Some(other));
+        candidates.mark_probed(other, now);
+        candidates.productive(other);
+        assert_eq!(candidates.next_probe(now, now, inactive), Some(alternative));
+        let next = now + Duration::from_secs(1);
+        assert_eq!(
+            candidates.next_probe(next, next, inactive),
+            Some(alternative)
         );
-        candidates.learn(other, CandidateKind::Pex);
-        assert!(candidates.has_untried(now, &active, &none));
-        assert!(!candidates.has_untried(now, &active, &HashSet::from([other])));
-        candidates.cool_down(other, now + Duration::from_secs(5));
-        assert!(!candidates.has_untried(now, &active, &none));
-        candidates.release_cool_down(other, now);
-        assert!(candidates.has_untried(now, &active, &none));
+        candidates.cool_down(alternative, next + Duration::from_secs(5));
+        assert_eq!(candidates.next_probe(next, next, inactive), Some(other));
     }
 
     #[test]
@@ -393,11 +393,6 @@ mod tests {
         candidates.failed(addr(2), Instant::now());
         let (_, retry_at) = candidates.failure_snapshot(addr(2)).unwrap();
         assert!(retry_at >= until);
-        // Released, ordinary bookkeeping applies again.
-        candidates.release_cool_down(addr(2), Instant::now());
-        candidates.productive(addr(2));
-        let (_, retry_at) = candidates.failure_snapshot(addr(2)).unwrap();
-        assert!(retry_at < until);
     }
 
     #[test]
