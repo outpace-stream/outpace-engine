@@ -731,7 +731,6 @@ impl Resolver {
                 .is_none_or(|info| info.serves(namespace))
     }
 
-    /// The user's trust in this resolver for `namespace`.
     /// Whether content can be fetched from this resolver by its `sha256:` hash: a `key:`
     /// pointer found in the DHT names only the hash (#616). Bundles index names, not hashes.
     pub fn serves_content_hashes(&self) -> bool {
@@ -744,6 +743,7 @@ impl Resolver {
                 .is_none_or(|info| info.serves(Namespace::Sha256))
     }
 
+    /// The user's trust in this resolver for `namespace`.
     pub fn trust(&self, namespace: Namespace) -> Trust {
         if namespace != Namespace::AceStream || self.config.trust.vouches {
             Trust::Trusted

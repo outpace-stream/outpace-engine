@@ -1162,10 +1162,15 @@ here relaxes them.
    send the `get` with a `seq` floor equal to the `seq` it holds when it needs the value
    again: nodes then omit `v`.
 4. The pointer alone is then checked (§7.1 `key:` steps 1 to 4). An expired pointer means the
-   name is not published now: it is a not-found answer from the DHT, not misbehaviour.
+   name is not published now: it is a not-found answer from the DHT, not misbehaviour, unless
+   the client still holds an earlier accepted answer for the name that has not expired (step
+   5), which it MAY use instead.
 5. If the client already accepted a higher `seq` for the name, it keeps using that answer
-   while it has not expired ([§7.2](#72-source-chain)), and fetches nothing.
-6. Otherwise the client fetches the content `h` names, from any source: its own stores, a
+   while it has not expired ([§7.2](#72-source-chain)), and fetches nothing. Such a held
+   answer is a saved copy, not a fresh one: its provenance says so (Outpace reports
+   `saved_age_s`), and it is never stored again as fresh.
+6. Otherwise the client fetches the content `h` names, within a bounded time (Outpace: 10 s,
+   asking every remote source at once), from any source: its own stores, a
    resolver (`GET /v1/resolve/sha256:<hex(h)>`), a bundle, or, for media types with a peer
    retrieval convention, peers under the `b` locator. Each candidate payload is checked
    against `h` before use.
@@ -1173,8 +1178,9 @@ here relaxes them.
    ([§7.3](#73-provenance)), which passes every §7.1 check, sequence memory included, before
    it is used.
 
-A DHT lookup that finds nothing is a not-found answer, with no negative TTL. A DHT the client
-cannot use at all (no network path, an outbound proxy without UDP) is unavailable.
+A DHT lookup that finds nothing among nodes that answered is a not-found answer, with no
+negative TTL. A DHT the client cannot use at all (no socket, no network path, an outbound proxy
+without UDP, no node answering) is unavailable, never not-found.
 
 **Where the DHT sits in a chain.** The publisher writes pointers to the DHT, so it holds the
 newest `seq`; resolvers and relays are caches that may lag, and a bundle is a snapshot.
@@ -1187,9 +1193,12 @@ source, so an older pointer is never used, whichever source delivered it.
 target that handed out write tokens.
 
 - `seq` MUST increase with every new `v`. Unix time in seconds at signing is RECOMMENDED, as
-  BEP 44 suggests: it keeps rising across restarts without being stored. A publisher also
-  stays above every `seq` it signed or saw in the process; if a `put` walk finds a higher
-  `seq` in the DHT (a clock that went back), it signs above it.
+  BEP 44 suggests, and a publisher SHOULD also store the last `seq` it signed and use
+  `max(now, stored + 1)`, so a clock that went back across a restart cannot repeat or lower
+  it. If a `put` walk finds a higher `seq` in the DHT, it signs above it and puts again at
+  once. A publisher MUST NOT sign while its clock is obviously unset (Outpace refuses any time
+  before 2026): the pointer's `x` would already have passed. A label whose `seq` reached
+  `2^53 - 1` cannot be published again under that key.
 - A `put` walk that finds a different `v` under the `seq` about to be written does not write:
   that is a conflict ([§7.1](#71-checking-an-answer) step 7), and the publisher signs a new
   pointer with a higher `seq` instead.
@@ -1283,6 +1292,10 @@ other relays.
   changed. Clients remember the highest `i` per name and attester key and prefer the
   newest attestation, and live mappings SHOULD use an `x` of at most 24 hours. A fresh
   client is still exposed for the remaining validity of any attestation it is shown.
+- **DHT rollback.** A lookup stops after a few agreeing replies, so a handful of Sybil nodes
+  placed near a name's target (about four in Outpace's case) can end a walk early with an older,
+  validly signed pointer. That is a rollback like any other replay: bounded by the old
+  pointer's expiry, and by sequence memory for a client that has seen a newer one.
 - **Key compromise.** v1 has no revocation. An attacker holding a `key:` private key
   can publish a pointer with the maximum `seq`. The owner then moves to a new name. A
   future revision may add a signed revocation record.
@@ -1514,7 +1527,8 @@ contain nothing but these synthetic values.
 | pointer `v` | 1000 bytes (BEP 44) |
 | pointer `seq` | `0 ..= 2^53 - 1` |
 | pointer expiry `x` | at most 30 days (2,592,000 s) ahead, plus `S` |
-| DHT `get` for a `key:` name | bounded in time and queries (Outpace: 8 s, the walk's query cap, stop after 4 agreeing replies) |
+| DHT `get` for a `key:` name | bounded in time and queries (Outpace: 8 s for the pointer, the walk's query cap, stop after 4 agreeing replies) |
+| fetching the content a DHT pointer names | bounded (Outpace: 10 s, all remote sources at once) |
 | DHT republish | well within the ~2 h BEP 44 item lifetime (Outpace: every 45 min) |
 | attestation `a` | 1024 bytes; validity at most 30 days; SHOULD be at most 24 hours for live mappings |
 | attestations per chain | 4 |

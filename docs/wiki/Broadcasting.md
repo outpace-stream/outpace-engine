@@ -310,15 +310,23 @@ off by default.
 - **The label** is 1–64 lowercase letters, digits, `.`, `_` or `-`, starting with a letter or
   digit. It defaults to the broadcast name in lowercase. A broadcast name that isn't a valid
   label (one starting with `_`, say) needs an explicit `key_label`. An empty label (`null` or
-  `""`, or `--key-label ""`) gives the bare `key:<public key>`. A label already in use by another
-  broadcast is refused and logged as `key_label_in_use`.
+  `""`, or `--key-label ""`) gives the bare `key:<public key>`. Two broadcasts never share a
+  label: a label is taken when its broadcast is created and freed when it is deleted. An explicit
+  `key_label` always wins over a default one, whichever broadcast came first. Creating a
+  broadcast whose label is taken fails with `409 key_label_in_use`; two configured profiles
+  whose default labels clash (`Foo` and `foo`) stop startup. A saved broadcast whose label is
+  taken still resumes, without a key name.
 - **Publishing.** While the broadcast is announcing, Outpace signs a pointer to its current
   descriptor and stores it in the BitTorrent DHT ([BEP 44](https://www.bittorrent.org/beps/bep_0044.html)),
   then stores it again every 45 minutes, because DHT nodes drop items after about two hours.
   Each pointer is valid for 2 days and is re-signed once a day. Its sequence number is the
-  current Unix time, kept rising within the process, so a restarted or recreated broadcast
-  always replaces the older pointer. A put no node acknowledges is retried after 30 seconds,
-  doubling up to 45 minutes. One timer per keyed broadcast; nothing else runs.
+  current Unix time, and always above the last one signed: that one is saved per label as
+  `key-name-seq.json` next to the seed, so a restarted or recreated broadcast replaces the older
+  pointer even if the clock went back. If the DHT already holds a higher one (the key used on
+  another machine, or a lost `key-name-seq.json`), Outpace signs above it and stores it again at
+  once. A clock that reads before 2026 is treated as unset: nothing is signed until it is
+  right. A put no node acknowledges is retried after 30 seconds, doubling up to 45 minutes. One
+  timer per keyed broadcast; nothing else runs. Back up `key-name-seq.json` with the seed.
 - **Retrieval.** The DHT holds the pointer only. Viewers fetch the descriptor by its hash from
   your broadcast's peers (outpace broadcasts serve it over the peer wire), or from an
   [open resolver](Resolvers#key-names) that has it. Inbound peer serving must be on, as for any
@@ -339,7 +347,9 @@ curl http://127.0.0.1:6878/broadcast/my-channel/key-name
 ```
 
 `error` is `no_dht_acknowledgement`, `stale_seq`, `seq_conflict` or `put_refused` after a
-failed put. A broadcast without a key name gets `404 key_name_not_configured`. The raw-HTTP
+failed put, `clock_not_set` while the clock reads before 2026, and `seq_exhausted` if the label
+ever reaches the largest sequence number (publishing then stops). An unknown broadcast gets
+`404 broadcast_not_found`, and one without a key name `404 key_name_not_configured`. The raw-HTTP
 `PUT` response also carries `key_name` (`null` without one). Log lines start with `[keyname]`.
 
 ## Watching a broadcast
@@ -379,7 +389,7 @@ Errors use `{"error":{"code":"..."}}`:
 | `403` | `cross_origin` (cross-site browser `POST /broadcast/<name>/register`) |
 | `404` | `broadcasts_disabled`, `source_not_found`, `broadcast_not_found` |
 | `422` | `catalog_disabled_in_private_mode` |
-| `409` | `producer_conflict`, `source_conflict`, `broadcast_options_conflict`, `broadcast_stopping` |
+| `409` | `producer_conflict`, `source_conflict`, `broadcast_options_conflict`, `broadcast_stopping`, `key_label_in_use` |
 | `413`, `415` | `source_request_too_large`, `source_content_type_required` |
 | `500` | `broadcast_persistence_failed`, `broadcast_state_invalid`, `piece_index_exhausted` |
 | `503` | `broadcast_service_stopping`, `broadcast_cleanup_timeout` (retry the `DELETE` later) |

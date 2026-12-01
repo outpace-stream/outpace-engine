@@ -21,7 +21,7 @@
 //! Private peer mode resolves no `key:` name: it uses neither the DHT nor resolvers.
 
 use super::*;
-use crate::key_names::{self, DHT_LOOKUP_BUDGET, RESOLVER_STAGGER};
+use crate::key_names::{self, CONTENT_FETCH_BUDGET, DHT_LOOKUP_BUDGET, RESOLVER_STAGGER};
 use crate::provider::ResolutionProvenance;
 use crate::resolvers::{Resolver, Resolvers, TransportRules, MAX_SOURCES};
 use ace_resolve::chain::Combined;
@@ -47,6 +47,22 @@ pub(super) enum KeyMiss {
     Resolver,
 }
 
+/// A checked payload, and its age when it is the answer accepted earlier for the name (spec
+/// §7.2: a client holding a higher `seq` keeps using it), rather than one fetched now.
+pub(super) struct KeyAnswer {
+    payload: Arc<Vec<u8>>,
+    held_age: Option<Duration>,
+}
+
+impl KeyAnswer {
+    fn fresh(payload: Arc<Vec<u8>>) -> Self {
+        Self {
+            payload,
+            held_age: None,
+        }
+    }
+}
+
 enum KeySource<'a> {
     Dht(&'a AceProvider),
     Resolver {
@@ -56,7 +72,7 @@ enum KeySource<'a> {
 }
 
 impl Source for KeySource<'_> {
-    type Answer = Arc<Vec<u8>>;
+    type Answer = KeyAnswer;
     type Error = KeyMiss;
 
     fn id(&self) -> SourceId {
@@ -79,14 +95,16 @@ impl Source for KeySource<'_> {
         Trust::Untrusted
     }
 
-    async fn resolve(self, name: &Name) -> Outcome<Arc<Vec<u8>>, KeyMiss> {
+    async fn resolve(self, name: &Name) -> Outcome<KeyAnswer, KeyMiss> {
         match self {
             Self::Dht(provider) => provider.dht_key_lookup(name).await,
             Self::Resolver {
                 resolver,
                 resolvers,
             } => match resolver.resolve(resolvers, name).await {
-                Outcome::Found(answer) => Outcome::Found(Arc::new(answer.payload)),
+                Outcome::Found(answer) => {
+                    Outcome::Found(KeyAnswer::fresh(Arc::new(answer.payload)))
+                }
                 Outcome::NotFound { ttl, .. } => Outcome::NotFound {
                     ttl,
                     reason: KeyMiss::Resolver,
@@ -165,15 +183,21 @@ impl AceProvider {
         match Chain::new(&name, entries).resolve(|_, _| Ok(())).await {
             Resolution::Found(Answered { answer, provenance }) => {
                 crate::alog!(
-                    "[keyname] resolved a key name via {}",
-                    provenance.source.as_str()
+                    "[keyname] resolved a key name via {}{}",
+                    provenance.source.as_str(),
+                    if answer.held_age.is_some() {
+                        " (the pointer accepted earlier, still valid)"
+                    } else {
+                        ""
+                    }
                 );
                 Ok((
-                    answer,
+                    answer.payload,
                     ResolutionProvenance {
                         source: provenance.source.as_str(),
                         namespace: Some(Namespace::Key.token()),
-                        saved_age_secs: None,
+                        // A held answer is a saved copy, not a fresh lookup result.
+                        saved_age_secs: answer.held_age.map(|age| age.as_secs()),
                     },
                 ))
             }
@@ -195,7 +219,10 @@ impl AceProvider {
     }
 
     /// The DHT source for `name`.
-    async fn dht_key_lookup(&self, name: &Name) -> Outcome<Arc<Vec<u8>>, KeyMiss> {
+    ///
+    /// Spec §7.4: a DHT the client cannot use (an outbound proxy, no socket, no node answering)
+    /// is unavailable, never a not-found answer; so are replies that all failed their checks.
+    async fn dht_key_lookup(&self, name: &Name) -> Outcome<KeyAnswer, KeyMiss> {
         let Name::Key { key, label } = name else {
             return Outcome::NotApplicable;
         };
@@ -205,10 +232,18 @@ impl AceProvider {
         }
         let label = label.as_deref();
         let salt = label.unwrap_or_default().as_bytes();
-        let Ok(got) =
-            get_mutable_from(self.key_names.nodes(), key, salt, None, DHT_LOOKUP_BUDGET).await
-        else {
-            return Outcome::NotApplicable;
+        let got = match get_mutable_from(self.key_names.nodes(), key, salt, None, DHT_LOOKUP_BUDGET)
+            .await
+        {
+            Ok(got) if got.responded > 0 => got,
+            Ok(_) => {
+                crate::alog!("[keyname] no DHT node answered the lookup");
+                return Outcome::Unavailable(KeyMiss::Dht);
+            }
+            Err(error) => {
+                crate::alog!("[keyname] DHT lookup refused: {error}");
+                return Outcome::Unavailable(KeyMiss::Dht);
+            }
         };
         let Some(item) = got.item else {
             if got.rejected > 0 {
@@ -235,7 +270,7 @@ impl AceProvider {
             // The owner stopped re-signing: the name is not published now.
             Err(VerifyError::Expired) => {
                 return match self.held_key_answer(name, now) {
-                    Some(info) => Outcome::Found(info),
+                    Some(held) => Outcome::Found(held),
                     None => Outcome::NotFound {
                         ttl: None,
                         reason: KeyMiss::Dht,
@@ -255,7 +290,7 @@ impl AceProvider {
             .is_some_and(|held| held > pointer.seq)
         {
             return match self.held_key_answer(name, now) {
-                Some(info) => Outcome::Found(info),
+                Some(held) => Outcome::Found(held),
                 None => Outcome::Unavailable(KeyMiss::Dht),
             };
         }
@@ -284,10 +319,10 @@ impl AceProvider {
                 if !accepted.checked.in_skew_window(now) {
                     self.key_names.hold(set);
                 }
-                Outcome::Found(payload)
+                Outcome::Found(KeyAnswer::fresh(payload))
             }
             Err(Refused::Replay) => match self.held_key_answer(name, now) {
-                Some(info) => Outcome::Found(info),
+                Some(held) => Outcome::Found(held),
                 None => Outcome::Unavailable(KeyMiss::Dht),
             },
             Err(Refused::Conflict) => {
@@ -295,7 +330,7 @@ impl AceProvider {
                     "[keyname] DHT pointer conflicts with an accepted one at the same seq (key misuse?); keeping the accepted one"
                 );
                 match self.held_key_answer(name, now) {
-                    Some(info) => Outcome::Found(info),
+                    Some(held) => Outcome::Found(held),
                     None => Outcome::Unavailable(KeyMiss::Dht),
                 }
             }
@@ -308,17 +343,20 @@ impl AceProvider {
 
     /// The answer last accepted for `name`, checked again now (it may have expired, or a
     /// newer one may have been accepted through another source since).
-    fn held_key_answer(&self, name: &Name, now: u64) -> Option<Arc<Vec<u8>>> {
-        let set = self.key_names.held(name)?;
+    fn held_key_answer(&self, name: &Name, now: u64) -> Option<KeyAnswer> {
+        let (set, age) = self.key_names.held(name)?;
         self.resolvers
             .checker()
             .accept(name, &set, &TransportRules, now, &SourceTrust::default())
             .ok()?;
-        Some(Arc::new(set.content.into_payload()))
+        Some(KeyAnswer {
+            payload: Arc::new(set.content.into_payload()),
+            held_age: Some(age),
+        })
     }
 
-    /// The payload a pointer names, by its hash. Every candidate is checked against the hash
-    /// before it is used or cached.
+    /// The payload a pointer names, by its hash, within [`CONTENT_FETCH_BUDGET`]. Every
+    /// candidate is checked against the hash before it is used or cached.
     async fn key_content(&self, target: &PointerTarget) -> Option<Arc<Vec<u8>>> {
         if &*target.media_type != ACESTREAM_TRANSPORT {
             return None;
@@ -345,21 +383,49 @@ impl AceProvider {
                 }
             }
         }
-        for resolver in self.resolvers.iter() {
-            if !resolver.serves_content_hashes() {
-                continue;
-            }
-            if let Outcome::Found(answer) = resolver.resolve(&self.resolvers, &hash.name()).await {
-                if let Some(payload) = found(answer.payload) {
+        // Everything remote at once, the first payload with the right hash wins, all within
+        // one budget: resolvers by hash, and peers serving the transport under its SHA-1
+        // (outpace broadcasts do), whose bytes are SHA-1 bound to the locator.
+        type Fetch<'f> =
+            std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send + 'f>>;
+        let mut fetches: futures::stream::FuturesUnordered<Fetch<'_>> = self
+            .resolvers
+            .iter()
+            .filter(|resolver| resolver.serves_content_hashes())
+            .map(|resolver| -> Fetch<'_> {
+                let name = hash.name();
+                Box::pin(async move {
+                    match resolver.resolve(&self.resolvers, &name).await {
+                        Outcome::Found(answer) => Some(answer.payload),
+                        _ => None,
+                    }
+                })
+            })
+            .collect();
+        if let Some(locator) = target.locator {
+            fetches.push(Box::pin(async move {
+                self.metadata_transport_via_peers(locator).await.outcome
+            }));
+        }
+        let first = async {
+            use futures::StreamExt;
+            while let Some(fetched) = fetches.next().await {
+                if let Some(payload) = fetched.and_then(found) {
                     return Some(payload);
                 }
             }
+            None
+        };
+        match tokio::time::timeout(CONTENT_FETCH_BUDGET, first).await {
+            Ok(payload) => payload,
+            Err(_) => {
+                crate::alog!(
+                    "[keyname] no source gave the content within {}s",
+                    CONTENT_FETCH_BUDGET.as_secs()
+                );
+                None
+            }
         }
-        // Peers serving the transport under its SHA-1 (outpace broadcasts do). The bytes are
-        // SHA-1 bound to the locator and then SHA-256 bound to the pointer.
-        let locator = target.locator?;
-        let lookup = self.metadata_transport_via_peers(locator).await;
-        found(lookup.outcome?)
     }
 }
 

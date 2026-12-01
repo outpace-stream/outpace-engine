@@ -455,6 +455,18 @@ async fn put_then_get_round_trips_through_the_dht() {
     assert_eq!(got.item, Some(item));
     assert_eq!(got.verified, 3);
     assert_eq!(got.rejected, 0);
+    assert_eq!(got.responded, 3);
+    // No node to ask: nothing responded, which is not the same as an empty DHT.
+    let none = get_mutable_on(
+        &client().await,
+        Nodes::Seeds(Vec::new()),
+        &got.item.as_ref().unwrap().key,
+        SALT,
+        None,
+        BUDGET,
+    )
+    .await;
+    assert_eq!((none.item, none.responded), (None, 0));
 }
 
 #[tokio::test]

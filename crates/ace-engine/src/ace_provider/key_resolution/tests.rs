@@ -4,8 +4,8 @@
 use super::*;
 use crate::broadcast::BroadcastRegistry;
 use crate::key_names::{KeyNames, PublishTimings, Publisher};
-use ace_swarm::dht::item::put_mutable_from;
 use ace_swarm::dht::item::testnet::{stored_from, Swarm};
+use ace_swarm::dht::item::{put_mutable_from, Nodes};
 use ace_swarm::listen::PeerListener;
 
 const SEED: [u8; 32] = [7; 32];
@@ -336,4 +336,117 @@ async fn key_name_startup_measurement() {
         samples[samples.len() - 1]
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn an_unusable_dht_is_unavailable_not_not_found() {
+    // No node to ask, and a node that never answers: the DHT gave no answer at all.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let std::net::SocketAddr::V4(silent_addr) = silent.local_addr().unwrap() else {
+        unreachable!()
+    };
+    for nodes in [Nodes::Seeds(Vec::new()), Nodes::Seeds(vec![silent_addr])] {
+        let client = AceProvider::new(Arc::new(Identity::generate()), 0)
+            .with_key_names(Arc::new(KeyNames::new(nodes)));
+        let name = Publisher::new(SEED, Nodes::Seeds(Vec::new()), timings()).name(Some(LABEL));
+        let error = client.resolve_key_live_traced(&name).await.unwrap_err();
+        assert!(
+            matches!(error.error, ProviderError::UnresolvableNetwork(_)),
+            "{:?}",
+            error.error
+        );
+    }
+}
+
+fn keyed_registry(
+    swarm: &Swarm,
+    profiles: &[(&str, crate::broadcast_options::BroadcastOptions)],
+    all: bool,
+) -> Arc<BroadcastRegistry> {
+    let registry = BroadcastRegistry::new_with_options(
+        profiles
+            .iter()
+            .map(|(name, options)| (name.to_string(), options.clone()))
+            .collect(),
+    )
+    .unwrap();
+    registry.set_key_publisher(Some(Arc::new(publisher(swarm))), all);
+    registry
+}
+
+fn labelled(label: &str) -> crate::broadcast_options::BroadcastOptions {
+    crate::broadcast_options::BroadcastOptions {
+        key_label: Some(label.to_owned()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn an_explicit_label_beats_a_default_one_whichever_comes_first() {
+    let swarm = Swarm::new(1).await;
+    let seeds = SeedRegistry::new();
+    for explicit_first in [true, false] {
+        let registry = keyed_registry(&swarm, &[("b", labelled("news"))], true);
+        if explicit_first {
+            registry.mint("b", &[], &seeds, 1 << 20).await.unwrap();
+        }
+        // `News` would default to the label `news`, which profile `b` names explicitly.
+        assert_eq!(
+            registry.mint("News", &[], &seeds, 1 << 20).await.err(),
+            Some(crate::broadcast::BroadcastError::KeyLabelInUse)
+        );
+        assert_eq!(registry.key_name("News"), None);
+        registry.mint("b", &[], &seeds, 1 << 20).await.unwrap();
+        assert_eq!(
+            registry.key_name("b"),
+            Some(publisher(&swarm).name(Some("news")))
+        );
+        registry.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn two_default_labels_cannot_share_a_key_name() {
+    let swarm = Swarm::new(1).await;
+    let seeds = SeedRegistry::new();
+    let registry = keyed_registry(&swarm, &[], true);
+    registry.mint("Foo", &[], &seeds, 1 << 20).await.unwrap();
+    assert_eq!(
+        registry.key_name("Foo"),
+        Some(publisher(&swarm).name(Some("foo")))
+    );
+    assert_eq!(
+        registry.mint("foo", &[], &seeds, 1 << 20).await.err(),
+        Some(crate::broadcast::BroadcastError::KeyLabelInUse)
+    );
+    assert_eq!(registry.key_name("foo"), None);
+    assert_eq!(registry.key_name("unknown"), None);
+    // Deleting the holder frees the label.
+    registry.delete("Foo").await.unwrap();
+    assert_eq!(registry.key_name("Foo"), None);
+    registry.mint("foo", &[], &seeds, 1 << 20).await.unwrap();
+    assert_eq!(
+        registry.key_name("foo"),
+        Some(publisher(&swarm).name(Some("foo")))
+    );
+    registry.shutdown().await.unwrap();
+
+    // The same clash between two configured profiles stops startup.
+    let keyed = crate::broadcast_options::BroadcastOptions {
+        key_name: true,
+        ..Default::default()
+    };
+    let profiles = [("Foo", keyed.clone()), ("foo", keyed)]
+        .into_iter()
+        .map(|(name, options)| (name.to_owned(), options))
+        .collect();
+    assert!(crate::broadcast::check_key_labels(&profiles, false).is_err());
+    let profiles = [("Foo", labelled("foo")), ("foo", Default::default())]
+        .into_iter()
+        .map(|(name, options)| (name.to_owned(), options))
+        .collect();
+    assert!(
+        crate::broadcast::check_key_labels(&profiles, true).is_ok(),
+        "explicit beats default"
+    );
 }

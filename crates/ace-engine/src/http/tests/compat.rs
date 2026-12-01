@@ -1608,4 +1608,15 @@ fn key_names_are_accepted_wherever_ids_are() {
     assert_eq!(crate::ace_provider::canonical_ace_id(&name), route);
     assert!(native_stream_id("ace", &name.replace("news", "News")).is_err());
     assert!(ace_selected_stream(&params(&[("content_id", "key:abc")])).is_err());
+    // A key name together with another stream is refused; the same name twice is fine.
+    let error = ace_selected_stream(&params(&[
+        ("content_id", "0123456789abcdef0123456789abcdef01234567"),
+        ("id", &name),
+    ]))
+    .err();
+    assert_eq!(
+        error,
+        Some("conflicting selectors: a key: name and another stream")
+    );
+    assert!(ace_selected_stream(&params(&[("content_id", &name), ("id", &route)])).is_ok());
 }

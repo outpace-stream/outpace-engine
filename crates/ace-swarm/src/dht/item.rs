@@ -413,6 +413,9 @@ pub struct MutableGet {
     /// Verified replies at the kept item's `seq` (the same value or a conflicting one). A
     /// newer item resets it, so stale replies never end the walk on their own.
     pub at_best: usize,
+    /// Nodes that answered at all, with or without an item. Zero means the DHT could not be
+    /// used (no socket, an outbound proxy, or no node answered), not that the item is absent.
+    pub responded: usize,
 }
 
 impl MutableGet {
@@ -563,6 +566,7 @@ async fn get_mutable_on(
     let mut out = MutableGet::default();
     let query = LookupQuery::GetItem { seq: newer_than };
     walk(start, query, &target, budget, sock, |_src, resp| {
+        out.responded += 1;
         let Some(reply) = &resp.item else {
             return WalkStep::default();
         };

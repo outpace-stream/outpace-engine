@@ -1426,6 +1426,14 @@ pub(super) fn ace_selected_stream(
         .find(|id| crate::key_names::is_key_id(id))
     {
         let route = crate::key_names::engine_id(id).map_err(|_| "invalid key name")?;
+        // Another selector naming something else is ambiguous: never silently prefer one.
+        let conflicting = ["content_id", "infohash", "id", "url", "magnet"]
+            .into_iter()
+            .filter_map(|key| ace_nonempty_param(params, key))
+            .any(|other| crate::key_names::engine_id(other).as_deref() != Ok(route.as_str()));
+        if conflicting {
+            return Err("conflicting selectors: a key: name and another stream");
+        }
         return Ok(AceStreamSelection {
             public_id: route.clone(),
             playback_id: route.clone(),

@@ -85,18 +85,90 @@ fn the_content_cache_and_held_answers_are_bounded() {
 #[test]
 fn sequence_numbers_follow_time_and_never_go_back() {
     let publisher = publisher();
-    assert_eq!(publisher.next_seq(Some("a"), 1_000), 1_000);
-    assert_eq!(publisher.next_seq(Some("a"), 1_000), 1_001, "same second");
-    assert_eq!(publisher.next_seq(Some("a"), 900), 1_002, "clock went back");
-    assert_eq!(publisher.next_seq(Some("b"), 900), 900, "per label");
+    assert_eq!(publisher.next_seq(Some("a"), 1_000), Some(1_000));
+    assert_eq!(
+        publisher.next_seq(Some("a"), 1_000),
+        Some(1_001),
+        "same second"
+    );
+    assert_eq!(
+        publisher.next_seq(Some("a"), 900),
+        Some(1_002),
+        "clock went back"
+    );
+    assert_eq!(publisher.next_seq(Some("b"), 900), Some(900), "per label");
     publisher.saw(Some("a"), 5_000);
     assert_eq!(
         publisher.next_seq(Some("a"), 1_000),
-        5_001,
+        Some(5_001),
         "above the DHT's"
     );
-    assert_eq!(publisher.next_seq(None, 7), 7);
-    assert!(publisher.next_seq(None, u64::MAX) <= MAX_SEQ);
+    assert_eq!(publisher.next_seq(None, 7), Some(7));
+    // The largest seq is used once; then the label is exhausted, not looped on.
+    assert_eq!(publisher.next_seq(None, u64::MAX), Some(MAX_SEQ));
+    assert_eq!(publisher.next_seq(None, u64::MAX), None);
+    publisher.saw(Some("c"), u64::MAX);
+    assert_eq!(publisher.next_seq(Some("c"), 1), None);
+}
+
+fn earlier_clock() -> u64 {
+    CLOCK_FLOOR + 10
+}
+
+fn later_clock() -> u64 {
+    CLOCK_FLOOR + 1_000
+}
+
+#[test]
+fn sequence_numbers_survive_a_restart_with_an_earlier_clock() {
+    let dir = tmp_dir("seq");
+    let transport = b"synthetic transport bytes".to_vec();
+    let first = publisher()
+        .with_clock(later_clock)
+        .with_seq_store(&dir)
+        .unwrap();
+    let (before, _) = first
+        .sign(Some("news"), &transport, None, later_clock())
+        .unwrap();
+    drop(first);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join(SEQ_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // A fresh publisher, the same seed and store, and a clock that went back.
+    let restarted = publisher()
+        .with_clock(earlier_clock)
+        .with_seq_store(&dir)
+        .unwrap();
+    let (after, _) = restarted
+        .sign(Some("news"), &transport, None, earlier_clock())
+        .unwrap();
+    assert_eq!(after.key, before.key);
+    assert!(after.seq > before.seq, "{} > {}", after.seq, before.seq);
+    // Without the store the earlier clock would have gone back.
+    assert!(publisher()
+        .sign(Some("news"), &transport, None, earlier_clock())
+        .is_some_and(|(item, _)| item.seq < before.seq));
+    // A corrupt store is an error, not a silent reset.
+    std::fs::write(dir.join(SEQ_FILE), b"{").unwrap();
+    assert!(publisher().with_seq_store(&dir).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nothing_is_signed_before_the_clock_floor() {
+    let publisher = publisher();
+    assert!(publisher
+        .sign(Some("news"), b"synthetic", None, CLOCK_FLOOR - 1)
+        .is_none());
+    assert!(publisher
+        .sign(Some("news"), b"synthetic", None, CLOCK_FLOOR)
+        .is_some());
 }
 
 #[test]
@@ -219,5 +291,31 @@ fn a_corrupt_seed_is_an_error_never_replaced() {
         io::ErrorKind::InvalidData
     );
     assert_eq!(std::fs::read(seed_path(&dir)).unwrap(), b"not hex\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_seed_written_meanwhile_is_kept_not_replaced() {
+    let dir = tmp_dir("race");
+    let path = seed_path(&dir);
+    write_private(&path, b"first\n", false).unwrap();
+    assert_eq!(
+        write_private(&path, b"second\n", false).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"first\n");
+    // No temporary file is left behind either way.
+    let leftovers = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        })
+        .count();
+    assert_eq!(leftovers, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

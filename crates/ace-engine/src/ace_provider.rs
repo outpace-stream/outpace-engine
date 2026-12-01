@@ -468,14 +468,14 @@ impl AceProvider {
         self
     }
 
-    /// Ask these open resolvers for content ids and infohashes (#613). Private mode never
-    /// uses them: startup refuses that combination.
     /// Where `key:` name lookups start (the mainline DHT by default).
     pub fn with_key_names(mut self, key_names: Arc<crate::key_names::KeyNames>) -> Self {
         self.key_names = key_names;
         self
     }
 
+    /// Ask these open resolvers for content ids and infohashes (#613). Private mode never
+    /// uses them: startup refuses that combination.
     pub fn with_resolvers(mut self, resolvers: Arc<crate::resolvers::Resolvers>) -> Self {
         self.resolvers = resolvers;
         self

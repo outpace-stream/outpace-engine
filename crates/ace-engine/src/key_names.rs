@@ -12,8 +12,9 @@
 //!   ([`SEED_FILE`]), so the name survives restarts. One task per keyed broadcast signs a
 //!   pointer, puts it into the DHT, and re-puts it before DHT nodes drop it.
 //!
-//! Nothing here logs a name, a key or a content hash except a broadcast's own name, which its
-//! operator configured and the CLI prints.
+//! The seed (the private key) is never logged or sent anywhere. The public key and a
+//! broadcast's own `key:` name are public and are logged; looked-up names and content hashes
+//! are not.
 
 use ace_resolve::name::valid_label;
 use ace_resolve::record::{
@@ -37,6 +38,18 @@ pub const SEED_FILE: &str = "key-name.ed25519";
 /// 1 to 5 s; the walk also stops after [`ace_swarm::dht::item::GET_ENOUGH_REPLIES`] agreeing
 /// replies, and never sends more than the walk's query cap.
 pub const DHT_LOOKUP_BUDGET: Duration = Duration::from_secs(8);
+/// The file next to the seed holding the last `seq` signed per label (JSON, label → seq).
+pub const SEQ_FILE: &str = "key-name-seq.json";
+/// Labels whose `seq` [`SEQ_FILE`] keeps.
+const MAX_SAVED_SEQS: usize = 256;
+/// A clock before this (2026-01-01, earlier than any build with key names) is not set: a
+/// pointer signed then would expire at once, and its `seq` would be meaningless.
+pub const CLOCK_FLOOR: u64 = 1_767_225_600;
+/// Re-signing at once after a stale or conflicting `seq`, at most this many times in a row.
+const MAX_IMMEDIATE_RESIGNS: u32 = 3;
+/// How long fetching the descriptor a DHT pointer names may take, after the pointer lookup:
+/// open resolvers (by hash) and peers (BEP-9) are asked at once, the first good copy wins.
+pub const CONTENT_FETCH_BUDGET: Duration = Duration::from_secs(10);
 /// When the first open resolver starts after the DHT for a `key:` name, and the gap to each
 /// next one. The publisher writes to the DHT, so it holds the newest pointer; resolvers are
 /// caches that may lag. A DHT lookup that ends early (nothing found, DHT unusable) lets them
@@ -106,7 +119,7 @@ pub(crate) fn unix_now() -> u64 {
 pub struct KeyNames {
     nodes: Nodes,
     contents: Mutex<VecDeque<(ContentHash, Arc<Vec<u8>>)>>,
-    held: Mutex<VecDeque<RecordSet>>,
+    held: Mutex<VecDeque<(RecordSet, std::time::Instant)>>,
 }
 
 impl KeyNames {
@@ -149,24 +162,25 @@ impl KeyNames {
         contents.push_back((hash, payload));
     }
 
-    /// The last answer accepted for `name`, if any. The caller checks it again before use.
-    pub fn held(&self, name: &Name) -> Option<RecordSet> {
+    /// The last answer accepted for `name` and how long ago it was fetched, if any. The
+    /// caller checks it again before use.
+    pub fn held(&self, name: &Name) -> Option<(RecordSet, Duration)> {
         self.held
             .lock()
             .unwrap()
             .iter()
-            .find(|set| set.name == *name)
-            .cloned()
+            .find(|(set, _)| set.name == *name)
+            .map(|(set, at)| (set.clone(), at.elapsed()))
     }
 
     /// Keep `set` as the last accepted answer for its name, within [`HELD_ENTRIES`].
     pub fn hold(&self, set: RecordSet) {
         let mut held = self.held.lock().unwrap();
-        held.retain(|kept| kept.name != set.name);
+        held.retain(|(kept, _)| kept.name != set.name);
         if held.len() >= HELD_ENTRIES {
             held.pop_front();
         }
-        held.push_back(set);
+        held.push_back((set, std::time::Instant::now()));
     }
 }
 
@@ -236,8 +250,13 @@ pub struct Publisher {
     nodes: Nodes,
     timings: PublishTimings,
     /// The highest `seq` signed or seen per label (`""` for no label), so `seq` never goes
-    /// back within the process. Across restarts the time-derived `seq` keeps it rising.
+    /// back. Saved in [`SEQ_FILE`] next to the seed when there is a store, so it holds across
+    /// restarts even when the clock went back.
     seqs: Mutex<BTreeMap<String, u64>>,
+    /// Where `seqs` is saved, if anywhere.
+    seq_file: Option<PathBuf>,
+    /// Unix seconds now; a test can set an earlier clock.
+    clock: fn() -> u64,
     /// Label → the broadcast using it and its claim token.
     claims: Mutex<BTreeMap<String, (String, u64)>>,
     /// Broadcast → its claim token and publishing status.
@@ -259,10 +278,37 @@ impl Publisher {
             nodes,
             timings,
             seqs: Mutex::default(),
+            seq_file: None,
+            clock: unix_now,
             claims: Mutex::default(),
             status: Mutex::default(),
             next_token: std::sync::atomic::AtomicU64::new(1),
         }
+    }
+
+    /// Read the time from `clock` instead of the system clock.
+    pub fn with_clock(mut self, clock: fn() -> u64) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Keep the sequence numbers in [`SEQ_FILE`] under `data_dir`, loading those saved by an
+    /// earlier run. A missing file starts empty; an unreadable one is an error.
+    pub fn with_seq_store(mut self, data_dir: &Path) -> io::Result<Self> {
+        let path = data_dir.join(SEQ_FILE);
+        let saved = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<BTreeMap<String, u64>>(&bytes).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the key-name sequence file is not valid",
+                )
+            })?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(error),
+        };
+        *self.seqs.lock().unwrap() = saved;
+        self.seq_file = Some(path);
+        Ok(self)
     }
 
     /// The publisher's ed25519 public key.
@@ -326,6 +372,17 @@ impl Publisher {
         }
     }
 
+    /// Drop whichever claim holds `label` (`""` for none): an explicit label took it over.
+    pub fn evict(&self, label: &str) {
+        let evicted = self.claims.lock().unwrap().remove(label);
+        if let Some((owner, token)) = evicted {
+            let mut status = self.status.lock().unwrap();
+            if status.get(&owner).is_some_and(|(held, _)| *held == token) {
+                status.remove(&owner);
+            }
+        }
+    }
+
     /// `broadcast`'s key name and publishing status, when it has one.
     pub fn status(&self, broadcast: &str) -> Option<PublishStatus> {
         self.status
@@ -342,16 +399,19 @@ impl Publisher {
     }
 
     /// The next `seq` for `label` at Unix time `now`: the time itself, as BEP-44 suggests, and
-    /// always above every `seq` signed or seen for the label in this process. Time-derived
-    /// sequence numbers keep rising across restarts without being saved; a put that finds a
-    /// higher one in the DHT (a clock that went back) raises the floor with [`Self::saw`].
-    pub fn next_seq(&self, label: Option<&str>, now: u64) -> u64 {
+    /// always above every `seq` signed or seen for the label, saved ones included. `None` once
+    /// [`MAX_SEQ`] is reached: the label cannot be published again under this key.
+    pub fn next_seq(&self, label: Option<&str>, now: u64) -> Option<u64> {
         let mut seqs = self.seqs.lock().unwrap();
-        let held = seqs
-            .entry(label.unwrap_or_default().to_owned())
-            .or_insert(0);
-        *held = now.max(held.saturating_add(1)).min(MAX_SEQ);
-        *held
+        let slot = label.unwrap_or_default();
+        let held = seqs.get(slot).copied().unwrap_or(0);
+        if held >= MAX_SEQ {
+            return None;
+        }
+        let next = now.max(held + 1).min(MAX_SEQ);
+        seqs.insert(slot.to_owned(), next);
+        self.save_seqs(&seqs);
+        Some(next)
     }
 
     /// Note a `seq` the DHT already holds for `label`.
@@ -360,7 +420,31 @@ impl Publisher {
         let held = seqs
             .entry(label.unwrap_or_default().to_owned())
             .or_insert(0);
-        *held = (*held).max(seq);
+        if seq > *held {
+            *held = seq.min(MAX_SEQ);
+            self.save_seqs(&seqs);
+        }
+    }
+
+    /// Save the sequence numbers, at most [`MAX_SAVED_SEQS`] labels (the highest kept). A
+    /// failed save is logged: the time-derived `seq` still rises while the clock does.
+    fn save_seqs(&self, seqs: &BTreeMap<String, u64>) {
+        let Some(path) = &self.seq_file else {
+            return;
+        };
+        let mut kept: Vec<_> = seqs.iter().collect();
+        kept.sort_by(|a, b| b.1.cmp(a.1));
+        kept.truncate(MAX_SAVED_SEQS);
+        let kept: BTreeMap<_, _> = kept.into_iter().collect();
+        let Ok(json) = serde_json::to_vec(&kept) else {
+            return;
+        };
+        if let Err(error) = write_private(path, &json, true) {
+            crate::alog!(
+                "[keyname] cannot save the sequence numbers: {}",
+                error.kind()
+            );
+        }
     }
 
     /// Sign the pointer for `transport` under `label` at `now`: content hash, the AceStream
@@ -373,6 +457,9 @@ impl Publisher {
         infohash: Option<[u8; 20]>,
         now: u64,
     ) -> Option<(MutableItem, u64)> {
+        if now < CLOCK_FLOOR {
+            return None;
+        }
         let expires = now.saturating_add(self.timings.validity.as_secs());
         let value = pointer_value(
             &ContentHash::of(transport),
@@ -381,7 +468,7 @@ impl Publisher {
             Some(Sha1::digest(transport).into()),
             infohash,
         )?;
-        let seq = self.next_seq(label, now);
+        let seq = self.next_seq(label, now)?;
         let pointer = Pointer::sign(&self.seed, label, seq, value).ok()?;
         let item = MutableItem {
             key: self.public,
@@ -402,12 +489,28 @@ impl Publisher {
         label: Option<String>,
         transport: Arc<Vec<u8>>,
         infohash: Option<[u8; 20]>,
+        still_held: Box<dyn Fn() -> bool + Send + Sync>,
     ) {
         let label = label.as_deref();
         let mut current: Option<(MutableItem, u64)> = None;
         let mut retry = self.timings.retry;
+        // Re-signing at once after a stale or conflicting seq, a few times in a row at most.
+        let mut immediate = 0;
         loop {
-            let now = unix_now();
+            if !still_held() {
+                crate::alog!("[keyname] {broadcast}: lost its key label; publishing stopped");
+                return;
+            }
+            let now = (self.clock)();
+            if now < CLOCK_FLOOR {
+                crate::alog!(
+                    "[keyname] {broadcast}: the system clock reads before this build was made; not signing until it is set (retrying in {}s)",
+                    retry.as_secs()
+                );
+                self.set_status(&broadcast, |status| status.error = Some("clock_not_set"));
+                tokio::time::sleep(next_retry(&mut retry, self.timings.republish)).await;
+                continue;
+            }
             let resign = current.as_ref().is_none_or(|(_, expires)| {
                 expires.saturating_sub(now) < self.timings.resign_before.as_secs()
             });
@@ -415,7 +518,10 @@ impl Publisher {
                 current = self.sign(label, &transport, infohash, now);
             }
             let Some((item, _)) = &current else {
-                crate::alog!("[keyname] {broadcast}: cannot sign a pointer; not publishing");
+                crate::alog!(
+                    "[keyname] {broadcast}: the label has reached the largest sequence number; publishing stopped (use a new label or key)"
+                );
+                self.set_status(&broadcast, |status| status.error = Some("seq_exhausted"));
                 return;
             };
             let seq = item.seq as u64;
@@ -428,11 +534,12 @@ impl Publisher {
                         "[keyname] {broadcast}: published seq {seq} to {acknowledged} DHT node(s)"
                     );
                     self.set_status(&broadcast, |status| {
-                        status.published_at = Some(unix_now());
+                        status.published_at = Some((self.clock)());
                         status.acknowledged = acknowledged;
                         status.error = None;
                     });
                     retry = self.timings.retry;
+                    immediate = 0;
                     self.timings.republish
                 }
                 Ok(report) => {
@@ -447,25 +554,29 @@ impl Publisher {
                     });
                     next_retry(&mut retry, self.timings.republish)
                 }
-                Err(ItemError::StaleSeq { held }) => {
+                Err(error @ (ItemError::StaleSeq { .. } | ItemError::SeqConflict)) => {
                     // The DHT holds a newer pointer for this name (a clock that went back, or
-                    // the key used elsewhere): sign above it.
+                    // the key used elsewhere), or another value under this seq: sign above it
+                    // and put again at once.
+                    let (floor, code) = match error {
+                        ItemError::StaleSeq { held } => {
+                            (u64::try_from(held).unwrap_or(MAX_SEQ), "stale_seq")
+                        }
+                        _ => (seq, "seq_conflict"),
+                    };
                     crate::alog!(
-                        "[keyname] {broadcast}: the DHT holds a higher seq; signing above it"
+                        "[keyname] {broadcast}: {error} (is the key used elsewhere?); signing above it"
                     );
-                    self.saw(label, u64::try_from(held).unwrap_or(MAX_SEQ));
+                    self.saw(label, floor);
                     current = None;
-                    self.set_status(&broadcast, |status| status.error = Some("stale_seq"));
-                    next_retry(&mut retry, self.timings.republish)
-                }
-                Err(ItemError::SeqConflict) => {
-                    crate::alog!(
-                        "[keyname] {broadcast}: another value holds this seq (is the key used elsewhere?); signing a new one"
-                    );
-                    self.saw(label, seq);
-                    current = None;
-                    self.set_status(&broadcast, |status| status.error = Some("seq_conflict"));
-                    next_retry(&mut retry, self.timings.republish)
+                    self.set_status(&broadcast, |status| status.error = Some(code));
+                    immediate += 1;
+                    if immediate <= MAX_IMMEDIATE_RESIGNS {
+                        Duration::ZERO
+                    } else {
+                        immediate = 0;
+                        next_retry(&mut retry, self.timings.republish)
+                    }
                 }
                 Err(error) => {
                     crate::alog!("[keyname] {broadcast}: put refused: {error}");
@@ -502,7 +613,25 @@ pub fn load_or_create_seed(data_dir: &Path) -> io::Result<[u8; 32]> {
     }
     std::fs::create_dir_all(data_dir)?;
     let seed: [u8; 32] = rand::random();
-    let tmp = data_dir.join(format!(".{SEED_FILE}.{:016x}.tmp", rand::random::<u64>()));
+    match write_private(&path, format!("{}\n", hex::encode(seed)).as_bytes(), false) {
+        Ok(()) => Ok(seed),
+        // Another process created it meanwhile: its name may already be published, so use it.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read_seed(&path),
+        Err(error) => Err(error),
+    }
+}
+
+/// Write `bytes` to `path` through a private (`0600` on unix) synced temporary file in the
+/// same directory. With `replace`, the file is replaced atomically. Without it, an existing
+/// file is never touched and the call fails with `AlreadyExists`: on unix the temporary file
+/// is hard-linked into place, which fails if `path` exists, so two creators cannot race.
+fn write_private(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("key-name");
+    let tmp = dir.join(format!(".{file_name}.{:016x}.tmp", rand::random::<u64>()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -512,23 +641,30 @@ pub fn load_or_create_seed(data_dir: &Path) -> io::Result<[u8; 32]> {
     }
     let written = (|| {
         let mut file = options.open(&tmp)?;
-        file.write_all(format!("{}\n", hex::encode(seed)).as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        // Never replace a seed another process wrote meanwhile: its name may be published.
-        if path.exists() {
-            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        if replace {
+            return std::fs::rename(&tmp, path);
         }
-        std::fs::rename(&tmp, &path)
+        #[cfg(unix)]
+        {
+            std::fs::hard_link(&tmp, path)
+        }
+        #[cfg(not(unix))]
+        {
+            if path.exists() {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            std::fs::rename(&tmp, path)
+        }
     })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    match written {
-        Ok(()) => Ok(seed),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read_seed(&path),
-        Err(error) => Err(error),
-    }
+    // After a rename the temporary name is gone; after a link (or a failure) it is removed.
+    let _ = std::fs::remove_file(&tmp);
+    written?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 fn read_seed(path: &Path) -> io::Result<[u8; 32]> {

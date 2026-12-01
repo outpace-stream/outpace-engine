@@ -96,10 +96,12 @@ owner's ed25519 signature, so any source may answer, and resolvers and bundles a
 untrusted caches.
 
 - **The DHT first.** A start for a key name looks the name's pointer up in the BitTorrent DHT
-  at once (BEP 44, at most 8 seconds, stopping after 4 agreeing replies), checks its
-  signature and expiry, and then fetches the descriptor it names by hash: from this daemon's own
-  broadcasts, from a resolver (`GET /v1/resolve/sha256:<hash>`), or from the broadcaster's peers
-  over the peer wire. The answer's `resolution.source` is `dht`.
+  at once (BEP 44: at most 8 seconds for the pointer, stopping after 4 agreeing replies),
+  checks its signature and expiry, and then fetches the descriptor it names by hash, within 10
+  more seconds: from this daemon's own broadcasts, or, asked at the same time, from your
+  resolvers (`GET /v1/resolve/sha256:<hash>`) and the broadcaster's peers over the peer wire.
+  The answer's `resolution.source` is `dht`. A DHT that can't be used at all (no node answers)
+  counts as unavailable, not as "not found".
 - **Resolvers 3 seconds later**, the next one 3 seconds after that, and at once if the DHT
   lookup ended without an answer. They are asked for the key name itself. The DHT goes first
   because the broadcaster writes there, so it holds the newest pointer; a resolver may lag.
@@ -107,14 +109,18 @@ untrusted caches.
   snapshot, and its pointer is probably older.
 - **Newer wins.** Pointers carry a sequence number. Outpace remembers the highest one it
   accepted for each name (up to 1024 names, for the life of the process) and never uses an
-  older pointer from any source. When the DHT only has an older one, the answer already accepted
-  keeps playing while it hasn't expired.
+  older pointer from any source. When the DHT only has an older or expired one, the answer
+  already accepted keeps playing while it hasn't expired, and its `resolution` reports it as a
+  saved copy (`saved_age_s`).
 - **Not found** means no source holds a current pointer. A broadcaster's pointers are valid for
   2 days, so a stopped broadcast's name stops answering within that time.
 - **Not in private peer mode**, which uses neither the DHT nor resolvers, and no DHT lookup
   while the [outbound proxy](Outbound-Proxy) is active (resolvers are still asked).
 - **Privacy.** A DHT lookup tells the DHT nodes near the name which name you look up, and your
   address. The name itself is public.
+- **Relays.** When Outpace runs as a relay for other clients (relay mode is still being
+  built), it will answer key names only from its own upstream resolvers, never from the DHT. A
+  client that wants DHT lookups does them itself.
 
 ## What is checked
 
