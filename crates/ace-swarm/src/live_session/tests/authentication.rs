@@ -147,32 +147,16 @@ async fn rejected_signed_piece_retries_through_full_peer_pool() {
         let observed_store = store.clone();
         let pool = tokio::spawn(async move {
             let mut continuity = None;
-            follow_peer_pool(
-                vec![ConnectedUpstream {
+            FollowPoolFixture::new(&info, 2, &tx, &seed, &store)
+                .continuity(&mut continuity)
+                .run(vec![ConnectedUpstream {
                     session: PeerSession::new(client),
                     addr,
                     window: live_pos(7, 7),
                     unchoked: false,
                     yourip: None,
-                }],
-                &info,
-                &Identity::generate(),
-                2,
-                &tx,
-                &Arc::new(AtomicU64::new(0)),
-                &Arc::new(AtomicU64::new(0)),
-                &Arc::new(AtomicU32::new(0)),
-                &seed,
-                &store,
-                &mut continuity,
-                vec![],
-                vec![],
-                completed_discovery(|_| Box::pin(async { vec![] })),
-                &mut SessionCandidates::default(),
-                &Arc::new(AtomicU32::new(0)),
-                None,
-            )
-            .await;
+                }])
+                .await;
         });
         tokio::time::timeout(Duration::from_secs(2), retry_rx)
             .await

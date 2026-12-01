@@ -22,6 +22,7 @@
 //! file ([`TRANSPORT_FILE`]), so the descriptors file stays exactly what older versions read
 //! and a downgrade keeps the saved descriptors; a malformed transports file is ignored as a
 //! whole, like the descriptors file.
+use crate::key_names::unix_now;
 #[cfg(test)]
 use ace_resolve::down::Remembered;
 use ace_resolve::down::{DownMemory, Epoch};
@@ -33,7 +34,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Default entry budget: a household's channel list, about 64 KiB on disk at typical sizes.
 pub(crate) const DEFAULT_ENTRIES: usize = 64;
@@ -147,7 +148,7 @@ pub(crate) fn read_for_export(dir: &Path) -> io::Result<ExportRead> {
             without_transport: 0,
         });
     };
-    let time = now();
+    let time = unix_now();
     let mut entries = parse(&bytes, time)?;
     // An unreadable, oversized or malformed transports file is ignored as a whole, as a load
     // ignores it: the export then has fewer rows, never an error.
@@ -257,13 +258,6 @@ struct Inner {
 #[derive(Clone, Default)]
 pub(crate) struct DescriptorFallback(Option<Arc<Inner>>);
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 impl DescriptorFallback {
     /// A store under `dir` holding at most `capacity` (clamped to [`MAX_ENTRIES`]) descriptors.
     /// An empty `dir` or a zero `capacity` disables it.
@@ -290,7 +284,7 @@ impl DescriptorFallback {
     /// be restored exactly (not public, invalid geometry, oversized) are not stored.
     pub(crate) fn record(&self, key: [u8; 20], info: &StreamInfo) {
         let Some(inner) = &self.0 else { return };
-        let time = now();
+        let time = unix_now();
         let stored = Stored {
             at: time,
             info: info.clone(),
@@ -401,7 +395,7 @@ impl DescriptorFallback {
         }
         let state = inner.state.lock().unwrap();
         let stored = state.entries.get(&key)?;
-        let age = now().saturating_sub(stored.at);
+        let age = unix_now().saturating_sub(stored.at);
         (age <= MAX_AGE_SECS).then(|| (stored.info.clone(), Duration::from_secs(age)))
     }
 
@@ -623,7 +617,7 @@ impl Inner {
         let from_disk = matches!(io, Io::Open(_));
         let restored = match &*io {
             Io::Open(directory) => match directory.read(FILE, MAX_READ_FILE_BYTES) {
-                Ok(bytes) => match parse(&bytes, now()) {
+                Ok(bytes) => match parse(&bytes, unix_now()) {
                     Ok(mut entries) => {
                         attach_transports(&mut entries, read_transports(directory));
                         entries

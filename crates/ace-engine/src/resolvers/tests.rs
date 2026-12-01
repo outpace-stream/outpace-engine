@@ -597,3 +597,114 @@ fn settings_parse_and_reject_unsafe_entries() {
         Ok(Default::default())
     );
 }
+
+#[tokio::test]
+async fn a_relay_loop_refusal_is_never_remembered_as_down() {
+    let fake = Fake::start(|_| {
+        Reply::json(
+            508,
+            serde_json::json!({"error": {"code": "hop_limit", "message": "too many relays"}}),
+        )
+    })
+    .await;
+    let resolvers = Resolvers::new(&fake.settings(""));
+    for _ in 0..2 {
+        let outcome = resolve(&resolvers, &content_id()).await;
+        assert!(matches!(outcome, Outcome::Unavailable(miss) if miss == LOOP_MISS));
+    }
+    // Each lookup asked again: the refusal was about that lookup, not an outage.
+    assert_eq!(fake.hits().len(), 2);
+    assert!(!resolvers.iter().next().unwrap().down.is_remembered());
+}
+
+#[tokio::test]
+async fn a_per_lookup_refusal_keeps_the_answer_to_revalidate() {
+    use std::sync::atomic::AtomicUsize;
+    let name = format!("acestream:{PLACEHOLDER_ID}");
+    let answer = bare(&name);
+    let step = Arc::new(AtomicUsize::new(0));
+    let state = Arc::clone(&step);
+    let fake = Fake::start(move |hit| match state.load(Ordering::SeqCst) {
+        0 => found(&answer, 1).header("etag", "\"v1\""),
+        1 => Reply::json(
+            504,
+            serde_json::json!({"status": "unavailable", "reason": "upstream_unavailable"}),
+        ),
+        _ if hit.if_none_match.as_deref() == Some("\"v1\"") => {
+            Reply::json(304, serde_json::json!({})).header("cache-control", "private, max-age=60")
+        }
+        _ => Reply::json(500, serde_json::json!({})),
+    })
+    .await;
+    let resolvers = Resolvers::new(&fake.settings(""));
+    payload_of(resolve(&resolvers, &content_id()).await);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    step.store(1, Ordering::SeqCst);
+    let outcome = resolve(&resolvers, &content_id()).await;
+    assert!(matches!(outcome, Outcome::Unavailable(miss) if miss == UPSTREAM_MISS));
+    assert!(!resolvers.iter().next().unwrap().down.is_remembered());
+    // The expired answer was kept: the next lookup revalidates it.
+    step.store(2, Ordering::SeqCst);
+    payload_of(resolve(&resolvers, &content_id()).await);
+    assert_eq!(fake.hits()[2].if_none_match.as_deref(), Some("\"v1\""));
+}
+
+#[tokio::test]
+async fn recovery_never_replaces_a_newer_cached_answer() {
+    let fake = Fake::start(|_| Reply::json(503, serde_json::json!({}))).await;
+    let resolvers = Resolvers::new(&fake.settings(""));
+    let resolver = resolvers.iter().next().unwrap();
+    let name = content_id();
+    // Another lookup kept a fresh answer while this one, holding an older one, failed.
+    resolver.cache.lock().unwrap().put(
+        name.clone(),
+        Cached::Found {
+            set: Box::new(bare(&name.to_string())),
+            etag: Some("\"newer\"".to_owned()),
+            fresh_until: Instant::now() + Duration::from_secs(300),
+            ttl: Duration::from_secs(300),
+            stale_window: None,
+        },
+    );
+    resolver.keep_for_revalidation(
+        &name,
+        Some((
+            Box::new(bare(&name.to_string())),
+            "\"older\"".to_owned(),
+            Duration::from_secs(60),
+            None,
+        )),
+    );
+    let kept = resolver.cache.lock().unwrap().take(&name);
+    assert!(matches!(kept, Some(Cached::Found { etag: Some(etag), .. }) if etag == "\"newer\""));
+}
+
+#[tokio::test]
+async fn a_lookup_dropped_midway_puts_its_expired_answer_back() {
+    let name = format!("acestream:{PLACEHOLDER_ID}");
+    let answer = bare(&name);
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = Arc::clone(&slow);
+    let fake = Fake::start(move |_| {
+        let mut reply = found(&answer, 1).header("etag", "\"v1\"");
+        if state.load(Ordering::SeqCst) {
+            reply.delay = Duration::from_secs(5);
+        }
+        reply
+    })
+    .await;
+    let resolvers = Resolvers::new(&fake.settings(""));
+    payload_of(resolve(&resolvers, &content_id()).await);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    slow.store(true, Ordering::SeqCst);
+    // A relay's deadline drops the lookup while it waits on the resolver.
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(200),
+        resolve(&resolvers, &content_id()),
+    )
+    .await;
+    assert!(dropped.is_err());
+    let resolver = resolvers.iter().next().unwrap();
+    let kept = resolver.cache.lock().unwrap().take(&content_id());
+    assert!(matches!(kept, Some(Cached::Found { etag: Some(etag), .. }) if etag == "\"v1\""));
+}

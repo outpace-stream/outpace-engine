@@ -70,6 +70,8 @@ These fail startup in private mode, because they would widen the network:
 - any explicit `OUTPACE_TRACKERS`
 - (edge) any `OUTPACE_RESOLVERS` ([Resolvers](Resolvers) are lookups outside the allowlist),
   including `file://` bundles. Imported [bundles](Resolvers#bundles) are simply not used.
+- (edge) `OUTPACE_RESOLVER_BIND` (a [relay](Resolvers#running-a-relay) answers from the
+  catalog and resolvers, which private mode never asks)
 
 Leave `OUTPACE_TRACKERS` unset. The two boolean settings may be unset or `0`. Extra `OUTPACE_ACE_PEERS` or `--peer` entries must be in
 the allowlist.

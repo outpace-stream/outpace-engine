@@ -323,45 +323,16 @@ impl RecordSet {
     }
 
     pub(crate) fn from_wire(wire: WireSet) -> Result<Self, DecodeError> {
-        let name = Name::parse(&wire.name).map_err(|_| DecodeError::Name)?;
-        let Object(content) = wire.content.ok_or(DecodeError::Json)?;
-        if content.kind != "content" {
-            return Err(DecodeError::Record);
-        }
-        let hash = content
-            .hash
-            .strip_prefix("sha256:")
-            .and_then(|hex| match Name::parse(&format!("sha256:{hex}")) {
-                // The hash member is already normalised: lowercase hex only.
-                Ok(Name::Sha256(hash)) if hex.bytes().all(|b| !b.is_ascii_uppercase()) => {
-                    Some(hash)
-                }
-                _ => None,
-            })
-            .ok_or(DecodeError::Record)?;
-        if content.payload.len() > MAX_PAYLOAD_BYTES.div_ceil(3) * 4 {
-            return Err(DecodeError::Record);
-        }
-        let payload = base64(&content.payload)?;
-        let chain = wire
-            .chain
-            .into_iter()
-            .map(chain_record)
-            .collect::<Result<Vec<_>, _>>()?;
-        let claim = wire
-            .provenance
-            .map(|Object(provenance)| Claim {
-                origin: provenance
-                    .origin
-                    .as_deref()
-                    .map_or(Origin::Unknown, Origin::from_token),
-                hops: provenance.hops.unwrap_or(0),
-            })
-            .unwrap_or_default();
+        let Submitted {
+            name,
+            chain,
+            content,
+            claim,
+        } = Submitted::from_wire(wire)?;
         Ok(Self {
             name,
             chain,
-            content: ContentRecord::from_parts(ContentHash(hash), &content.media_type, payload),
+            content: content.ok_or(DecodeError::Json)?,
             claim,
         })
     }
@@ -396,6 +367,89 @@ impl RecordSet {
                 "payload": Base64::encode_string(self.content.payload()),
             },
             "provenance": { "origin": self.claim.origin.token(), "hops": self.claim.hops },
+        })
+    }
+}
+
+/// Decode a content record (spec §3.3), within the payload limit.
+fn content_record(Object(content): Object<WireContent>) -> Result<ContentRecord, DecodeError> {
+    if content.kind != "content" {
+        return Err(DecodeError::Record);
+    }
+    let hash = content
+        .hash
+        .strip_prefix("sha256:")
+        .and_then(|hex| match Name::parse(&format!("sha256:{hex}")) {
+            // The hash member is already normalised: lowercase hex only.
+            Ok(Name::Sha256(hash)) if hex.bytes().all(|b| !b.is_ascii_uppercase()) => Some(hash),
+            _ => None,
+        })
+        .ok_or(DecodeError::Record)?;
+    if content.payload.len() > MAX_PAYLOAD_BYTES.div_ceil(3) * 4 {
+        return Err(DecodeError::Record);
+    }
+    let payload = base64(&content.payload)?;
+    Ok(ContentRecord::from_parts(
+        ContentHash(hash),
+        &content.media_type,
+        payload,
+    ))
+}
+
+/// A record set as a publisher submits it (`PUT /v1/records/{name}`, spec §5.5): `content` may
+/// be left out when the resolver already holds the content the chain names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Submitted {
+    pub name: Name,
+    pub chain: Vec<ChainRecord>,
+    pub content: Option<ContentRecord>,
+    pub claim: Claim,
+}
+
+impl Submitted {
+    /// Decode a submitted record set from its JSON form, under the common JSON rules.
+    pub fn decode(document: &[u8]) -> Result<Self, DecodeError> {
+        let wire: WireSet = crate::json::decode(document).map_err(|_| DecodeError::Json)?;
+        Self::from_wire(wire)
+    }
+
+    fn from_wire(wire: WireSet) -> Result<Self, DecodeError> {
+        let name = Name::parse(&wire.name).map_err(|_| DecodeError::Name)?;
+        let content = wire.content.map(content_record).transpose()?;
+        let chain = wire
+            .chain
+            .into_iter()
+            .map(chain_record)
+            .collect::<Result<Vec<_>, _>>()?;
+        let claim = wire
+            .provenance
+            .map(|Object(provenance)| Claim {
+                origin: provenance
+                    .origin
+                    .as_deref()
+                    .map_or(Origin::Unknown, Origin::from_token),
+                hops: provenance.hops.unwrap_or(0),
+            })
+            .unwrap_or_default();
+        Ok(Self {
+            name,
+            chain,
+            content,
+            claim,
+        })
+    }
+
+    /// The full record set, with `content` supplied when the submission left it out.
+    pub fn into_set(self, held: impl FnOnce() -> Option<ContentRecord>) -> Option<RecordSet> {
+        let content = match self.content {
+            Some(content) => content,
+            None => held()?,
+        };
+        Some(RecordSet {
+            name: self.name,
+            chain: self.chain,
+            content,
+            claim: self.claim,
         })
     }
 }

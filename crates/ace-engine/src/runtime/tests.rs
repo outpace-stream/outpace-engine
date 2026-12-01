@@ -484,6 +484,58 @@ fn resolvers_env_is_empty_by_default_and_conflicts_with_private_mode() {
 }
 
 #[test]
+fn resolver_relay_env_is_off_by_default_and_refuses_a_network_without_tokens() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let names = [
+        "OUTPACE_RESOLVER_BIND",
+        "OUTPACE_RESOLVER_TOKENS",
+        "OUTPACE_RESOLVER_TOKENS_FILE",
+        "OUTPACE_RESOLVER_RATE",
+        "OUTPACE_RESOLVER_CACHE_ENTRIES",
+        "OUTPACE_RESOLVER_ATTESTATION_KEY_FILE",
+        "OUTPACE_PRIVATE_PEERS",
+    ];
+    let _restore = EnvRestore::clear(&names);
+    assert!(config_from_env().unwrap().relay.is_none());
+    std::env::set_var("OUTPACE_RESOLVER_BIND", "0.0.0.0:8653");
+    let error = config_from_env().unwrap_err().to_string();
+    assert!(error.contains("OUTPACE_RESOLVER_TOKENS"), "{error}");
+    std::env::set_var("OUTPACE_RESOLVER_TOKENS", "synthetic-token-0123456789");
+    let config = config_from_env().unwrap();
+    assert_eq!(config.relay.as_ref().unwrap().token_count(), 1);
+    assert!(!format!("{config:?}").contains("synthetic-token"));
+    std::env::set_var("OUTPACE_RESOLVER_BIND", "127.0.0.1:8653");
+    std::env::set_var("OUTPACE_PRIVATE_PEERS", "127.0.0.1:8621");
+    let error = config_from_env().unwrap_err().to_string();
+    assert!(
+        error.contains("private_mode_conflict_resolver_relay"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn build_runtime_refuses_a_relay_facing_a_network_without_tokens() {
+    let root =
+        std::env::temp_dir().join(format!("outpace-relay-refusal-{}", rand::random::<u64>()));
+    let config = Config {
+        data_dir: root.clone(),
+        enable_inbound: false,
+        relay: Some(crate::relay::RelaySettings::new(
+            "0.0.0.0:0".parse().unwrap(),
+        )),
+        ..Config::default()
+    };
+    let error = build_runtime(config, vec![])
+        .await
+        .err()
+        .expect("a relay on a non-loopback bind without tokens must not start")
+        .to_string();
+    assert!(error.contains("OUTPACE_RESOLVER_TOKENS"), "{error}");
+    // Refused before anything was written.
+    assert!(!root.exists());
+}
+
+#[test]
 fn the_first_import_works_in_an_attested_only_setup() {
     let _guard = ENV_LOCK.lock().unwrap();
     let _restore = EnvRestore::clear(&[
@@ -1376,6 +1428,32 @@ fn disk_cache_inside_the_descriptor_store_is_rejected() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn disk_cache_inside_the_relay_cache_is_rejected() {
+    let root =
+        std::env::temp_dir().join(format!("outpace-cache-in-relay-{}", rand::random::<u64>()));
+    for cache_dir in [
+        root.join("resolver-relay"),
+        root.join("resolver-relay/cache"),
+    ] {
+        let mut config = Config {
+            data_dir: root.clone(),
+            cache_type: CacheType::Disk,
+            cache_dir,
+            ..Config::default()
+        };
+        assert!(preflight_disk_cache_paths(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("resolver relay"));
+        assert!(prepare_disk_cache_paths(&mut config)
+            .unwrap_err()
+            .to_string()
+            .contains("resolver relay"));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[tokio::test]
 async fn disk_cache_equal_to_data_dir_is_rejected_before_cleanup() {
     let root = std::env::temp_dir().join(format!(
@@ -1742,4 +1820,51 @@ async fn reachability_monitor_is_absent_when_inbound_is_disabled() {
         "no reachability monitor when inbound serving is disabled"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn utf8_value_separates_missing_from_non_unicode() {
+    assert_eq!(
+        utf8_value(Ok("x".to_owned()), || "bad"),
+        Ok(Some("x".to_owned()))
+    );
+    assert_eq!(
+        utf8_value(Err(std::env::VarError::NotPresent), || "bad"),
+        Ok(None)
+    );
+    assert_eq!(
+        utf8_value(
+            Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                "x"
+            ))),
+            || "bad"
+        ),
+        Err("bad")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn env_override_keeps_lossy_lookup_and_parser_errors() {
+    use std::os::unix::ffi::OsStrExt;
+    const NAME: &str = "OUTPACE_SEED_TTL_SECS";
+    let _lock = ENV_LOCK.lock().unwrap();
+    let _restore = EnvRestore::clear(&[NAME]);
+
+    let mut slot = 7u64;
+    env_override(&mut slot, NAME).unwrap();
+    assert_eq!(slot, 7, "unset keeps the default");
+
+    std::env::set_var(NAME, std::ffi::OsStr::from_bytes(b"9\xff"));
+    env_override(&mut slot, NAME).unwrap();
+    assert_eq!(slot, 7, "non-UTF-8 reads as unset, as before");
+
+    std::env::set_var(NAME, "42");
+    env_override(&mut slot, NAME).unwrap();
+    assert_eq!(slot, 42);
+
+    std::env::set_var(NAME, "nope");
+    let error = env_override(&mut slot, NAME).unwrap_err().to_string();
+    assert_eq!(error, "nope".parse::<u64>().unwrap_err().to_string());
+    assert_eq!(slot, 42, "a parse failure leaves the slot untouched");
 }
