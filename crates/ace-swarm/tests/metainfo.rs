@@ -1,11 +1,14 @@
 use ace_swarm::resolve::{stream_info_from_transport, vod_info_from_transport};
 use ace_wire::message::PeerMessage;
 use bytes::Bytes;
-use cbc::cipher::{block_padding::Pkcs7, BlockModeEncrypt, KeyIvInit};
 use sha1::{Digest, Sha1};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use transport::make_transport as encrypted_transport;
+
+#[path = "support/transport.rs"]
+mod transport;
 
 const RAW: &[u8] = include_bytes!("../../../tests/vectors/metainfo/single-file-unsorted.torrent");
 
@@ -33,19 +36,6 @@ fn tracker_list(url: &[u8]) -> Vec<u8> {
     let mut out = vec![b'l'];
     out.extend(bstr(url));
     out.push(b'e');
-    out
-}
-
-fn encrypted_transport(descriptor: &[u8]) -> Vec<u8> {
-    type Enc = cbc::Encryptor<aes::Aes128>;
-    let body = Enc::new_from_slices(
-        &ace_wire::transport::TRANSPORT_KEY,
-        &ace_wire::transport::TRANSPORT_IV,
-    )
-    .unwrap()
-    .encrypt_padded_vec::<Pkcs7>(descriptor);
-    let mut out = b"AceStreamTransport\x00\x02".to_vec();
-    out.extend(body);
     out
 }
 

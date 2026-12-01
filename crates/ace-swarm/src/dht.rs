@@ -1678,9 +1678,7 @@ mod tests {
             .enumerate()
         {
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let SocketAddr::V4(seed) = socket.local_addr().unwrap() else {
-                unreachable!()
-            };
+            let seed = v4_addr(&socket);
             seeds.push(seed);
             servers.spawn(async move {
                 let mut buf = [0; 2048];
@@ -1722,9 +1720,7 @@ mod tests {
     async fn incremental_observer_rejects_wrong_txid_source_replay_and_duplicate_values() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let spoof = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let SocketAddr::V4(seed) = socket.local_addr().unwrap() else {
-            unreachable!()
-        };
+        let seed = v4_addr(&socket);
         let expected = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234);
         let server = tokio::spawn(async move {
             let mut bytes = [0; 2048];
@@ -1763,9 +1759,7 @@ mod tests {
     #[tokio::test]
     async fn dht_response_window_respects_remaining_walk_budget() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let SocketAddr::V4(seed) = server.local_addr().unwrap() else {
-            unreachable!()
-        };
+        let seed = v4_addr(&server);
         let start = Instant::now();
         let peers =
             dht_get_peers_from_seeds(&[9; 20], Duration::from_millis(40), 8, vec![seed]).await;
@@ -1785,10 +1779,7 @@ mod tests {
     #[tokio::test]
     async fn dht_lookup_stops_once_peer_target_is_met() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let seed = match server.local_addr().unwrap() {
-            SocketAddr::V4(v4) => v4,
-            _ => panic!("test server must be IPv4"),
-        };
+        let seed = v4_addr(&server);
         let handle = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             let (n, peer) = server.recv_from(&mut buf).await.unwrap();
@@ -1826,10 +1817,7 @@ mod tests {
         // A valid-looking response from the queried node but echoing a transaction id we never
         // sent must not contribute peers — it is unrelated (or forged) traffic.
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let seed = match server.local_addr().unwrap() {
-            SocketAddr::V4(v4) => v4,
-            _ => panic!("test server must be IPv4"),
-        };
+        let seed = v4_addr(&server);
         let handle = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             let (n, peer) = server.recv_from(&mut buf).await.unwrap();
@@ -1857,10 +1845,7 @@ mod tests {
         // cannot inject peers unless the source also matches the inflight query.
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let spoofer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let seed = match server.local_addr().unwrap() {
-            SocketAddr::V4(v4) => v4,
-            _ => panic!("test server must be IPv4"),
-        };
+        let seed = v4_addr(&server);
         let handle = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             // The queried node stays silent; the spoofer (different source) replies with the

@@ -112,32 +112,18 @@ async fn start() -> Harness {
         async move {
             let mut continuity = None;
             let mut candidates = SessionCandidates::default();
-            follow_peer_pool(
-                vec![ConnectedUpstream {
+            FollowPoolFixture::new(&info, CHUNKS, &tx, &seed, &store)
+                .continuity(&mut continuity)
+                .candidates(&mut candidates)
+                .peer_count(&peer_count)
+                .run(vec![ConnectedUpstream {
                     session: PeerSession::new(source_client),
                     addr: source_addr,
                     window: live_pos(7, 7),
                     unchoked: true,
                     yourip: None,
-                }],
-                &info,
-                &Identity::generate(),
-                CHUNKS,
-                &tx,
-                &Arc::new(AtomicU64::new(0)),
-                &Arc::new(AtomicU64::new(0)),
-                &Arc::new(AtomicU32::new(0)),
-                &seed,
-                &store,
-                &mut continuity,
-                vec![],
-                vec![],
-                completed_discovery(|_| Box::pin(async { vec![] })),
-                &mut candidates,
-                &peer_count,
-                None,
-            )
-            .await
+                }])
+                .await
         }
     });
     tokio::time::timeout(Duration::from_secs(5), rx.recv())

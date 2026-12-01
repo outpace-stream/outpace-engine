@@ -2,18 +2,17 @@
 //!
 //! The parent `vod.rs` module declares this file once the production state machine is ready.
 
+use super::test_support::{
+    answer_handshake, bind_loopback, full_bitfield, uniform_timeouts, vod_content,
+};
 use super::{download_vod_pieces_with_policy, VodTimeouts};
 use crate::types::VodInfo;
-use ace_wire::{
-    handshake::{Handshake, HANDSHAKE_LEN},
-    message::PeerMessage,
-};
+use ace_wire::message::PeerMessage;
 use bytes::Bytes;
-use sha1::{Digest, Sha1};
 use std::{net::SocketAddrV4, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
@@ -49,11 +48,7 @@ async fn spawn_seeders(
     let mut addresses = Vec::new();
     let mut owners = Vec::new();
     for peer in 0..2 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = match listener.local_addr().unwrap() {
-            std::net::SocketAddr::V4(address) => address,
-            _ => unreachable!(),
-        };
+        let (listener, address) = bind_loopback().await;
         addresses.push(address);
         let content = content.clone();
         let info = info.clone();
@@ -98,24 +93,10 @@ async fn serve_controlled(
     events: mpsc::UnboundedSender<Request>,
     corrupt_first_peer: bool,
 ) {
-    let mut incoming_handshake = [0; HANDSHAKE_LEN];
-    if socket.read_exact(&mut incoming_handshake).await.is_err() {
+    if !answer_handshake(&mut socket, info.infohash, [peer as u8; 20]).await {
         return;
     }
-    if socket
-        .write_all(&Handshake::new(info.infohash, [peer as u8; 20]).encode())
-        .await
-        .is_err()
-    {
-        return;
-    }
-    let mut bitfield = vec![0xff; info.piece_count().div_ceil(8) as usize];
-    if let Some(last) = bitfield.last_mut() {
-        let used = info.piece_count() as usize % 8;
-        if used != 0 {
-            *last = 0xff << (8 - used);
-        }
-    }
+    let bitfield = full_bitfield(info.piece_count() as usize);
     if socket
         .write_all(&PeerMessage::Bitfield(bitfield).encode())
         .await
@@ -187,45 +168,20 @@ fn content_and_info() -> (Vec<u8>, VodInfo) {
 }
 
 fn content_and_info_with_length(total_len: usize) -> (Vec<u8>, VodInfo) {
-    let content: Vec<u8> = (0..total_len).map(|byte| (byte % 251) as u8).collect();
-    let piece_hashes = content
-        .chunks(PIECE_LEN)
-        .map(|piece| <[u8; 20]>::from(Sha1::digest(piece)))
-        .collect();
-    (
-        content,
-        VodInfo {
-            protection: None,
-            infohash: [0x4d; 20],
-            peer_protocol: Default::default(),
-            piece_length: PIECE_LEN as u64,
-            chunk_length: PIECE_LEN as u64,
-            trackers: vec![],
-            piece_hashes,
-            total_length: total_len as u64,
-            files: None,
-        },
+    vod_content(
+        [0x4d; 20],
+        PIECE_LEN as u64,
+        PIECE_LEN as u64,
+        total_len as u64,
     )
 }
 
 fn short_timeouts() -> VodTimeouts {
-    VodTimeouts {
-        connect: Duration::from_secs(2),
-        handshake: Duration::from_secs(2),
-        unchoke: Duration::from_secs(2),
-        block_progress: Duration::from_secs(2),
-        write: Duration::from_secs(2),
-    }
+    uniform_timeouts(Duration::from_secs(2))
 }
 
 fn patient_timeouts() -> VodTimeouts {
-    VodTimeouts {
-        connect: Duration::from_secs(20),
-        handshake: Duration::from_secs(20),
-        unchoke: Duration::from_secs(20),
-        block_progress: Duration::from_secs(20),
-        write: Duration::from_secs(20),
-    }
+    uniform_timeouts(Duration::from_secs(20))
 }
 
 async fn run_service_rounds(

@@ -118,32 +118,17 @@ async fn diagnostic(pressure: bool, close: bool, media: bool) {
                 warm_peers: WarmPeerCache::memory(),
             };
             let mut continuity = None;
-            follow_peer_pool(
-                vec![ConnectedUpstream {
+            FollowPoolFixture::new(&info, 2, &tx, &seed, &store)
+                .continuity(&mut continuity)
+                .reachability(&monitor)
+                .run(vec![ConnectedUpstream {
                     session: PeerSession::new(healthy_client),
                     addr: healthy_addr,
                     window: live_pos(7, 8),
                     unchoked: false,
                     yourip: None,
-                }],
-                &info,
-                &Identity::generate(),
-                2,
-                &tx,
-                &Arc::new(AtomicU64::new(0)),
-                &Arc::new(AtomicU64::new(0)),
-                &Arc::new(AtomicU32::new(0)),
-                &seed,
-                &store,
-                &mut continuity,
-                vec![],
-                vec![],
-                completed_discovery(|_| Box::pin(async { vec![] })),
-                &mut SessionCandidates::default(),
-                &Arc::new(AtomicU32::new(0)),
-                Some(&monitor),
-            )
-            .await;
+                }])
+                .await;
         }),
     );
     let witnessed = if pressure {

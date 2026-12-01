@@ -145,16 +145,8 @@ fn stat_request(client: &reqwest::Client, url: reqwest::Url) -> reqwest::Request
 }
 
 fn pinned_client(addr: std::net::SocketAddr) -> Result<reqwest::Client, ()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|cert| {
-        reqwest::Certificate::from_der(cert.as_ref()).expect("bundled TLS root certificate")
-    });
-    reqwest::Client::builder()
-        .tls_certs_only(roots)
+    http_fetch::guarded_client_builder()
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .referer(false)
         .timeout(LOOKUP_TIMEOUT)
         .connect_timeout(Duration::from_secs(2))
         .dns_resolver(Arc::new(PinnedDns))

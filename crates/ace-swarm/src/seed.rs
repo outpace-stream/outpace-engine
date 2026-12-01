@@ -2,6 +2,8 @@
 pub(crate) mod protocol;
 #[cfg(test)]
 mod protocol_tests;
+#[cfg(test)]
+mod test_support;
 use crate::store::PieceStore;
 use ace_peer::session::PeerSession;
 use ace_peer::Result;
@@ -525,6 +527,7 @@ impl ServeCoordinator {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::ServeDuplex;
     use super::*;
 
     #[tokio::test]
@@ -553,21 +556,8 @@ mod tests {
                 .await
                 .unwrap();
             assert!(producer.take_ready().is_empty());
-            let (client, server) = tokio::io::duplex(64 * 1024);
-            let served = store.clone();
-            let task = tokio::spawn(async move {
-                let mut session = PeerSession::new(server);
-                SeederSession::serve(
-                    &mut session,
-                    Some(served),
-                    None,
-                    [0; 8],
-                    &Identity::generate(),
-                    [127, 0, 0, 1],
-                    None,
-                )
-                .await
-            });
+            let (client, serve) = ServeDuplex::live(store.clone()).open();
+            let task = tokio::spawn(serve);
             let result = tokio::time::timeout(Duration::from_secs(5), async {
                 let mut peer = PeerSession::new(client);
                 peer.read_message().await.unwrap();
@@ -675,21 +665,8 @@ mod tests {
                 .await
                 .unwrap();
             assert!(producer.take_ready().is_empty());
-            let (client, server) = tokio::io::duplex(64 * 1024);
-            let served = store.clone();
-            let task = tokio::spawn(async move {
-                let mut session = PeerSession::new(server);
-                SeederSession::serve(
-                    &mut session,
-                    Some(served),
-                    None,
-                    [0; 8],
-                    &Identity::generate(),
-                    [127, 0, 0, 1],
-                    None,
-                )
-                .await
-            });
+            let (client, serve) = ServeDuplex::live(store.clone()).open();
+            let task = tokio::spawn(serve);
             let result = tokio::time::timeout(Duration::from_secs(5), async {
                 let mut peer = PeerSession::new(client);
                 peer.read_message().await.unwrap();
@@ -956,26 +933,20 @@ mod tests {
     #[tokio::test]
     async fn serves_ut_metadata_piece_when_metadata_is_registered() {
         use ace_wire::ut_metadata::{request_piece, MetadataMessage};
-        use tokio::io::duplex;
 
         let metadata = Arc::new(b"AceStreamTransport-metadata".to_vec());
-        let (client, server) = duplex(4096);
-        let identity = Arc::new(ace_wire::identity::Identity::from_seed([7u8; 32]));
-        let mut server_session = PeerSession::new(server);
+        let (client, serve) = ServeDuplex {
+            capacity: 4096,
+            store: None,
+            metadata: Some(metadata),
+            identity: ace_wire::identity::Identity::from_seed([7u8; 32]),
+            peer_ip: [127, 0, 0, 1],
+            coordinator: None,
+        }
+        .open();
         let mut client_session = PeerSession::new(client);
 
-        let server_task = tokio::spawn(async move {
-            SeederSession::serve(
-                &mut server_session,
-                None,
-                Some(metadata),
-                [0u8; 8],
-                &identity,
-                [127, 0, 0, 1],
-                None,
-            )
-            .await
-        });
+        let server_task = tokio::spawn(serve);
 
         let msg = client_session.read_message().await.unwrap();
         let PeerMessage::Extended { ext_id: 0, payload } = msg else {
@@ -1051,22 +1022,8 @@ mod tests {
         store.lock().await.put_chunk(5, 1, &[5, 5, 5, 5]);
         store.lock().await.put_chunk(6, 0, &[6, 6, 6, 6]); // partial head, not available.
 
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let identity = Identity::generate();
-        let mut us = PeerSession::new(server);
-        let serve_store = store.clone();
-        let serve_task = tokio::spawn(async move {
-            let _ = SeederSession::serve(
-                &mut us,
-                Some(serve_store),
-                None,
-                [0u8; 8],
-                &identity,
-                [127, 0, 0, 1],
-                None,
-            )
-            .await;
-        });
+        let (client, serve) = ServeDuplex::live(store.clone()).open();
+        let serve_task = tokio::spawn(serve);
 
         let mut peer = PeerSession::new(client).with_timeout(Duration::from_millis(30));
         let PeerMessage::Extended { ext_id: 0, payload } = peer.read_message().await.unwrap()
@@ -1095,22 +1052,8 @@ mod tests {
             store.lock().await.put_chunk(piece, 1, &[piece as u8; 4]);
         }
 
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let identity = Identity::generate();
-        let mut us = PeerSession::new(server);
-        let serve_store = store.clone();
-        let serve_task = tokio::spawn(async move {
-            let _ = SeederSession::serve(
-                &mut us,
-                Some(serve_store),
-                None,
-                [0u8; 8],
-                &identity,
-                [127, 0, 0, 1],
-                None,
-            )
-            .await;
-        });
+        let (client, serve) = ServeDuplex::live(store.clone()).open();
+        let serve_task = tokio::spawn(serve);
 
         let mut peer = PeerSession::new(client).with_timeout(Duration::from_millis(30));
         let PeerMessage::Extended { ext_id: 0, payload } = peer.read_message().await.unwrap()
@@ -1163,23 +1106,8 @@ mod tests {
         let store = Arc::new(Mutex::new(PieceStore::new(4, 4, 1024)));
         store.lock().await.put_chunk(5, 0, &[9, 9, 9, 9]);
 
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let identity = Identity::generate();
-
-        let mut us = PeerSession::new(server);
-        let serve_store = store.clone();
-        let serve_task = tokio::spawn(async move {
-            let _ = SeederSession::serve(
-                &mut us,
-                Some(serve_store),
-                None,
-                [0u8; 8],
-                &identity,
-                [127, 0, 0, 1],
-                None,
-            )
-            .await;
-        });
+        let (client, serve) = ServeDuplex::live(store.clone()).open();
+        let serve_task = tokio::spawn(serve);
 
         let mut peer = PeerSession::new(client).with_timeout(Duration::from_millis(30));
         assert!(
@@ -1230,23 +1158,15 @@ mod tests {
         store.lock().await.put_chunk(5, 0, &[9, 9, 9, 9]);
 
         let coord = ServeCoordinator::new(1);
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let identity = Identity::generate();
-        let mut server_session = PeerSession::new(server);
+        let (client, serve) = ServeDuplex {
+            peer_ip: [0, 0, 0, 0],
+            coordinator: Some(coord),
+            ..ServeDuplex::live(store)
+        }
+        .open();
         let mut client_session = PeerSession::new(client);
 
-        let srv = tokio::spawn(async move {
-            SeederSession::serve(
-                &mut server_session,
-                Some(store),
-                None,
-                [0u8; 8],
-                &identity,
-                [0, 0, 0, 0],
-                Some(coord),
-            )
-            .await
-        });
+        let srv = tokio::spawn(serve);
 
         // Signed extended handshake first, as always.
         let msg = timeout(Duration::from_millis(500), client_session.read_message())
@@ -1304,23 +1224,15 @@ mod tests {
         ) {
             let store = Arc::new(Mutex::new(PieceStore::new(4, 4, 1024)));
             store.lock().await.put_chunk(5, 0, &[9, 9, 9, 9]);
-            let identity = Identity::generate();
-            let (client, server) = tokio::io::duplex(64 * 1024);
-            let mut server_session = PeerSession::new(server);
+            let (client, serve) = ServeDuplex {
+                peer_ip: [0, 0, 0, 0],
+                coordinator: Some(coord),
+                ..ServeDuplex::live(store)
+            }
+            .open();
             let mut client_session = PeerSession::new(client);
 
-            let srv = tokio::spawn(async move {
-                SeederSession::serve(
-                    &mut server_session,
-                    Some(store),
-                    None,
-                    [0u8; 8],
-                    &identity,
-                    [0, 0, 0, 0],
-                    Some(coord),
-                )
-                .await
-            });
+            let srv = tokio::spawn(serve);
 
             let msg = timeout(Duration::from_millis(500), client_session.read_message())
                 .await
@@ -1383,7 +1295,7 @@ mod tests {
         let store = Arc::new(Mutex::new(PieceStore::new(4, 4, 1024)));
         store.lock().await.put_chunk(5, 0, &[9, 9, 9, 9]);
 
-        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client, serve) = ServeDuplex::live(store).open();
 
         // The "peer": expresses interest, requests (piece 5, chunk 0), reads back the Piece.
         let peer = tokio::spawn(async move {
@@ -1401,21 +1313,8 @@ mod tests {
         });
 
         // Our seeder serves the peer until it closes.
-        let mut us = PeerSession::new(server);
-        let identity = Identity::generate();
         // Run the serve loop in the background; it exits on its own once the peer drops `client`.
-        let serve_task = tokio::spawn(async move {
-            let _ = SeederSession::serve(
-                &mut us,
-                Some(store),
-                None,
-                [0u8; 8],
-                &identity,
-                [127, 0, 0, 1],
-                None,
-            )
-            .await;
-        });
+        let serve_task = tokio::spawn(serve);
         let got = peer.await.unwrap();
         assert_eq!(
             got,
@@ -1434,7 +1333,7 @@ mod tests {
         let store = Arc::new(Mutex::new(PieceStore::new(4, 4, 1024)));
         store.lock().await.put_chunk(5, 0, &[9, 9, 9, 9]);
 
-        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client, serve) = ServeDuplex::live(store).open();
         let peer = tokio::spawn(async move {
             let mut p = PeerSession::new(client);
             p.send(&PeerMessage::Interested).await.unwrap();
@@ -1467,20 +1366,7 @@ mod tests {
             }
         });
 
-        let mut us = PeerSession::new(server);
-        let identity = Identity::generate();
-        let serve_task = tokio::spawn(async move {
-            let _ = SeederSession::serve(
-                &mut us,
-                Some(store),
-                None,
-                [0u8; 8],
-                &identity,
-                [127, 0, 0, 1],
-                None,
-            )
-            .await;
-        });
+        let serve_task = tokio::spawn(serve);
 
         let chunk = peer.await.unwrap();
         assert_eq!(
@@ -1505,7 +1391,7 @@ mod tests {
             .await
             .put_chunk_with_header(5, 0, header, &[9, 9, 9, 9]);
 
-        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client, serve) = ServeDuplex::live(store).open();
         let peer = tokio::spawn(async move {
             let mut p = PeerSession::new(client);
             p.send(&PeerMessage::Interested).await.unwrap();
@@ -1520,20 +1406,7 @@ mod tests {
             }
         });
 
-        let mut us = PeerSession::new(server);
-        let identity = Identity::generate();
-        let serve_task = tokio::spawn(async move {
-            let _ = SeederSession::serve(
-                &mut us,
-                Some(store),
-                None,
-                [0u8; 8],
-                &identity,
-                [127, 0, 0, 1],
-                None,
-            )
-            .await;
-        });
+        let serve_task = tokio::spawn(serve);
         let got = peer.await.unwrap();
 
         assert_eq!(got.piece_header, header);
@@ -1571,22 +1444,8 @@ mod tests {
             store.lock().await.put_chunk(piece, 1, &[piece as u8; 4]);
         }
 
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let identity = Identity::generate();
-        let mut us = PeerSession::new(server);
-        let serve_store = store.clone();
-        let serve_task = tokio::spawn(async move {
-            let _ = SeederSession::serve(
-                &mut us,
-                Some(serve_store),
-                None,
-                [0u8; 8],
-                &identity,
-                [127, 0, 0, 1],
-                None,
-            )
-            .await;
-        });
+        let (client, serve) = ServeDuplex::live(store.clone()).open();
+        let serve_task = tokio::spawn(serve);
 
         let mut peer = PeerSession::new(client);
         // Signed extended handshake, then bootstrap the live bitfield with our own handshake.

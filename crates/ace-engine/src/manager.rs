@@ -15,12 +15,13 @@ use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Mutex};
-use tokio::task::JoinHandle;
 
 mod hls_variants;
+mod worker;
 pub use hls_variants::HlsVariantPin;
 #[cfg(test)]
 pub(crate) use hls_variants::MAX_AUDIO_VARIANTS;
+pub(crate) use worker::{shutdown_source, wait_cleanup, CleanupTracker, WorkerControl};
 
 /// A resolved VOD plus its last-access time (for idle expiry), keyed by `(network, id)`.
 type VodCacheEntry = (Arc<dyn VodContent>, Instant);
@@ -29,7 +30,6 @@ type StreamKey = (String, String);
 pub enum StopError {
     CleanupUnconfirmed,
 }
-pub(crate) type FailedSources = Arc<StdMutex<Vec<Box<dyn TsSource>>>>;
 type StopCompletions = HashMap<StreamKey, Vec<watch::Receiver<bool>>>;
 
 #[derive(Default)]
@@ -140,26 +140,6 @@ struct HlsEntry {
     control: WorkerControl,
 }
 
-#[derive(Debug)]
-enum CleanupJob {
-    Join(JoinHandle<()>, watch::Sender<bool>),
-    Close,
-}
-
-struct CleanupCoordinator {
-    sender: tokio::sync::mpsc::UnboundedSender<CleanupJob>,
-    // Shared polling keeps the coordinator join owned if a shutdown caller is cancelled.
-    join: futures::future::Shared<futures::future::BoxFuture<'static, ()>>,
-}
-
-pub(crate) struct WorkerControl {
-    cancel: watch::Sender<bool>,
-    join: Option<JoinHandle<()>>,
-    completed: watch::Receiver<bool>,
-    done: Option<watch::Sender<bool>>,
-    cleanup: tokio::sync::mpsc::UnboundedSender<CleanupJob>,
-}
-
 /// Entries an idle sweep has already fenced, cancelled and removed from the maps.
 struct IdleRetirement {
     sessions: Vec<Arc<StreamSession>>,
@@ -174,198 +154,6 @@ impl IdleRetirement {
         for control in self.controls {
             control.join().await;
         }
-    }
-}
-
-/// False plus a closed sender denotes failed/unknown cleanup, never completion.
-pub(crate) async fn wait_cleanup(completed: &mut watch::Receiver<bool>) -> bool {
-    loop {
-        if *completed.borrow_and_update() {
-            return true;
-        }
-        if completed.changed().await.is_err() {
-            return false;
-        }
-    }
-}
-
-impl WorkerControl {
-    pub(crate) fn cancellation_signal(&self) -> watch::Sender<bool> {
-        self.cancel.clone()
-    }
-
-    pub(crate) fn completion_receiver(&self) -> watch::Receiver<bool> {
-        self.completed.clone()
-    }
-
-    fn cancel(&self) {
-        self.cancel.send_replace(true);
-    }
-
-    pub(crate) fn transfer(&mut self) {
-        if let Some(join) = self.join.take() {
-            // The coordinator is runtime-owned and exits only after every sender closes and
-            // every transferred join completes. Neither HTTP cancellation nor Drop aborts it.
-            self.cleanup
-                .send(CleanupJob::Join(join, self.done.take().unwrap()))
-                .expect("cleanup coordinator must live while controls exist");
-        }
-    }
-
-    async fn join(mut self) -> bool {
-        self.transfer();
-        wait_cleanup(&mut self.completed).await
-    }
-}
-
-impl Drop for WorkerControl {
-    fn drop(&mut self) {
-        self.cancel();
-        self.transfer();
-    }
-}
-
-/// Completion is registered synchronously before spawn/publication. A single coordinator per
-/// manager owns transferred joins, rather than adding a monitor task to every worker. Draining
-/// borrows registered completion receivers, so cancelling its caller never abandons cleanup.
-#[derive(Default)]
-pub(crate) struct CleanupTracker {
-    pending: StdMutex<Vec<watch::Receiver<bool>>>,
-    failed: Arc<std::sync::atomic::AtomicBool>,
-    failed_sources: FailedSources,
-    coordinator: StdMutex<Option<CleanupCoordinator>>,
-}
-
-/// Transfer a failed source intact; partial shutdown must not free its reservation.
-pub(crate) async fn shutdown_source(
-    mut source: Box<dyn TsSource>,
-    failed_sources: &FailedSources,
-) -> Result<(), Box<dyn std::any::Any + Send>> {
-    use futures::FutureExt;
-    match std::panic::AssertUnwindSafe(source.shutdown())
-        .catch_unwind()
-        .await
-    {
-        Ok(()) => Ok(()),
-        Err(panic) => {
-            failed_sources.lock().unwrap().push(source);
-            crate::alog!(
-                "[session] source cleanup failed; reservation retained until manager destruction"
-            );
-            Err(panic)
-        }
-    }
-}
-
-impl CleanupTracker {
-    async fn dispose_source(&self, source: Box<dyn TsSource>) -> bool {
-        if shutdown_source(source, &self.failed_sources).await.is_err() {
-            self.failed
-                .store(true, std::sync::atomic::Ordering::Release);
-            false
-        } else {
-            true
-        }
-    }
-
-    pub(crate) fn failed_sources(&self) -> FailedSources {
-        self.failed_sources.clone()
-    }
-
-    fn coordinator(&self) -> tokio::sync::mpsc::UnboundedSender<CleanupJob> {
-        use futures::future::BoxFuture;
-        use futures::stream::{FuturesUnordered, StreamExt};
-        use futures::FutureExt;
-        let mut coordinator = self.coordinator.lock().unwrap();
-        coordinator
-            .get_or_insert_with(|| {
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CleanupJob>();
-                let failed = self.failed.clone();
-                let task = tokio::spawn(async move {
-                    let mut joins: FuturesUnordered<BoxFuture<'static, ()>> =
-                        FuturesUnordered::new();
-                    let mut closed = false;
-                    loop {
-                        tokio::select! {
-                            job = rx.recv(), if !closed => match job {
-                                Some(CleanupJob::Join(join, done)) => {
-                                    let failed = failed.clone();
-                                    joins.push(Box::pin(async move {
-                                        if join.await.is_ok() {
-                                            done.send_replace(true);
-                                        } else {
-                                            failed.store(true, std::sync::atomic::Ordering::Release);
-                                            crate::alog!("[session] owned worker failed; cleanup is unconfirmed");
-                                        }
-                                    }));
-                                },
-                                Some(CleanupJob::Close) => rx.close(),
-                                None => closed = true,
-                            },
-                            _ = joins.next(), if !joins.is_empty() => {},
-                            else => break,
-                        }
-                    }
-                });
-                CleanupCoordinator {
-                    sender: tx,
-                    join: async move { let _ = task.await; }.boxed().shared(),
-                }
-            })
-            .sender.clone()
-    }
-
-    pub(crate) fn spawn<F, Fut>(&self, run: F) -> WorkerControl
-    where
-        F: FnOnce(watch::Receiver<bool>) -> Fut,
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        let cleanup = self.coordinator();
-        let (cancel, rx) = watch::channel(false);
-        let (done, completed) = watch::channel(false);
-        {
-            let mut pending = self.pending.lock().unwrap();
-            pending.retain(|rx| !*rx.borrow());
-            pending.push(completed.clone());
-        }
-        let join = Some(tokio::spawn(run(rx)));
-        WorkerControl {
-            cancel,
-            join,
-            done: Some(done),
-            completed,
-            cleanup,
-        }
-    }
-
-    pub(crate) async fn drain(&self) -> bool {
-        loop {
-            let pending = self.pending.lock().unwrap().clone();
-            for mut done in pending {
-                if !wait_cleanup(&mut done).await {
-                    self.failed
-                        .store(true, std::sync::atomic::Ordering::Release);
-                }
-            }
-            let mut pending = self.pending.lock().unwrap();
-            pending.retain(|done| !*done.borrow() && done.has_changed().is_ok());
-            if pending.is_empty() {
-                break;
-            }
-        }
-        let join = self
-            .coordinator
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|coordinator| {
-                let _ = coordinator.sender.send(CleanupJob::Close);
-                coordinator.join.clone()
-            });
-        if let Some(join) = join {
-            join.await;
-        }
-        !self.failed.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
