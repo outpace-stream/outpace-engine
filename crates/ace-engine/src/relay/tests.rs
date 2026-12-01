@@ -2267,3 +2267,10 @@ async fn a_steady_stream_of_changes_writes_at_most_once_per_delay() {
 }
 
 mod records;
+
+#[test]
+fn path_name_rejects_signed_escape() {
+    assert_eq!(parse_path_name("a%2Fb").as_deref(), Some("a/b"));
+    assert_eq!(parse_path_name("a%+1"), None);
+    assert_eq!(parse_path_name("a%-1"), None);
+}
