@@ -35,6 +35,7 @@ These settings decide what the daemon exposes to the network. Change them delibe
 | `OUTPACE_BIND` | `127.0.0.1:6878` (container: `0.0.0.0:6878`) | HTTP API and playback. No authentication. |
 | `OUTPACE_RTMP_BIND` | `127.0.0.1:1935` (container: `0.0.0.0:1935`) | RTMP broadcast ingest. Always listening. |
 | `OUTPACE_SRT_BIND` | unset (off) | Encrypted SRT ingest on UDP, in SRT-enabled builds only. |
+| `OUTPACE_RESOLVER_BIND` | unset (off) | (edge) The [resolver relay](Resolvers#running-a-relay): the open resolver API `/v1` on its own listener. Bearer tokens are required on any address other than loopback; without them the daemon refuses to start. Plain HTTP: add TLS with a reverse proxy. |
 | `OUTPACE_PEER_LISTEN` | `0.0.0.0:8621` | Inbound peer port on **all interfaces**. Used when inbound serving is on. |
 | `OUTPACE_ENABLE_INBOUND` | `true` | Accept inbound peers and announce yourself to trackers and the DHT. |
 | `OUTPACE_ENABLE_SEEDING` | `true` | Upload to peers you connect to. |
@@ -65,6 +66,7 @@ The **Avail.** column shows where each setting is available:
 | --- | --- | --- | --- | --- |
 | `OUTPACE_BIND` | `127.0.0.1:6878` | socket address | all | HTTP API, playback, HLS and ingest. Set `0.0.0.0:6878` to reach it from other machines, and protect it with a firewall or proxy first. Anyone who can reach it can see the IP address of every viewer in `/streams` (see [Playing Streams](Playing-Streams#who-is-watching)). [Casting](Casting) needs a LAN-reachable address here: on loopback, `play` fails with `409 loopback_bind`. |
 | `OUTPACE_RTMP_BIND` | `127.0.0.1:1935` | socket address | all | RTMP ingest for [broadcasting](Broadcasting). Use port `0` for a random local port if you never use RTMP. |
+| `OUTPACE_RESOLVER_BIND` | unset (off) | socket address | edge | The [resolver relay](#resolver-relay) listener. Off unless set. |
 | `OUTPACE_PEER_LISTEN` | `0.0.0.0:8621` | socket address | all | TCP peer listener. Its port is also the port Outpace announces, so the router's external port must match. See [NAT and Port Mapping](NAT-and-Port-Mapping). |
 | `OUTPACE_ALLOWED_HOSTS` | unset | comma-separated host names, `*.suffix`, or `*` | edge | Extra `Host` names the HTTP API answers, such as a reverse proxy's public name. See [Allowed host names](#allowed-host-names). |
 | `OUTPACE_HOST_CHECK` | `default` | `default` or `strict` | edge | `strict` stops answering single-label and local-suffix names that aren't in `OUTPACE_ALLOWED_HOSTS`. See [Allowed host names](#allowed-host-names). |
@@ -325,6 +327,21 @@ See [Private Peer Mode](Private-Peer-Mode).
 | `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` | `64` | integer `0`–`512`, `0` = off | 1.4.0 | How many content ids keep their last good catalog descriptor, so they still play while the catalog is unreachable. See [Last-known-good descriptors](#last-known-good-descriptors). |
 | `OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT` | off | exact `1` | all | Allow transport-file URLs on private, loopback or CGNAT hosts. Link-local, multicast and documentation ranges stay blocked. For self-hosted LAN swarms. |
 | `OUTPACE_TRACKER_ALLOW_NON_GLOBAL` | off | exact `1` | all | Allow announcing to trackers on private or local addresses. For self-hosted or offline swarms. |
+
+### Resolver relay
+
+From `edge`, `outpace serve` can also answer the open resolver API for your other devices,
+from its own sources: the catalog and `OUTPACE_RESOLVERS`. It is off unless
+`OUTPACE_RESOLVER_BIND` is set. See [Running a relay](Resolvers#running-a-relay).
+
+| Setting | Default | Accepted values | Avail. | Notes |
+| --- | --- | --- | --- | --- |
+| `OUTPACE_RESOLVER_BIND` | unset (off) | socket address | edge | Where the relay listens, separately from `OUTPACE_BIND`. Any address other than loopback (including `0.0.0.0`) fails startup unless tokens are set. Setting any other `OUTPACE_RESOLVER_*` relay setting without it is an error. Fails startup in private mode. |
+| `OUTPACE_RESOLVER_TOKENS` | unset | comma-separated bearer tokens, 16–512 RFC 6750 characters each | edge | Tokens the relay accepts as `Authorization: Bearer …`. Once any token is set, every lookup needs one, on loopback too. Give each user their own. At most 1024 in total. Never logged. |
+| `OUTPACE_RESOLVER_TOKENS_FILE` | unset | path | edge | More tokens, one per line; blank lines and lines starting with `#` are skipped. Combined with `OUTPACE_RESOLVER_TOKENS`. |
+| `OUTPACE_RESOLVER_RATE` | `120` | integer `32`–`100000` | edge | Names per minute each token may look up, with bursts up to the same number. Each name in a batch counts. Without tokens, all callers share one allowance. Over the limit: `429` with `Retry-After`. |
+| `OUTPACE_RESOLVER_CACHE_ENTRIES` | `1024` | integer `0`–`16384`, `0` = off | edge | Answers the relay keeps, in memory and in `<OUTPACE_DATA_DIR>/resolver-relay` (owner-only; memory only on Windows), also capped at 16 MiB. Served while fresh, and served stale only after their source fails. |
+| `OUTPACE_RESOLVER_ATTESTATION_KEY_FILE` | unset | path to a file holding a 64-hex ed25519 secret seed | edge | Sign a 24-hour attestation onto every content-id answer the relay serves, and list the public key in `/v1/info`. Clients that trust the key (`OUTPACE_RESOLVER_ATTESTERS`) then accept the relay's answers even through relays they don't trust. On Unix, startup fails if the file is readable by everyone or writable by anyone but its owner; group-readable is fine (Kubernetes: `defaultMode: 0400`). Other platforms don't check the file's permissions: restrict it to the daemon's account. |
 
 ### Last-known-good descriptors
 

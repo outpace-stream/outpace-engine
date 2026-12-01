@@ -11,9 +11,10 @@ This helps when the catalog is blocked or down on your network: a resolver you c
 answers instead, about a second after the start. [Bundles](#bundles) do the same without any
 server: a file of descriptors copied from a machine that played the channels before.
 
-**The Outpace project runs no resolver and publishes no catalog of names.** Nothing is asked
-unless you list a resolver. Run your own, or use one run by someone you trust: every lookup
-tells the resolver which stream you are starting.
+**The Outpace project runs no resolver, no public relay and no catalog of names, and
+publishes none.** Nothing is asked unless you list a resolver. Run your own (any Outpace
+daemon can be one: see [Running a relay](#running-a-relay)), or use one run by someone you
+trust: every lookup tells the resolver which stream you are starting.
 
 ## Turning it on
 
@@ -289,9 +290,131 @@ ones are reached directly, never through the proxy.
 
 Bundle lines name the source by its position, and each of its files by number.
 
+## Running a relay
+
+From `edge`, any `outpace serve` can also be a resolver for your other devices: a **relay**.
+Run it somewhere the catalog isn't blocked (a VPS, a friend's connection, a home server on
+another ISP) and point your devices' `OUTPACE_RESOLVERS` at it. It answers from its own
+sources: the AceStream catalog for content ids, and the resolvers and bundles in its own
+`OUTPACE_RESOLVERS` (resolvers can be other relays) and its imported bundles, for everything
+they serve.
+
+It is **off by default**. Turn it on with a listener of its own:
+
+```dotenv
+OUTPACE_RESOLVER_BIND=127.0.0.1:8653
+OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
+```
+
+- **A separate listener.** The relay serves only `/v1` on `OUTPACE_RESOLVER_BIND`; playback
+  stays on `OUTPACE_BIND`, which can stay on loopback.
+- **Tokens.** On any address other than loopback (including `0.0.0.0`), the daemon refuses to
+  start without `OUTPACE_RESOLVER_TOKENS` or `OUTPACE_RESOLVER_TOKENS_FILE`. Once tokens are
+  set, every lookup needs one (`401` otherwise), on loopback too. Give each user their own, so
+  you can revoke one. Behind a reverse proxy the relay binds loopback but faces the internet:
+  set tokens there too.
+- **HTTPS** comes from a reverse proxy: the relay speaks plain HTTP. See
+  [the Caddy example](Deployment#a-resolver-relay-behind-caddy). Clients only send tokens over
+  `https://`, except to loopback.
+- **Limits.** Each token may look up `OUTPACE_RESOLVER_RATE` names a minute (default 120);
+  every name in a batch counts, and over the limit the relay answers `429` with
+  `Retry-After`. Batches hold at most 32 names in at most 16 KiB, sent within 10 seconds.
+- **Time.** One lookup, waiting for a free slot included, gets an answer within 6.5 seconds
+  (plus at most 250 ms of bookkeeping), so a client's normal 8-second request never gives up
+  on the relay first. If all its lookup slots stay busy for that long, the answer is `503`
+  with `Retry-After` (the relay itself is overloaded); if its sources fail or don't answer in
+  time, it is `504 upstream_unavailable`, about that lookup only.
+  The one shorter wait is the first request after a client skipped the relay for a while,
+  which gets 2 seconds and may time out on a slow lookup. A batch gets at most 40 seconds;
+  names not answered by then come back unavailable.
+- **Connections.** At most 256 connections at once, counted apart from the playback API,
+  and at most 16 from one address other than loopback; more wait (or, past the per-address
+  cap, are closed). A connection serves at most 100 requests, and an error reply (`400`,
+  `401`, `404`, `405`) closes it. Request headers must arrive within 10 seconds, and a
+  connection with nothing moving for 60 seconds is closed. Behind a reverse proxy every
+  connection comes from the proxy's own address, so the per-address cap doesn't apply: set
+  limits in the proxy.
+- **Nothing to browse.** The relay answers lookups of names a client already has
+  (`GET /v1/resolve/{name}`, `POST /v1/resolve`) and `GET /v1/info`. There is no list, search
+  or view of its cache. `PUT /v1/records/…` is reserved and answers `501`.
+- **No names in logs.** The relay logs counts and modes, never names, tokens, content hashes
+  or client addresses.
+- Relays can't run in [private peer mode](Private-Peer-Mode).
+
+### What a relay answers
+
+- **Catalog answers** are the relay's own: the descriptor with an empty chain and the origin
+  `catalog`. A client trusts them as much as it trusts the relay (the default
+  `trust=acestream`). The relay reuses a catalog answer for 5 minutes.
+- **Answers from its resolvers and bundles** are passed on with their signatures and claimed
+  origin unchanged, and `hops` one higher. They are checked exactly as a client checks them before
+  they are served; an answer that fails is never passed on.
+- **With an attestation key** (`OUTPACE_RESOLVER_ATTESTATION_KEY_FILE`, a 64-hex ed25519
+  secret seed), the relay also signs a 24-hour attestation onto every content-id answer it
+  serves and lists the public key in its `/v1/info`. The one exception is an upstream answer
+  that already carries four attestations, the most a chain may hold: it is passed on as it
+  came, and a client that trusts only the relay's key can't accept it on that key. A client that lists that key in
+  `OUTPACE_RESOLVER_ATTESTERS` then accepts the relay's answers even through a relay or
+  resolver it doesn't trust (`trust=none`). A key in `/v1/info` is never trusted on its own.
+  To make a seed: `(umask 077; openssl rand -hex 32 > /etc/outpace/relay-attestation.key)`.
+  On Unix the daemon refuses to start if the file is readable by everyone or writable by
+  anyone but its owner; group-readable (`0640`, `0440`) is fine. In Kubernetes, mount the
+  secret with `defaultMode: 0400`. Elsewhere (Windows) the file's permissions are not checked:
+  restrict it to the daemon's account yourself.
+- **Outcomes.** Found; not found (`404`) only when every source it asked said so; or
+  unavailable when a source it needed couldn't answer: `504 upstream_unavailable`, about
+  that one lookup. The relay keeps `503` with `Retry-After` for its own overload (all its
+  lookup slots busy), and `429` for a token over its rate. Clients, Outpace included, never
+  skip a relay because of a `504`, so one user's failed lookup can't make it look down to
+  everyone. A name in a namespace no source can answer gets `400 unsupported_namespace`,
+  and `/v1/info` lists only the namespaces its sources answer: content ids when it has the
+  catalog or a resolver that may vouch for them, and what each resolver's own `/v1/info`
+  lists (asked again at most hourly).
+- **Bundles** among its sources answer like resolvers, but their answers are never kept in
+  the relay's cache, so deleting a bundle stops the relay answering from it at once. Clients
+  that already got a bundle answer may still reuse it for its `ttl`, up to 5 minutes.
+
+### Cache
+
+- The relay keeps up to `OUTPACE_RESOLVER_CACHE_ENTRIES` answers (default 1024, at most
+  16 MiB), in memory and in `<OUTPACE_DATA_DIR>/resolver-relay`, a directory only the daemon's
+  user can read. Kept answers survive a restart, but only while the source that gave them is
+  still configured and still trusted for them. Where that private directory isn't available
+  (Windows), or can't be opened, answers are kept in memory only and a restart starts empty.
+- A source's `stale-if-error` limits how long its answers may be served stale; without one,
+  the limit is 7 days. The relay tells its own clients the same limit in `Cache-Control`
+  (`stale-if-error=`), never past the answer's signed expiry.
+- A kept answer is served while its `ttl` lasts. After that, it is served **stale**
+  (`"stale": true`, `ttl` 0) only when the source that gave it is unavailable, for at most 7
+  days after its `ttl` ran out, and never once a signature in it has expired.
+- Answers with `ttl` 0 and stale answers from upstream relays are passed on once and never
+  kept, so a chain of relays can't extend how long an answer lives.
+- The cache is shared by everyone with a token: response times and stale answers can show
+  that someone else looked a name up recently. Give tokens only to people who may know that
+  about each other.
+
+### Relays of relays
+
+A relay's `OUTPACE_RESOLVERS` can list other relays. Each relay names itself in an
+`Open-Resolver-Via` header when it forwards a lookup: a relay that sees its own name answers
+`508 loop_detected` (so pointing a relay at itself fails fast), and one that sees four relays
+already answers without forwarding, or with `508 hop_limit` when it has nothing to answer
+with.
+
+A `508` is about that one lookup: whoever asked chose its `Open-Resolver-Via`, so neither
+relays nor Outpace clients ever skip a resolver because of one. A relay logs it as its own
+misconfiguration only when the lookup started with it.
+
+```text
+[relay] serving the open resolver API: tokens=required catalog=yes upstream_resolvers=1 attestation_key=none namespaces=sha256+btih+key+acestream
+[relay] catalog unreachable; answering from upstream resolvers and cached answers for a while
+[resolver] resolver=1 refused a lookup this relay forwarded: a relay loop or too many relays in a row (check its OUTPACE_RESOLVERS)
+```
+
 ## Related pages
 
 - [Configuration](Configuration#discovery-trackers-and-resolution)
 - [Playing Streams](Playing-Streams)
 - [Outbound Proxy](Outbound-Proxy)
 - [Private Peer Mode](Private-Peer-Mode)
+- [Deployment: a resolver relay behind Caddy](Deployment#a-resolver-relay-behind-caddy)
