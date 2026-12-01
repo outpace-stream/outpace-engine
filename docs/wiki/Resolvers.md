@@ -371,8 +371,9 @@ OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
   skip a relay because of a `504`, so one user's failed lookup can't make it look down to
   everyone. A name in a namespace no source can answer gets `400 unsupported_namespace`,
   and `/v1/info` lists only the namespaces its sources answer: content ids when it has the
-  catalog or a resolver that may vouch for them, and what each resolver's own `/v1/info`
-  lists (asked again at most hourly).
+  catalog or a resolver that may vouch for them, key names when it looks them up in the DHT
+  or accepts published ones, and what each resolver's own `/v1/info` lists (asked again at
+  most hourly).
 - **Key names from the DHT.** When the daemon plays streams (the default `ace` network), the
   relay looks key names up in the BitTorrent DHT itself, exactly as a client does, and fetches
   the descriptor the pointer names from the broadcaster's peers or, when its loop guard lets it
@@ -415,7 +416,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   have none, until the pointer expires. The record is kept in the cache, and survives a
   restart, but like any cached answer it can be evicted early when the cache is full.
 - **Limits.** A token is needed as for lookups. Each publish uses 4 names' worth of the
-  token's `OUTPACE_RESOLVER_RATE`, and a key may be published at most 30 times a minute,
+  token's `OUTPACE_RESOLVER_RATE`, and a key may be published (accepted) at most 30 times a minute,
   whatever the token; over either limit the answer is `429` with `Retry-After`.
 - Outpace broadcasts don't publish to relays yet: they write their pointers to the DHT, which
   a relay reads anyway.

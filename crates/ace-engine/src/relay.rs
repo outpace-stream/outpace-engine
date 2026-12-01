@@ -235,6 +235,25 @@ impl Relay {
         Self::with_clock(settings, resolvers, catalog, cache_dir, unix_now)
     }
 
+    /// [`Self::new`], also looking `key:` names up in the DHT with `key_lookup` (the ace
+    /// provider's own lookup, [`crate::ace_provider::relay_key_lookup`]).
+    pub fn with_dht(
+        settings: &RelaySettings,
+        resolvers: Arc<Resolvers>,
+        catalog: Option<CatalogFetch>,
+        key_lookup: KeyLookup,
+        cache_dir: Option<&Path>,
+    ) -> Self {
+        Self::assemble(
+            settings,
+            resolvers,
+            catalog,
+            Some(key_lookup),
+            cache_dir,
+            unix_now,
+        )
+    }
+
     pub(crate) fn with_clock(
         settings: &RelaySettings,
         resolvers: Arc<Resolvers>,
@@ -242,10 +261,22 @@ impl Relay {
         cache_dir: Option<&Path>,
         clock: fn() -> u64,
     ) -> Self {
+        Self::assemble(settings, resolvers, catalog, None, cache_dir, clock)
+    }
+
+    fn assemble(
+        settings: &RelaySettings,
+        resolvers: Arc<Resolvers>,
+        catalog: Option<CatalogFetch>,
+        key_lookup: Option<KeyLookup>,
+        cache_dir: Option<&Path>,
+        clock: fn() -> u64,
+    ) -> Self {
         let key = settings.attestation.clone();
         let own_key = key.as_ref().map(|key| key.public());
         let restore_resolvers = Arc::clone(&resolvers);
         let has_catalog = catalog.is_some();
+        let has_dht = key_lookup.is_some();
         let restore = move |set: &RecordSet, fetched: u64, ttl: u64, source: u64, limit: u64| {
             let kept = Kept {
                 fetched,
@@ -264,7 +295,7 @@ impl Relay {
                     return None;
                 }
             }
-            restorable(&restore_resolvers, has_catalog, set, kept, clock())
+            restorable(&restore_resolvers, has_catalog, has_dht, set, kept, clock())
         };
         let cache = Cache::open(
             cache_dir,
@@ -278,7 +309,7 @@ impl Relay {
             resolvers,
             catalog,
             catalog_down: DownMemory::new(CATALOG_DOWN),
-            key_lookup: None,
+            key_lookup,
             gate: Gate::new(&settings.tokens, settings.rate_per_minute),
             key_writes: KeyWrites::new(),
             cache,
@@ -292,12 +323,6 @@ impl Relay {
 
     pub fn bind(&self) -> std::net::SocketAddr {
         self.bind
-    }
-
-    /// Look `key:` names up in the DHT with `lookup` (the ace provider's own).
-    pub fn with_key_lookup(mut self, lookup: KeyLookup) -> Self {
-        self.key_lookup = Some(lookup);
-        self
     }
 
     /// Whether publishers may `PUT` records: they are kept in the cache, so not without one.
@@ -509,14 +534,33 @@ impl Relay {
                         } else {
                             0
                         };
-                        if storable {
-                            self.cache.put(name.clone(), Arc::clone(&entry));
-                        } else {
+                        if !storable {
                             // A newer answer that may not be kept still supersedes the kept
                             // one: never fall back to an older pointer later (spec §8).
-                            self.cache.remove(name);
+                            self.cache
+                                .remove_if(name, |held| supersedes(&entry, held, now));
+                            return Answer::Found { entry, ttl, stale };
                         }
-                        Answer::Found { entry, ttl, stale }
+                        // Stored in one step against what the cache holds, so a concurrent
+                        // lookup or publish of a newer pointer is never overwritten.
+                        let held = self.cache.update(name.clone(), |held| match held {
+                            Some(held) if !supersedes(&entry, held, now) => {
+                                // The same pointer as a published record: the record keeps
+                                // answering, now counted as confirmed.
+                                (held.source == PUT_SOURCE && held.seq == entry.seq).then(|| {
+                                    Arc::new(held.refreshed(now, published_ttl(held, now)))
+                                })
+                            }
+                            _ => Some(Arc::clone(&entry)),
+                        });
+                        match held {
+                            Some(held) if !Arc::ptr_eq(&held, &entry) => Answer::Found {
+                                ttl: fresh_ttl(&held, now).unwrap_or(0),
+                                entry: held,
+                                stale,
+                            },
+                            _ => Answer::Found { entry, ttl, stale },
+                        }
                     }
                     None => Answer::Upstream,
                 }
@@ -531,9 +575,14 @@ impl Relay {
                         && entry.expires_at.is_some_and(|x| now < x)
                         && highest.is_none_or(|highest| entry.seq.is_some_and(|seq| seq >= highest))
                 }) {
-                    let ttl = entry.expires_at.map_or(0, |x| (x - now).min(PUT_FRESH));
+                    // Fresh again for a while, so the next lookups don't each wait for the sources.
+                    let ttl = published_ttl(&entry, now);
+                    let refreshed = self.cache.update(name.clone(), |held| {
+                        held.filter(|held| Arc::ptr_eq(held, &entry))
+                            .map(|held| Arc::new(held.refreshed(now, ttl)))
+                    });
                     return Answer::Found {
-                        entry,
+                        entry: refreshed.unwrap_or(entry),
                         ttl,
                         stale: false,
                     };
@@ -786,6 +835,7 @@ struct Kept {
 fn restorable(
     resolvers: &Resolvers,
     has_catalog: bool,
+    has_dht: bool,
     set: &RecordSet,
     kept: Kept,
     now: u64,
@@ -797,6 +847,10 @@ fn restorable(
         stale_limit,
     } = kept;
     if ttl == 0 || fetched > now + CLOCK_SKEW {
+        return None;
+    }
+    // The relay's own DHT answers only while it still looks names up in the DHT.
+    if source == DHT_SOURCE && !has_dht {
         return None;
     }
     let own_key_record =
@@ -839,6 +893,20 @@ fn restorable(
             return None;
         }
     }
+    // A kept pointer raises the sequence memory again, so no source can bring an older one
+    // back after a restart; one older than the memory already holds is dropped.
+    if set.name.namespace() == Namespace::Key {
+        resolvers
+            .checker()
+            .accept(
+                &set.name,
+                set,
+                &TransportRules,
+                now,
+                &SourceTrust::default(),
+            )
+            .ok()?;
+    }
     Some(checked.expires_at)
 }
 
@@ -850,6 +918,28 @@ fn fresh_ttl(entry: &cache::Entry, now: u64) -> Option<u64> {
     }
     let ttl = until - now;
     Some(entry.expires_at.map_or(ttl, |x| ttl.min(x - now)))
+}
+
+/// Whether `new` may replace `held` for one `key:` name: never with a lower `seq` than an
+/// unexpired held pointer, and a published record is not replaced by the same pointer from a
+/// source, so it keeps answering until it expires.
+fn supersedes(new: &cache::Entry, held: &cache::Entry, now: u64) -> bool {
+    let (Some(new_seq), Some(held_seq)) = (new.seq, held.seq) else {
+        return true;
+    };
+    if held.expires_at.is_some_and(|x| now >= x) {
+        return true;
+    }
+    new_seq > held_seq
+        || (new_seq == held_seq && (held.source != PUT_SOURCE || new.source == PUT_SOURCE))
+}
+
+/// The fresh time a published record gets when it answers: [`PUT_FRESH`], never past its
+/// pointer's expiry.
+fn published_ttl(entry: &cache::Entry, now: u64) -> u64 {
+    entry
+        .expires_at
+        .map_or(0, |x| x.saturating_sub(now).min(PUT_FRESH))
 }
 
 /// Whether a cached answer may still be served after errors: never once its pointer or
@@ -1501,29 +1591,9 @@ async fn batch(
             None,
         );
     }
-    let body = match tokio::time::timeout(
-        BODY_TIMEOUT,
-        axum::body::to_bytes(body, MAX_BATCH_REQUEST_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(body)) => body,
-        Ok(Err(_)) => {
-            return error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "too_large",
-                "the request body is over 16 KiB",
-                None,
-            )
-        }
-        Err(_) => {
-            return error(
-                StatusCode::REQUEST_TIMEOUT,
-                "invalid_request",
-                "the request body did not arrive in time",
-                None,
-            )
-        }
+    let body = match read_body(body, MAX_BATCH_REQUEST_BYTES).await {
+        Ok(body) => body,
+        Err(refused) => return refused.response("the request body is over 16 KiB"),
     };
     #[derive(serde::Deserialize)]
     struct Request {
@@ -1624,6 +1694,54 @@ async fn batch(
     )
 }
 
+/// Why a request body was not read.
+enum BodyRefused {
+    TooLarge,
+    /// The stream broke (a client that went away, bad chunked framing).
+    Broken,
+    TimedOut,
+}
+
+impl BodyRefused {
+    fn response(self, too_large: &str) -> Response {
+        match self {
+            Self::TooLarge => error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", too_large, None),
+            Self::Broken => error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "the request body could not be read",
+                None,
+            ),
+            Self::TimedOut => error(
+                StatusCode::REQUEST_TIMEOUT,
+                "invalid_request",
+                "the request body did not arrive in time",
+                None,
+            ),
+        }
+    }
+}
+
+/// Read a request body of at most `limit` bytes within [`BODY_TIMEOUT`], telling an oversize
+/// body from a broken one.
+async fn read_body(body: Body, limit: usize) -> Result<axum::body::Bytes, BodyRefused> {
+    let read = async {
+        let mut stream = body.into_data_stream();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| BodyRefused::Broken)?;
+            if out.len() + chunk.len() > limit {
+                return Err(BodyRefused::TooLarge);
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(axum::body::Bytes::from(out))
+    };
+    tokio::time::timeout(BODY_TIMEOUT, read)
+        .await
+        .unwrap_or(Err(BodyRefused::TimedOut))
+}
+
 /// Whether the request body is declared `application/json`.
 fn is_json(headers: &HeaderMap) -> bool {
     headers
@@ -1683,29 +1801,10 @@ async fn put_record(
     if let Err(wait) = relay.gate.take(caller, PUT_COST) {
         return rate_limited(wait);
     }
-    if let Err(wait) = relay.key_writes.take(key) {
-        return rate_limited(wait);
-    }
-    let body =
-        match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, MAX_PUT_BYTES)).await {
-            Ok(Ok(body)) => body,
-            Ok(Err(_)) => {
-                return error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "too_large",
-                    "the request body is over 2 MiB",
-                    None,
-                )
-            }
-            Err(_) => {
-                return error(
-                    StatusCode::REQUEST_TIMEOUT,
-                    "invalid_request",
-                    "the request body did not arrive in time",
-                    None,
-                )
-            }
-        };
+    let body = match read_body(body, MAX_PUT_BYTES).await {
+        Ok(body) => body,
+        Err(refused) => return refused.response("the request body is over 2 MiB"),
+    };
     let Ok(submitted) = Submitted::decode(&body) else {
         return bad("the body is not a record set");
     };
@@ -1715,6 +1814,7 @@ async fn put_record(
     let [ChainRecord::Pointer(pointer)] = submitted.chain.as_slice() else {
         return bad("a key: record set holds exactly one pointer");
     };
+    let pointer_seq = pointer.seq;
     let now = (relay.clock)();
     let Ok(target) = check_pointer_alone(key, label.as_deref(), pointer, now) else {
         return bad("the pointer failed its checks");
@@ -1766,10 +1866,38 @@ async fn put_record(
         }
         Err(_) => return bad("the record set failed its checks"),
     };
-    // Kept until its pointer expires, within the cache's bounds; fresh for [`PUT_FRESH`].
+    // Only accepted writes count toward the key's limit: junk sent under someone's key costs
+    // the sender's token, never the owner's allowance.
+    if let Err(wait) = relay.key_writes.take(key) {
+        return rate_limited(wait);
+    }
+    // Kept until its pointer expires, within the cache's bounds; fresh for [`PUT_FRESH`]. Stored
+    // in one step against what the cache holds, so a concurrent newer pointer is never
+    // overwritten.
     let ttl = (expires - now).min(PUT_FRESH);
-    let entry = cache::Entry::new(&set, now, ttl, Some(expires), PUT_SOURCE, 0);
-    relay.cache.put(name, Arc::new(entry));
+    let entry = Arc::new(cache::Entry::new(
+        &set,
+        now,
+        ttl,
+        Some(expires),
+        PUT_SOURCE,
+        0,
+    ));
+    let held = relay.cache.update(name, |held| match held {
+        Some(held)
+            if held.expires_at.is_some_and(|x| now < x)
+                && held.seq.is_some_and(|seq| seq > pointer_seq) =>
+        {
+            None
+        }
+        _ => Some(Arc::clone(&entry)),
+    });
+    if !held.is_some_and(|held| Arc::ptr_eq(&held, &entry)) {
+        return conflict(
+            "stale_sequence",
+            "the relay holds a newer pointer for this name",
+        );
+    }
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::NO_CONTENT;
     response

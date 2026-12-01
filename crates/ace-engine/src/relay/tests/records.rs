@@ -311,6 +311,9 @@ async fn a_published_record_survives_a_restart() {
     first.cache.flush();
     drop(first);
     let second = reopen(&dir, None).await;
+    // The kept pointer raised the new process's sequence memory: no source can bring an older
+    // one back.
+    assert_eq!(second.resolvers.checker().sequence(&key_name()), Some(now));
     let found = get(&second, &format!("/v1/resolve/{}", key_name())).await;
     assert_eq!(found.status, StatusCode::OK, "{}", found.body);
     assert_eq!(found.body["provenance"]["origin"], "publisher");
@@ -344,6 +347,11 @@ async fn a_published_record_answers_until_its_pointer_expires_when_nothing_newer
     assert_eq!(found.status, StatusCode::OK, "{}", found.body);
     assert_eq!(found.body["stale"], false);
     assert_eq!(found.body["ttl"], PUT_FRESH);
+    // Answering as the fallback made it fresh again: the next lookup does not wait for the
+    // sources.
+    let kept = relay.cache.get(&key_name()).unwrap();
+    assert_eq!(kept.fetched, NOW + PUT_FRESH + 10);
+    assert_eq!(kept.source, PUT_SOURCE);
     // Close to its expiry, the ttl never passes it.
     PUBLISHED_NOW.store(expires - 20, Ordering::SeqCst);
     assert_eq!(get(&relay, &resolve).await.body["ttl"], 20);
@@ -388,4 +396,74 @@ async fn a_published_record_never_answers_once_a_newer_pointer_was_accepted() {
     SUPERSEDED_PUT_NOW.store(NOW + PUT_FRESH + 10, Ordering::SeqCst);
     let reply = get(&relay, &format!("/v1/resolve/{}", key_name())).await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+}
+
+#[tokio::test]
+async fn junk_under_someones_key_never_uses_up_its_write_allowance() {
+    let relay = put_relay(settings());
+    let payload = vector_payload();
+    let mut forged = signed(5, NOW + 3600, &payload);
+    if let ChainRecord::Pointer(pointer) = &mut forged.chain[0] {
+        pointer.signature[0] ^= 1;
+    }
+    for _ in 0..gate::WRITES_PER_KEY + 10 {
+        let reply = put(&relay, &path(), body(&forged, true)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    }
+    let reply = put(
+        &relay,
+        &path(),
+        body(&signed(5, NOW + 3600, &payload), true),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+}
+
+#[test]
+fn a_kept_pointer_is_replaced_only_by_a_newer_one() {
+    let payload = vector_payload();
+    let entry = |seq: u64, source: u64| {
+        cache::Entry::new(
+            &signed(seq, NOW + 3600, &payload),
+            NOW,
+            300,
+            Some(NOW + 3600),
+            source,
+            0,
+        )
+    };
+    // Lower never, higher always.
+    assert!(!supersedes(
+        &entry(5, DHT_SOURCE),
+        &entry(6, DHT_SOURCE),
+        NOW
+    ));
+    assert!(supersedes(
+        &entry(7, DHT_SOURCE),
+        &entry(6, PUT_SOURCE),
+        NOW
+    ));
+    // The same pointer: a source's copy refreshes a source's copy, but a published record
+    // keeps answering.
+    assert!(supersedes(
+        &entry(6, DHT_SOURCE),
+        &entry(6, DHT_SOURCE),
+        NOW
+    ));
+    assert!(!supersedes(
+        &entry(6, DHT_SOURCE),
+        &entry(6, PUT_SOURCE),
+        NOW
+    ));
+    assert!(supersedes(
+        &entry(6, PUT_SOURCE),
+        &entry(6, PUT_SOURCE),
+        NOW
+    ));
+    // An expired pointer no longer holds anything back.
+    assert!(supersedes(
+        &entry(5, DHT_SOURCE),
+        &entry(6, PUT_SOURCE),
+        NOW + 3600
+    ));
 }

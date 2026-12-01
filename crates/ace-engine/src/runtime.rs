@@ -1007,15 +1007,20 @@ pub async fn build_runtime(
     // Private mode never gets here with a relay (it is refused with the other private checks).
     // With the ace provider, the relay also looks `key:` names up in the DHT itself (#667).
     let relay = config.relay.as_ref().map(|settings| {
-        let mut relay = crate::relay::Relay::new(
-            settings,
-            Arc::clone(&resolvers),
-            Some(crate::relay::signed_catalog()),
-            Some(&crate::relay::cache_dir(&config.data_dir)),
-        );
-        if let Some(lookup) = key_lookup.take() {
-            relay = relay.with_key_lookup(lookup);
-        }
+        let catalog = Some(crate::relay::signed_catalog());
+        let cache = crate::relay::cache_dir(&config.data_dir);
+        let relay = match key_lookup.take() {
+            Some(lookup) => crate::relay::Relay::with_dht(
+                settings,
+                Arc::clone(&resolvers),
+                catalog,
+                lookup,
+                Some(&cache),
+            ),
+            None => {
+                crate::relay::Relay::new(settings, Arc::clone(&resolvers), catalog, Some(&cache))
+            }
+        };
         relay.log_configuration();
         Arc::new(relay)
     });
