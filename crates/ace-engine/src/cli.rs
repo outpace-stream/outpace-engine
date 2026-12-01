@@ -1,5 +1,6 @@
 use std::net::SocketAddrV4;
 
+use crate::key_names::unix_now;
 use ace_swarm::resolve::infohash_hex;
 use clap::{Args, Parser, Subcommand};
 
@@ -258,12 +259,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ServiceCommand::Run => crate::win_service::run(),
         }),
     }
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
 }
 
 pub(crate) fn run_descriptors(
