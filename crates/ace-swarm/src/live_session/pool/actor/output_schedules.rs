@@ -1,5 +1,6 @@
 const TS_PACKET_LEN: usize = 188;
 const TS_SYNC: u8 = 0x47;
+use super::test_harness::{TestChannels, TestCounters, TestDeps};
 use super::*;
 use std::cell::RefCell;
 
@@ -212,14 +213,11 @@ async fn schedule(piece_length: usize, pieces: usize, full: bool, close: bool) {
         })
         .unwrap();
     }
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let uploaded = Arc::new(AtomicU64::new(0));
-    let served = Arc::new(AtomicU32::new(0));
-    let count = Arc::new(AtomicU32::new(0));
+    let counters = TestCounters::default();
     let mut candidates = SessionCandidates::default();
     let mut discovery = None;
-    let (event_tx, event_rx) = mpsc::channel(16);
-    let control_events = event_tx.clone();
+    let channels = TestChannels::with_capacity(16, 1);
+    let control_events = channels.event_tx.clone();
     let addr = SocketAddrV4::new([127, 0, 0, 1].into(), 1234);
     let (commands, mut commands_rx) = mpsc::channel(16);
     let worker = tokio::spawn(std::future::pending::<()>());
@@ -258,7 +256,8 @@ async fn schedule(piece_length: usize, pieces: usize, full: bool, close: bool) {
         },
     );
     for _ in 0..8 {
-        event_tx
+        channels
+            .event_tx
             .try_send(PeerEvent::Message {
                 peer_id: 2,
                 addr,
@@ -266,44 +265,22 @@ async fn schedule(piece_length: usize, pieces: usize, full: bool, close: bool) {
             })
             .unwrap();
     }
-    let (pex_tx, refill_rx) = mpsc::channel(1);
-    let actor = PoolActor {
-        output_reservation: None,
-        activation: None,
-        reciprocal: Default::default(),
-        refresh: Default::default(),
-        publication: None,
-        gossip: None,
-        closed_peer_events: BTreeMap::new(),
-        observed_retry: Instant::now(),
-        observed_capacity: (0, 0),
-        refill_closed: true,
-        next_peer_id: 1,
-        loss_count: 0,
-        peers,
-        learned_pending: HashSet::new(),
-        learned_connects: tokio::task::JoinSet::new(),
-        inbound: Default::default(),
-        pex_tx,
-        refill_rx,
-        event_rx,
-        event_tx,
-        _stats_guard: LiveStatsGuard(None),
-        live_recovery: seed.live_recovery,
+    let deps = TestDeps {
         info: &info,
         identity: &identity,
-        chunks_per_piece: 1,
-        tx: &tx,
-        downloaded: &downloaded,
-        uploaded: &uploaded,
-        peers_served: &served,
         seed: &seed,
         store: &store,
+        tx: &tx,
+        counters: &counters,
         candidates: &mut candidates,
-        peer_count: &count,
-        reachability: None,
         discovery_run: &mut discovery,
         continuity: &mut c,
+    };
+    let actor = PoolActor {
+        observed_capacity: (0, 0),
+        next_peer_id: 1,
+        chunks_per_piece: 1,
+        ..PoolActor::for_test(deps, channels, peers)
     };
     COUNTS.scope(RefCell::new(vec![]), async {
         let run = actor.run();
@@ -315,7 +292,7 @@ async fn schedule(piece_length: usize, pieces: usize, full: bool, close: bool) {
             }
             assert!(observer.complete.load(Ordering::Relaxed));
             COUNTS.with(|v| assert!(v.borrow().iter().any(|t| t.pending > 0), "real reserve Pending"));
-            assert_eq!(downloaded.load(Ordering::Relaxed), 0);
+            assert_eq!(counters.downloaded.load(Ordering::Relaxed), 0);
             // Completed statistics must not leave an idle continuation wake.
             std::future::poll_fn(|cx| {
                 assert!(run.as_mut().poll(cx).is_pending());
@@ -460,13 +437,10 @@ async fn actor_capture_fence_freeze_and_retained_operation_recreation() {
         })
         .unwrap();
     }
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let uploaded = Arc::new(AtomicU64::new(0));
-    let served = Arc::new(AtomicU32::new(0));
-    let count = Arc::new(AtomicU32::new(0));
+    let counters = TestCounters::default();
     let mut candidates = SessionCandidates::default();
     let mut discovery = None;
-    let (event_tx, event_rx) = mpsc::channel(16);
+    let channels = TestChannels::with_capacity(16, 1);
 
     let addr = SocketAddrV4::new([127, 0, 0, 1].into(), 1234);
     let (commands, _commands_rx) = mpsc::channel(16);
@@ -506,7 +480,8 @@ async fn actor_capture_fence_freeze_and_retained_operation_recreation() {
         },
     );
     for _ in 0..8 {
-        event_tx
+        channels
+            .event_tx
             .try_send(PeerEvent::Message {
                 peer_id: 2,
                 addr,
@@ -514,44 +489,22 @@ async fn actor_capture_fence_freeze_and_retained_operation_recreation() {
             })
             .unwrap();
     }
-    let (pex_tx, refill_rx) = mpsc::channel(1);
-    let mut actor = PoolActor {
-        output_reservation: None,
-        activation: None,
-        reciprocal: Default::default(),
-        refresh: Default::default(),
-        publication: None,
-        gossip: None,
-        closed_peer_events: BTreeMap::new(),
-        observed_retry: Instant::now(),
-        observed_capacity: (0, 0),
-        refill_closed: true,
-        next_peer_id: 1,
-        loss_count: 0,
-        peers,
-        learned_pending: HashSet::new(),
-        learned_connects: tokio::task::JoinSet::new(),
-        inbound: Default::default(),
-        pex_tx,
-        refill_rx,
-        event_rx,
-        event_tx,
-        _stats_guard: LiveStatsGuard(None),
-        live_recovery: seed.live_recovery,
+    let deps = TestDeps {
         info: &info,
         identity: &identity,
-        chunks_per_piece: 1,
-        tx: &tx,
-        downloaded: &downloaded,
-        uploaded: &uploaded,
-        peers_served: &served,
         seed: &seed,
         store: &store,
+        tx: &tx,
+        counters: &counters,
         candidates: &mut candidates,
-        peer_count: &count,
-        reachability: None,
         discovery_run: &mut discovery,
         continuity: &mut c,
+    };
+    let mut actor = PoolActor {
+        observed_capacity: (0, 0),
+        next_peer_id: 1,
+        chunks_per_piece: 1,
+        ..PoolActor::for_test(deps, channels, peers)
     };
 
     let message = |piece: u32| {
@@ -651,7 +604,7 @@ async fn actor_capture_fence_freeze_and_retained_operation_recreation() {
                 &info,
                 &seed,
                 &store,
-                &downloaded,
+                &counters.downloaded,
                 &tx,
             );
             tokio::pin!(operation);
@@ -668,7 +621,10 @@ async fn actor_capture_fence_freeze_and_retained_operation_recreation() {
             }
             bytes.extend_from_slice(&output.bytes);
         }
-        assert_eq!(downloaded.load(Ordering::Relaxed), bytes.len() as u64);
+        assert_eq!(
+            counters.downloaded.load(Ordering::Relaxed),
+            bytes.len() as u64
+        );
         if done.is_some() {
             assert_eq!(done, Some(true));
             break;
@@ -774,13 +730,10 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
         })
         .unwrap();
     }
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let uploaded = Arc::new(AtomicU64::new(0));
-    let served = Arc::new(AtomicU32::new(0));
-    let count = Arc::new(AtomicU32::new(0));
+    let counters = TestCounters::default();
     let mut candidates = SessionCandidates::default();
     let mut discovery = None;
-    let (event_tx, event_rx) = mpsc::channel(16);
+    let channels = TestChannels::with_capacity(16, 1);
 
     let addr = SocketAddrV4::new([127, 0, 0, 1].into(), 1234);
     let (commands, mut commands_rx) = mpsc::channel(16);
@@ -799,44 +752,22 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
             worker,
         },
     )]);
-    let (pex_tx, refill_rx) = mpsc::channel(1);
-    let mut actor = PoolActor {
-        output_reservation: None,
-        activation: None,
-        reciprocal: Default::default(),
-        refresh: Default::default(),
-        publication: None,
-        gossip: None,
-        closed_peer_events: BTreeMap::new(),
-        observed_retry: Instant::now(),
-        observed_capacity: (0, 0),
-        refill_closed: true,
-        next_peer_id: 1,
-        loss_count: 0,
-        peers,
-        learned_pending: HashSet::new(),
-        learned_connects: tokio::task::JoinSet::new(),
-        inbound: Default::default(),
-        pex_tx,
-        refill_rx,
-        event_rx,
-        event_tx,
-        _stats_guard: LiveStatsGuard(None),
-        live_recovery: seed.live_recovery,
+    let deps = TestDeps {
         info: &info,
         identity: &identity,
-        chunks_per_piece: 1,
-        tx: &tx,
-        downloaded: &downloaded,
-        uploaded: &uploaded,
-        peers_served: &served,
         seed: &seed,
         store: &store,
+        tx: &tx,
+        counters: &counters,
         candidates: &mut candidates,
-        peer_count: &count,
-        reachability: None,
         discovery_run: &mut discovery,
         continuity: &mut c,
+    };
+    let mut actor = PoolActor {
+        observed_capacity: (0, 0),
+        next_peer_id: 1,
+        chunks_per_piece: 1,
+        ..PoolActor::for_test(deps, channels, peers)
     };
 
     let other = SocketAddrV4::new([127, 0, 0, 2].into(), 1234);
@@ -896,7 +827,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
     .await;
     assert!(actor.finish_output(result).is_none());
     assert!(actor.continuity.pending_output.is_empty());
-    assert_eq!(downloaded.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.downloaded.load(Ordering::Relaxed), 0);
     assert!(seed.warm_peers.hints(&info.infohash).is_empty());
     assert!(actor.peers.values().all(|p| !p.produced_output));
     tx.try_send(LiveOutput {
@@ -989,7 +920,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
                 .collect::<Vec<_>>(),
             older_bytes
         );
-        assert_eq!(downloaded.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.downloaded.load(Ordering::Relaxed), 0);
         worker_abort.abort();
         return;
     }
@@ -1115,7 +1046,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
                 loop {tokio::select! { _=&mut run=>panic!("early end"), command=commands_rx.recv()=> if matches!(command,Some(PeerCommand::Send(PeerMessage::Unchoke))) {break;} }}
             }).await.unwrap();
             assert_eq!(tx.capacity(), 0);
-            assert_eq!(downloaded.load(Ordering::Relaxed), 0);
+            assert_eq!(counters.downloaded.load(Ordering::Relaxed), 0);
             if close {
                 rx.close();
                 assert!(matches!(
@@ -1153,7 +1084,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
                 &info,
                 &seed,
                 &store,
-                &downloaded,
+                &counters.downloaded,
                 &tx
             )
             .await
