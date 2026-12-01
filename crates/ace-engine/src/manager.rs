@@ -369,6 +369,33 @@ impl CleanupTracker {
     }
 }
 
+/// Fan-out depth used when a constructor does not take an explicit buffer.
+const DEFAULT_BUFFER: usize = 256;
+
+/// Every constructor input in one place; public constructors override only what they take.
+struct ManagerOptions {
+    buffer: usize,
+    hls: HlsConfig,
+    history: crate::config::HlsHistoryConfig,
+    normalizer: Option<crate::hls_audio::PreparedNormalizer>,
+    live_normalizer: Option<crate::hls_audio::PreparedNormalizer>,
+    /// Provider resource cap; zero is unlimited.
+    max_sessions: usize,
+}
+
+impl Default for ManagerOptions {
+    fn default() -> Self {
+        Self {
+            buffer: DEFAULT_BUFFER,
+            hls: HlsConfig::default(),
+            history: crate::config::HlsHistoryConfig::default(),
+            normalizer: None,
+            live_normalizer: None,
+            max_sessions: 0,
+        }
+    }
+}
+
 pub struct StreamManager {
     support_controls: StdMutex<Vec<Weak<crate::support_control::SupportControl>>>,
     registry: ProviderRegistry,
@@ -501,11 +528,17 @@ impl StreamManager {
     }
 
     pub fn new(registry: ProviderRegistry) -> Arc<StreamManager> {
-        Self::with_buffer(registry, 256)
+        Self::from_options(registry, ManagerOptions::default())
     }
 
     pub fn with_buffer(registry: ProviderRegistry, buffer: usize) -> Arc<StreamManager> {
-        Self::with_config(registry, buffer, HlsConfig::default())
+        Self::from_options(
+            registry,
+            ManagerOptions {
+                buffer,
+                ..ManagerOptions::default()
+            },
+        )
     }
 
     pub fn with_config(
@@ -513,7 +546,14 @@ impl StreamManager {
         buffer: usize,
         hls: HlsConfig,
     ) -> Arc<StreamManager> {
-        Self::with_normalizer(registry, buffer, hls, None)
+        Self::from_options(
+            registry,
+            ManagerOptions {
+                buffer,
+                hls,
+                ..ManagerOptions::default()
+            },
+        )
     }
 
     pub fn with_normalizer(
@@ -522,7 +562,15 @@ impl StreamManager {
         hls: HlsConfig,
         normalizer: Option<crate::hls_audio::PreparedNormalizer>,
     ) -> Arc<StreamManager> {
-        Self::with_admission_config(registry, buffer, hls, normalizer, 0)
+        Self::from_options(
+            registry,
+            ManagerOptions {
+                buffer,
+                hls,
+                normalizer,
+                ..ManagerOptions::default()
+            },
+        )
     }
 
     pub fn with_admission_config(
@@ -532,7 +580,16 @@ impl StreamManager {
         normalizer: Option<crate::hls_audio::PreparedNormalizer>,
         max_sessions: usize,
     ) -> Arc<Self> {
-        Self::with_audio_config(registry, buffer, hls, normalizer, None, max_sessions)
+        Self::from_options(
+            registry,
+            ManagerOptions {
+                buffer,
+                hls,
+                normalizer,
+                max_sessions,
+                ..ManagerOptions::default()
+            },
+        )
     }
 
     /// One prepared executable may serve both options; shared TS normalization
@@ -545,14 +602,16 @@ impl StreamManager {
         live_normalizer: Option<crate::hls_audio::PreparedNormalizer>,
         max_sessions: usize,
     ) -> Arc<Self> {
-        Self::with_history_and_audio_config(
+        Self::from_options(
             registry,
-            buffer,
-            hls,
-            crate::config::HlsHistoryConfig::default(),
-            normalizer,
-            live_normalizer,
-            max_sessions,
+            ManagerOptions {
+                buffer,
+                hls,
+                normalizer,
+                live_normalizer,
+                max_sessions,
+                ..ManagerOptions::default()
+            },
         )
     }
 
@@ -563,7 +622,15 @@ impl StreamManager {
         hls: HlsConfig,
         history: crate::config::HlsHistoryConfig,
     ) -> Arc<Self> {
-        Self::with_history_and_audio_config(registry, buffer, hls, history, None, None, 0)
+        Self::from_options(
+            registry,
+            ManagerOptions {
+                buffer,
+                hls,
+                history,
+                ..ManagerOptions::default()
+            },
+        )
     }
 
     pub fn with_history_and_audio_config(
@@ -575,6 +642,40 @@ impl StreamManager {
         live_normalizer: Option<crate::hls_audio::PreparedNormalizer>,
         max_sessions: usize,
     ) -> Arc<Self> {
+        Self::from_options(
+            registry,
+            ManagerOptions {
+                buffer,
+                hls,
+                history,
+                normalizer,
+                live_normalizer,
+                max_sessions,
+            },
+        )
+    }
+
+    /// Construct a manager with a provider resource cap; zero is unlimited.
+    pub fn with_session_limit(registry: ProviderRegistry, max: usize) -> Arc<Self> {
+        Self::from_options(
+            registry,
+            ManagerOptions {
+                max_sessions: max,
+                ..ManagerOptions::default()
+            },
+        )
+    }
+
+    /// The single construction path behind every public constructor.
+    fn from_options(registry: ProviderRegistry, options: ManagerOptions) -> Arc<Self> {
+        let ManagerOptions {
+            buffer,
+            hls,
+            history,
+            normalizer,
+            live_normalizer,
+            max_sessions,
+        } = options;
         Arc::new(StreamManager {
             support_controls: StdMutex::new(Vec::new()),
             registry,
@@ -592,6 +693,7 @@ impl StreamManager {
             hls,
             hls_history: history,
             hls_history_budget: crate::history::HistoryBudget::new(history.global_max_bytes),
+            // Shared TS normalization supersedes HLS-only conversion.
             normalizer: if live_normalizer.is_none() {
                 normalizer
             } else {
@@ -704,11 +806,6 @@ impl StreamManager {
         if let Some(provider) = self.registry.get(network) {
             provider.remember_transport_url(id, info);
         }
-    }
-
-    /// Construct a manager with a provider resource cap; zero is unlimited.
-    pub fn with_session_limit(registry: ProviderRegistry, max: usize) -> Arc<Self> {
-        Self::with_admission_config(registry, 256, HlsConfig::default(), None, max)
     }
 
     /// Occupied includes pending opens and resources retained outside manager maps.
