@@ -2,6 +2,7 @@
 //! compatibility `/ace/...` playback surface.
 
 use crate::broadcast::BroadcastRegistry;
+use crate::hex_id::normalize_hex40;
 use crate::hls::{HlsPackager, HlsStatus};
 use crate::manager::StreamManager;
 use crate::provider::{ProviderError, VodByteSource, VodContent};

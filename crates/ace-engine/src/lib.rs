@@ -37,6 +37,7 @@ pub mod descriptor_bundles;
 pub mod disk_space;
 mod engine_identity;
 pub mod healthcheck;
+mod hex_id;
 pub mod history;
 pub mod hls;
 pub mod hls_as_ts;

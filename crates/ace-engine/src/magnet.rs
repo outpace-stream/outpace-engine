@@ -25,8 +25,8 @@ pub(crate) fn parse_magnet_infohash(magnet: &str) -> Result<String, String> {
 }
 
 fn normalize_btih(hash: &str) -> Result<String, String> {
-    if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(hash.to_ascii_lowercase());
+    if let Some(hex) = crate::hex_id::normalize_hex40(hash) {
+        return Ok(hex);
     }
     if hash.len() == 32 {
         if let Some(infohash) = base32_decode(hash) {
