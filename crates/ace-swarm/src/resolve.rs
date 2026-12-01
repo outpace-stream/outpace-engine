@@ -1277,9 +1277,10 @@ impl InfohashIndex {
 }
 
 fn decode_hex20(hex: &str) -> Option<[u8; 20]> {
-    // ASCII first: byte-offset slicing below would panic inside a multi-byte character, and
-    // callers pass text from catalog replies.
-    if hex.len() != 40 || !hex.is_ascii() {
+    // Hex digits first: byte-offset slicing below would panic inside a multi-byte character
+    // (callers pass text from catalog replies), and `from_str_radix` alone would accept a
+    // sign (`+f`).
+    if hex.len() != 40 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 20];
@@ -2373,6 +2374,23 @@ mod tests {
         assert_eq!(wide.len(), 40);
         assert_eq!(decode_hex20(&wide), None);
         assert!(hex20(&wide).is_err());
+    }
+
+    #[test]
+    fn decode_hex20_rejects_signed_digit_pairs() {
+        // `u8::from_str_radix` accepts a leading `+`, so `+f` once decoded to 0x0f.
+        let placeholder = "0123456789abcdef0123456789abcdef01234567";
+        for at in [0, 2, 38] {
+            let mut signed = placeholder.to_string();
+            signed.replace_range(at..at + 2, "+f");
+            assert_eq!(signed.len(), 40);
+            assert_eq!(decode_hex20(&signed), None, "{signed}");
+            assert!(hex20(&signed).is_err(), "{signed}");
+        }
+        let all_signed = "+f".repeat(20);
+        assert_eq!(decode_hex20(&all_signed), None);
+        assert_eq!(decode_hex20(&"-f".repeat(20)), None);
+        assert_eq!(decode_hex20(&" f".repeat(20)), None);
     }
 
     #[test]
