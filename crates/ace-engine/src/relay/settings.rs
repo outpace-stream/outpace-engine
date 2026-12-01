@@ -2,8 +2,10 @@
 
 use ace_resolve::attest::AttestationKey;
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Default `OUTPACE_RESOLVER_RATE`: names per minute per token.
@@ -130,22 +132,18 @@ impl RelaySettings {
     /// Read the settings from the environment. `None` when `OUTPACE_RESOLVER_BIND` is unset or
     /// empty. Diagnostics never show a token or the key.
     pub fn from_env() -> Result<Option<Self>, String> {
-        let read = |name: &str| match std::env::var(name) {
-            Ok(value) => Ok(Some(value)),
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must be valid UTF-8")),
-        };
         Self::parse_with(
-            &|name| read(name),
+            &|name| std::env::var_os(name),
             &|path| std::fs::read_to_string(path).ok(),
             &file_mode,
         )
     }
 
-    /// Parse the settings; `env` reads a variable and `read_file` a file.
+    /// Parse the settings; `env` reads a variable and `read_file` a file. The `*_FILE`
+    /// variables are paths and accept a non-UTF-8 value; every other variable must be UTF-8.
     pub fn parse(
-        env: &dyn Fn(&str) -> Result<Option<String>, String>,
-        read_file: &dyn Fn(&str) -> Option<String>,
+        env: &dyn Fn(&str) -> Option<OsString>,
+        read_file: &dyn Fn(&Path) -> Option<String>,
     ) -> Result<Option<Self>, String> {
         Self::parse_with(env, read_file, &|_| None)
     }
@@ -155,21 +153,41 @@ impl RelaySettings {
     /// logged.
     #[allow(clippy::type_complexity)]
     pub(crate) fn parse_with(
-        env: &dyn Fn(&str) -> Result<Option<String>, String>,
-        read_file: &dyn Fn(&str) -> Option<String>,
-        mode: &dyn Fn(&str) -> Option<u32>,
+        env: &dyn Fn(&str) -> Option<OsString>,
+        read_file: &dyn Fn(&Path) -> Option<String>,
+        mode: &dyn Fn(&Path) -> Option<u32>,
     ) -> Result<Option<Self>, String> {
+        // A text setting must be UTF-8.
+        let text = |name: &str| match env(name) {
+            None => Ok(None),
+            Some(value) => value
+                .into_string()
+                .map(Some)
+                .map_err(|_| format!("{name} must be valid UTF-8")),
+        };
+        // A path setting: a UTF-8 value is trimmed, any other is used as given.
+        let path = |name: &str| {
+            env(name).map(|value| match value.into_string() {
+                Ok(value) => PathBuf::from(value.trim()),
+                Err(raw) => PathBuf::from(raw),
+            })
+        };
         let others = [
-            "OUTPACE_RESOLVER_TOKENS",
-            "OUTPACE_RESOLVER_TOKENS_FILE",
-            "OUTPACE_RESOLVER_RATE",
-            "OUTPACE_RESOLVER_CACHE_ENTRIES",
-            "OUTPACE_RESOLVER_ATTESTATION_KEY_FILE",
+            ("OUTPACE_RESOLVER_TOKENS", false),
+            ("OUTPACE_RESOLVER_TOKENS_FILE", true),
+            ("OUTPACE_RESOLVER_RATE", false),
+            ("OUTPACE_RESOLVER_CACHE_ENTRIES", false),
+            ("OUTPACE_RESOLVER_ATTESTATION_KEY_FILE", true),
         ];
-        let bind = env("OUTPACE_RESOLVER_BIND")?.filter(|value| !value.trim().is_empty());
+        let bind = text("OUTPACE_RESOLVER_BIND")?.filter(|value| !value.trim().is_empty());
         let Some(bind) = bind else {
-            for name in others {
-                if env(name)?.is_some_and(|value| !value.trim().is_empty()) {
+            for (name, is_path) in others {
+                let set = if is_path {
+                    path(name).is_some_and(|value| !value.as_os_str().is_empty())
+                } else {
+                    text(name)?.is_some_and(|value| !value.trim().is_empty())
+                };
+                if set {
                     return Err(format!("{name} needs OUTPACE_RESOLVER_BIND"));
                 }
             }
@@ -179,7 +197,7 @@ impl RelaySettings {
             "OUTPACE_RESOLVER_BIND must be an address and port, such as 127.0.0.1:8653".to_owned()
         })?;
         let mut settings = Self::new(bind);
-        if let Some(raw) = env("OUTPACE_RESOLVER_TOKENS")? {
+        if let Some(raw) = text("OUTPACE_RESOLVER_TOKENS")? {
             for (index, token) in raw.split(',').enumerate() {
                 let token = token.trim();
                 if !token.is_empty() {
@@ -190,14 +208,14 @@ impl RelaySettings {
                 }
             }
         }
-        if let Some(path) = env("OUTPACE_RESOLVER_TOKENS_FILE")? {
-            if mode(path.trim()).is_some_and(|mode| mode & 0o077 != 0) {
+        if let Some(path) = path("OUTPACE_RESOLVER_TOKENS_FILE") {
+            if mode(&path).is_some_and(|mode| mode & 0o077 != 0) {
                 crate::alog!(
                     "[relay] warning: OUTPACE_RESOLVER_TOKENS_FILE can be read by other users; make it readable by the daemon's user only (chmod 600)"
                 );
             }
-            let text = read_file(path.trim())
-                .ok_or("cannot read OUTPACE_RESOLVER_TOKENS_FILE".to_owned())?;
+            let text =
+                read_file(&path).ok_or("cannot read OUTPACE_RESOLVER_TOKENS_FILE".to_owned())?;
             for (index, line) in text.lines().enumerate() {
                 let line = line.trim();
                 if !line.is_empty() && !line.starts_with('#') {
@@ -208,26 +226,26 @@ impl RelaySettings {
                 }
             }
         }
-        if let Some(raw) = env("OUTPACE_RESOLVER_RATE")? {
+        if let Some(raw) = text("OUTPACE_RESOLVER_RATE")? {
             settings.rate_per_minute = raw.trim().parse().map_err(|_| {
                 format!("OUTPACE_RESOLVER_RATE must be {MIN_RATE} to {MAX_RATE} names per minute")
             })?;
         }
-        if let Some(raw) = env("OUTPACE_RESOLVER_CACHE_ENTRIES")? {
+        if let Some(raw) = text("OUTPACE_RESOLVER_CACHE_ENTRIES")? {
             settings.cache_entries = raw.trim().parse().map_err(|_| {
                 format!("OUTPACE_RESOLVER_CACHE_ENTRIES must be 0 to {MAX_CACHE_ENTRIES}")
             })?;
         }
-        if let Some(path) = env("OUTPACE_RESOLVER_ATTESTATION_KEY_FILE")? {
+        if let Some(path) = path("OUTPACE_RESOLVER_ATTESTATION_KEY_FILE") {
             // World-readable, or writable by anyone but its owner: refused. Group-readable is
             // allowed, as secret mounts often are (0440, 0640).
-            if mode(path.trim()).is_some_and(|mode| mode & 0o026 != 0) {
+            if mode(&path).is_some_and(|mode| mode & 0o026 != 0) {
                 return Err(
                     "OUTPACE_RESOLVER_ATTESTATION_KEY_FILE can be read by everyone or written by other users: make it private to the daemon's user (chmod 600)"
                         .to_owned(),
                 );
             }
-            let text = read_file(path.trim())
+            let text = read_file(&path)
                 .ok_or("cannot read OUTPACE_RESOLVER_ATTESTATION_KEY_FILE".to_owned())?;
             let seed = parse_seed(text.trim());
             // Best effort: clear the hex text now; the key zeroizes its own copy on drop.
@@ -246,7 +264,7 @@ impl RelaySettings {
 }
 
 /// A file's permission bits, on Unix.
-fn file_mode(path: &str) -> Option<u32> {
+fn file_mode(path: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

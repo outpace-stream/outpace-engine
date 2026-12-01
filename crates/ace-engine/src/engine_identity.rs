@@ -7,6 +7,7 @@
 use crate::config::{
     read_acestream_device_id, write_acestream_device_id, AcestreamIdentitySettings, Config,
 };
+use crate::runtime::bool_from_env;
 use ace_swarm::engine_profile::{
     self, IdentityInputs, ENV_ASN, ENV_COUNTRY, ENV_DEVICE_ID, ENV_HARDWARE_KEY, ENV_IDENTITY,
     ENV_PLATFORM, ENV_USER_AGENT, ENV_VERSION,
@@ -103,21 +104,6 @@ fn optional_var(name: &str) -> Result<Option<String>, Box<dyn std::error::Error>
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => Err(format!("invalid {name}").into()),
-    }
-}
-
-fn bool_from_env(name: &str) -> Result<Option<bool>, Box<dyn std::error::Error>> {
-    let value = match std::env::var(name) {
-        Ok(value) => value,
-        Err(std::env::VarError::NotPresent) => return Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(format!("{name} must be valid UTF-8 and one of: 1, true, 0, false").into());
-        }
-    };
-    match value.as_str() {
-        "1" | "true" => Ok(Some(true)),
-        "0" | "false" => Ok(Some(false)),
-        _ => Err(format!("invalid {name}: {value:?}; expected one of: 1, true, 0, false").into()),
     }
 }
 

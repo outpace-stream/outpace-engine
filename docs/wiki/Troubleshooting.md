@@ -24,6 +24,7 @@ Outpace validates all settings before it opens any listener, and names the probl
 | Message contains | Fix |
 | --- | --- |
 | `invalid OUTPACE_X: "..."; expected one of: 1, true, 0, false` | Use exactly `1`, `true`, `0` or `false`. |
+| `OUTPACE_X must be valid UTF-8` | The variable holds bytes that aren't UTF-8, often from a file saved in a legacy encoding or a copy-paste. Retype the value. Only path variables accept non-UTF-8 bytes; see [Environment Variables](Environment-Variables). |
 | `... must be >= ...`, `... must be <= ...` | A value is out of range or contradicts another one. See [Configuration](Configuration). |
 | `OUTPACE_CACHE_DIR ... is not a dedicated Outpace cache` | The disk-cache directory isn't empty and has no `.outpace-cache` marker. Point it at an empty directory, or create the marker only if everything in it may be deleted. |
 | `OUTPACE_CACHE_DIR must not equal or contain OUTPACE_DATA_DIR` | Use a cache directory inside the data directory, or somewhere separate. |

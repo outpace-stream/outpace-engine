@@ -401,7 +401,7 @@ pub(crate) fn run_descriptors(
 }
 
 fn run_healthcheck(args: HealthcheckArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let bind_env = std::env::var("OUTPACE_BIND").ok();
+    let bind_env = crate::runtime::strict_env("OUTPACE_BIND")?;
     let addr = crate::healthcheck::target(
         args.addr,
         bind_env.as_deref(),

@@ -211,7 +211,11 @@ fn decode_chunked(mut data: &[u8], max_body: usize) -> Result<Option<Vec<u8>>, C
         let line = std::str::from_utf8(&data[..line_end])
             .map_err(|_| CastError::Malformed("bad chunk size"))?;
         let size_hex = line.split(';').next().unwrap_or_default().trim();
-        if size_hex.is_empty() || size_hex.len() > 8 {
+        // `from_str_radix` alone would accept a sign (`+3`), so check the digits first.
+        if size_hex.is_empty()
+            || size_hex.len() > 8
+            || !size_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return Err(CastError::Malformed("bad chunk size"));
         }
         let size = usize::from_str_radix(size_hex, 16)
@@ -301,6 +305,9 @@ mod tests {
         assert!(parse_response(partial, 1024, true).is_err());
         let bad = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n";
         assert!(parse_response(bad, 1024, false).is_err());
+        // `from_str_radix` alone would accept a leading sign on the chunk size.
+        let signed = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+3\r\nabc\r\n0\r\n\r\n";
+        assert!(parse_response(signed, 1024, false).is_err());
     }
 
     #[test]

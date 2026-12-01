@@ -1798,7 +1798,7 @@ fn utf8_value_separates_missing_from_non_unicode() {
 
 #[cfg(unix)]
 #[test]
-fn env_override_keeps_lossy_lookup_and_parser_errors() {
+fn env_override_rejects_non_utf8_and_keeps_parser_errors() {
     use std::os::unix::ffi::OsStrExt;
     const NAME: &str = "OUTPACE_SEED_TTL_SECS";
     let _lock = ENV_LOCK.lock().unwrap();
@@ -1809,8 +1809,9 @@ fn env_override_keeps_lossy_lookup_and_parser_errors() {
     assert_eq!(slot, 7, "unset keeps the default");
 
     std::env::set_var(NAME, std::ffi::OsStr::from_bytes(b"9\xff"));
-    env_override(&mut slot, NAME).unwrap();
-    assert_eq!(slot, 7, "non-UTF-8 reads as unset, as before");
+    let error = env_override(&mut slot, NAME).unwrap_err().to_string();
+    assert_eq!(error, "OUTPACE_SEED_TTL_SECS must be valid UTF-8");
+    assert_eq!(slot, 7, "a rejected value leaves the slot untouched");
 
     std::env::set_var(NAME, "42");
     env_override(&mut slot, NAME).unwrap();
@@ -1820,4 +1821,57 @@ fn env_override_keeps_lossy_lookup_and_parser_errors() {
     let error = env_override(&mut slot, NAME).unwrap_err().to_string();
     assert_eq!(error, "nope".parse::<u64>().unwrap_err().to_string());
     assert_eq!(slot, 42, "a parse failure leaves the slot untouched");
+}
+
+/// #674: a non-path variable with a non-UTF-8 value stops startup with an error naming it,
+/// instead of silently reading as unset.
+#[cfg(unix)]
+#[test]
+fn non_path_variables_reject_non_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let names = [
+        "OUTPACE_BIND",
+        "OUTPACE_RTMP_BIND",
+        "OUTPACE_PEER_LISTEN",
+        "OUTPACE_PORT_MAP_BACKEND",
+        "OUTPACE_PREFETCH_PIECES",
+        "OUTPACE_HOST_CHECK",
+        "OUTPACE_CACHE_TYPE",
+        "OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE",
+        "OUTPACE_TRACKERS",
+        "OUTPACE_ACE_PEERS",
+        "OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT",
+    ];
+    let _lock = ENV_LOCK.lock().unwrap();
+    let _restore = EnvRestore::clear(&names);
+    config_from_env().unwrap();
+    for name in names {
+        std::env::set_var(name, std::ffi::OsStr::from_bytes(b"1\xff"));
+        match config_from_env() {
+            Ok(_) => panic!("{name}: a non-UTF-8 value was ignored"),
+            Err(error) => assert_eq!(error.to_string(), format!("{name} must be valid UTF-8")),
+        }
+        std::env::remove_var(name);
+    }
+}
+
+/// #674: path variables keep a non-UTF-8 value instead of falling back to the default.
+#[cfg(unix)]
+#[test]
+fn path_variables_accept_non_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let _lock = ENV_LOCK.lock().unwrap();
+    let _restore = EnvRestore::clear(&["OUTPACE_DATA_DIR", "OUTPACE_CACHE_DIR"]);
+    let root = std::env::temp_dir().join("outpace-non-utf8-path-test");
+    let data = root.join(std::ffi::OsStr::from_bytes(b"data-\xff"));
+    let cache = root.join(std::ffi::OsStr::from_bytes(b"cache-\xff"));
+
+    std::env::set_var("OUTPACE_DATA_DIR", &data);
+    assert_eq!(data_dir_from_env(), data);
+    let config = config_from_env().unwrap();
+    assert_eq!(config.data_dir, data);
+    assert_eq!(config.cache_dir, data.join("cache"));
+
+    std::env::set_var("OUTPACE_CACHE_DIR", &cache);
+    assert_eq!(config_from_env().unwrap().cache_dir, cache);
 }
