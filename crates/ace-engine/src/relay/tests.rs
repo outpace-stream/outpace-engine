@@ -948,13 +948,20 @@ async fn relay_cache_hit_measurement() {
         format!("GET {path} HTTP/1.1\r\nhost: relay\r\nauthorization: Bearer {TOKEN}\r\n\r\n");
     let mut buffer = vec![0u8; 16 * 1024];
     let mut samples = Vec::with_capacity(ROUNDS);
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
+        // The relay closes a connection after MAX_REQUESTS: reconnect (outside the sample).
+        if round > 0 && round % listen::MAX_REQUESTS == 0 {
+            stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.set_nodelay(true).unwrap();
+        }
         let start = std::time::Instant::now();
         stream.write_all(request.as_bytes()).await.unwrap();
         // Read one response: headers, then exactly content-length bytes.
         let mut read = 0;
         loop {
-            read += stream.read(&mut buffer[read..]).await.unwrap();
+            let got = stream.read(&mut buffer[read..]).await.unwrap();
+            assert!(got > 0, "the relay closed the connection mid-response");
+            read += got;
             let text = &buffer[..read];
             if let Some(end) = text.windows(4).position(|w| w == b"\r\n\r\n") {
                 let head = std::str::from_utf8(&text[..end])
