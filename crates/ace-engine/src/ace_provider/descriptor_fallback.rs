@@ -14,6 +14,14 @@
 //! file on any malformed row, and restored rows are validated again exactly as on record. File
 //! names are constants: no path is derived from request input. Loading is lazy, so startup does
 //! no extra I/O, and every disk step runs on a blocking thread.
+//!
+//! Each entry also keeps the catalog's raw transport bytes when they are small enough
+//! ([`MAX_TRANSPORT_BYTES`]), so `outpace descriptors export` can write catalog-sourced content
+//! records (#615). [`StreamInfo`] alone cannot rebuild them: the infohash and content hash are
+//! derived from fields it does not keep. Lookups never use the bytes. They live in a separate
+//! file ([`TRANSPORT_FILE`]), so the descriptors file stays exactly what older versions read
+//! and a downgrade keeps the saved descriptors; a malformed transports file is ignored as a
+//! whole, like the descriptors file.
 #[cfg(test)]
 use ace_resolve::down::Remembered;
 use ace_resolve::down::{DownMemory, Epoch};
@@ -31,11 +39,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) const DEFAULT_ENTRIES: usize = 64;
 /// Largest accepted `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES`.
 pub(crate) const MAX_ENTRIES: usize = 512;
+/// Largest catalog transport an entry keeps for export. Live transports are about 1 to 3 KiB.
+pub(crate) const MAX_TRANSPORT_BYTES: usize = 16 * 1024;
 /// Encoded row ceiling. A typical row (RSA-2048 key, a few trackers, a title) is about 1 KiB.
 const MAX_ENTRY_BYTES: usize = 8 * 1024;
 const HEADER: &str = "OUTPACE-DESCRIPTORS-1\n";
 const MAX_FILE_BYTES: usize = HEADER.len() + MAX_ENTRIES * (MAX_ENTRY_BYTES + 1);
+/// Read ceilings: pre-release #630 builds wrote the transport as an eleventh row field. Such
+/// rows are still read (the transport kept, the descriptor part held to [`MAX_ENTRY_BYTES`]);
+/// every write uses the ten-field format and the limits above.
+const MAX_READ_ENTRY_BYTES: usize = MAX_ENTRY_BYTES + 1 + 2 * MAX_TRANSPORT_BYTES;
+const MAX_READ_FILE_BYTES: usize = HEADER.len() + MAX_ENTRIES * (MAX_READ_ENTRY_BYTES + 1);
 const FILE: &str = "descriptors-v1";
+/// The kept transports, one `cid transport` row (both hex) per saved descriptor that has one.
+const TRANSPORT_FILE: &str = "transports-v1";
+const TRANSPORT_HEADER: &str = "OUTPACE-TRANSPORTS-1\n";
+const MAX_TRANSPORT_ROW_BYTES: usize = 40 + 1 + 2 * MAX_TRANSPORT_BYTES;
+const MAX_TRANSPORT_FILE_BYTES: usize =
+    TRANSPORT_HEADER.len() + MAX_ENTRIES * (MAX_TRANSPORT_ROW_BYTES + 1);
 const LOCK_FILE: &str = "descriptors-v1.lock";
 /// Older rows are dropped: live swarms behind a content id do not outlive this in practice.
 const MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
@@ -57,6 +78,120 @@ const MAX_PUBKEY_BYTES: usize = 2048;
 struct Stored {
     at: u64,
     info: StreamInfo,
+    /// The catalog's raw transport, for export only. It decoded to `info` when it was recorded.
+    transport: Option<Arc<[u8]>>,
+}
+
+/// Catalog transports fetched recently, for [`DescriptorFallback::record`] to keep with the
+/// descriptor they decoded to. Bounded: a handful of starts' worth.
+static RECENT_TRANSPORTS: Mutex<std::collections::VecDeque<NotedTransport>> =
+    Mutex::new(std::collections::VecDeque::new());
+const RECENT_TRANSPORTS_CAPACITY: usize = 8;
+/// A content id and the raw transport the catalog returned for it.
+type NotedTransport = ([u8; 20], Arc<[u8]>);
+
+/// Remember the raw transport the catalog returned for content id `key`. Only the catalog
+/// fetch calls this; [`DescriptorFallback::record`] keeps it only when it decodes to the
+/// descriptor being recorded, which is only ever a fresh catalog answer.
+pub(crate) fn note_catalog_transport(key: [u8; 20], transport: &[u8]) {
+    if transport.len() > MAX_TRANSPORT_BYTES {
+        return;
+    }
+    let mut recent = RECENT_TRANSPORTS.lock().unwrap();
+    recent.retain(|(seen, _)| *seen != key);
+    if recent.len() >= RECENT_TRANSPORTS_CAPACITY {
+        recent.pop_front();
+    }
+    recent.push_back((key, transport.into()));
+}
+
+/// The noted transport for `key`, if it decodes to exactly `info`.
+fn catalog_transport(key: &[u8; 20], info: &StreamInfo) -> Option<Arc<[u8]>> {
+    let transport = RECENT_TRANSPORTS
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(seen, _)| seen == key)
+        .map(|(_, transport)| Arc::clone(transport))?;
+    transport_matches(&transport, info).then_some(transport)
+}
+
+fn transport_matches(transport: &[u8], info: &StreamInfo) -> bool {
+    ace_swarm::resolve::stream_info_from_transport(transport).is_ok_and(|decoded| decoded == *info)
+}
+
+/// One saved catalog descriptor for export: its content id and the raw transport.
+pub(crate) struct Exportable {
+    pub(crate) key: [u8; 20],
+    /// When the catalog answered with it, Unix seconds.
+    pub(crate) at: u64,
+    pub(crate) transport: Arc<[u8]>,
+}
+
+/// What [`read_for_export`] found.
+pub(crate) struct ExportRead {
+    pub(crate) rows: Vec<Exportable>,
+    /// Saved rows without a transport that matches them (stored by an older version, or
+    /// rewritten by one since), which cannot be exported until the catalog answers again.
+    pub(crate) without_transport: usize,
+}
+
+/// Read the saved descriptors under `dir` for export, without taking the store's writer lock
+/// (a running daemon keeps it). Writes replace each file atomically, so a read sees whole ones.
+/// Each transport is checked against its row here: loads never decode them.
+pub(crate) fn read_for_export(dir: &Path) -> io::Result<ExportRead> {
+    let Some(bytes) = read_optional(&dir.join(FILE), MAX_READ_FILE_BYTES)? else {
+        return Ok(ExportRead {
+            rows: Vec::new(),
+            without_transport: 0,
+        });
+    };
+    let time = now();
+    let mut entries = parse(&bytes, time)?;
+    // An unreadable, oversized or malformed transports file is ignored as a whole, as a load
+    // ignores it: the export then has fewer rows, never an error.
+    let transports = read_optional(&dir.join(TRANSPORT_FILE), MAX_TRANSPORT_FILE_BYTES)
+        .ok()
+        .flatten()
+        .and_then(|bytes| parse_transports(&bytes).ok())
+        .unwrap_or_default();
+    attach_transports(&mut entries, transports);
+    let mut rows = Vec::new();
+    let mut without_transport = 0;
+    for (key, stored) in entries {
+        match stored.transport {
+            Some(transport) if transport_matches(&transport, &stored.info) => {
+                rows.push(Exportable {
+                    key,
+                    at: stored.at,
+                    transport,
+                })
+            }
+            _ => without_transport += 1,
+        }
+    }
+    rows.sort_by_key(|row| row.key);
+    Ok(ExportRead {
+        rows,
+        without_transport,
+    })
+}
+
+/// The bytes of `path`, `None` when it does not exist, an error when it is over `max`.
+fn read_optional(path: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(invalid());
+    }
+    Ok(Some(bytes))
 }
 
 #[derive(Default)]
@@ -159,6 +294,7 @@ impl DescriptorFallback {
         let stored = Stored {
             at: time,
             info: info.clone(),
+            transport: catalog_transport(&key, info),
         };
         let row = encode_row(&key, &stored);
         if row.len() > MAX_ENTRY_BYTES
@@ -172,11 +308,21 @@ impl DescriptorFallback {
             self.forget(key);
             return;
         }
+        let mut stored = stored;
         {
             let mut state = inner.state.lock().unwrap();
             state.forgotten.remove(&key);
             if let Some(existing) = state.entries.get(&key) {
-                if existing.info == *info && time.saturating_sub(existing.at) < REFRESH_SECS {
+                // A start that shared another start's catalog fetch has no transport of its
+                // own: keep the one already saved for the same descriptor.
+                if existing.info == *info && stored.transport.is_none() {
+                    stored.transport.clone_from(&existing.transport);
+                }
+                let gains_transport = existing.transport.is_none() && stored.transport.is_some();
+                if existing.info == *info
+                    && !gains_transport
+                    && time.saturating_sub(existing.at) < REFRESH_SECS
+                {
                     // Unchanged, but a blocked write may still owe the disk this snapshot.
                     let retry = state.write_retry_due();
                     drop(state);
@@ -401,12 +547,23 @@ impl Inner {
         let mut io = self.io.lock().unwrap();
         self.ensure_loaded_locked(&mut io);
         loop {
-            let (snapshot, revision) = {
+            let (snapshot, transports, revision) = {
                 let state = self.state.lock().unwrap();
-                (encode(&state.entries), state.revision)
+                (
+                    encode(&state.entries),
+                    encode_transports(&state.entries),
+                    state.revision,
+                )
             };
             if let Io::Open(directory) = &*io {
-                match directory.write(FILE, &snapshot, MAX_FILE_BYTES) {
+                // Descriptors first: a transport without its row is ignored on load, and a
+                // stale one fails the export check.
+                let written = directory
+                    .write(FILE, &snapshot, MAX_FILE_BYTES)
+                    .and_then(|()| {
+                        directory.write(TRANSPORT_FILE, &transports, MAX_TRANSPORT_FILE_BYTES)
+                    });
+                match written {
                     Ok(()) => {
                         let mut state = self.state.lock().unwrap();
                         state.persisted = revision;
@@ -465,9 +622,12 @@ impl Inner {
         }
         let from_disk = matches!(io, Io::Open(_));
         let restored = match &*io {
-            Io::Open(directory) => match directory.read(FILE, MAX_FILE_BYTES) {
+            Io::Open(directory) => match directory.read(FILE, MAX_READ_FILE_BYTES) {
                 Ok(bytes) => match parse(&bytes, now()) {
-                    Ok(entries) => entries,
+                    Ok(mut entries) => {
+                        attach_transports(&mut entries, read_transports(directory));
+                        entries
+                    }
                     Err(_) => {
                         crate::alog!(
                             "[resolve] ignoring malformed descriptor fallback file; it is replaced on the next resolution"
@@ -549,6 +709,7 @@ fn encode_list(items: &[String]) -> String {
 
 /// `cid at infohash piece_length chunk_length bitrate pubkey title categories trackers`, with
 /// `-` for an absent value and every byte string hex-encoded, so no field can break the row.
+/// The kept transport is not part of the row: see [`encode_transports`].
 fn encode_row(key: &[u8; 20], stored: &Stored) -> String {
     let info = &stored.info;
     let optional = |bytes: &[u8]| {
@@ -581,6 +742,78 @@ fn encode_row(key: &[u8; 20], stored: &Stored) -> String {
     )
 }
 
+/// The transports file for `entries`: `cid transport` rows, both hex, sorted by id.
+fn encode_transports(entries: &HashMap<[u8; 20], Stored>) -> Vec<u8> {
+    let mut rows: Vec<_> = entries
+        .iter()
+        .filter_map(|(key, stored)| Some((key, stored.transport.as_ref()?)))
+        .collect();
+    rows.sort_by_key(|(key, _)| **key);
+    let mut bytes = TRANSPORT_HEADER.as_bytes().to_vec();
+    for (key, transport) in rows {
+        bytes.extend_from_slice(hex::encode(key).as_bytes());
+        bytes.push(b' ');
+        bytes.extend_from_slice(hex::encode(transport).as_bytes());
+        bytes.push(b'\n');
+    }
+    bytes
+}
+
+/// Parse a transports file, rejecting it as a whole on any malformed or duplicate row.
+fn parse_transports(bytes: &[u8]) -> io::Result<HashMap<[u8; 20], Arc<[u8]>>> {
+    if bytes.len() > MAX_TRANSPORT_FILE_BYTES || !bytes.starts_with(TRANSPORT_HEADER.as_bytes()) {
+        return Err(invalid());
+    }
+    let mut transports = HashMap::new();
+    for line in bytes[TRANSPORT_HEADER.len()..].split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if line.len() > MAX_TRANSPORT_ROW_BYTES || transports.len() >= MAX_ENTRIES {
+            return Err(invalid());
+        }
+        let row = std::str::from_utf8(line).map_err(|_| invalid())?;
+        let (key, transport) = row.split_once(' ').ok_or_else(invalid)?;
+        let key = hex20_field(key)?;
+        let transport = hex_field(transport, MAX_TRANSPORT_BYTES)?;
+        if transport.is_empty() || transports.insert(key, Arc::from(transport)).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(transports)
+}
+
+/// The store's transports file, or none when it is missing, unreadable or malformed. Kept
+/// unchecked: lookups never use them, and an export checks each against its row.
+fn read_transports(directory: &PrivateDir) -> HashMap<[u8; 20], Arc<[u8]>> {
+    match directory.read(TRANSPORT_FILE, MAX_TRANSPORT_FILE_BYTES) {
+        Ok(bytes) => parse_transports(&bytes).unwrap_or_else(|_| {
+            crate::alog!(
+                "[resolve] ignoring malformed descriptor transports file; it is replaced on the next resolution"
+            );
+            HashMap::new()
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => HashMap::new(),
+        Err(error) => {
+            crate::alog!("[resolve] ignoring unreadable descriptor transports file: {error}");
+            HashMap::new()
+        }
+    }
+}
+
+/// Give each saved descriptor its kept transport; transports without a row are dropped. The
+/// transports file wins over a transport read from a pre-release eleventh row field.
+fn attach_transports(
+    entries: &mut HashMap<[u8; 20], Stored>,
+    mut transports: HashMap<[u8; 20], Arc<[u8]>>,
+) {
+    for (key, stored) in entries.iter_mut() {
+        if let Some(transport) = transports.remove(key) {
+            stored.transport = Some(transport);
+        }
+    }
+}
+
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -589,7 +822,7 @@ fn invalid() -> io::Error {
 }
 
 fn parse(bytes: &[u8], time: u64) -> io::Result<HashMap<[u8; 20], Stored>> {
-    if bytes.len() > MAX_FILE_BYTES || !bytes.starts_with(HEADER.as_bytes()) {
+    if bytes.len() > MAX_READ_FILE_BYTES || !bytes.starts_with(HEADER.as_bytes()) {
         return Err(invalid());
     }
     let mut entries = HashMap::new();
@@ -600,7 +833,7 @@ fn parse(bytes: &[u8], time: u64) -> io::Result<HashMap<[u8; 20], Stored>> {
             continue;
         }
         rows += 1;
-        if line.len() > MAX_ENTRY_BYTES || rows > MAX_ENTRIES {
+        if line.len() > MAX_READ_ENTRY_BYTES || rows > MAX_ENTRIES {
             return Err(invalid());
         }
         let row = std::str::from_utf8(line).map_err(|_| invalid())?;
@@ -680,6 +913,17 @@ fn parse_row(row: &str, time: u64) -> io::Result<Option<([u8; 20], Stored)>> {
     };
     let categories = list_field(next()?)?;
     let trackers = list_field(next()?)?;
+    // An eleventh field is a transport from a pre-release build: kept, and dropped from the
+    // row on the next write. The descriptor part is held to the ten-field limit either way.
+    let transport = match fields.next() {
+        None if row.len() <= MAX_ENTRY_BYTES => None,
+        Some(field) if row.len() - field.len() - 1 <= MAX_ENTRY_BYTES => {
+            Some(hex_field(field, MAX_TRANSPORT_BYTES)?)
+                .filter(|bytes| !bytes.is_empty())
+                .map(Arc::from)
+        }
+        _ => return Err(invalid()),
+    };
     if fields.next().is_some() {
         return Err(invalid());
     }
@@ -690,24 +934,26 @@ fn parse_row(row: &str, time: u64) -> io::Result<Option<([u8; 20], Stored)>> {
     if time.saturating_sub(at) > MAX_AGE_SECS {
         return Ok(None);
     }
+    let info = StreamInfo {
+        protection: Some(Protection::Public),
+        infohash,
+        piece_length,
+        chunk_length,
+        trackers,
+        metadata: StreamMetadata {
+            title,
+            bitrate,
+            categories,
+        },
+        sig_len,
+        source_pubkey,
+    };
     Ok(Some((
         key,
         Stored {
             at,
-            info: StreamInfo {
-                protection: Some(Protection::Public),
-                infohash,
-                piece_length,
-                chunk_length,
-                trackers,
-                metadata: StreamMetadata {
-                    title,
-                    bitrate,
-                    categories,
-                },
-                sig_len,
-                source_pubkey,
-            },
+            info,
+            transport,
         },
     )))
 }

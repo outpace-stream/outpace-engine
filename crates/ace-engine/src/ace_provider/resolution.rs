@@ -2,7 +2,7 @@ use super::descriptor_fallback::DescriptorFallback;
 use super::engine_alias::{self, AliasTarget};
 use super::*;
 use crate::provider::ResolutionProvenance;
-use crate::resolvers::{MAX_RESOLVERS, RESOLVER_STAGGER};
+use crate::resolvers::{MAX_SOURCES, RESOLVER_STAGGER};
 use ace_resolve::chain::{Combined, Ended, Failed, Stale};
 #[cfg(test)]
 use ace_resolve::down::RETRY_BUDGET;
@@ -14,8 +14,9 @@ use sources::{
     SavedDescriptors, VodMiss, VodSource,
 };
 
-/// Chain slots for a content id: the catalog, the open resolvers, then opted-in peers.
-const CONTENT_ID_SLOTS: usize = MAX_RESOLVERS + 2;
+/// Chain slots for a content id: the catalog, the open resolvers and bundles, then opted-in
+/// peers.
+const CONTENT_ID_SLOTS: usize = MAX_SOURCES + 2;
 
 mod sources;
 
@@ -180,15 +181,17 @@ async fn catalog_lookup(content_id: String) -> Result<StreamInfo, ResolveError> 
 }
 
 impl AceProvider {
-    /// The chain entries of the configured open resolvers (#613), in order. The first starts
-    /// [`RESOLVER_STAGGER`] after the lookup and each next one a stagger later, or earlier once
-    /// every source before it ended without an answer: a healthy catalog keeps answering
-    /// first, and a blocked one costs a second instead of its whole deadline. Never in private
-    /// mode (startup refuses resolvers there).
+    /// The chain entries of the configured open resolvers (#613) and bundles (#615), in order.
+    /// The first starts [`RESOLVER_STAGGER`] after the lookup and each next one a stagger
+    /// later, or earlier once every source before it ended without an answer: a healthy catalog
+    /// keeps answering first, and a blocked one costs a second instead of its whole deadline.
+    /// Never in private mode (startup refuses resolvers there). Local bundles are skipped too,
+    /// though they send nothing: private mode resolves only through its own descriptors
+    /// (`OUTPACE_PRIVATE_DESCRIPTORS`), and a bundle is a mapping from outside that allowlist.
     fn resolver_entries<'a, S>(
         &'a self,
         make: impl Fn(ResolverLookup<'a>) -> S,
-    ) -> [Option<Entry<S>>; MAX_RESOLVERS] {
+    ) -> [Option<Entry<S>>; MAX_SOURCES] {
         let private = self.peer_policy.is_private();
         let mut resolvers = self.resolvers.iter();
         std::array::from_fn(|index| {
@@ -401,12 +404,12 @@ impl AceProvider {
                 Start::OnFailure,
             )
         });
-        let [r0, r1, r2, r3] = self.resolver_entries(ContentIdSource::Resolver);
+        let [r0, r1, r2, r3, r4] = self.resolver_entries(ContentIdSource::Resolver);
         let saved = SavedDescriptors {
             fallback: &self.descriptor_fallback,
             key,
         };
-        let resolution = Chain::new(&name, [catalog, r0, r1, r2, r3, peers])
+        let resolution = Chain::new(&name, [catalog, r0, r1, r2, r3, r4, peers])
             .with_saved(Stale {
                 entry: 0,
                 copies: &saved,
@@ -678,10 +681,10 @@ impl AceProvider {
             requested,
             catalog: Box::pin(catalog),
         });
-        let [r0, r1, r2, r3] = self.resolver_entries(InfohashSource::Resolver);
+        let [r0, r1, r2, r3, r4] = self.resolver_entries(InfohashSource::Resolver);
         let resolution = Chain::new(
             &name,
-            [Some(Entry::new(source, Start::Now)), r0, r1, r2, r3],
+            [Some(Entry::new(source, Start::Now)), r0, r1, r2, r3, r4],
         )
         .resolve(check_infohash)
         .await;
@@ -977,7 +980,7 @@ impl AceProvider {
         let name = Name::AceStream(key);
         let catalog =
             (!private).then(|| Entry::new(VodSource::Catalog(Box::pin(catalog)), Start::Now));
-        let [r0, r1, r2, r3] = self.resolver_entries(VodSource::Resolver);
+        let [r0, r1, r2, r3, r4] = self.resolver_entries(VodSource::Resolver);
         let peers = self.bep9_content_id_fallback.then(|| {
             Entry::new(
                 VodSource::Peers {
@@ -988,7 +991,7 @@ impl AceProvider {
                 Start::OnFailure,
             )
         });
-        match Chain::new(&name, [catalog, r0, r1, r2, r3, peers])
+        match Chain::new(&name, [catalog, r0, r1, r2, r3, r4, peers])
             .resolve(|_, _| Ok(()))
             .await
         {

@@ -33,6 +33,7 @@ mod broadcast_pull_tests;
 pub mod cast;
 pub mod cli;
 pub mod config;
+pub mod descriptor_bundles;
 pub mod disk_space;
 mod engine_identity;
 pub mod healthcheck;

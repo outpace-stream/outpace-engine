@@ -2,8 +2,10 @@
 
 Status: **draft specification**, issue #613 (epic #610). Outpace implements the client
 side of the HTTP API (`GET /v1/resolve/{name}`, `GET /v1/info`), the record codec and the
-checks of §7.1 in its `ace-resolve` crate (#613), and the server side as a relay (§8) in
-`outpace serve` (#614). Bundles (#615) and `key:` names (#616) are built on the same code.
+checks of §7.1 in its `ace-resolve` crate (#613); bundle files (§6) as a streaming
+validator, an index and a writer (#615), with `outpace descriptors export|import` and
+`file://` sources; and the server side as a relay (§8) in `outpace serve` (#614). `key:`
+names (#616) are built on the same code.
 
 The protocol turns a **name** into a **descriptor** that the client can check. It is
 designed by Outpace but does not depend on it: any project can run a resolver, write a
@@ -876,8 +878,10 @@ including the last; there are no CRs and no blank lines.
    {"format":"open-resolver-bundle","version":1,"created":1796083200}
    ```
 
-   `format` and `version` are required. `created` (Unix seconds) is optional and
-   informational.
+   `format` and `version` are required. `created` (Unix seconds) is optional, but a
+   bundle without it never vouches on its own for an `acestream:` entry (§6.3). A writer
+   sets `created` no later than the time any `acestream:` entry it vouches for was
+   resolved: re-exporting an entry keeps its original time, never the export time.
 2. **Entries**, zero to 16,384 lines, each a record set ([§3.6](#36-record-sets-and-chains))
    of at most 2 MiB, in any order.
 3. **Signature**, optional, and the last line if present:
@@ -949,6 +953,26 @@ entries are evaluated independently of the bundle signature ([§7.2](#72-source-
   Their vouched entries then carry the provenance "unsigned bundle", and implementations
   SHOULD warn. Such entries are usable only if the user trusts that bundle as a source
   for `acestream:`, or if an entry carries an attestation by a key the user trusts.
+  Implementations SHOULD NOT trust such a bundle as a source by default: the user opts in
+  explicitly (in Outpace, `--trust acestream` or `trust=acestream`).
+- A bundle vouches on its own for an `acestream:` entry only while
+  `created` ≤ now + 300 s and now ≤ `created` + 30 days (2,592,000 s), the age limit of a
+  saved catalog descriptor. Outside that window, or without `created`, the entry is
+  treated as expired unless an attestation by a trusted key vouches for it. Self-checking
+  and self-certifying entries are unaffected. A writer leaves out entries it could no
+  longer vouch for.
+- An entry whose checks fail for any reason other than time rejects the bundle, even when
+  the entry has also expired: an implementation evaluates every check of every pointer and
+  attestation and reports `Expired` only when nothing else is wrong.
+- An entry carrying an expired attestation is expired, even from a bundle the user trusts
+  for `acestream:` on its own: an attestation states its own validity, and a client never
+  serves a set whose attestation it can see has lapsed. Such an entry does not answer; the
+  bundle stays valid. A writer that wants the mapping to rest on the bundle alone leaves
+  the chain empty.
+- Re-importing: an import of a file with the same bytes as an earlier import replaces it,
+  in whatever trust mode. Under an expected key, an import replaces the earlier import by
+  the same key, and SHOULD refuse one whose `created` is older than the stored bundle's
+  unless the user forces it, so a replayed old bundle cannot roll mappings back.
   An importer configured with an expected key requires a valid signature by that key.
 - Bundles are user data. They are never committed to a repository and never contain
   real identifiers in public fixtures.
@@ -1422,7 +1446,9 @@ SHA-256(first three lines)  07f29b872a3a2ab59ad63eb30262e9cccbd9584159bf8232cf1b
 Read with the bundle signer's key configured as the expected key, the `acestream:`
 entry is vouched for as "bundle signed by `ed4928c6…37d1`". Read without an expected
 key, the signature still verifies but proves only integrity, and the entry has
-"unsigned bundle" provenance ([§6.2](#62-signature)).
+"unsigned bundle" provenance ([§6.2](#62-signature)). The header's `created` is the
+vector `now`, so the bundle vouches on its own for that entry until `now` + 30 days
+([§6.3](#63-reading-rules)); the entry's attestation expires sooner, a day after `now`.
 
 Negative checks: removing the last entry leaves the signature over different bytes, and
 verification fails. Removing the signature line yields an unsigned bundle, which an
@@ -1462,6 +1488,7 @@ contain nothing but these synthetic values.
 | bundle entry line | 2 MiB |
 | bundle entries | 16,384 |
 | bundle file | 64 MiB |
+| bundle vouching on its own for `acestream:` | 30 days after `created`, plus `S` before it |
 
 ## 13. References
 

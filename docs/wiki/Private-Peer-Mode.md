@@ -68,7 +68,8 @@ These fail startup in private mode, because they would widen the network:
 - `OUTPACE_ENABLE_INBOUND=1`
 - `OUTPACE_ENABLE_PORT_MAPPING=1`
 - any explicit `OUTPACE_TRACKERS`
-- (edge) any `OUTPACE_RESOLVERS` ([Resolvers](Resolvers) are lookups outside the allowlist)
+- (edge) any `OUTPACE_RESOLVERS` ([Resolvers](Resolvers) are lookups outside the allowlist),
+  including `file://` bundles. Imported [bundles](Resolvers#bundles) are simply not used.
 - (edge) `OUTPACE_RESOLVER_BIND` (a [relay](Resolvers#running-a-relay) answers from the
   catalog and resolvers, which private mode never asks)
 

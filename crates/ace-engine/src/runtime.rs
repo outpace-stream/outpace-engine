@@ -121,6 +121,17 @@ impl Drop for RuntimeTasks {
     }
 }
 
+/// The data directory `outpace serve` would use: `OUTPACE_DATA_DIR`, else the default. For
+/// commands that only touch stored data (`outpace descriptors`): [`config_from_env`] also runs
+/// serve-time checks, such as requiring a resolver for `OUTPACE_RESOLVER_ATTESTERS`, that
+/// would stop them before the import that satisfies those checks.
+pub fn data_dir_from_env() -> std::path::PathBuf {
+    match std::env::var("OUTPACE_DATA_DIR") {
+        Ok(dir) => dir.into(),
+        Err(_) => Config::default().data_dir,
+    }
+}
+
 pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     let defaults = Config::default();
     let mut config = Config {
@@ -349,7 +360,8 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     }
     config.proxy = crate::outbound_proxy::settings_from_env()?;
     config.catalog_hosts = catalog_hosts_from_env(std::env::var("OUTPACE_CATALOG_HOSTS"))?;
-    config.resolvers = crate::resolvers::ResolverSettings::from_env()?;
+    config.resolvers =
+        crate::resolvers::ResolverSettings::from_env()?.with_imported(&config.data_dir)?;
     config.relay = crate::relay::RelaySettings::from_env()?;
     crate::outbound_proxy::normalize_proxy_env(
         &mut config,
@@ -2233,6 +2245,52 @@ mod tests {
         assert!(error.contains("OUTPACE_RESOLVER_TOKENS"), "{error}");
         // Refused before anything was written.
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn the_first_import_works_in_an_attested_only_setup() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let _restore = EnvRestore::clear(&[
+            "OUTPACE_RESOLVERS",
+            "OUTPACE_RESOLVER_ATTESTERS",
+            "OUTPACE_DATA_DIR",
+            "OUTPACE_CACHE_DIR",
+            "OUTPACE_PRIVATE_PEERS",
+        ]);
+        let root = std::env::temp_dir().join(format!(
+            "outpace-attested-import-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("in.resolver-bundle");
+        std::fs::write(
+            &source,
+            include_bytes!("../../../tests/vectors/open-resolver/unsigned.resolver-bundle"),
+        )
+        .unwrap();
+        std::env::set_var("OUTPACE_DATA_DIR", root.join("data"));
+        std::env::set_var(
+            "OUTPACE_RESOLVER_ATTESTERS",
+            "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        );
+        // `serve` needs a source for the attester keys, and there is none yet...
+        assert!(config_from_env().is_err());
+        assert_eq!(data_dir_from_env(), root.join("data"));
+        // ...which is what this import adds: the descriptors commands read only the data dir.
+        crate::cli::run_descriptors(crate::cli::DescriptorsCommand::Import(
+            crate::cli::ImportArgs {
+                file: source,
+                signer: None,
+                trust: Some("none".into()),
+                force: false,
+            },
+        ))
+        .unwrap();
+        let config = config_from_env().unwrap();
+        assert_eq!(config.resolvers.imported.len(), 1);
+        assert!(!config.resolvers.imported[0].vouches());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
