@@ -33,6 +33,7 @@ See [Releases and Versions](Releases-and-Versions) for publication status.
 | [`OUTPACE_BIND`](Configuration#network-and-listeners) | `127.0.0.1:6878` | all | HTTP API address. The container sets `0.0.0.0:6878`. [Casting](Casting) needs a LAN address. Anyone who can reach it sees viewers' IP addresses in `/streams`. |
 | [`OUTPACE_BROADCAST_OPTIONS`](Configuration#broadcasting-and-ingest) | `{}` | all | Per-broadcast metadata profiles (JSON), plus the catalog `register` opt-in from edge. |
 | [`OUTPACE_BROADCAST_CATALOG_REGISTER`](Configuration#broadcasting-and-ingest) | `false` | 1.3.0 | Register every public broadcast with the AceStream catalog. Without it, single broadcasts can still opt in (`outpace broadcast --register`, edge). |
+| [`OUTPACE_BROADCAST_KEY_NAMES`](Configuration#broadcasting-and-ingest) | `false` | edge | Give every broadcast a self-certifying [key name](Broadcasting#key-names) published in the DHT. Without it, single broadcasts can opt in (`--key-name`, a profile's `key_name`). |
 | [`OUTPACE_BROADCAST_SOURCES`](Configuration#broadcasting-and-ingest) | `{}` | all | HTTP(S) MPEG-TS pull sources started at boot (JSON). Treat as a secret. |
 | [`OUTPACE_CACHE_DIR`](Configuration#storage-and-cache) | `<data dir>/cache` | all | Disk-cache root. Wiped at startup. |
 | [`OUTPACE_CACHE_TYPE`](Configuration#storage-and-cache) | `memory` | all | Where seeding pieces are kept: `memory` or `disk`. |

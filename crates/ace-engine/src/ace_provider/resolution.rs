@@ -525,6 +525,9 @@ impl AceProvider {
                 ProviderStartFailure::new(kind, legacy)
             });
         }
+        if crate::key_names::is_key_id(id) {
+            return self.resolve_key_live_traced(id).await;
+        }
         if is_bare_hex40(id) {
             return self
                 .resolve_infohash_traced(id, catalog_infohash_info(id))
@@ -533,7 +536,8 @@ impl AceProvider {
         Err(ProviderStartFailure::new(
             StartFailureKind::Resolution(ace_swarm::resolve::ResolveFailureKind::InvalidSelector),
             ProviderError::Backend(
-                "id must be a 40-hex infohash, cid:<40hex>, or a transport-url id".into(),
+                "id must be a 40-hex infohash, cid:<40hex>, a key: name, or a transport-url id"
+                    .into(),
             ),
         ))
     }
@@ -943,13 +947,19 @@ impl AceProvider {
                 .await
                 .map_err(ProviderError::from)?;
             (bytes, local(TRANSPORT_URL, None))
+        } else if crate::key_names::is_key_id(id) {
+            let (payload, provenance) = self
+                .resolve_key_traced(id)
+                .await
+                .map_err(|failure| failure.error)?;
+            (payload.as_ref().clone(), provenance)
         } else if id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ProviderError::Backend(
                 "a bare infohash is not a VOD target (no descriptor with piece hashes)".into(),
             ));
         } else {
             return Err(ProviderError::Backend(
-                "id must be cid:<40hex> or a transport-url id for VOD".into(),
+                "id must be cid:<40hex>, a key: name or a transport-url id for VOD".into(),
             ));
         };
         let info = vod_info_from_transport(&bytes).map_err(ProviderError::from)?;

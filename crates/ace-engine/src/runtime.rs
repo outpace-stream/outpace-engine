@@ -346,6 +346,9 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     if let Some(v) = bool_from_env("OUTPACE_BROADCAST_CATALOG_REGISTER")? {
         config.broadcast_catalog_register = v;
     }
+    if let Some(v) = bool_from_env("OUTPACE_BROADCAST_KEY_NAMES")? {
+        config.broadcast_key_names = v;
+    }
     if let Some(v) = bool_from_env("OUTPACE_MANAGED_HLS")? {
         config.managed_hls = v;
     }
@@ -1033,6 +1036,7 @@ pub async fn build_runtime(
     broadcasts
         .registry
         .set_catalog_allowed(!config.peer_policy.is_private());
+    crate::broadcast::configure_key_names(&broadcasts.registry, &config)?;
 
     // Reconstruct/reserve identities without starting announcements or readers. Serving
     // startup owns network work only after listeners are established.

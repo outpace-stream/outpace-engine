@@ -5,6 +5,11 @@ edition = "2021"
 license.workspace = true
 repository.workspace = true
 
+[features]
+# The in-process BEP-44 nodes (`dht::item::testnet`) for dependent crates' tests. Never
+# enabled in a build.
+test-support = []
+
 [dependencies]
 ace-media = { path = "../ace-media" }
 ace-log = { path = "../ace-log" }

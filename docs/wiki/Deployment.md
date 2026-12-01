@@ -376,6 +376,10 @@ resolver.example.net {
 }
 ```
 
+The relay caps connections per client address, but behind the proxy every connection comes
+from the proxy, so that cap doesn't apply: the `timeouts` and `request_body` limits above, and
+any rate limiting you add in Caddy, are what protect the relay from a single client.
+
 Caddy writes no access log unless a site has a `log` directive. Leave it out: request paths
 contain the names your users resolve, and the relay itself never logs them. On each client,
 add the relay to `OUTPACE_RESOLVERS` with its token:

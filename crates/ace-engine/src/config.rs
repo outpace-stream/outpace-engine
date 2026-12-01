@@ -538,6 +538,10 @@ config_with_root_redaction! {
     /// engine does on request, so its catalog `acestream://` id plays on stock clients. Sends the
     /// transport to the catalog operator. Off by default. `OUTPACE_BROADCAST_CATALOG_REGISTER`.
     pub broadcast_catalog_register: bool,
+    /// Give every broadcast a self-certifying `key:` name, published in the BitTorrent DHT
+    /// (#616). Off by default; a single broadcast can opt in through its profile
+    /// (`key_name`). `OUTPACE_BROADCAST_KEY_NAMES`.
+    pub broadcast_key_names: bool,
     /// Immutable per-name origination profiles, applied only at identity admission.
     #[serde(deserialize_with = "crate::broadcast_options::deserialize_broadcast_options")]
     pub broadcast_options: BTreeMap<String, crate::broadcast_options::BroadcastOptions>,
@@ -645,6 +649,7 @@ impl Default for Config {
             bep9_content_id_fallback: false,
             descriptor_fallback_entries: DEFAULT_DESCRIPTOR_FALLBACK_ENTRIES,
             broadcast_catalog_register: false,
+            broadcast_key_names: false,
             broadcast_options: BTreeMap::new(),
             broadcast_sources: BTreeMap::new(),
             allow_non_global_broadcast_source: false,

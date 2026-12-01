@@ -556,6 +556,17 @@ impl Resolvers {
         self.checker.attesters()
     }
 
+    /// The checker every source shares, so `key:` sequence memory and attestation replay
+    /// memory hold across resolvers, bundles and the DHT (#616).
+    pub fn checker(&self) -> &Checker {
+        &self.checker
+    }
+
+    /// The Unix time answers are checked at.
+    pub fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
     /// The resolvers, in configured order.
     pub fn iter(&self) -> impl Iterator<Item = &Resolver> {
         self.list.iter()
@@ -730,11 +741,15 @@ impl Resolver {
     /// vouch for its answers to them.
     pub fn serves(&self, namespace: Namespace) -> bool {
         if self.is_bundle() {
-            return matches!(namespace, Namespace::AceStream | Namespace::Btih);
+            return matches!(
+                namespace,
+                Namespace::AceStream | Namespace::Btih | Namespace::Key
+            );
         }
         let wanted = match namespace {
             Namespace::AceStream => self.asks_content_ids,
-            Namespace::Btih => true,
+            // `key:` answers are self-certifying: a resolver is an untrusted cache (#616).
+            Namespace::Btih | Namespace::Key => true,
             _ => false,
         };
         wanted
@@ -750,7 +765,7 @@ impl Resolver {
     /// `/v1/info` lists (all of them until it answers), minus content ids when nothing could
     /// vouch for its answers to them.
     pub fn relays(&self, namespace: Namespace) -> bool {
-        // A bundle source answers what bundles hold: content ids and infohashes.
+        // A bundle source answers what bundles hold.
         if self.is_bundle() {
             return self.serves(namespace)
                 && (namespace != Namespace::AceStream || self.asks_content_ids);
@@ -778,6 +793,18 @@ impl Resolver {
         bytes.copy_from_slice(&digest[..8]);
         // The low bit pair `10` keeps it apart from the catalog's fingerprint, 1.
         (u64::from_be_bytes(bytes) & !3) | 2
+    }
+
+    /// Whether content can be fetched from this resolver by its `sha256:` hash: a `key:`
+    /// pointer found in the DHT names only the hash (#616). Bundles index names, not hashes.
+    pub fn serves_content_hashes(&self) -> bool {
+        !self.is_bundle()
+            && self
+                .info
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|info| info.serves(Namespace::Sha256))
     }
 
     /// The user's trust in this resolver for `namespace`.

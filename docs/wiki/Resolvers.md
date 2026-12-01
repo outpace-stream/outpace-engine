@@ -89,6 +89,40 @@ Each entry is a URL followed by optional space-separated options:
 - **Caching.** An answer is reused for the `ttl` the resolver gives (at most a day), then
   revalidated with its `ETag`. Answers are kept in memory only, at most 64 per resolver.
 
+## Key names
+
+(edge) A [key name](Broadcasting#key-names), `key:<public key>[/<label>]`, is a stream name a
+broadcaster owns. It needs no catalog and no trusted resolver: every answer must carry the
+owner's ed25519 signature, so any source may answer, and resolvers and bundles are only
+untrusted caches.
+
+- **The DHT first.** A start for a key name looks the name's pointer up in the BitTorrent DHT
+  at once (BEP 44: at most 8 seconds for the pointer, stopping after 4 agreeing replies),
+  checks its signature and expiry, and then fetches the descriptor it names by hash, within 10
+  more seconds: from this daemon's own broadcasts, or, asked at the same time, from your
+  resolvers (`GET /v1/resolve/sha256:<hash>`) and the broadcaster's peers over the peer wire.
+  The answer's `resolution.source` is `dht`. A DHT that can't be used at all (no node answers)
+  counts as unavailable, not as "not found".
+- **Resolvers 3 seconds later**, the next one 3 seconds after that, and at once if the DHT
+  lookup ended without an answer. They are asked for the key name itself. The DHT goes first
+  because the broadcaster writes there, so it holds the newest pointer; a resolver may lag.
+- **Bundles last**, only once every other source ended without an answer: a bundle is a
+  snapshot, and its pointer is probably older.
+- **Newer wins.** Pointers carry a sequence number. Outpace remembers the highest one it
+  accepted for each name (up to 1024 names, for the life of the process) and never uses an
+  older pointer from any source. When the DHT only has an older or expired one, the answer
+  already accepted keeps playing while it hasn't expired, and its `resolution` reports it as a
+  saved copy (`saved_age_s`).
+- **Not found** means no source holds a current pointer. A broadcaster's pointers are valid for
+  2 days, so a stopped broadcast's name stops answering within that time.
+- **Not in private peer mode**, which uses neither the DHT nor resolvers, and no DHT lookup
+  while the [outbound proxy](Outbound-Proxy) is active (resolvers are still asked).
+- **Privacy.** A DHT lookup tells the DHT nodes near the name which name you look up, and your
+  address. The name itself is public.
+- **Relays.** When Outpace runs as a relay for other clients (relay mode is still being
+  built), it will answer key names only from its own upstream resolvers, never from the DHT. A
+  client that wants DHT lookups does them itself.
+
 ## What is checked
 
 Every answer is checked before use, whatever the resolver:
@@ -98,6 +132,9 @@ Every answer is checked before use, whatever the resolver:
   descriptor must carry an RSA source key that parses, so every piece is signature-checked.
   HLS-origin, multi-file and protected descriptors are rejected;
 - an infohash answer must derive that infohash;
+- a key name's pointer must carry a valid signature by the name's key, be unexpired and no
+  older than one already accepted, and name the descriptor's hash (and its infohash and peer
+  locator, when it gives them);
 - attestations, when present, must be valid and unexpired (with 5 minutes of clock skew), and
   never older than one already seen for the same id and key.
 
@@ -282,9 +319,16 @@ OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
 - **Limits.** Each token may look up `OUTPACE_RESOLVER_RATE` names a minute (default 120);
   every name in a batch counts, and over the limit the relay answers `429` with
   `Retry-After`. Batches hold at most 32 names in at most 16 KiB, sent within 10 seconds.
-- **Connections.** At most 256 connections at once, counted apart from the playback API;
-  more wait until one closes. Request headers must arrive within 10 seconds, and a connection
-  with nothing moving for 60 seconds is closed. One lookup runs at most 30 seconds.
+- **Time.** One lookup, waiting for a free slot included, gets an answer within 6.5 seconds,
+  `504` at worst, so a client (which waits 8 seconds) never gives up on the relay first. A
+  batch gets at most 40 seconds; names not answered by then come back unavailable.
+- **Connections.** At most 256 connections at once, counted apart from the playback API,
+  and at most 16 from one address other than loopback; more wait (or, past the per-address
+  cap, are closed). A connection serves at most 100 requests, and an error reply (`400`,
+  `401`, `404`, `405`) closes it. Request headers must arrive within 10 seconds, and a
+  connection with nothing moving for 60 seconds is closed. Behind a reverse proxy every
+  connection comes from the proxy's own address, so the per-address cap doesn't apply: set
+  limits in the proxy.
 - **Nothing to browse.** The relay answers lookups of names a client already has
   (`GET /v1/resolve/{name}`, `POST /v1/resolve`) and `GET /v1/info`. There is no list, search
   or view of its cache. `PUT /v1/records/…` is reserved and answers `501`.
@@ -305,12 +349,19 @@ OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
   serves and lists the public key in its `/v1/info`. A client that lists that key in
   `OUTPACE_RESOLVER_ATTESTERS` then accepts the relay's answers even through a relay or
   resolver it doesn't trust (`trust=none`). A key in `/v1/info` is never trusted on its own.
-  To make a seed: `openssl rand -hex 32 > /etc/outpace/relay-attestation.key`.
+  To make a seed: `(umask 077; openssl rand -hex 32 > /etc/outpace/relay-attestation.key)`.
+  The daemon refuses to start if the file is readable by everyone or writable by anyone but
+  its owner; group-readable (`0640`, `0440`) is fine. In Kubernetes, mount the secret with
+  `defaultMode: 0400`.
 - **Outcomes.** Found; not found (`404`) only when every source it asked said so; or
-  unavailable (`503`, `Retry-After: 30`) when a source it needed couldn't answer. A name in a
-  namespace no source can answer gets `400 unsupported_namespace`, and `/v1/info` lists only
-  the namespaces its sources answer: content ids when it has the catalog or a resolver that
-  may vouch for them, and what each resolver's own `/v1/info` lists.
+  unavailable when a source it needed couldn't answer: `504 upstream_unavailable`, about
+  that one lookup. The relay keeps `503` with `Retry-After` for its own overload (all its
+  lookup slots busy), and `429` for a token over its rate. Clients, Outpace included, never
+  skip a relay because of a `504`, so one user's failed lookup can't make it look down to
+  everyone. A name in a namespace no source can answer gets `400 unsupported_namespace`,
+  and `/v1/info` lists only the namespaces its sources answer: content ids when it has the
+  catalog or a resolver that may vouch for them, and what each resolver's own `/v1/info`
+  lists (asked again at most hourly).
 - **Bundles** among its sources answer like resolvers, but their answers are never kept in
   the relay's cache, so deleting a bundle stops its answers at once.
 

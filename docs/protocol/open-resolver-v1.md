@@ -25,7 +25,7 @@ RFC 8174.
 4. [Payload media types](#4-payload-media-types)
 5. [HTTP API `/v1`](#5-http-api-v1)
 6. [Bundle files](#6-bundle-files)
-7. [Client behaviour](#7-client-behaviour)
+7. [Client behaviour](#7-client-behaviour) (7.4: [`key:` names in the DHT](#74-key-names-in-the-dht))
 8. [Relay behaviour](#8-relay-behaviour)
 9. [Privacy considerations](#9-privacy-considerations)
 10. [Security considerations](#10-security-considerations)
@@ -683,6 +683,12 @@ the same rule ([§7.2](#72-source-chain)). Past `x + S` it is not served at all.
 
 The response also carries a `Retry-After` header with the same number of seconds.
 
+A `503` with `Retry-After` says the resolver itself is overloaded or going away, and a
+client remembers it as an outage ([§7.2](#72-source-chain)). A relay that works but whose own
+sources gave no answer for this one lookup answers `504` instead, with the same body plus
+`"reason": "upstream_unavailable"`, `retry_after` 0 and no `Retry-After` header
+([§8](#8-relay-behaviour)). Clients treat a `504` as unavailable for that lookup only.
+
 **Headers:**
 
 | outcome | `Cache-Control` | other |
@@ -723,7 +729,11 @@ Request (at most **16 KiB**):
 
   The results are in request order, one per name. Each is a `found`, `not_found` or
   `unavailable` object, exactly as in [§5.3](#53-get-v1resolvename), with
-  `retry_after` in place of the header.
+  `retry_after` in place of the header. An `unavailable` result about that name's lookup
+  only carries a `reason`: `upstream_unavailable` (as a single `504`), `hop_limit` (as a
+  single `508`), `unsupported_namespace` (no source applied to that name, as a single
+  `400`; it has no `retry_after`) or `too_large` (left out to keep within the response
+  limit; ask for it singly). Such results are never remembered as the resolver being down.
 - When the body would otherwise exceed 4 MiB, a resolver MAY omit `content` from
   `found` results and give `"content_ref": "sha256:<hex>"` instead. The client fetches
   that hash with `GET /v1/resolve/sha256:<hex>` and checks it as usual. Only a resolver
@@ -772,6 +782,9 @@ Reserved for publishing self-certifying records. It is **not part of v1 conforma
 
 - `namespaces` and `media_types` list what this resolver answers. A client does not
   send it names in other namespaces. A resolver that uses `content_ref` lists `sha256`.
+  A relay may list `acestream` and still answer `400 unsupported_namespace` for a
+  particular lookup, when its only sources for content ids are ones whose answers count
+  only with an attestation by a trusted key, and none came with one.
 - `attestation_keys` is empty when the resolver does not attest. It may list more than
   one key during a key rollover.
 - `limits` lists this resolver's limits. A resolver MAY lower any limit, but never
@@ -800,6 +813,7 @@ considered.
 | `413` | `too_large`, `too_many_names` | request body or batch over the limits |
 | `429` | `rate_limited` | rate limit reached |
 | `501` | `not_implemented` | reserved endpoint not implemented |
+| `504` | `upstream_unavailable` (in an `unavailable` body) | a relay's own sources gave no answer for this lookup ([§8](#8-relay-behaviour)) |
 | `508` | `loop_detected`, `hop_limit` | a relay received a lookup it had already forwarded, or refuses to forward one that passed too many relays ([§8](#8-relay-behaviour)) |
 
 Rate limiting is signalled with `429` and `Retry-After`. Resolvers MAY add the IETF
@@ -819,7 +833,7 @@ How a client maps responses:
 | `400` `unsupported_namespace` | this source does not apply to the name |
 | any answer for a vouched name from a source that does not apply | does not count toward the combined outcome |
 | `401`, `403` | unavailable; reported as a configuration error |
-| `508` | unavailable for this lookup only; never remembered as the source being down ([§8](#8-relay-behaviour)) |
+| `504`, `508` | unavailable for this lookup only; never remembered as the source being down ([§8](#8-relay-behaviour)) |
 | `429`, `503`, any other status, timeouts, TLS or parse errors | unavailable |
 
 ### 5.8 Versioning and extensions
@@ -1085,9 +1099,10 @@ choices.
   smallest negative TTL among the applicable sources.
 - **Outage memory.** A client remembers, for the whole process, that a source is down
   and for how long (honouring `Retry-After`). It skips or delays that source instead of
-  waiting through its timeout on every lookup. A `508` is not an outage: it refuses one
-  lookup whose `Open-Resolver-Via` ([§8](#8-relay-behaviour)) its sender controls, and is never
-  remembered.
+  waiting through its timeout on every lookup. A `504` or `508` is not an outage: a `504`
+  says a relay's sources failed for one lookup, and a `508` refuses one lookup whose
+  `Open-Resolver-Via` ([§8](#8-relay-behaviour)) its sender controls. Neither is remembered;
+  each still counts as unavailable for that lookup.
 - **Saved copies only after errors.** A source's cached answers past their `ttl` may be
   used only when no fresh attempt gave an acceptable answer and that source's own fresh
   attempt was unavailable ("stale-if-error"). A definitive not-found from a *different*
@@ -1147,6 +1162,76 @@ particular:
 - an imported bundle is its own source, with its own provenance. It is not merged into
   the stores it was exported from.
 
+### 7.4 `key:` names in the DHT
+
+This section fixes how a pointer travels through the BitTorrent DHT (BEP 44). The record rules
+are in [§3.4](#34-pointer-record) and the checks in [§7.1](#71-checking-an-answer); nothing
+here relaxes them.
+
+**Lookup.** A client looks the name up with a BEP 44 `get` for the mutable item at
+`SHA-1(public key || salt)`, salt = label ([§2.5](#25-key-self-certifying-names)).
+
+1. Every reply is checked as a BEP 44 item first: `k` equals the name's key, `v` is at most
+   1000 bytes of canonical bencode, `seq` is not negative, and `sig` verifies strictly over
+   the BEP 44 signing input. Replies that fail are ignored (and counted, so a client can tell
+   an empty DHT from one serving only bad items).
+2. The client keeps the verified item with the highest `seq`. A `seq` above `2^53 - 1` makes
+   the pointer invalid ([§3.4](#34-pointer-record)).
+3. Lookups are bounded: a time budget, a cap on queries sent and in flight, and an early stop
+   once enough nodes returned a verified item at the highest `seq` seen. A client MUST NOT
+   send the `get` with a `seq` floor equal to the `seq` it holds when it needs the value
+   again: nodes then omit `v`.
+4. The pointer alone is then checked (§7.1 `key:` steps 1 to 4). An expired pointer means the
+   name is not published now: it is a not-found answer from the DHT, not misbehaviour, unless
+   the client still holds an earlier accepted answer for the name that has not expired (step
+   5), which it MAY use instead.
+5. If the client already accepted a higher `seq` for the name, it keeps using that answer
+   while it has not expired ([§7.2](#72-source-chain)), and fetches nothing. Such a held
+   answer is a saved copy, not a fresh one: its provenance says so (Outpace reports
+   `saved_age_s`), and it is never stored again as fresh.
+6. Otherwise the client fetches the content `h` names, within a bounded time (Outpace: 10 s,
+   asking every remote source at once), from any source: its own stores, a
+   resolver (`GET /v1/resolve/sha256:<hex(h)>`), a bundle, or, for media types with a peer
+   retrieval convention, peers under the `b` locator. Each candidate payload is checked
+   against `h` before use.
+7. The pointer and the content form a record set with origin `dht`
+   ([§7.3](#73-provenance)), which passes every §7.1 check, sequence memory included, before
+   it is used.
+
+A DHT lookup that finds nothing among nodes that answered is a not-found answer, with no
+negative TTL. A DHT the client cannot use at all (no socket, no network path, an outbound proxy
+without UDP, no node answering) is unavailable, never not-found.
+
+**Where the DHT sits in a chain.** The publisher writes pointers to the DHT, so it holds the
+newest `seq`; resolvers and relays are caches that may lag, and a bundle is a snapshot.
+Clients SHOULD therefore start the DHT first, start resolvers after a short stagger (Outpace
+uses 3 s, and starts them at once when the DHT lookup ends without an answer), and ask bundles
+only once every other source ended without an answer. Sequence memory is shared by every
+source, so an older pointer is never used, whichever source delivered it.
+
+**Publishing.** A publisher stores its pointer with a BEP 44 `put` on the nodes closest to the
+target that handed out write tokens.
+
+- `seq` MUST increase with every new `v`. Unix time in seconds at signing is RECOMMENDED, as
+  BEP 44 suggests, and a publisher SHOULD also store the last `seq` it signed and use
+  `max(now, stored + 1)`, so a clock that went back across a restart cannot repeat or lower
+  it. If a `put` walk finds a higher `seq` in the DHT, it signs above it and puts again at
+  once. A publisher MUST NOT sign while its clock is obviously unset (Outpace refuses any time
+  before 2026): the pointer's `x` would already have passed. A label whose `seq` reached
+  `2^53 - 1` cannot be published again under that key.
+- A `put` walk that finds a different `v` under the `seq` about to be written does not write:
+  that is a conflict ([§7.1](#71-checking-an-answer) step 7), and the publisher signs a new
+  pointer with a higher `seq` instead.
+- BEP 44 nodes drop items after about two hours. A publisher re-puts the same item (the same
+  `seq`, `v` and `sig`, which nodes accept as a refresh) well within that, and signs a new
+  pointer (new `x`, higher `seq`) before `x` comes close. For live streams, `x` SHOULD be at
+  most a few days ahead ([§10](#10-security-considerations)). Outpace re-puts every 45 minutes,
+  uses `x` = signing time + 2 days and re-signs once less than a day remains.
+- A restarted publisher whose content changed (a new descriptor) signs a pointer to the new
+  hash with a higher `seq` at once; the name does not change.
+- The publisher's private key is its name: it is stored owner-only and never leaves the
+  publisher.
+
 ## 8. Relay behaviour
 
 A relay is a resolver whose answers come from its own source chain, which can include
@@ -1187,8 +1272,9 @@ other relays.
 - **Loop refusals are not outages.** Whoever sends a lookup chooses its
   `Open-Resolver-Via`, and can forge ids to make any relay down the chain refuse it. So an
   unavailable answer caused by the loop guard or the hop limit, whether a `508` received or
-  one given, concerns only that lookup: no client or relay records it in its outage memory
-  ([§7.2](#72-source-chain)), and it never withholds or extends a saved copy. A relay treats a
+  one given, concerns only that lookup: it counts as that source being unavailable for this
+  lookup's stale-if-error, so a saved copy from that source may answer, and no client or
+  relay ever records it in its outage memory ([§7.2](#72-source-chain)). A relay treats a
   `508` as a sign of its own misconfiguration only when the header it sent held its own id
   alone, that is when the lookup started with it. A client that is not a relay does not
   send the header, and a resolver that does not forward ignores it.
@@ -1196,7 +1282,15 @@ other relays.
   every upstream answered definitively (its `negative_ttl` is at most the smallest
   upstream one). Otherwise unavailable, unless a stale cached answer is still within
   every expiry and the stale limits of [§7.2](#72-source-chain); it is then served with
-  `"stale": true` and `ttl` 0. A relay never caches such an answer from its own
+  `"stale": true` and `ttl` 0.
+- **Whose failure.** An unavailable answer caused by the relay's sources (they failed,
+  timed out, refused, rate-limited the relay, or gave answers it could not use) is a
+  `504` with `"reason": "upstream_unavailable"` and no `Retry-After`: the relay works, and
+  one user's lookup must not make clients skip it for everyone. A relay keeps `503` with
+  `Retry-After`, and `429`, for its own overload: its own queue, its rate limit for the
+  caller, its own shutdown. It never passes an upstream's `429` or `Retry-After` on; it
+  backs off that upstream itself. A relay answers within a bounded time, shorter than a
+  client's own request deadline, so its `504` arrives before the client gives up on it. A relay never caches such an answer from its own
   upstream ([§7.2](#72-source-chain)), so a relay chain cannot extend the stale limit.
 - **Fetch times.** A relay records when it fetched each cached answer and measures its
   stale limits from that time, never from when it last served the answer.
@@ -1258,6 +1352,10 @@ other relays.
   changed. Clients remember the highest `i` per name and attester key and prefer the
   newest attestation, and live mappings SHOULD use an `x` of at most 24 hours. A fresh
   client is still exposed for the remaining validity of any attestation it is shown.
+- **DHT rollback.** A lookup stops after a few agreeing replies, so a handful of Sybil nodes
+  placed near a name's target (about four in Outpace's case) can end a walk early with an older,
+  validly signed pointer. That is a rollback like any other replay: bounded by the old
+  pointer's expiry, and by sequence memory for a client that has seen a newer one.
 - **Key compromise.** v1 has no revocation. An attacker holding a `key:` private key
   can publish a pointer with the maximum `seq`. The owner then moves to a new name. A
   future revision may add a signed revocation record.
@@ -1468,6 +1566,14 @@ importer expecting the bundle key rejects. Any byte after the signature line, an
 member in the signature line, or a second entry named
 `acestream:0123456789abcdef0123456789abcdef01234567` rejects the whole bundle.
 
+**Sequence files.** `tests/vectors/open-resolver/key-demo-seq6.json` and `key-demo-seq8.json`
+are the [§11.3](#113-pointer-record) record set with the `seq` 6 and `seq` 8 signatures. Each
+verifies on its own. Checked in the order 7, 6, 8, 7 by one client: 7 is accepted, 6 is
+rejected as older, 8 replaces 7, and 7 is then rejected as older. A different `v` signed under
+`seq` 8 by the same key is then a conflict, and the `seq` 8 pointer stays in use. Signing the
+§11.3 `v` with the publisher seed reproduces each signature byte for byte (ed25519 is
+deterministic), so the vectors also test a signer.
+
 Implementations SHOULD turn these vectors into tests (#613, #615, #616). Test fixtures
 built from them stay synthetic, and generated bundles are committed only when they
 contain nothing but these synthetic values.
@@ -1481,6 +1587,9 @@ contain nothing but these synthetic values.
 | pointer `v` | 1000 bytes (BEP 44) |
 | pointer `seq` | `0 ..= 2^53 - 1` |
 | pointer expiry `x` | at most 30 days (2,592,000 s) ahead, plus `S` |
+| DHT `get` for a `key:` name | bounded in time and queries (Outpace: 8 s for the pointer, the walk's query cap, stop after 4 agreeing replies) |
+| fetching the content a DHT pointer names | bounded (Outpace: 10 s, all remote sources at once) |
+| DHT republish | well within the ~2 h BEP 44 item lifetime (Outpace: every 45 min) |
 | attestation `a` | 1024 bytes; validity at most 30 days; SHOULD be at most 24 hours for live mappings |
 | attestations per chain | 4 |
 | bencode nesting in `v` and `a` | 8 |
