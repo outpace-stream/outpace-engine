@@ -23,8 +23,14 @@
 //!   that already names it (`508 loop_detected`) and stops forwarding after [`MAX_VIA`] relays
 //!   (`508 hop_limit`). A `508` concerns one lookup whose header its sender chose, so it is
 //!   never remembered as an upstream being down.
+//! - **`key:` names** (#667). With the ace provider, the relay looks `key:` names up in the DHT
+//!   itself, through the client's own bounded BEP-44 lookup and content fetch, so it answers
+//!   them with no upstream. Publishers may also `PUT /v1/records/{name}` a pointer (and its
+//!   content) for a `key:` name: every check a client runs happens on arrival, the sequence
+//!   number may never go back, and the record sits in the cache until its pointer expires.
+//!   For this namespace the relay stays an untrusted cache: clients check everything again.
 //! - **Private.** No names, tokens, hashes or caller addresses are logged, and nothing
-//!   enumerates: only single and batch lookups and `/v1/info` exist.
+//!   enumerates: only single and batch lookups, record publishing and `/v1/info` exist.
 
 pub mod settings;
 
@@ -39,12 +45,12 @@ use ace_resolve::attest::AttestationKey;
 use ace_resolve::chain::{Combined, Ended};
 use ace_resolve::down::{DownMemory, Remembered, Timings};
 use ace_resolve::record::{
-    verify_set, ChainRecord, Claim, ContentRecord, Origin, RecordSet, ACESTREAM_TRANSPORT,
-    CLOCK_SKEW, MAX_ATTESTATIONS, MAX_SEQ,
+    check_pointer_alone, verify_set, ChainRecord, Claim, ContentHash, ContentRecord, Origin,
+    RecordSet, Submitted, ACESTREAM_TRANSPORT, CLOCK_SKEW, MAX_ATTESTATIONS, MAX_SEQ,
 };
 use ace_resolve::{
-    api, Answered, Chain, Entry, Name, NameError, Namespace, Outcome, Resolution, Source, SourceId,
-    Start, Trust,
+    api, Answered, Chain, Entry, Name, NameError, Namespace, Outcome, Refused, Resolution, Source,
+    SourceId, SourceTrust, Start, Trust,
 };
 use ace_swarm::resolve::ResolveError;
 use axum::body::Body;
@@ -54,7 +60,7 @@ use axum::response::Response;
 use cache::Cache;
 use futures::future::BoxFuture;
 use futures::StreamExt;
-use gate::{Denied, Gate};
+use gate::{Denied, Gate, KeyWrites};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -119,10 +125,35 @@ const CATALOG_DOWN: Timings = Timings::CATALOG;
 /// The cache fingerprint of the catalog source. Resolver fingerprints are never 1 (their low
 /// bit pair is `10`).
 const CATALOG_SOURCE: u64 = 1;
+/// The cache fingerprint of the relay's own DHT lookups for `key:` names.
+const DHT_SOURCE: u64 = 3;
+/// The cache fingerprint of records published to the relay (`PUT /v1/records`).
+const PUT_SOURCE: u64 = 7;
+/// How long a `key:` answer from the relay's own DHT lookup may be reused. A publisher signs a
+/// higher `seq` when its broadcast restarts, so this stays short, like [`CATALOG_TTL`].
+const DHT_TTL: Duration = Duration::from_secs(300);
+/// The negative ttl of a DHT lookup that found nothing: a publisher may put its pointer any
+/// moment, so this stays short.
+const DHT_NEGATIVE_TTL: Duration = Duration::from_secs(60);
+/// How long a published record answers without the relay asking its sources. After that the
+/// relay asks them for a newer pointer (a restarted broadcast signs one), and answers with
+/// the published record again when they have none, until its pointer expires.
+const PUT_FRESH: u64 = 300;
+/// Largest `PUT /v1/records` body: one record set, the size of a single answer (spec §5.5).
+const MAX_PUT_BYTES: usize = api::MAX_RESPONSE_BYTES;
+/// What one record publish takes from the caller's lookup bucket: it verifies a signature and
+/// may rewrite the cache file, so it costs more than a lookup.
+const PUT_COST: usize = 4;
 
 /// The relay's catalog lookup: the raw transport for a content id.
 pub type CatalogFetch =
     Arc<dyn Fn([u8; 20]) -> BoxFuture<'static, Result<Vec<u8>, ResolveError>> + Send + Sync>;
+
+/// The relay's DHT lookup for a `key:` name: the record set (pointer and content) it found
+/// and accepted. The flag says whether content may be fetched from open resolvers, which the
+/// loop guard forbids once a lookup passed too many relays.
+pub type KeyLookup =
+    Arc<dyn Fn(Name, bool) -> BoxFuture<'static, Outcome<RecordSet, &'static str>> + Send + Sync>;
 
 /// The production catalog lookup.
 pub fn signed_catalog() -> CatalogFetch {
@@ -166,7 +197,9 @@ pub struct Relay {
     resolvers: Arc<Resolvers>,
     catalog: Option<CatalogFetch>,
     catalog_down: DownMemory,
+    key_lookup: Option<KeyLookup>,
     gate: Gate,
+    key_writes: KeyWrites,
     cache: Cache,
     key: Option<Arc<AttestationKey>>,
     lookups: tokio::sync::Semaphore,
@@ -202,6 +235,25 @@ impl Relay {
         Self::with_clock(settings, resolvers, catalog, cache_dir, unix_now)
     }
 
+    /// [`Self::new`], also looking `key:` names up in the DHT with `key_lookup` (the ace
+    /// provider's own lookup, [`crate::ace_provider::relay_key_lookup`]).
+    pub fn with_dht(
+        settings: &RelaySettings,
+        resolvers: Arc<Resolvers>,
+        catalog: Option<CatalogFetch>,
+        key_lookup: KeyLookup,
+        cache_dir: Option<&Path>,
+    ) -> Self {
+        Self::assemble(
+            settings,
+            resolvers,
+            catalog,
+            Some(key_lookup),
+            cache_dir,
+            unix_now,
+        )
+    }
+
     pub(crate) fn with_clock(
         settings: &RelaySettings,
         resolvers: Arc<Resolvers>,
@@ -209,10 +261,22 @@ impl Relay {
         cache_dir: Option<&Path>,
         clock: fn() -> u64,
     ) -> Self {
+        Self::assemble(settings, resolvers, catalog, None, cache_dir, clock)
+    }
+
+    fn assemble(
+        settings: &RelaySettings,
+        resolvers: Arc<Resolvers>,
+        catalog: Option<CatalogFetch>,
+        key_lookup: Option<KeyLookup>,
+        cache_dir: Option<&Path>,
+        clock: fn() -> u64,
+    ) -> Self {
         let key = settings.attestation.clone();
         let own_key = key.as_ref().map(|key| key.public());
         let restore_resolvers = Arc::clone(&resolvers);
         let has_catalog = catalog.is_some();
+        let has_dht = key_lookup.is_some();
         let restore = move |set: &RecordSet, fetched: u64, ttl: u64, source: u64, limit: u64| {
             let kept = Kept {
                 fetched,
@@ -231,7 +295,7 @@ impl Relay {
                     return None;
                 }
             }
-            restorable(&restore_resolvers, has_catalog, set, kept, clock())
+            restorable(&restore_resolvers, has_catalog, has_dht, set, kept, clock())
         };
         let cache = Cache::open(
             cache_dir,
@@ -245,7 +309,9 @@ impl Relay {
             resolvers,
             catalog,
             catalog_down: DownMemory::new(CATALOG_DOWN),
+            key_lookup,
             gate: Gate::new(&settings.tokens, settings.rate_per_minute),
+            key_writes: KeyWrites::new(),
             cache,
             key,
             lookups: tokio::sync::Semaphore::new(MAX_LOOKUPS),
@@ -259,12 +325,19 @@ impl Relay {
         self.bind
     }
 
+    /// Whether publishers may `PUT` records: they are kept in the cache, so not without one.
+    fn accepts_records(&self) -> bool {
+        self.cache.is_enabled()
+    }
+
     /// Log the configuration once: counts and modes, never tokens, names or URLs.
     pub fn log_configuration(&self) {
         crate::alog!(
-            "[relay] serving the open resolver API: tokens={} catalog={} upstream_resolvers={} attestation_key={} namespaces={}",
+            "[relay] serving the open resolver API: tokens={} catalog={} dht={} records_put={} upstream_resolvers={} attestation_key={} namespaces={}",
             if self.gate.requires_token() { "required" } else { "none (loopback only)" },
             if self.catalog.is_some() { "yes" } else { "no" },
+            if self.key_lookup.is_some() { "yes" } else { "no" },
+            if self.accepts_records() { "yes" } else { "no" },
             self.resolvers.iter().count(),
             self.key
                 .as_ref()
@@ -320,6 +393,8 @@ impl Relay {
     /// what bundles hold.
     fn serves(&self, namespace: Namespace) -> bool {
         (self.catalog.is_some() && namespace == Namespace::AceStream)
+            || (namespace == Namespace::Key
+                && (self.key_lookup.is_some() || self.accepts_records()))
             || self
                 .resolvers
                 .iter()
@@ -372,7 +447,10 @@ impl Relay {
     async fn lookup(&self, name: &Name, via: &Via) -> Answer {
         let now = (self.clock)();
         let cached = self.cache.get(name);
-        if let Some(entry) = &cached {
+        if let Some(entry) = cached
+            .as_ref()
+            .filter(|entry| !self.superseded(name, entry))
+        {
             if let Some(ttl) = fresh_ttl(entry, now) {
                 return Answer::Found {
                     entry: Arc::clone(entry),
@@ -394,7 +472,7 @@ impl Relay {
         // The catalog answers first when it is healthy; resolvers start a stagger later each,
         // or at once when everything before them failed. Every configured source has a slot,
         // the imported bundles included, so stale fallback can find the one that answered.
-        let offset = u32::from(self.catalog.is_some());
+        let offset = u32::from(self.catalog.is_some() || self.key_lookup.is_some());
         let stagger = |index: usize| crate::resolvers::RESOLVER_STAGGER * (index as u32 + offset);
         let mut resolvers = self.resolvers.iter();
         let upstream: [Option<Entry<RelaySource<'_>>>; MAX_SOURCES] =
@@ -418,6 +496,16 @@ impl Relay {
                 Start::Now,
             )
         });
+        let dht = self.key_lookup.as_ref().map(|_| {
+            Entry::new(
+                RelaySource::Dht {
+                    relay: self,
+                    deadline,
+                    forward: forward.is_some(),
+                },
+                Start::Now,
+            )
+        });
         let [r0, r1, r2, r3, r4] = upstream;
         // The relay's own check runs inside the chain, so an answer it rejects lets the other
         // sources go on.
@@ -429,7 +517,7 @@ impl Relay {
                     "failed the relay's checks"
                 })
         };
-        let chain = Chain::new(name, [catalog, r0, r1, r2, r3, r4]).resolve(check);
+        let chain = Chain::new(name, [catalog, dht, r0, r1, r2, r3, r4]).resolve(check);
         let chain = FORWARDED_VIA.scope(forward.as_deref().map(Arc::from), chain);
         // Each source gives up at the deadline on its own (as unavailable), so the chain ends
         // with every source's outcome and stale fallback still applies. This outer bound only
@@ -449,19 +537,58 @@ impl Relay {
                         } else {
                             0
                         };
-                        if storable {
-                            self.cache.put(name.clone(), Arc::clone(&entry));
-                        } else {
+                        if !storable {
                             // A newer answer that may not be kept still supersedes the kept
                             // one: never fall back to an older pointer later (spec §8).
-                            self.cache.remove(name);
+                            self.cache
+                                .remove_if(name, |held| supersedes(&entry, held, now));
+                            return Answer::Found { entry, ttl, stale };
                         }
-                        Answer::Found { entry, ttl, stale }
+                        // Stored in one step against what the cache holds, so a concurrent
+                        // lookup or publish of a newer pointer is never overwritten.
+                        let held = self.cache.update(name.clone(), |held| match held {
+                            Some(held) if !supersedes(&entry, held, now) => {
+                                // The same pointer as a published record: the record keeps
+                                // answering, now counted as confirmed.
+                                (held.source == PUT_SOURCE && held.seq == entry.seq).then(|| {
+                                    Arc::new(held.refreshed(now, published_ttl(held, now)))
+                                })
+                            }
+                            _ => Some(Arc::clone(&entry)),
+                        });
+                        match held {
+                            Some(held) if !Arc::ptr_eq(&held, &entry) => Answer::Found {
+                                ttl: fresh_ttl(&held, now).unwrap_or(0),
+                                entry: held,
+                                stale,
+                            },
+                            _ => Answer::Found { entry, ttl, stale },
+                        }
                     }
                     None => Answer::Upstream,
                 }
             }
             Resolution::Failed(failed) => {
+                // A published record whose pointer has not expired: nothing newer was found,
+                // so it still answers (its own signature vouches for it, not a source). Never
+                // once a higher `seq` was accepted for the name since (spec §8).
+                if let Some(entry) = self.cache.get(name).filter(|entry| {
+                    entry.source == PUT_SOURCE
+                        && entry.expires_at.is_some_and(|x| now < x)
+                        && !self.superseded(name, entry)
+                }) {
+                    // Fresh again for a while, so the next lookups don't each wait for the sources.
+                    let ttl = published_ttl(&entry, now);
+                    let refreshed = self.cache.update(name.clone(), |held| {
+                        held.filter(|held| Arc::ptr_eq(held, &entry))
+                            .map(|held| Arc::new(held.refreshed(now, ttl)))
+                    });
+                    return Answer::Found {
+                        entry: refreshed.unwrap_or(entry),
+                        ttl,
+                        stale: false,
+                    };
+                }
                 // Upstreams left out by the loop guard might have had the name.
                 let cut = via_cut(&forward, &self.resolvers, name.namespace());
                 if let (Combined::NotFound { ttl }, false) = (failed.combined(), cut) {
@@ -475,7 +602,10 @@ impl Relay {
                 // Stale-if-error: only when the source that gave the cached answer was itself
                 // unavailable just now (spec §7.2). The cache is read again: another lookup may
                 // have kept a newer answer while this one waited.
-                let current = self.cache.get(name);
+                let current = self
+                    .cache
+                    .get(name)
+                    .filter(|entry| !self.superseded(name, entry));
                 if let Some(entry) = &current {
                     if let Some(ttl) = fresh_ttl(entry, now) {
                         return Answer::Found {
@@ -516,6 +646,11 @@ impl Relay {
                     .iter()
                     .any(|ended| !matches!(ended, Ended::Absent | Ended::NotApplicable));
                 if !applied {
+                    // A `key:` name this relay holds only through publishing: it has no record
+                    // for it now, and a publisher may put one any moment.
+                    if name.namespace() == Namespace::Key && self.accepts_records() {
+                        return Answer::NotFound { negative_ttl: 0 };
+                    }
                     return Answer::Unsupported;
                 }
                 // The relay works; its sources gave no answer for this name. A `504` that no
@@ -525,15 +660,28 @@ impl Relay {
         }
     }
 
+    /// Whether `entry` holds a pointer older than one accepted for `name` since it was kept
+    /// (through another source, or a publish): never served, fresh or stale (spec §8).
+    fn superseded(&self, name: &Name, entry: &cache::Entry) -> bool {
+        entry.seq.is_some_and(|seq| {
+            self.resolvers
+                .checker()
+                .sequence(name)
+                .is_some_and(|highest| highest > seq)
+        })
+    }
+
     /// The chain slot of the source with `fingerprint`.
     fn source_index(&self, fingerprint: u64) -> Option<usize> {
-        if fingerprint == CATALOG_SOURCE {
-            return self.catalog.is_some().then_some(0);
+        match fingerprint {
+            CATALOG_SOURCE => return self.catalog.is_some().then_some(0),
+            DHT_SOURCE => return self.key_lookup.is_some().then_some(1),
+            _ => {}
         }
         self.resolvers
             .iter()
             .position(|resolver| resolver.fingerprint() == fingerprint)
-            .map(|index| index + 1)
+            .map(|index| index + 2)
     }
 
     /// The record set the relay serves for an accepted answer: provenance kept and one hop
@@ -550,7 +698,8 @@ impl Relay {
             stale_window,
             ..
         } = fetched;
-        if source != CATALOG_SOURCE {
+        // The relay's own catalog and DHT lookups pass through no other relay.
+        if source != CATALOG_SOURCE && source != DHT_SOURCE {
             set.claim.hops = set.claim.hops.saturating_add(1).min(MAX_SEQ);
         }
         if let (Some(key), Name::AceStream(_)) = (&self.key, name) {
@@ -702,6 +851,7 @@ struct Kept {
 fn restorable(
     resolvers: &Resolvers,
     has_catalog: bool,
+    has_dht: bool,
     set: &RecordSet,
     kept: Kept,
     now: u64,
@@ -715,7 +865,16 @@ fn restorable(
     if ttl == 0 || fetched > now + CLOCK_SKEW {
         return None;
     }
-    let trust = if source == CATALOG_SOURCE {
+    // The relay's own DHT answers only while it still looks names up in the DHT.
+    if source == DHT_SOURCE && !has_dht {
+        return None;
+    }
+    let own_key_record =
+        set.name.namespace() == Namespace::Key && matches!(source, DHT_SOURCE | PUT_SOURCE);
+    let trust = if own_key_record {
+        // Self-certifying: the relay's own DHT lookups and published records need no source.
+        SourceTrust::default()
+    } else if source == CATALOG_SOURCE {
         has_catalog.then_some(ace_resolve::SourceTrust {
             vouches: true,
             pinned: None,
@@ -730,7 +889,9 @@ fn restorable(
     };
     let checked = verify_set(&set.name, set, &TransportRules, now).ok()?;
     let timing = cache::Entry::timing(fetched, ttl, checked.expires_at, stale_limit);
-    if fresh_ttl(&timing, now).is_none() && !stale_allowed(&timing, now) {
+    // A published record is kept until its pointer expires, which `verify_set` checked.
+    let published = own_key_record && source == PUT_SOURCE;
+    if !published && fresh_ttl(&timing, now).is_none() && !stale_allowed(&timing, now) {
         return None;
     }
     // A content id stays vouched for only by what vouched for it when it was fetched: a source
@@ -748,6 +909,20 @@ fn restorable(
             return None;
         }
     }
+    // A kept pointer raises the sequence memory again, so no source can bring an older one
+    // back after a restart; one older than the memory already holds is dropped.
+    if set.name.namespace() == Namespace::Key {
+        resolvers
+            .checker()
+            .accept(
+                &set.name,
+                set,
+                &TransportRules,
+                now,
+                &SourceTrust::default(),
+            )
+            .ok()?;
+    }
     Some(checked.expires_at)
 }
 
@@ -759,6 +934,28 @@ fn fresh_ttl(entry: &cache::Entry, now: u64) -> Option<u64> {
     }
     let ttl = until - now;
     Some(entry.expires_at.map_or(ttl, |x| ttl.min(x - now)))
+}
+
+/// Whether `new` may replace `held` for one `key:` name: never with a lower `seq` than an
+/// unexpired held pointer, and a published record is not replaced by the same pointer from a
+/// source, so it keeps answering until it expires.
+fn supersedes(new: &cache::Entry, held: &cache::Entry, now: u64) -> bool {
+    let (Some(new_seq), Some(held_seq)) = (new.seq, held.seq) else {
+        return true;
+    };
+    if held.expires_at.is_some_and(|x| now >= x) {
+        return true;
+    }
+    new_seq > held_seq
+        || (new_seq == held_seq && (held.source != PUT_SOURCE || new.source == PUT_SOURCE))
+}
+
+/// The fresh time a published record gets when it answers: [`PUT_FRESH`], never past its
+/// pointer's expiry.
+fn published_ttl(entry: &cache::Entry, now: u64) -> u64 {
+    entry
+        .expires_at
+        .map_or(0, |x| x.saturating_sub(now).min(PUT_FRESH))
 }
 
 /// Whether a cached answer may still be served after errors: never once its pointer or
@@ -782,7 +979,11 @@ fn via_cut(forward: &Option<String>, resolvers: &Resolvers, namespace: Namespace
             .any(|resolver| !resolver.is_bundle() && resolver.relays(namespace))
 }
 
-fn info_document(namespaces: &[Namespace], key: Option<&AttestationKey>) -> String {
+fn info_document(
+    namespaces: &[Namespace],
+    key: Option<&AttestationKey>,
+    records_put: bool,
+) -> String {
     let namespaces: Vec<&str> = namespaces.iter().map(|ns| ns.token()).collect();
     let keys: Vec<String> = key.iter().map(|key| hex::encode(key.public())).collect();
     serde_json::json!({
@@ -797,7 +998,7 @@ fn info_document(namespaces: &[Namespace], key: Option<&AttestationKey>) -> Stri
             "max_response_bytes": api::MAX_RESPONSE_BYTES,
             "max_batch_response_bytes": MAX_BATCH_RESPONSE_BYTES,
         },
-        "features": [],
+        "features": if records_put { vec!["records-put"] } else { Vec::new() },
     })
     .to_string()
 }
@@ -824,6 +1025,13 @@ enum RelaySource<'a> {
         relay: &'a Relay,
         deadline: tokio::time::Instant,
     },
+    /// The relay's own DHT lookup for `key:` names.
+    Dht {
+        relay: &'a Relay,
+        deadline: tokio::time::Instant,
+        /// The loop guard lets this lookup reach open resolvers.
+        forward: bool,
+    },
     Upstream {
         relay: &'a Relay,
         resolver: &'a Resolver,
@@ -838,6 +1046,7 @@ impl Source for RelaySource<'_> {
     fn id(&self) -> SourceId {
         match self {
             Self::Catalog { .. } => SourceId::CATALOG,
+            Self::Dht { .. } => SourceId("dht"),
             Self::Upstream { .. } => SourceId::RESOLVER,
         }
     }
@@ -845,6 +1054,7 @@ impl Source for RelaySource<'_> {
     fn serves(&self, namespace: Namespace) -> bool {
         match self {
             Self::Catalog { .. } => namespace == Namespace::AceStream,
+            Self::Dht { .. } => namespace == Namespace::Key,
             Self::Upstream { resolver, .. } => resolver.relays(namespace),
         }
     }
@@ -852,6 +1062,8 @@ impl Source for RelaySource<'_> {
     fn trust(&self, namespace: Namespace) -> Trust {
         match self {
             Self::Catalog { .. } => Trust::Trusted,
+            // `key:` answers are self-certifying: the DHT needs no trust.
+            Self::Dht { .. } => Trust::Untrusted,
             Self::Upstream { resolver, .. } => resolver.trust(namespace),
         }
     }
@@ -859,6 +1071,38 @@ impl Source for RelaySource<'_> {
     async fn resolve(self, name: &Name) -> Outcome<Fetched, &'static str> {
         match self {
             Self::Catalog { relay, deadline } => relay.catalog_lookup(name, deadline).await,
+            Self::Dht {
+                relay,
+                deadline,
+                forward,
+            } => {
+                let Some(lookup) = &relay.key_lookup else {
+                    return Outcome::NotApplicable;
+                };
+                let Ok(outcome) =
+                    tokio::time::timeout_at(deadline, lookup(name.clone(), forward)).await
+                else {
+                    return Outcome::Unavailable("DHT lookup timed out");
+                };
+                match outcome {
+                    Outcome::Found(set) => Outcome::Found(Fetched {
+                        set,
+                        ttl: DHT_TTL,
+                        storable: true,
+                        keep_ttl: false,
+                        stale: false,
+                        stale_window: None,
+                        attested: false,
+                        source: DHT_SOURCE,
+                    }),
+                    Outcome::NotFound { reason, .. } => Outcome::NotFound {
+                        ttl: Some(DHT_NEGATIVE_TTL),
+                        reason,
+                    },
+                    Outcome::Unavailable(reason) => Outcome::Unavailable(reason),
+                    Outcome::NotApplicable => Outcome::NotApplicable,
+                }
+            }
             Self::Upstream {
                 relay,
                 resolver,
@@ -1076,7 +1320,7 @@ async fn handle(State(relay): State<Arc<Relay>>, request: Request) -> Response {
         Info,
         Batch,
         Resolve(String),
-        Records,
+        Records(String),
     }
     let route = match path {
         "/v1/info" => Route::Info,
@@ -1086,14 +1330,14 @@ async fn handle(State(relay): State<Arc<Relay>>, request: Request) -> Response {
             path.strip_prefix("/v1/records/"),
         ) {
             (Some(name), _) if !name.is_empty() => Route::Resolve(name.to_owned()),
-            (_, Some(name)) if !name.is_empty() => Route::Records,
+            (_, Some(name)) if !name.is_empty() => Route::Records(name.to_owned()),
             _ => return error(StatusCode::NOT_FOUND, "not_found", "unknown path", None),
         },
     };
     let allowed = match route {
         Route::Info | Route::Resolve(_) => Method::GET,
         Route::Batch => Method::POST,
-        Route::Records => Method::PUT,
+        Route::Records(_) => Method::PUT,
     };
     if method != allowed {
         let mut response = error(
@@ -1113,7 +1357,11 @@ async fn handle(State(relay): State<Arc<Relay>>, request: Request) -> Response {
         // A downstream relay learns what this one serves here: refresh what the upstreams
         // serve first (throttled), so a namespace an upstream added shows up.
         relay.refresh_info();
-        let info = info_document(&relay.namespaces(), relay.key.as_deref());
+        let info = info_document(
+            &relay.namespaces(),
+            relay.key.as_deref(),
+            relay.accepts_records(),
+        );
         return respond(StatusCode::OK, "no-cache", info);
     }
     let caller = match relay.gate.authorize(
@@ -1136,13 +1384,10 @@ async fn handle(State(relay): State<Arc<Relay>>, request: Request) -> Response {
     }
     match route {
         Route::Info => unreachable!("answered above"),
-        // Reserved (spec §5.5): not implemented, and not listed in `features`.
-        Route::Records => error(
-            StatusCode::NOT_IMPLEMENTED,
-            "not_implemented",
-            "publishing records is not implemented",
-            None,
-        ),
+        Route::Records(raw) => {
+            let (parts, body) = request.into_parts();
+            put_record(&relay, caller, &raw, &parts.headers, body).await
+        }
         Route::Resolve(raw) => {
             let parsed =
                 parse_path_name(&raw).map_or(Err(NameError::Syntax), |text| Name::parse(&text));
@@ -1354,12 +1599,7 @@ async fn batch(
     headers: &HeaderMap,
     body: Body,
 ) -> Response {
-    let json = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
-    if !json {
+    if !is_json(headers) {
         return error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -1367,29 +1607,9 @@ async fn batch(
             None,
         );
     }
-    let body = match tokio::time::timeout(
-        BODY_TIMEOUT,
-        axum::body::to_bytes(body, MAX_BATCH_REQUEST_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(body)) => body,
-        Ok(Err(_)) => {
-            return error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "too_large",
-                "the request body is over 16 KiB",
-                None,
-            )
-        }
-        Err(_) => {
-            return error(
-                StatusCode::REQUEST_TIMEOUT,
-                "invalid_request",
-                "the request body did not arrive in time",
-                None,
-            )
-        }
+    let body = match read_body(body, MAX_BATCH_REQUEST_BYTES).await {
+        Ok(body) => body,
+        Err(refused) => return refused.response("the request body is over 16 KiB"),
     };
     #[derive(serde::Deserialize)]
     struct Request {
@@ -1488,6 +1708,235 @@ async fn batch(
         "no-store",
         fit_rows(rows, MAX_BATCH_RESPONSE_BYTES),
     )
+}
+
+/// Why a request body was not read.
+enum BodyRefused {
+    TooLarge,
+    /// The stream broke (a client that went away, bad chunked framing).
+    Broken,
+    TimedOut,
+}
+
+impl BodyRefused {
+    fn response(self, too_large: &str) -> Response {
+        match self {
+            Self::TooLarge => error(StatusCode::PAYLOAD_TOO_LARGE, "too_large", too_large, None),
+            Self::Broken => error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "the request body could not be read",
+                None,
+            ),
+            Self::TimedOut => error(
+                StatusCode::REQUEST_TIMEOUT,
+                "invalid_request",
+                "the request body did not arrive in time",
+                None,
+            ),
+        }
+    }
+}
+
+/// Read a request body of at most `limit` bytes within [`BODY_TIMEOUT`], telling an oversize
+/// body from a broken one.
+async fn read_body(body: Body, limit: usize) -> Result<axum::body::Bytes, BodyRefused> {
+    let read = async {
+        let mut stream = body.into_data_stream();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| BodyRefused::Broken)?;
+            if out.len() + chunk.len() > limit {
+                return Err(BodyRefused::TooLarge);
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(axum::body::Bytes::from(out))
+    };
+    tokio::time::timeout(BODY_TIMEOUT, read)
+        .await
+        .unwrap_or(Err(BodyRefused::TimedOut))
+}
+
+/// Whether the request body is declared `application/json`.
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
+/// `PUT /v1/records/{name}` (spec §5.5): keep a publisher's pointer for a `key:` name, and the
+/// content it names, after every check a client runs (spec §7.1).
+async fn put_record(
+    relay: &Relay,
+    caller: gate::Caller,
+    raw: &str,
+    headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    let bad = |message: &str| error(StatusCode::BAD_REQUEST, "invalid_request", message, None);
+    let conflict = |code: &str, message: &str| error(StatusCode::CONFLICT, code, message, None);
+    if !relay.accepts_records() {
+        return error(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "this relay keeps no records: its cache is off",
+            None,
+        );
+    }
+    let name = match parse_path_name(raw).map_or(Err(NameError::Syntax), |text| Name::parse(&text))
+    {
+        Ok(name @ Name::Key { .. }) => name,
+        Ok(_) => {
+            return error(
+                StatusCode::FORBIDDEN,
+                "not_self_certifying",
+                "only key: names can be published",
+                None,
+            )
+        }
+        Err(NameError::UnsupportedNamespace) => return unsupported(None),
+        Err(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "invalid_name",
+                "the name is not valid",
+                None,
+            )
+        }
+    };
+    let Name::Key { key, label } = &name else {
+        unreachable!("matched above");
+    };
+    if !is_json(headers) {
+        return bad("the request body must be application/json");
+    }
+    // Writes are bounded per token, and per key whatever the token.
+    if let Err(wait) = relay.gate.take(caller, PUT_COST) {
+        return rate_limited(wait);
+    }
+    let body = match read_body(body, MAX_PUT_BYTES).await {
+        Ok(body) => body,
+        Err(refused) => return refused.response("the request body is over 2 MiB"),
+    };
+    let Ok(submitted) = Submitted::decode(&body) else {
+        return bad("the body is not a record set");
+    };
+    if submitted.name != name {
+        return bad("the record set is for another name");
+    }
+    let [ChainRecord::Pointer(pointer)] = submitted.chain.as_slice() else {
+        return bad("a key: record set holds exactly one pointer");
+    };
+    let pointer_seq = pointer.seq;
+    let now = (relay.clock)();
+    let Ok(target) = check_pointer_alone(key, label.as_deref(), pointer, now) else {
+        return bad("the pointer failed its checks");
+    };
+    // A pointer in its skew window may answer the request that fetched it, never be kept; it
+    // is refused before it can raise the sequence memory.
+    if target.expires <= now {
+        return bad("the pointer has expired");
+    }
+    // Never go back: a lower `seq` than the record held, or another value under the same one.
+    let held = relay
+        .cache
+        .get(&name)
+        .and_then(|entry| RecordSet::decode(entry.json.as_bytes()).ok());
+    if let Some([ChainRecord::Pointer(kept)]) = held.as_ref().map(|set| set.chain.as_slice()) {
+        if kept.seq > pointer.seq || (kept.seq == pointer.seq && kept.value != pointer.value) {
+            return conflict(
+                "stale_sequence",
+                "the relay holds a newer pointer for this name",
+            );
+        }
+    }
+    let content = || held_content(relay, held.as_ref(), &target.hash);
+    let Some(mut set) = submitted.into_set(content) else {
+        return conflict(
+            "content_required",
+            "the relay does not hold the content the pointer names",
+        );
+    };
+    // Provenance is a claim, never a credential: a published record is the owner's signature.
+    set.claim = Claim {
+        origin: Origin::Publisher,
+        hops: 0,
+    };
+    let accepted = relay.resolvers.checker().accept(
+        &name,
+        &set,
+        &TransportRules,
+        now,
+        &SourceTrust::default(),
+    );
+    let expires = match accepted {
+        Ok(accepted) => accepted.checked.expires_at.unwrap_or(target.expires),
+        Err(Refused::Replay | Refused::Conflict) => {
+            return conflict(
+                "stale_sequence",
+                "a newer pointer for this name was already accepted",
+            )
+        }
+        Err(_) => return bad("the record set failed its checks"),
+    };
+    // Only accepted writes count toward the key's limit: junk sent under someone's key costs
+    // the sender's token, never the owner's allowance.
+    if let Err(wait) = relay.key_writes.take(key) {
+        return rate_limited(wait);
+    }
+    // Kept until its pointer expires, within the cache's bounds; fresh for [`PUT_FRESH`]. Stored
+    // in one step against what the cache holds, so a concurrent newer pointer is never
+    // overwritten.
+    let ttl = (expires - now).min(PUT_FRESH);
+    let entry = Arc::new(cache::Entry::new(
+        &set,
+        now,
+        ttl,
+        Some(expires),
+        PUT_SOURCE,
+        0,
+    ));
+    let held = relay.cache.update(name, |held| match held {
+        Some(held)
+            if held.expires_at.is_some_and(|x| now < x)
+                && held.seq.is_some_and(|seq| seq > pointer_seq) =>
+        {
+            None
+        }
+        _ => Some(Arc::clone(&entry)),
+    });
+    if !held.is_some_and(|held| Arc::ptr_eq(&held, &entry)) {
+        return conflict(
+            "stale_sequence",
+            "the relay holds a newer pointer for this name",
+        );
+    }
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NO_CONTENT;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// The content record for `hash`, when the relay holds it: in the record it keeps for the name,
+/// or as a cached `sha256:` answer.
+fn held_content(
+    relay: &Relay,
+    held: Option<&RecordSet>,
+    hash: &ContentHash,
+) -> Option<ContentRecord> {
+    if let Some(set) = held.filter(|set| set.content.hash() == hash) {
+        return Some(set.content.clone());
+    }
+    let entry = relay.cache.get(&hash.name())?;
+    RecordSet::decode(entry.json.as_bytes())
+        .ok()
+        .map(|set| set.content)
+        .filter(|content| content.hash() == hash)
 }
 
 /// The batch body for `rows` (each a full result and its short `too_large` stand-in) within

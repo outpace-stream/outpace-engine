@@ -331,7 +331,8 @@ See [Private Peer Mode](Private-Peer-Mode).
 ### Resolver relay
 
 From `edge`, `outpace serve` can also answer the open resolver API for your other devices,
-from its own sources: the catalog and `OUTPACE_RESOLVERS`. It is off unless
+from its own sources: the catalog, `OUTPACE_RESOLVERS` and, for key names, the DHT. It also
+accepts key names broadcasters publish to it. It is off unless
 `OUTPACE_RESOLVER_BIND` is set. See [Running a relay](Resolvers#running-a-relay).
 
 | Setting | Default | Accepted values | Avail. | Notes |
@@ -339,8 +340,8 @@ from its own sources: the catalog and `OUTPACE_RESOLVERS`. It is off unless
 | `OUTPACE_RESOLVER_BIND` | unset (off) | socket address | edge | Where the relay listens, separately from `OUTPACE_BIND`. Any address other than loopback (including `0.0.0.0`) fails startup unless tokens are set. Setting any other `OUTPACE_RESOLVER_*` relay setting without it is an error. Fails startup in private mode. |
 | `OUTPACE_RESOLVER_TOKENS` | unset | comma-separated bearer tokens, 16–512 RFC 6750 characters each | edge | Tokens the relay accepts as `Authorization: Bearer …`. Once any token is set, every lookup needs one, on loopback too. Give each user their own. At most 1024 in total. Never logged. |
 | `OUTPACE_RESOLVER_TOKENS_FILE` | unset | path | edge | More tokens, one per line; blank lines and lines starting with `#` are skipped. Combined with `OUTPACE_RESOLVER_TOKENS`. |
-| `OUTPACE_RESOLVER_RATE` | `120` | integer `32`–`100000` | edge | Names per minute each token may look up, with bursts up to the same number. Each name in a batch counts. Without tokens, all callers share one allowance. Over the limit: `429` with `Retry-After`. |
-| `OUTPACE_RESOLVER_CACHE_ENTRIES` | `1024` | integer `0`–`16384`, `0` = off | edge | Answers the relay keeps, in memory and in `<OUTPACE_DATA_DIR>/resolver-relay` (owner-only; memory only on Windows), also capped at 16 MiB. Served while fresh, and served stale only after their source fails. |
+| `OUTPACE_RESOLVER_RATE` | `120` | integer `32`–`100000` | edge | Names per minute each token may look up, with bursts up to the same number. Each name in a batch counts, and each [published key name](Resolvers#publishing-to-a-relay) counts as 4. Without tokens, all callers share one allowance. Over the limit: `429` with `Retry-After`. |
+| `OUTPACE_RESOLVER_CACHE_ENTRIES` | `1024` | integer `0`–`16384`, `0` = off | edge | Answers the relay keeps, in memory and in `<OUTPACE_DATA_DIR>/resolver-relay` (owner-only; memory only on Windows), also capped at 16 MiB. Served while fresh, and served stale only after their source fails. [Published key names](Resolvers#publishing-to-a-relay) are kept here too, at most until their pointer expires (they can be evicted earlier when the cache is full); with `0` the relay accepts none (`PUT` answers `501`). |
 | `OUTPACE_RESOLVER_ATTESTATION_KEY_FILE` | unset | path to a file holding a 64-hex ed25519 secret seed | edge | Sign a 24-hour attestation onto every content-id answer the relay serves, and list the public key in `/v1/info`. Clients that trust the key (`OUTPACE_RESOLVER_ATTESTERS`) then accept the relay's answers even through relays they don't trust. On Unix, startup fails if the file is readable by everyone or writable by anyone but its owner; group-readable is fine (Kubernetes: `defaultMode: 0400`). Other platforms don't check the file's permissions: restrict it to the daemon's account. |
 
 ### Last-known-good descriptors

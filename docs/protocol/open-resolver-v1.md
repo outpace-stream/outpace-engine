@@ -5,7 +5,8 @@ side of the HTTP API (`GET /v1/resolve/{name}`, `GET /v1/info`), the record code
 checks of §7.1 in its `ace-resolve` crate (#613); bundle files (§6) as a streaming
 validator, an index and a writer (#615), with `outpace descriptors export|import` and
 `file://` sources; and the server side as a relay (§8) in `outpace serve` (#614). `key:`
-names (#616) are built on the same code.
+names (#616) are built on the same code; the relay publishes them through `PUT` (§5.5) and
+looks them up in the DHT itself (#667).
 
 The protocol turns a **name** into a **descriptor** that the client can check. It is
 designed by Outpace but does not depend on it: any project can run a resolver, write a
@@ -745,22 +746,43 @@ Request (at most **16 KiB**):
   `ttl` or `negative_ttl` governs reuse.
 - A resolver counts every name in a batch towards its rate limits.
 
-### 5.5 `PUT /v1/records/{name}` (reserved)
+### 5.5 `PUT /v1/records/{name}`
 
-Reserved for publishing self-certifying records. It is **not part of v1 conformance**;
-#616 implements it. The shape is fixed now so that it never changes the v1 API:
+Publishes a self-certifying record set to a resolver. It is optional: a resolver that
+implements it lists `records-put` in `/v1/info` `features` ([§5.6](#56-get-v1info)). One
+that does not answers `501` with `not_implemented`.
 
-- Only names whose checks need no trust in the sender are accepted, which in v1 means
-  only `key:` names. Any other namespace gets `403` with `not_self_certifying`.
-- The body is a record set for the name. `content` MAY be omitted when the resolver
-  already holds that content hash; otherwise it is required (`409` with
-  `content_required`).
-- The resolver runs every check in [§7.1](#71-checking-an-answer) on arrival. A
-  pointer whose `seq` is lower than the stored one, or equal to it with a different
-  `v`, gets `409` with `stale_sequence`. Success is `204`.
-- A token is required, and resolvers SHOULD rate-limit writes per token and per key.
-- A resolver that does not implement it answers `501` with `not_implemented`, and does
-  not list `records-put` in `/v1/info` `features`.
+- The path suffix is the name, sent and decoded as in [§5.3](#53-get-v1resolvename).
+  Only names whose checks need no trust in the sender are accepted, which in v1 means only
+  `key:` names. Any other supported namespace gets `403` with `not_self_certifying`; an
+  invalid name or an unknown namespace gets the `400` of [§5.7](#57-errors-and-rate-limits).
+- The body is a record set for that name ([§3.6](#36-record-sets-and-chains)), with
+  `Content-Type: application/json`, at most **2 MiB** (the single response limit). A body
+  for another name, or that is not a record set, gets `400` with `invalid_request`; a larger
+  body gets `413` with `too_large`.
+- `content` MAY be omitted when the resolver already holds that content hash, for example
+  when the publisher re-signs a pointer to the same content. Otherwise it is required:
+  `409` with `content_required`.
+- The resolver runs every check in [§7.1](#71-checking-an-answer) on arrival. A record set
+  that fails one gets `400` with `invalid_request`. So does a pointer whose `x` is not after
+  the resolver's current time: a pointer in its skew window may answer the lookup that
+  fetched it, but is never stored.
+- A pointer whose `seq` is lower than the one the resolver holds or has accepted for the
+  name, or equal to it with a different `v`, gets `409` with `stale_sequence`. Sending the
+  pointer it holds again is a refresh, not a conflict.
+- Success is `204` with `Cache-Control: no-store`. The resolver then serves the record set
+  for the name, with `provenance.origin` `publisher` and `hops` 0, whatever provenance the
+  body claimed (provenance is never a credential, [§7.3](#73-provenance)). It keeps it at
+  most until the pointer's `x`, in a bounded store from which it MAY evict it earlier, and
+  serves it with a `ttl` capped as for any `key:` answer ([§5.3](#53-get-v1resolvename)).
+- Writes need the same authentication as lookups ([§5.1](#51-transport-and-authentication)),
+  and a resolver that accepts them from beyond loopback MUST require a token. Resolvers
+  SHOULD rate-limit writes per token and per key, and answer `429` with `Retry-After` past
+  the limit.
+
+A resolver is still an untrusted cache for `key:` names: a client checks a published record
+set like any other answer, and the publisher keeps writing its pointers to the DHT
+([§7.4](#74-key-names-in-the-dht)), which holds the newest `seq`.
 
 ### 5.6 `GET /v1/info`
 
@@ -791,7 +813,7 @@ Reserved for publishing self-certifying records. It is **not part of v1 conforma
 - `limits` lists this resolver's limits. A resolver MAY lower any limit, but never
   below one batch name, and never raise one above this specification.
 - `features` lists optional capabilities by token. v1 defines `records-put`
-  ([§5.5](#55-put-v1recordsname-reserved)).
+  ([§5.5](#55-put-v1recordsname)).
 - A resolver MAY serve `/v1/info` without a token. It reveals no names.
 
 ### 5.7 Errors and rate limits
@@ -808,12 +830,12 @@ considered.
 | `400` | `unsupported_namespace` | valid syntax, but the resolver does not serve the namespace |
 | `400` | `invalid_request` | malformed JSON, duplicate batch names, wrong content type |
 | `401` | `unauthorized` | missing or invalid token ([§5.1](#51-transport-and-authentication)) |
-| `403` | `forbidden`, `not_self_certifying` | token lacks permission; reserved `PUT` on a vouched name |
+| `403` | `forbidden`, `not_self_certifying` | token lacks permission; `PUT` ([§5.5](#55-put-v1recordsname)) of a name that is not self-certifying |
 | `404` | `not_found` (no `status` member) | unknown path; the client treats it as unavailable |
-| `409` | `stale_sequence`, `content_required` | reserved `PUT` only |
+| `409` | `stale_sequence`, `content_required` | `PUT` only ([§5.5](#55-put-v1recordsname)) |
 | `413` | `too_large`, `too_many_names` | request body or batch over the limits |
 | `429` | `rate_limited` | rate limit reached |
-| `501` | `not_implemented` | reserved endpoint not implemented |
+| `501` | `not_implemented` | an optional endpoint (`PUT`) not implemented |
 | `504` | `upstream_unavailable` (in an `unavailable` body) | a relay's own sources gave no answer for this lookup ([§8](#8-relay-behaviour)) |
 | `508` | `loop_detected`, `hop_limit` | a relay received a lookup it had already forwarded, or refuses to forward one that passed too many relays ([§8](#8-relay-behaviour)) |
 
@@ -1243,6 +1265,20 @@ other relays.
   It runs the same checks as a client ([§7.1](#71-checking-an-answer)) before caching
   or serving, so it does not spread bad data. Clients still check everything end to
   end and never rely on that.
+- **`key:` names from the DHT.** A relay MAY look `key:` names up in the DHT itself, as a
+  client does ([§7.4](#74-key-names-in-the-dht)), so it answers them with no upstream. Such
+  an answer is the relay's own lookup: origin `dht` and `hops` 0. The relay fetches the
+  content the pointer names from the same sources a client would, and asks its upstream
+  resolvers for it only when the loop guard below lets it forward. A DHT lookup that found
+  nothing among nodes that answered counts as a definitive not-found from that source.
+  Because a publisher re-signs its pointer when its content changes, a relay SHOULD keep
+  such answers only briefly (Outpace: 5 minutes, and 60 seconds for a not-found).
+- **Published records.** A relay that implements `PUT` ([§5.5](#55-put-v1recordsname))
+  serves a published record set from its cache. Since the DHT may already hold a newer
+  pointer, a relay SHOULD treat a published record as fresh only briefly (Outpace: 5
+  minutes), then ask its sources again: a higher `seq` from any of them replaces the
+  record, and when none has one, the published record answers again until its pointer
+  expires. It never answers not-found while it holds an unexpired published record.
 - **Sequence and expiry.** A relay never serves a pointer older than the highest `seq`
   it has seen for the name, and never serves an expired pointer or attestation, even
   from a stale cache.
@@ -1329,10 +1365,10 @@ other relays.
   a name. Relays SHOULD give tokens only to users who may learn this about each other.
   They MAY add jitter or answer from the cache only for names the same token asked for
   before.
-- **Write probes.** On a resolver that implements the reserved `PUT`, a
-  `content_required` error reveals that the resolver does not hold a content hash, and
-  its absence reveals that it does. `PUT` therefore requires a token with write
-  permission, and its answers are rate-limited like lookups.
+- **Write probes.** On a resolver that implements `PUT`, a `content_required` error
+  reveals that the resolver does not hold a content hash, and its absence reveals that it
+  does. `PUT` therefore requires a token beyond loopback (a resolver MAY grant write
+  permission to only some tokens), and its answers are rate-limited like lookups.
 - **Bundles are personal data.** A bundle shows what its creator watched. Sharing one
   shares that.
 
@@ -1595,6 +1631,9 @@ contain nothing but these synthetic values.
 | DHT `get` for a `key:` name | bounded in time and queries (Outpace: 8 s for the pointer, the walk's query cap, stop after 4 agreeing replies) |
 | fetching the content a DHT pointer names | bounded (Outpace: 10 s, all remote sources at once) |
 | DHT republish | well within the ~2 h BEP 44 item lifetime (Outpace: every 45 min) |
+| `PUT` body | 2 MiB (one record set) |
+| `PUT` writes | rate-limited per token and per key (Outpace: 4 lookups' worth of the token's budget each, and 30 per minute per key) |
+| a published record | kept at most until its pointer's `x`, in the relay's bounded cache (Outpace: fresh for 5 min, then the relay asks its sources again) |
 | attestation `a` | 1024 bytes; validity at most 30 days; SHOULD be at most 24 hours for live mappings |
 | attestations per chain | 4 |
 | bencode nesting in `v` and `a` | 8 |

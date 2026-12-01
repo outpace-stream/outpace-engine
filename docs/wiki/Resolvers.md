@@ -119,9 +119,11 @@ untrusted caches.
   while the [outbound proxy](Outbound-Proxy) is active (resolvers are still asked).
 - **Privacy.** A DHT lookup tells the DHT nodes near the name which name you look up, and your
   address. The name itself is public.
-- **Relays.** When Outpace runs as a relay for other clients (relay mode is still being
-  built), it will answer key names only from its own upstream resolvers, never from the DHT. A
-  client that wants DHT lookups does them itself.
+- **Relays.** An Outpace [relay](#running-a-relay) answers key names from its own DHT lookup
+  as well as its upstream resolvers, so a client that can't reach the DHT can still resolve
+  them, and it accepts pointers broadcasters publish to it ([Publishing to a
+  relay](#publishing-to-a-relay)). A relay is still only an untrusted cache for key names: the
+  client checks the owner's signature on every answer.
 
 ## What is checked
 
@@ -335,8 +337,9 @@ OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
   connection comes from the proxy's own address, so the per-address cap doesn't apply: set
   limits in the proxy.
 - **Nothing to browse.** The relay answers lookups of names a client already has
-  (`GET /v1/resolve/{name}`, `POST /v1/resolve`) and `GET /v1/info`. There is no list, search
-  or view of its cache. `PUT /v1/records/…` is reserved and answers `501`.
+  (`GET /v1/resolve/{name}`, `POST /v1/resolve`), accepts published key names
+  (`PUT /v1/records/{name}`, [below](#publishing-to-a-relay)), and serves `GET /v1/info`.
+  There is no list, search or view of its cache.
 - **No names in logs.** The relay logs counts and modes, never names, tokens, content hashes
   or client addresses.
 - Relays can't run in [private peer mode](Private-Peer-Mode).
@@ -368,11 +371,58 @@ OUTPACE_RESOLVER_TOKENS_FILE=/etc/outpace/relay-tokens
   skip a relay because of a `504`, so one user's failed lookup can't make it look down to
   everyone. A name in a namespace no source can answer gets `400 unsupported_namespace`,
   and `/v1/info` lists only the namespaces its sources answer: content ids when it has the
-  catalog or a resolver that may vouch for them, and what each resolver's own `/v1/info`
-  lists (asked again at most hourly).
+  catalog or a resolver that may vouch for them, key names when it looks them up in the DHT
+  or accepts published ones, and what each resolver's own `/v1/info` lists (asked again at
+  most hourly).
+- **Key names from the DHT.** When the daemon plays streams (the default `ace` network), the
+  relay looks key names up in the BitTorrent DHT itself, exactly as a client does, and fetches
+  the descriptor the pointer names from the broadcaster's peers or, when its loop guard lets it
+  forward, from its own resolvers. There is no setting: it is on whenever the relay can use
+  the DHT (not behind the [outbound proxy](Outbound-Proxy)). Such an answer has the origin
+  `dht` and `hops` 0, is reused for 5 minutes, and a name the DHT doesn't have is not found
+  for 60 seconds. The lookup shares the relay's 6.5-second budget, so a slow DHT gives a `504`
+  rather than holding the client up. Its upstream resolvers start 1 second after the DHT.
 - **Bundles** among its sources answer like resolvers, but their answers are never kept in
   the relay's cache, so deleting a bundle stops the relay answering from it at once. Clients
   that already got a bundle answer may still reuse it for its `ttl`, up to 5 minutes.
+
+### Publishing to a relay
+
+A relay with its cache on (`OUTPACE_RESOLVER_CACHE_ENTRIES` above 0) accepts key-name pointers
+from broadcasters with `PUT /v1/records/key:<public key>[/<label>]`, and lists `records-put`
+in its `/v1/info` `features`. The body is the record set a lookup returns: the name, a chain
+holding the one signed pointer, and the descriptor as `content`, at most 2 MiB in all. Only
+key names are accepted, since nobody needs to trust the sender: the owner's signature is the
+proof.
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  --data @record.json \
+  https://relay.example/v1/records/key:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/my-channel
+```
+
+- **Checked on arrival**, exactly as a client checks an answer: the signature, the expiry
+  (a pointer that has already expired is refused), the content's hash and media type. A
+  failed check is `400 invalid_request`; a name other than a key name is
+  `403 not_self_certifying`.
+- **Never older.** A pointer with a lower sequence number than the one the relay holds or
+  accepted, or the same number with a different value, is `409 stale_sequence`. Sending the
+  same pointer again is a refresh. The relay remembers the highest number per name for its
+  cached answers, and for up to 1024 names it accepted beyond those, for as long as it runs;
+  kept answers raise it again after a restart. A name it no longer remembers or holds can be
+  published again from any number.
+- **Content may be left out** when the relay already holds it, for example after re-signing a
+  pointer to the same descriptor. Otherwise it is `409 content_required`.
+- **Success** is `204`. The relay serves the record with the origin `publisher`, whatever the
+  body claimed. It answers from it for 5 minutes, then asks its sources for a newer pointer
+  (a restarted broadcast signs one) and answers from the published record again while they
+  have none, until the pointer expires. The record is kept in the cache, and survives a
+  restart, but like any cached answer it can be evicted early when the cache is full.
+- **Limits.** A token is needed as for lookups. Each publish uses 4 names' worth of the
+  token's `OUTPACE_RESOLVER_RATE`, and a key may be published (accepted) at most 30 times a minute,
+  whatever the token; over either limit the answer is `429` with `Retry-After`.
+- Outpace broadcasts don't publish to relays yet: they write their pointers to the DHT, which
+  a relay reads anyway.
 
 ### Cache
 

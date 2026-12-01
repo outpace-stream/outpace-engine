@@ -981,18 +981,7 @@ pub async fn build_runtime(
     if ace || config.relay.is_some() {
         resolvers.log_configuration();
     }
-    // Relay mode (#614): the open resolver API on its own listener, bound when serving starts.
-    // Private mode never gets here with a relay (it is refused with the other private checks).
-    let relay = config.relay.as_ref().map(|settings| {
-        let relay = crate::relay::Relay::new(
-            settings,
-            Arc::clone(&resolvers),
-            Some(crate::relay::signed_catalog()),
-            Some(&crate::relay::cache_dir(&config.data_dir)),
-        );
-        relay.log_configuration();
-        Arc::new(relay)
-    });
+    let mut key_lookup = None;
     if config.networks.iter().any(|n| n == "ace") {
         let provider = AceProvider::new(identity.clone(), config.peer_listen.port())
             .with_peer_policy(config.peer_policy.clone())
@@ -1010,8 +999,31 @@ pub async fn build_runtime(
             .with_seeding_enabled(config.enable_seeding)
             .with_inbound_announce_port_receiver(announce_port_rx.clone())
             .with_reachability(reachability.clone());
-        registry.register(Arc::new(provider));
+        let provider = Arc::new(provider);
+        key_lookup = Some(crate::ace_provider::relay_key_lookup(Arc::clone(&provider)));
+        registry.register(provider);
     }
+    // Relay mode (#614): the open resolver API on its own listener, bound when serving starts.
+    // Private mode never gets here with a relay (it is refused with the other private checks).
+    // With the ace provider, the relay also looks `key:` names up in the DHT itself (#667).
+    let relay = config.relay.as_ref().map(|settings| {
+        let catalog = Some(crate::relay::signed_catalog());
+        let cache = crate::relay::cache_dir(&config.data_dir);
+        let relay = match key_lookup.take() {
+            Some(lookup) => crate::relay::Relay::with_dht(
+                settings,
+                Arc::clone(&resolvers),
+                catalog,
+                lookup,
+                Some(&cache),
+            ),
+            None => {
+                crate::relay::Relay::new(settings, Arc::clone(&resolvers), catalog, Some(&cache))
+            }
+        };
+        relay.log_configuration();
+        Arc::new(relay)
+    });
     let networks: Vec<String> = registry.networks().iter().map(|s| s.to_string()).collect();
 
     let manager = StreamManager::with_history_and_audio_config(

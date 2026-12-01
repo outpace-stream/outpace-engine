@@ -58,6 +58,8 @@ pub(super) struct Entry {
     /// How long after its ttl it may still be served after errors: the source's
     /// `stale-if-error`, at most the spec's 7 days (spec §7.2).
     pub(super) stale_limit: u64,
+    /// A `key:` answer's pointer `seq`.
+    pub(super) seq: Option<u64>,
 }
 
 impl Entry {
@@ -71,6 +73,10 @@ impl Entry {
     ) -> Self {
         let json = set.to_json().to_string();
         let digest = Sha256::digest(json.as_bytes());
+        let seq = match set.chain.as_slice() {
+            [ace_resolve::record::ChainRecord::Pointer(pointer)] => Some(pointer.seq),
+            _ => None,
+        };
         Self {
             etag: format!("\"{}\"", hex::encode(&digest[..16])).into(),
             json: json.into(),
@@ -79,6 +85,7 @@ impl Entry {
             expires_at,
             source,
             stale_limit,
+            seq,
         }
     }
 
@@ -97,6 +104,21 @@ impl Entry {
             expires_at,
             source: 0,
             stale_limit,
+            seq: None,
+        }
+    }
+
+    /// The same answer, counted as fetched at `fetched` with `ttl`.
+    pub(super) fn refreshed(&self, fetched: u64, ttl: u64) -> Self {
+        Self {
+            json: self.json.clone(),
+            etag: self.etag.clone(),
+            fetched,
+            ttl,
+            expires_at: self.expires_at,
+            source: self.source,
+            stale_limit: self.stale_limit,
+            seq: self.seq,
         }
     }
 
@@ -179,6 +201,11 @@ impl Cache {
         Self(Some(inner))
     }
 
+    /// Whether the cache keeps anything (a capacity above 0).
+    pub(super) fn is_enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
     pub(super) fn get(&self, name: &Name) -> Option<Arc<Entry>> {
         let inner = self.0.as_ref()?;
         let mut state = inner.state.lock().unwrap();
@@ -192,11 +219,64 @@ impl Cache {
         Some(entry)
     }
 
+    /// Store `entry` whatever the cache holds (tests; the relay stores through [`Self::update`]).
+    #[cfg(test)]
     pub(super) fn put(&self, name: Name, entry: Arc<Entry>) {
         let Some(inner) = &self.0 else {
             return;
         };
         if inner.insert(name, entry) {
+            inner.schedule_write();
+        }
+    }
+
+    /// Decide what `name` holds from what it holds now, in one step, so concurrent writers
+    /// cannot store an older answer over a newer one. `decide` returns the entry to store, or
+    /// `None` to keep the current one. Returns what `name` holds afterwards (`None` when the
+    /// cache is off and nothing was stored).
+    pub(super) fn update(
+        &self,
+        name: Name,
+        decide: impl FnOnce(Option<&Arc<Entry>>) -> Option<Arc<Entry>>,
+    ) -> Option<Arc<Entry>> {
+        let inner = self.0.as_ref()?;
+        let (held, changed) = {
+            let mut state = inner.state.lock().unwrap();
+            let current = state.map.get(&name).map(|(entry, _)| Arc::clone(entry));
+            match decide(current.as_ref()) {
+                Some(entry) => {
+                    let stored = inner.insert_locked(&mut state, name, Arc::clone(&entry));
+                    (stored.then_some(entry), stored)
+                }
+                None => (current, false),
+            }
+        };
+        if changed {
+            inner.schedule_write();
+        }
+        held
+    }
+
+    /// Remove `name` when `remove` says so about what it holds.
+    pub(super) fn remove_if(&self, name: &Name, remove: impl FnOnce(&Entry) -> bool) {
+        let Some(inner) = &self.0 else {
+            return;
+        };
+        let removed = {
+            let mut state = inner.state.lock().unwrap();
+            if !state.map.get(name).is_some_and(|(entry, _)| remove(entry)) {
+                return;
+            }
+            match state.map.remove(name) {
+                Some((entry, used)) => {
+                    state.bytes -= entry.bytes();
+                    state.by_use.remove(&used);
+                    true
+                }
+                None => false,
+            }
+        };
+        if removed {
             inner.schedule_write();
         }
     }
@@ -257,11 +337,15 @@ impl Inner {
     /// Insert, evicting the least recently used entries over the bounds. `false` when the
     /// entry alone is over the byte budget.
     fn insert(&self, name: Name, entry: Arc<Entry>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        self.insert_locked(&mut state, name, entry)
+    }
+
+    fn insert_locked(&self, state: &mut State, name: Name, entry: Arc<Entry>) -> bool {
         let bytes = entry.bytes();
         if bytes > self.max_bytes {
             return false;
         }
-        let mut state = self.state.lock().unwrap();
         if let Some((old, used)) = state.map.remove(&name) {
             state.bytes -= old.bytes();
             state.by_use.remove(&used);
