@@ -467,3 +467,41 @@ fn a_kept_pointer_is_replaced_only_by_a_newer_one() {
         NOW + 3600
     ));
 }
+
+test_clock!(FRESH_SUPERSEDED_NOW);
+
+#[tokio::test]
+async fn a_fresh_record_is_not_served_once_a_newer_pointer_was_accepted() {
+    let relay = Arc::new(Relay::with_clock(
+        &settings(),
+        Arc::new(Resolvers::default().with_clock(|| NOW)),
+        None,
+        None,
+        || FRESH_SUPERSEDED_NOW.load(Ordering::SeqCst),
+    ));
+    let payload = vector_payload();
+    let reply = put(
+        &relay,
+        &path(),
+        body(&signed(5, NOW + 3600, &payload), true),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let resolve = format!("/v1/resolve/{}", key_name());
+    assert_eq!(get(&relay, &resolve).await.body["chain"][0]["seq"], 5);
+    // Seq 6 is accepted elsewhere while the seq 5 record is still fresh.
+    relay
+        .resolvers
+        .checker()
+        .accept(
+            &key_name(),
+            &signed(6, NOW + 3600, &payload),
+            &TransportRules,
+            NOW,
+            &SourceTrust::default(),
+        )
+        .unwrap();
+    let reply = get(&relay, &resolve).await;
+    assert_ne!(reply.body["chain"][0]["seq"], 5, "{}", reply.body);
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+}

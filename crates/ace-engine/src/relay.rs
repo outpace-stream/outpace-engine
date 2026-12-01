@@ -447,7 +447,10 @@ impl Relay {
     async fn lookup(&self, name: &Name, via: &Via) -> Answer {
         let now = (self.clock)();
         let cached = self.cache.get(name);
-        if let Some(entry) = &cached {
+        if let Some(entry) = cached
+            .as_ref()
+            .filter(|entry| !self.superseded(name, entry))
+        {
             if let Some(ttl) = fresh_ttl(entry, now) {
                 return Answer::Found {
                     entry: Arc::clone(entry),
@@ -569,11 +572,10 @@ impl Relay {
                 // A published record whose pointer has not expired: nothing newer was found,
                 // so it still answers (its own signature vouches for it, not a source). Never
                 // once a higher `seq` was accepted for the name since (spec §8).
-                let highest = self.resolvers.checker().sequence(name);
                 if let Some(entry) = self.cache.get(name).filter(|entry| {
                     entry.source == PUT_SOURCE
                         && entry.expires_at.is_some_and(|x| now < x)
-                        && highest.is_none_or(|highest| entry.seq.is_some_and(|seq| seq >= highest))
+                        && !self.superseded(name, entry)
                 }) {
                     // Fresh again for a while, so the next lookups don't each wait for the sources.
                     let ttl = published_ttl(&entry, now);
@@ -600,7 +602,10 @@ impl Relay {
                 // Stale-if-error: only when the source that gave the cached answer was itself
                 // unavailable just now (spec §7.2). The cache is read again: another lookup may
                 // have kept a newer answer while this one waited.
-                let current = self.cache.get(name);
+                let current = self
+                    .cache
+                    .get(name)
+                    .filter(|entry| !self.superseded(name, entry));
                 if let Some(entry) = &current {
                     if let Some(ttl) = fresh_ttl(entry, now) {
                         return Answer::Found {
@@ -653,6 +658,17 @@ impl Relay {
                 Answer::Upstream
             }
         }
+    }
+
+    /// Whether `entry` holds a pointer older than one accepted for `name` since it was kept
+    /// (through another source, or a publish): never served, fresh or stale (spec §8).
+    fn superseded(&self, name: &Name, entry: &cache::Entry) -> bool {
+        entry.seq.is_some_and(|seq| {
+            self.resolvers
+                .checker()
+                .sequence(name)
+                .is_some_and(|highest| highest > seq)
+        })
     }
 
     /// The chain slot of the source with `fingerprint`.

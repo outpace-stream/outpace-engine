@@ -407,7 +407,10 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   `403 not_self_certifying`.
 - **Never older.** A pointer with a lower sequence number than the one the relay holds or
   accepted, or the same number with a different value, is `409 stale_sequence`. Sending the
-  same pointer again is a refresh.
+  same pointer again is a refresh. The relay remembers the highest number per name for its
+  cached answers, and for up to 1024 names it accepted beyond those, for as long as it runs;
+  kept answers raise it again after a restart. A name it no longer remembers or holds can be
+  published again from any number.
 - **Content may be left out** when the relay already holds it, for example after re-signing a
   pointer to the same descriptor. Otherwise it is `409 content_required`.
 - **Success** is `204`. The relay serves the record with the origin `publisher`, whatever the
