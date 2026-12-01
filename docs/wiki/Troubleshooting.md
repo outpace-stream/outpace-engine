@@ -34,6 +34,8 @@ Outpace validates all settings before it opens any listener, and names the probl
 | `private_mode_conflict_*`, `local_descriptors_require_private_mode` | See [Private Peer Mode](Private-Peer-Mode#settings-that-conflict). |
 | `srt_feature_unavailable` | `OUTPACE_SRT_BIND` is set, but this binary was built without SRT. |
 | `srt_unsafe_passphrase_file` | Fix the key file's owner and permissions (`chmod 600`, owned by the daemon user). |
+| `cannot read or create the broadcast key ...: the key-name seed is readable by other users` | The [key name](Broadcasting#key-names) seed must be owner-only: `chmod 600 <data dir>/key-name.ed25519`. On mounts that report every file as `0777` (CIFS/SMB shares, some Docker-on-Windows volumes) that can't work: keep `OUTPACE_DATA_DIR` on a local Linux filesystem or a named Docker volume, or mount the share with `file_mode=0600`. |
+| `would share one key: label` | Two broadcast profiles get the same default [key label](Broadcasting#key-names) (`Foo` and `foo`). Give one a `key_label`. |
 | Address already in use | Another process (often the old AceStream engine) holds 6878, 1935 or 8621. |
 
 With Compose, remember that most settings must go in `compose.override.yml`. If a change in
@@ -124,23 +126,17 @@ Check the stream's `/status` while it stalls:
   upstream went stale, any earlier discovery pass had finished, and the same peer is the only
   known candidate. Outpace starts one discovery pass during that peer's retry cooldown so a
   new peer can resume playback sooner.
-- `lagging upstream ... replacing it` in the log: a full pool dropped a peer whose pieces end
-  just past what Outpace needs next, while another peer that is well ahead was already
-  sending pieces. "Ahead" is measured against the live edge other peers agree on, but never
-  past the newest piece Outpace has actually received, so peers that only claim a far edge
-  cannot get the others dropped. Outpace then keeps that slot for a fresher peer for up to
-  15 seconds. Peers it turns down in that time can be dialled again as soon as the wait
-  ends. After turning down 15 peers it stops waiting early: the next usable peer whose
-  pieces reach at least as far as the dropped peer's takes the slot. A peer further behind
-  than the dropped one is still turned down until the 15 seconds are up.
-  Each wait ends with one `lagging-upstream slot reservation ended` line that says whether
-  a fresh peer took the slot, or the pool was rebuilt first, and how many peers were turned
-  down. Outpace replaces at most one peer every 10 seconds, and backs off to one every few
-  minutes when no fresher peer turns up, also across pool rebuilds. When two waits in a row
-  only turned down peers that were themselves lagging, the swarm has nothing fresher to
-  offer, and Outpace waits about 11 minutes, then 16 minutes, between replacements, until a
-  fresh peer takes a held slot and starts sending. A few of these lines are normal on busy
-  channels. From `edge` (not yet in a numbered release).
+- `lagging upstream ... replaced after unchoked probe` marks a successful swap in a full pool.
+  Outpace keeps its current upstreams while checking candidates one at a time. It uses
+  the fresher connection once the candidate has unchoked Outpace and its window covers
+  the next piece. Another upstream that has already delivered media must still cover
+  that piece. The test for lag uses the live edge independent upstreams agree on,
+  capped at the newest piece Outpace has received.
+  Each round checks up to 16 candidates for up to 15 seconds. After a successful swap,
+  Outpace waits at least 10 seconds before probing again. Failed rounds increase the
+  wait across pool rebuilds. When successive rounds only see lagging windows, the
+  wait grows to about 11 minutes, then 16 minutes. If a slot opens during a probe,
+  ordinary refill takes priority. From `edge` (not yet in a numbered release).
 - `lag.head_pieces` climbing steadily: Outpace is falling further behind the live edge.
   Its peers may be slow to deliver, or the cursor may be stuck waiting for a missing piece
   while the edge moves on. A small, steady value is normal. Treat a growing value as a reason
@@ -160,8 +156,7 @@ Matching log lines:
 ```text
 [ace] re-requesting 3 piece(s) outstanding > 1.5s (from ...)
 [ace] upstream pool stale ...
-[ace] ...: lagging upstream window max=... (next needed ..., corroborated head ...); replacing it
-[ace] lagging-upstream slot reservation ended: ...; declined ... candidate(s) behind the freshness floor ...
+[ace] ...: lagging upstream window max=... (next needed ..., corroborated head ...); replaced after unchoked probe with window max=...
 [ace] rebuilding upstream pool: reason=PoolStale ...
 [ace] sole-upstream rediscovery: target=... dht_budget=...
 [ace] next needed piece evicted from all upstream windows; skipping ahead to ...

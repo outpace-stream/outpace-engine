@@ -27,6 +27,7 @@ pub(super) fn broadcast_error(error: crate::broadcast::BroadcastError) -> Respon
     let status = match error {
         BroadcastError::InvalidName => StatusCode::BAD_REQUEST,
         BroadcastError::ProducerConflict
+        | BroadcastError::KeyLabelInUse
         | BroadcastError::OptionsConflict
         | BroadcastError::SourceConflict
         | BroadcastError::Stopping => StatusCode::CONFLICT,
@@ -118,6 +119,56 @@ pub(super) async fn broadcast_ingest(
         "content_id": content_id,
         "infohash": infohash,
         "catalog_content_id": catalog_content_id,
+        // Null unless the broadcast has a `key:` name (#616).
+        "key_name": bs.registry.key_name(&name),
+    }))
+    .into_response()
+}
+
+/// `GET /broadcast/{name}/key-name` — the broadcast's `key:` name (#616) and how publishing
+/// it to the DHT goes: the pointer's `seq`, when a put was last acknowledged and by how many
+/// nodes, and the last error. `404 broadcast_not_found` for an unknown broadcast, and
+/// `404 key_name_not_configured` when it has no key name.
+pub(super) async fn broadcast_key_name(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    if !crate::broadcast::valid_broadcast_name(&name) {
+        return broadcast_error(crate::broadcast::BroadcastError::InvalidName);
+    }
+    let Some(bs) = &s.broadcasts else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":{"code":"broadcasts_disabled"}})),
+        )
+            .into_response();
+    };
+    if bs.registry.get(&name).await.is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":{"code":"broadcast_not_found"}})),
+        )
+            .into_response();
+    }
+    let Some(key_name) = bs.registry.key_name(&name) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":{"code":"key_name_not_configured"}})),
+        )
+            .into_response();
+    };
+    let status = bs.registry.key_name_status(&name);
+    let publishing = status.is_some();
+    let status = status.unwrap_or_default();
+    Json(json!({
+        "name": name,
+        "key_name": key_name,
+        "route_id": crate::key_names::engine_id(&key_name).ok(),
+        "publishing": publishing,
+        "seq": status.seq,
+        "published_at": status.published_at,
+        "acknowledged": status.acknowledged,
+        "error": status.error,
     }))
     .into_response()
 }

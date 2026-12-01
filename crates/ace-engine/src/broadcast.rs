@@ -53,6 +53,8 @@ pub enum ProducerKind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BroadcastError {
     InvalidName,
+    /// Another broadcast already uses the `key:` label this one would get (#616).
+    KeyLabelInUse,
     ProducerConflict,
     SourceConflict,
     OptionsConflict,
@@ -68,6 +70,7 @@ impl BroadcastError {
     pub fn code(self) -> &'static str {
         match self {
             Self::InvalidName => "invalid_name",
+            Self::KeyLabelInUse => "key_label_in_use",
             Self::ProducerConflict => "producer_conflict",
             Self::SourceConflict => "source_conflict",
             Self::OptionsConflict => "broadcast_options_conflict",
@@ -521,6 +524,13 @@ pub struct BroadcastRegistry {
     /// Catalog content ids by the broadcast's own transport hash. Keyed by transport, so a
     /// deleted and recreated name can never report the old identity's id.
     catalog_ids: Arc<StdMutex<BTreeMap<[u8; 20], [u8; 20]>>>,
+    /// Publishes `key:` names (#616); `None` unless a broadcast may have one.
+    key_publisher: StdMutex<Option<Arc<crate::key_names::Publisher>>>,
+    /// `OUTPACE_BROADCAST_KEY_NAMES`: every broadcast gets a key name, not only opted-in ones.
+    key_names_all: AtomicBool,
+    /// Label (`""` for none) → the broadcast whose key name uses it. Taken when a broadcast is
+    /// admitted, released when it is deleted. A leaf lock: never held with entry state.
+    key_labels: Arc<StdMutex<BTreeMap<String, String>>>,
     #[cfg(test)]
     source_hooks: StdMutex<crate::broadcast_pull::SourceTestHooks>,
     #[cfg(test)]
@@ -675,6 +685,9 @@ impl BroadcastRegistry {
             catalog_registration: AtomicBool::new(false),
             catalog_allowed: AtomicBool::new(true),
             catalog_ids: Arc::new(StdMutex::new(BTreeMap::new())),
+            key_publisher: StdMutex::new(None),
+            key_names_all: AtomicBool::new(false),
+            key_labels: Arc::new(StdMutex::new(BTreeMap::new())),
             #[cfg(test)]
             source_hooks: StdMutex::new(crate::broadcast_pull::SourceTestHooks::default()),
             #[cfg(test)]
@@ -780,6 +793,19 @@ impl BroadcastRegistry {
                 return Ok((entry.clone(), bc.clone()));
             }
         }
+        // The key label is taken at admission, so two broadcasts can never share a key name.
+        // A new broadcast whose label is held is refused; a saved one resumes without one.
+        let reserved = match self.reserve_key_label(name) {
+            Ok(reserved) => reserved,
+            Err(holder) if require_persisted => {
+                crate::alog!(
+                    "[keyname] {name}: no key name: its label is used by broadcast {holder}"
+                );
+                false
+            }
+            Err(_) => return Err(BroadcastError::KeyLabelInUse),
+        };
+        let key_labels = reserved.then(|| (Arc::clone(&self.key_labels), name.to_owned()));
         let state = entry.state.clone();
         let name = name.to_owned();
         let mut options = self.options.get(&name).cloned().unwrap_or_default();
@@ -831,6 +857,9 @@ impl BroadcastRegistry {
                 }
                 Err(error) => {
                     data.invalid = Some(error);
+                    if let Some((labels, name)) = &key_labels {
+                        labels.lock().unwrap().retain(|_, holder| holder != name);
+                    }
                     Err(error)
                 }
             };
@@ -1589,8 +1618,167 @@ impl BroadcastRegistry {
         if self.catalog_registration.load(Ordering::SeqCst) || bc.cursor.register_intent() {
             self.start_registration(&entry, &mut tasks, name, bc);
         }
+        self.start_key_name(&entry, &mut tasks, name, bc);
         data.announcing = true;
         Ok(())
+    }
+
+    /// Install the `key:` name publisher; `all` gives every broadcast a key name.
+    pub(crate) fn set_key_publisher(
+        &self,
+        publisher: Option<Arc<crate::key_names::Publisher>>,
+        all: bool,
+    ) {
+        *self.key_publisher.lock().unwrap() = publisher;
+        self.key_names_all.store(all, Ordering::SeqCst);
+    }
+
+    /// The label `name`'s key name uses (`Some(None)` for no label), or `None` when the
+    /// broadcast has no key name. The default label is the broadcast name in lowercase.
+    fn key_label(&self, name: &str) -> Option<Option<String>> {
+        let profile = self.options.get(name);
+        let wanted = self.key_names_all.load(Ordering::SeqCst)
+            || profile.is_some_and(|options| options.key_name || options.key_label.is_some());
+        if !wanted {
+            return None;
+        }
+        Some(
+            match profile.and_then(|options| options.key_label.as_deref()) {
+                Some("") => None,
+                Some(label) => Some(label.to_owned()),
+                None => Some(name.to_ascii_lowercase()),
+            },
+        )
+    }
+
+    /// `name`'s `key:` name and its publishing status, once it is being published.
+    pub fn key_name_status(&self, name: &str) -> Option<crate::key_names::PublishStatus> {
+        self.key_publisher
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|publisher| publisher.status(name))
+    }
+
+    /// Whether `name`'s profile names its label explicitly (`key_label`).
+    fn explicit_key_label(&self, name: &str) -> bool {
+        self.options
+            .get(name)
+            .is_some_and(|options| options.key_label.is_some())
+    }
+
+    /// Take the label `name`'s key name uses. `Ok(true)` when taken (or already held),
+    /// `Ok(false)` when the broadcast has no usable key name, `Err(holder)` when another
+    /// broadcast holds it. An explicit `key_label` beats a default one, whichever came first:
+    /// a default label another profile names explicitly is never taken, and an explicit one
+    /// takes its label over from a broadcast holding it by default.
+    fn reserve_key_label(&self, name: &str) -> Result<bool, String> {
+        if self.key_publisher.lock().unwrap().is_none() {
+            return Ok(false);
+        }
+        let Some(label) = self.key_label(name) else {
+            return Ok(false);
+        };
+        if label
+            .as_deref()
+            .is_some_and(|label| !ace_resolve::name::valid_label(label))
+        {
+            crate::alog!(
+                "[keyname] {name}: no key name: the broadcast name is not a valid label; set key_label"
+            );
+            return Ok(false);
+        }
+        let slot = label.unwrap_or_default();
+        let explicit = self.explicit_key_label(name);
+        if !explicit {
+            if let Some((owner, _)) = self.options.iter().find(|(other, options)| {
+                other.as_str() != name && options.key_label.as_deref() == Some(slot.as_str())
+            }) {
+                return Err(owner.clone());
+            }
+        }
+        let mut labels = self.key_labels.lock().unwrap();
+        match labels.get(&slot) {
+            Some(holder) if holder == name => return Ok(true),
+            Some(holder) if explicit && !self.explicit_key_label(holder) => {
+                crate::alog!(
+                    "[keyname] {name}: takes its explicit key label over from broadcast {holder}"
+                );
+                if let Some(publisher) = self.key_publisher.lock().unwrap().as_ref() {
+                    publisher.evict(&slot);
+                }
+            }
+            Some(holder) => return Err(holder.clone()),
+            None => {}
+        }
+        labels.retain(|_, holder| holder != name);
+        labels.insert(slot, name.to_owned());
+        Ok(true)
+    }
+
+    /// Whether `name` holds its key label.
+    fn holds_key_label(labels: &StdMutex<BTreeMap<String, String>>, name: &str) -> bool {
+        labels.lock().unwrap().values().any(|holder| holder == name)
+    }
+
+    /// The `key:` name `name` has: only while it holds its label, which a broadcast takes when
+    /// it is admitted.
+    pub fn key_name(&self, name: &str) -> Option<String> {
+        if let Some(status) = self.key_name_status(name) {
+            return Some(status.name);
+        }
+        let publisher = self.key_publisher.lock().unwrap().clone()?;
+        let labels = self.key_labels.lock().unwrap();
+        let (slot, _) = labels.iter().find(|(_, holder)| holder.as_str() == name)?;
+        Some(publisher.name((!slot.is_empty()).then_some(slot.as_str())))
+    }
+
+    /// Start publishing `name`'s key name, if it has one: one task, cancelled with the entry,
+    /// and ending if the broadcast loses its label to an explicit one.
+    fn start_key_name(
+        &self,
+        entry: &BroadcastEntry,
+        tasks: &mut Vec<JoinHandle<()>>,
+        name: &str,
+        bc: &Broadcast,
+    ) {
+        let Some(publisher) = self.key_publisher.lock().unwrap().clone() else {
+            return;
+        };
+        if !Self::holds_key_label(&self.key_labels, name) {
+            return;
+        }
+        let Some(label) = self.key_label(name) else {
+            return;
+        };
+        let token = match publisher.claim(name, label.as_deref()) {
+            Ok(token) => token,
+            Err(error) => {
+                crate::alog!("[keyname] {name}: no key name ({})", error.code());
+                return;
+            }
+        };
+        crate::alog!(
+            "[keyname] {name}: publishing {}",
+            publisher.name(label.as_deref())
+        );
+        let labels = Arc::clone(&self.key_labels);
+        let holder = name.to_owned();
+        let run = Arc::clone(&publisher).run(
+            name.to_owned(),
+            label,
+            Arc::clone(&bc.transport_bytes),
+            Some(bc.infohash),
+            Box::new(move || Self::holds_key_label(&labels, &holder)),
+        );
+        let broadcast = name.to_owned();
+        let mut cancel = entry.state.cancel.subscribe();
+        let task = tokio::spawn(async move {
+            tokio::select! { biased; () = cancelled(&mut cancel) => {}, () = run => {} }
+            publisher.release(&broadcast, token);
+        });
+        entry.aborters.lock().unwrap().push(task.abort_handle());
+        tasks.push(task);
     }
 
     pub fn cleanup_deadline(&self) -> tokio::time::Instant {
@@ -1735,13 +1923,20 @@ impl BroadcastRegistry {
             true,
             tokio::time::Instant::now() + CLEANUP_GRACE,
         );
-        match tokio::time::timeout_at(deadline, completed(rx)).await {
+        let result = match tokio::time::timeout_at(deadline, completed(rx)).await {
             Ok(result) => result,
             Err(_) => {
                 entry.abort_async();
                 Err(BroadcastError::CleanupTimeout)
             }
+        };
+        if result.is_ok() {
+            self.key_labels
+                .lock()
+                .unwrap()
+                .retain(|_, holder| holder != name);
         }
+        result
     }
 
     pub async fn shutdown(&self) -> Result<(), BroadcastError> {
@@ -1917,6 +2112,86 @@ impl std::fmt::Display for BroadcastStartupError {
     }
 }
 impl std::error::Error for BroadcastStartupError {}
+
+/// Load the broadcast key and install the `key:` name publisher when any broadcast may have a
+/// key name: `OUTPACE_BROADCAST_KEY_NAMES` or a profile with `key_name` or `key_label`. A key
+/// that cannot be read or created stops startup. Private peer mode uses no DHT, so it
+/// publishes no key name.
+pub(crate) fn configure_key_names(
+    registry: &BroadcastRegistry,
+    config: &Config,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let wanted = config.broadcast_key_names
+        || config
+            .broadcast_options
+            .values()
+            .any(|options| options.key_name || options.key_label.is_some());
+    if !wanted {
+        return Ok(());
+    }
+    check_key_labels(&config.broadcast_options, config.broadcast_key_names)?;
+    if config.peer_policy.is_private() {
+        crate::alog!("[keyname] key names need the DHT, which private peer mode does not use: not publishing any");
+        return Ok(());
+    }
+    let seed = crate::key_names::load_or_create_seed(&config.data_dir).map_err(|error| {
+        format!(
+            "cannot read or create the broadcast key {}: {error}",
+            crate::key_names::seed_path(&config.data_dir).display()
+        )
+    })?;
+    let publisher = crate::key_names::Publisher::new(
+        seed,
+        ace_swarm::dht::item::Nodes::Mainline,
+        crate::key_names::PublishTimings::DEFAULT,
+    )
+    .with_seq_store(&config.data_dir)
+    .map_err(|error| {
+        format!(
+            "cannot read the key-name sequence numbers {}: {error}",
+            config.data_dir.join(crate::key_names::SEQ_FILE).display()
+        )
+    })?;
+    crate::alog!(
+        "[keyname] broadcast key loaded; key names start with key:{}",
+        hex::encode(publisher.public_key())
+    );
+    registry.set_key_publisher(Some(Arc::new(publisher)), config.broadcast_key_names);
+    Ok(())
+}
+
+/// The effective `key:` labels of the configured profiles must not collide: an explicit
+/// `key_label` is unique (checked with the profiles), and two default labels (lowercased
+/// names, for example `Foo` and `foo`) stop startup. A default label that another profile
+/// names explicitly loses to it, deterministically: that broadcast gets no key name.
+pub(crate) fn check_key_labels(
+    profiles: &BTreeMap<String, BroadcastOptions>,
+    all: bool,
+) -> Result<(), String> {
+    let explicit: BTreeSet<&str> = profiles
+        .values()
+        .filter_map(|options| options.key_label.as_deref())
+        .collect();
+    let mut defaults: BTreeMap<String, &str> = BTreeMap::new();
+    for (name, options) in profiles {
+        if options.key_label.is_some() || !(all || options.key_name) {
+            continue;
+        }
+        let label = name.to_ascii_lowercase();
+        if explicit.contains(label.as_str()) {
+            crate::alog!(
+                "[keyname] {name}: no key name: another profile names its label explicitly"
+            );
+            continue;
+        }
+        if let Some(other) = defaults.insert(label, name) {
+            return Err(format!(
+                "broadcasts {other} and {name} would share one key: label; give one of them a key_label"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Read-only startup policy: never generates keys, creates stores or advances reservations.
 pub(crate) fn preflight_broadcasts(config: &Config) -> Result<(), BroadcastStartupError> {

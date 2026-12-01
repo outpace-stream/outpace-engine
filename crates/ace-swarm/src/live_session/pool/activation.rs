@@ -3,6 +3,8 @@ use std::{future::Future, pin::Pin};
 pub(in crate::live_session) struct Prepared {
     pub upstream: ConnectedUpstream,
     pub permit: WorkerPermit,
+    /// Early reciprocal/discovery messages to apply if the probe is admitted.
+    pub deferred: Vec<PeerMessage>,
 }
 pub(super) struct Start {
     pub cursor: u64,
@@ -14,11 +16,89 @@ pub(super) struct Activation {
     pub addr: SocketAddrV4,
     pub peer_id: u64,
     pub replacement: Option<u64>,
+    pub probe: bool,
     /// A peer that dialled us (#589). The listener let go of it when this activation
     /// started, so a decline after the write closes it.
     pub inbound: bool,
     pub write: WriteJob,
 }
+
+/// Finish the existing signed Interested preparation and observe the final available
+/// control state on that same socket. The transport remains outside the active pool.
+pub(super) fn await_probe(mut write: WriteJob, addr: SocketAddrV4, deadline: Instant) -> WriteJob {
+    Box::pin(async move {
+        let Ok(result) = tokio::time::timeout_at(deadline.into(), async {
+            let mut prepared = write.as_mut().await?;
+            let upstream = &mut prepared.upstream;
+            // Same frame count as initial window selection, with a tighter per-frame cap.
+            for _ in 0..32 {
+                let message = upstream
+                    .session
+                    .read_probe_message(!upstream.unchoked)
+                    .await
+                    .map_err(|_| upstream.addr)?;
+                match message {
+                    None if Instant::now() < deadline => return Ok(prepared),
+                    None => return Err(upstream.addr),
+                    Some(PeerMessage::Unchoke) => upstream.unchoked = true,
+                    Some(PeerMessage::Choke) => upstream.unchoked = false,
+                    Some(
+                        message @ (PeerMessage::Interested
+                        | PeerMessage::Unknown { id: 12 | 36, .. }),
+                    ) => {
+                        prepared.deferred.push(message);
+                    }
+                    Some(
+                        PeerMessage::Extended { payload, .. }
+                        | PeerMessage::Unknown { payload, .. },
+                    ) => {
+                        if !update_probe_window(&mut upstream.window, &payload) {
+                            return Err(upstream.addr);
+                        }
+                    }
+                    Some(_) => (),
+                }
+            }
+            Err(upstream.addr)
+        })
+        .await
+        else {
+            // Deadline expiry drops any held socket and worker permit.
+            return Err(addr);
+        };
+        result
+    })
+}
+/// Complete myinfo updates replace the offered bounds. A partial update can only
+/// reduce the initial evidence; e.g. a head-only announcement cannot prove coverage.
+fn update_probe_window(window: &mut WireLivePosition, payload: &[u8]) -> bool {
+    use ace_wire::bencode::Bencode;
+    let Ok((root, _)) = Bencode::parse_prefix(payload) else {
+        return true;
+    };
+    let dict = if root.get(b"min_piece").is_some() || root.get(b"max_piece").is_some() {
+        &root
+    } else if let Some(dict) = root.get(b"mi") {
+        dict
+    } else {
+        return true;
+    };
+    let min = dict.get(b"min_piece").and_then(Bencode::as_int);
+    let max = dict.get(b"max_piece").and_then(Bencode::as_int);
+    match (min, max) {
+        (Some(min), Some(max)) => {
+            window.min_piece = min;
+            window.max_piece = max;
+        }
+        (Some(min), None) => window.min_piece = window.min_piece.max(min),
+        (None, Some(max)) => window.max_piece = window.max_piece.min(max),
+        (None, None) => (),
+    }
+    window.min_piece >= 0
+        && window.max_piece >= window.min_piece
+        && window.max_piece <= u32::MAX as i64
+}
+
 #[cfg(test)]
 pub(super) fn prepare(
     _peer_id: u64,
@@ -105,7 +185,11 @@ pub(super) fn prepare_with_policy(
         if write.await.is_err() {
             return Err(upstream.addr);
         }
-        Ok(Prepared { upstream, permit })
+        Ok(Prepared {
+            upstream,
+            permit,
+            deferred: Vec::new(),
+        })
     })
 }
 
@@ -113,6 +197,29 @@ pub(super) fn prepare_with_policy(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn probe_updates_complete_windows_and_only_narrows_partial_ones() {
+        let mut window = WireLivePosition {
+            min_piece: 1,
+            max_piece: 2,
+            position: 1,
+            distance_from_source: 1,
+        };
+        assert!(update_probe_window(
+            &mut window,
+            b"d9:max_piecei6e9:min_piecei3ee"
+        ));
+        assert_eq!((window.min_piece, window.max_piece), (3, 6));
+        assert!(update_probe_window(
+            &mut window,
+            b"d2:mid9:max_piecei7e9:min_piecei4eee"
+        ));
+        assert_eq!((window.min_piece, window.max_piece), (4, 7));
+        assert!(update_probe_window(&mut window, b"d9:max_piecei9ee"));
+        assert_eq!((window.min_piece, window.max_piece), (4, 7));
+        assert!(!update_probe_window(&mut window, b"d9:min_piecei9ee"));
+    }
 
     #[tokio::test]
     async fn preparation_observes_echo_once_even_when_cancelled_or_writes_fail() {
