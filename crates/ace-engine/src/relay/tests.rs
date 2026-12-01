@@ -183,14 +183,13 @@ async fn a_missing_or_wrong_token_is_refused_but_info_is_open() {
 #[test]
 fn a_relay_never_faces_a_network_without_tokens() {
     let env = |vars: &'static [(&'static str, &'static str)]| {
-        move |name: &str| -> Result<Option<String>, String> {
-            Ok(vars
-                .iter()
+        move |name: &str| -> Option<std::ffi::OsString> {
+            vars.iter()
                 .find(|(key, _)| *key == name)
-                .map(|(_, value)| (*value).to_owned()))
+                .map(|(_, value)| (*value).into())
         }
     };
-    let no_file = |_: &str| None;
+    let no_file = |_: &std::path::Path| None;
     // Off unless the bind is set; its other settings alone are a mistake.
     assert_eq!(RelaySettings::parse(&env(&[]), &no_file), Ok(None));
     assert!(RelaySettings::parse(&env(&[("OUTPACE_RESOLVER_TOKENS", TOKEN)]), &no_file).is_err());
@@ -1100,15 +1099,15 @@ async fn info_lists_only_what_some_source_answers() {
 
 #[test]
 fn an_attestation_key_file_others_can_read_is_refused() {
-    let env = |name: &str| -> Result<Option<String>, String> {
-        Ok(match name {
-            "OUTPACE_RESOLVER_BIND" => Some("127.0.0.1:8653".to_owned()),
-            "OUTPACE_RESOLVER_ATTESTATION_KEY_FILE" => Some("key".to_owned()),
+    let env = |name: &str| -> Option<std::ffi::OsString> {
+        match name {
+            "OUTPACE_RESOLVER_BIND" => Some("127.0.0.1:8653".into()),
+            "OUTPACE_RESOLVER_ATTESTATION_KEY_FILE" => Some("key".into()),
             _ => None,
-        })
+        }
     };
     let seed = "02".repeat(32);
-    let read = |_: &str| Some(seed.clone());
+    let read = |_: &std::path::Path| Some(seed.clone());
     // World-readable, or writable by anyone but the owner: refused.
     for mode in [0o100644, 0o100604, 0o100660, 0o100602, 0o100620] {
         let refused = RelaySettings::parse_with(&env, &read, &|_| Some(mode)).unwrap_err();
@@ -1122,6 +1121,44 @@ fn an_attestation_key_file_others_can_read_is_refused() {
             .unwrap();
         assert!(accepted.attestation.is_some());
     }
+}
+
+/// #674: the relay's `*_FILE` settings are paths and accept a non-UTF-8 value; its text
+/// settings reject one, naming the variable.
+#[cfg(unix)]
+#[test]
+fn relay_file_settings_accept_non_utf8_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let raw = std::ffi::OsStr::from_bytes(b"/run/secrets/tokens-\xff");
+    let env = |name: &str| -> Option<std::ffi::OsString> {
+        match name {
+            "OUTPACE_RESOLVER_BIND" => Some("127.0.0.1:8653".into()),
+            "OUTPACE_RESOLVER_TOKENS_FILE" => Some(raw.to_owned()),
+            _ => None,
+        }
+    };
+    let read = |path: &std::path::Path| {
+        (path.as_os_str() == raw).then(|| "relay-token-0123456789\n".to_owned())
+    };
+    let settings = RelaySettings::parse(&env, &read).unwrap().unwrap();
+    assert_eq!(settings.token_count(), 1);
+
+    // Without the bind, a non-UTF-8 path still counts as set.
+    let unbound = |name: &str| (name == "OUTPACE_RESOLVER_TOKENS_FILE").then(|| raw.to_owned());
+    assert_eq!(
+        RelaySettings::parse(&unbound, &read).unwrap_err(),
+        "OUTPACE_RESOLVER_TOKENS_FILE needs OUTPACE_RESOLVER_BIND"
+    );
+
+    let rate = |name: &str| match name {
+        "OUTPACE_RESOLVER_BIND" => Some("127.0.0.1:8653".into()),
+        "OUTPACE_RESOLVER_RATE" => Some(std::ffi::OsStr::from_bytes(b"60\xff").to_owned()),
+        _ => None,
+    };
+    assert_eq!(
+        RelaySettings::parse(&rate, &read).unwrap_err(),
+        "OUTPACE_RESOLVER_RATE must be valid UTF-8"
+    );
 }
 
 #[tokio::test]

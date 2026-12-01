@@ -121,24 +121,34 @@ impl Drop for RuntimeTasks {
     }
 }
 
-/// The data directory `outpace serve` would use: `OUTPACE_DATA_DIR`, else the default. For
+/// The data directory `outpace serve` would use: `OUTPACE_DATA_DIR`, else the default. Like
+/// every path variable it accepts a non-UTF-8 value. For
 /// commands that only touch stored data (`outpace descriptors`): [`config_from_env`] also runs
 /// serve-time checks, such as requiring a resolver for `OUTPACE_RESOLVER_ATTESTERS`, that
 /// would stop them before the import that satisfies those checks.
 pub fn data_dir_from_env() -> std::path::PathBuf {
-    match std::env::var("OUTPACE_DATA_DIR") {
-        Ok(dir) => dir.into(),
-        Err(_) => Config::default().data_dir,
+    match std::env::var_os("OUTPACE_DATA_DIR") {
+        Some(dir) => dir.into(),
+        None => Config::default().data_dir,
     }
 }
 
 pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
+    // Read later, outside this function, by readers that cannot fail: checked here so a
+    // non-UTF-8 value stops startup instead of reading as unset. The process environment
+    // does not change after startup.
+    for name in [
+        "OUTPACE_TRACKERS",
+        "OUTPACE_ACE_PEERS",
+        "OUTPACE_TRACKER_ALLOW_NON_GLOBAL",
+        "OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT",
+    ] {
+        strict_env(name)?;
+    }
     let defaults = Config::default();
     let mut config = Config {
         allow_non_global_broadcast_source: parse_non_global_source_opt_in(
-            std::env::var("OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE")
-                .ok()
-                .as_deref(),
+            strict_env("OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE")?.as_deref(),
         ),
         ..defaults
     };
@@ -165,12 +175,12 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
         config.allowed_hosts = crate::http::host_guard::AllowedHosts::parse(&raw)
             .map_err(|error| format!("OUTPACE_ALLOWED_HOSTS {error}"))?;
     }
-    if let Ok(raw) = std::env::var("OUTPACE_HOST_CHECK") {
+    if let Some(raw) = strict_env("OUTPACE_HOST_CHECK")? {
         config.host_check = crate::http::host_guard::HostCheck::parse(&raw)
             .ok_or("OUTPACE_HOST_CHECK must be default or strict")?;
     }
     env_override(&mut config.rtmp_bind, "OUTPACE_RTMP_BIND")?;
-    if let Ok(dir) = std::env::var("OUTPACE_DATA_DIR") {
+    if let Some(dir) = std::env::var_os("OUTPACE_DATA_DIR") {
         config.data_dir = dir.into();
     }
     if let Some(v) = std::env::var_os("OUTPACE_MAX_SESSIONS") {
@@ -186,14 +196,14 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
         &mut config.seed_retention_secs,
         "OUTPACE_SEED_RETENTION_SECS",
     )?;
-    if let Ok(v) = std::env::var("OUTPACE_CACHE_TYPE") {
+    if let Some(v) = strict_env("OUTPACE_CACHE_TYPE")? {
         config.cache_type = match v.as_str() {
             "memory" => CacheType::Memory,
             "disk" => CacheType::Disk,
             other => return Err(format!("invalid OUTPACE_CACHE_TYPE: {other}").into()),
         };
     }
-    if let Ok(v) = std::env::var("OUTPACE_CACHE_DIR") {
+    if let Some(v) = std::env::var_os("OUTPACE_CACHE_DIR") {
         config.cache_dir = v.into();
     } else {
         // `Config::default()` derived its cache dir from the default data dir; re-derive it
@@ -446,8 +456,16 @@ fn validate_descriptor_fallback_entries(entries: usize) -> Result<(), Box<dyn st
 }
 
 /// A strictly read variable: unset is `None`, a non-UTF-8 value is the caller's error.
+///
+/// Policy (#674): path-valued `OUTPACE_*` variables are read with `var_os` and accept any
+/// bytes; every other `OUTPACE_*` variable rejects a non-UTF-8 value with an error naming it.
 fn utf8_env<E>(name: &str, non_unicode: impl FnOnce() -> E) -> Result<Option<String>, E> {
     utf8_value(std::env::var(name), non_unicode)
+}
+
+/// [`utf8_env`] with the standard `"{name} must be valid UTF-8"` error.
+pub(crate) fn strict_env(name: &str) -> Result<Option<String>, String> {
+    utf8_env(name, || format!("{name} must be valid UTF-8"))
 }
 
 /// [`utf8_env`] over an already read value, for helpers that take the lookup result.
@@ -462,17 +480,17 @@ fn utf8_value<E>(
     }
 }
 
-/// Parse a variable with [`FromStr`](std::str::FromStr). Unset and non-UTF-8 values both read
-/// as absent (the historical `if let Ok(v) = std::env::var(..)` behavior); a parse failure
-/// returns the parser's own error unchanged.
+/// Parse a variable with [`FromStr`](std::str::FromStr). Unset reads as absent, a non-UTF-8
+/// value is rejected naming the variable (see [`strict_env`]), and a parse failure returns the
+/// parser's own error unchanged.
 fn parse_env<T>(name: &str) -> Result<Option<T>, Box<dyn std::error::Error>>
 where
     T: std::str::FromStr,
     T::Err: Into<Box<dyn std::error::Error>>,
 {
-    match std::env::var(name) {
-        Ok(raw) => raw.parse().map(Some).map_err(Into::into),
-        Err(_) => Ok(None),
+    match strict_env(name)? {
+        Some(raw) => raw.parse().map(Some).map_err(Into::into),
+        None => Ok(None),
     }
 }
 
@@ -496,7 +514,7 @@ fn bool_env_override(slot: &mut bool, name: &str) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-fn bool_from_env(name: &str) -> Result<Option<bool>, Box<dyn std::error::Error>> {
+pub(crate) fn bool_from_env(name: &str) -> Result<Option<bool>, Box<dyn std::error::Error>> {
     let value = match std::env::var(name) {
         Ok(value) => value,
         Err(std::env::VarError::NotPresent) => return Ok(None),
