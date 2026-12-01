@@ -470,6 +470,23 @@ async fn open_pinned(
     })
 }
 
+/// A client builder with the defaults every guarded outbound client shares: the ring
+/// provider (installed only when none is, so an embedding application's provider is never
+/// replaced), the bundled web PKI roots only, no redirects, no retries and no `Referer`.
+/// Callers add their own proxy, compression, pooling, HTTP version and timeout policy; the
+/// builder still honors system proxy variables until a caller sets `proxy` or `no_proxy`.
+pub(crate) fn guarded_client_builder() -> reqwest::ClientBuilder {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|cert| {
+        reqwest::Certificate::from_der(cert.as_ref()).expect("bundled TLS root certificate")
+    });
+    reqwest::Client::builder()
+        .tls_certs_only(roots)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .referer(false)
+}
+
 fn build_client(
     url: &FetchUrl,
     addr: SocketAddr,
@@ -477,18 +494,8 @@ fn build_client(
     options: &AttemptOptions,
     pooled: bool,
 ) -> Result<reqwest::Client, FetchError> {
-    // Preserve the existing provider selection and bundled roots. Never replace an
-    // embedding application's already-installed provider.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|cert| {
-        reqwest::Certificate::from_der(cert.as_ref()).expect("bundled TLS root certificate")
-    });
-    let mut builder = reqwest::Client::builder()
-        .tls_certs_only(roots)
+    let mut builder = guarded_client_builder()
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .referer(false)
         .no_gzip()
         .no_brotli()
         .no_deflate()
