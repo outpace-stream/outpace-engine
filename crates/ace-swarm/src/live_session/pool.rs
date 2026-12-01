@@ -170,50 +170,148 @@ pub(super) fn recovery_channel_capacities(
     Ok((event_capacity, live_recovery.max_active_upstreams))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Test fixture for driving [`follow_peer_pool_with_discovery`]: the stream
+/// inputs every test supplies, plus defaults (fresh counters and identity, no
+/// continuity, no refill peers, discovery that finds nothing, empty candidates,
+/// no reachability monitor) that a test overrides explicitly when it observes
+/// or seeds them.
 #[cfg(test)]
-pub(super) async fn follow_peer_pool(
-    upstreams: Vec<ConnectedUpstream>,
-    info: &StreamInfo,
-    identity: &Identity,
+pub(super) struct FollowPoolFixture<'a> {
+    info: &'a StreamInfo,
     chunks_per_piece: u16,
-    tx: &mpsc::Sender<LiveOutput>,
-    downloaded: &Arc<AtomicU64>,
-    uploaded: &Arc<AtomicU64>,
-    peers_served: &Arc<AtomicU32>,
-    seed: &SeedConfig,
-    store: &Arc<tokio::sync::Mutex<PieceStore>>,
-    continuity: &mut Option<Continuity>,
+    tx: &'a mpsc::Sender<LiveOutput>,
+    seed: &'a SeedConfig,
+    store: &'a Arc<tokio::sync::Mutex<PieceStore>>,
+    identity: Option<&'a Identity>,
+    downloaded: Option<&'a Arc<AtomicU64>>,
+    uploaded: Option<&'a Arc<AtomicU64>>,
+    peers_served: Option<&'a Arc<AtomicU32>>,
+    continuity: Option<&'a mut Option<Continuity>>,
     refill_candidates: Vec<SocketAddrV4>,
     known_refill_peers: Vec<SocketAddrV4>,
     discovery: PeerDiscovery,
-    candidates: &mut SessionCandidates,
-    peer_count: &Arc<AtomicU32>,
-    reachability: Option<&Arc<ReachabilityMonitor>>,
-) -> FollowEnd {
-    follow_peer_pool_with_discovery(
-        upstreams,
-        PoolContext {
+    candidates: Option<&'a mut SessionCandidates>,
+    peer_count: Option<&'a Arc<AtomicU32>>,
+    reachability: Option<&'a Arc<ReachabilityMonitor>>,
+}
+
+#[cfg(test)]
+impl<'a> FollowPoolFixture<'a> {
+    pub(super) fn new(
+        info: &'a StreamInfo,
+        chunks_per_piece: u16,
+        tx: &'a mpsc::Sender<LiveOutput>,
+        seed: &'a SeedConfig,
+        store: &'a Arc<tokio::sync::Mutex<PieceStore>>,
+    ) -> Self {
+        Self {
             info,
-            identity,
             chunks_per_piece,
             tx,
-            downloaded,
-            uploaded,
-            peers_served,
             seed,
             store,
-            continuity,
-            refill_candidates,
-            known_refill_peers,
-            discovery,
-            candidates,
-            peer_count,
-            reachability,
-            discovery_run: &mut None,
-        },
-    )
-    .await
+            identity: None,
+            downloaded: None,
+            uploaded: None,
+            peers_served: None,
+            continuity: None,
+            refill_candidates: Vec::new(),
+            known_refill_peers: Vec::new(),
+            discovery: super::completed_discovery(|_| Box::pin(async { vec![] })),
+            candidates: None,
+            peer_count: None,
+            reachability: None,
+        }
+    }
+
+    pub(super) fn identity(mut self, identity: &'a Identity) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    pub(super) fn downloaded(mut self, downloaded: &'a Arc<AtomicU64>) -> Self {
+        self.downloaded = Some(downloaded);
+        self
+    }
+
+    pub(super) fn uploaded(mut self, uploaded: &'a Arc<AtomicU64>) -> Self {
+        self.uploaded = Some(uploaded);
+        self
+    }
+
+    pub(super) fn peers_served(mut self, peers_served: &'a Arc<AtomicU32>) -> Self {
+        self.peers_served = Some(peers_served);
+        self
+    }
+
+    pub(super) fn continuity(mut self, continuity: &'a mut Option<Continuity>) -> Self {
+        self.continuity = Some(continuity);
+        self
+    }
+
+    pub(super) fn refill_candidates(mut self, refill_candidates: Vec<SocketAddrV4>) -> Self {
+        self.refill_candidates = refill_candidates;
+        self
+    }
+
+    pub(super) fn known_refill_peers(mut self, known_refill_peers: Vec<SocketAddrV4>) -> Self {
+        self.known_refill_peers = known_refill_peers;
+        self
+    }
+
+    pub(super) fn discovery(mut self, discovery: PeerDiscovery) -> Self {
+        self.discovery = discovery;
+        self
+    }
+
+    pub(super) fn candidates(mut self, candidates: &'a mut SessionCandidates) -> Self {
+        self.candidates = Some(candidates);
+        self
+    }
+
+    pub(super) fn peer_count(mut self, peer_count: &'a Arc<AtomicU32>) -> Self {
+        self.peer_count = Some(peer_count);
+        self
+    }
+
+    pub(super) fn reachability(mut self, reachability: &'a Arc<ReachabilityMonitor>) -> Self {
+        self.reachability = Some(reachability);
+        self
+    }
+
+    /// Follows `upstreams` with this fixture's inputs and no discovery run.
+    pub(super) async fn run(self, upstreams: Vec<ConnectedUpstream>) -> FollowEnd {
+        let identity = Identity::generate();
+        let downloaded = Arc::new(AtomicU64::new(0));
+        let uploaded = Arc::new(AtomicU64::new(0));
+        let peers_served = Arc::new(AtomicU32::new(0));
+        let mut continuity = None;
+        let mut candidates = SessionCandidates::default();
+        let peer_count = Arc::new(AtomicU32::new(0));
+        follow_peer_pool_with_discovery(
+            upstreams,
+            PoolContext {
+                info: self.info,
+                identity: self.identity.unwrap_or(&identity),
+                chunks_per_piece: self.chunks_per_piece,
+                tx: self.tx,
+                downloaded: self.downloaded.unwrap_or(&downloaded),
+                uploaded: self.uploaded.unwrap_or(&uploaded),
+                peers_served: self.peers_served.unwrap_or(&peers_served),
+                seed: self.seed,
+                store: self.store,
+                continuity: self.continuity.unwrap_or(&mut continuity),
+                refill_candidates: self.refill_candidates,
+                known_refill_peers: self.known_refill_peers,
+                discovery: self.discovery,
+                candidates: self.candidates.unwrap_or(&mut candidates),
+                peer_count: self.peer_count.unwrap_or(&peer_count),
+                reachability: self.reachability,
+                discovery_run: &mut None,
+            },
+        )
+        .await
+    }
 }
 
 pub(super) struct PoolContext<'a> {

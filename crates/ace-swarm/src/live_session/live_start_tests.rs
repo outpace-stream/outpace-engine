@@ -144,32 +144,18 @@ async fn stale_then_source(max_active: usize, matching_window: bool) {
         let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(752, 752, 4096)));
         let mut candidates = SessionCandidates::default();
         candidates.learn(relay_addr, CandidateKind::Discovered);
-        follow_peer_pool(
-            vec![ConnectedUpstream {
+        FollowPoolFixture::new(&info, 1, &tx, &seed, &store)
+            .known_refill_peers(vec![relay_addr])
+            .candidates(&mut candidates)
+            .peer_count(&pool_count)
+            .run(vec![ConnectedUpstream {
                 session: PeerSession::new(client),
                 addr: relay_addr,
                 window: window(7, 8),
                 unchoked: false,
                 yourip: None,
-            }],
-            &info,
-            &Identity::generate(),
-            1,
-            &tx,
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU32::new(0)),
-            &seed,
-            &store,
-            &mut None,
-            vec![],
-            vec![relay_addr],
-            completed_discovery(|_| Box::pin(async { vec![] })),
-            &mut candidates,
-            &pool_count,
-            None,
-        )
-        .await
+            }])
+            .await
     });
     let output = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
     drop(rx);
@@ -401,32 +387,16 @@ async fn single_peer_with_hint_or_head(
     let actual_store = store.clone();
     let pool_started = Instant::now();
     let pool = tokio::spawn(async move {
-        follow_peer_pool(
-            vec![ConnectedUpstream {
+        FollowPoolFixture::new(&info, 1, &tx, &seed, &store)
+            .known_refill_peers(vec![addr])
+            .run(vec![ConnectedUpstream {
                 session: PeerSession::new(client),
                 addr,
                 window: window(7, 8),
                 unchoked: false,
                 yourip: None,
-            }],
-            &info,
-            &Identity::generate(),
-            1,
-            &tx,
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU32::new(0)),
-            &seed,
-            &store,
-            &mut None,
-            vec![],
-            vec![addr],
-            completed_discovery(|_| Box::pin(async { vec![] })),
-            &mut SessionCandidates::default(),
-            &Arc::new(AtomicU32::new(0)),
-            None,
-        )
-        .await
+            }])
+            .await
     });
     if cancel_early {
         tokio::time::timeout(Duration::from_millis(500), connected_rx)
@@ -594,32 +564,18 @@ async fn startup_progress_resumed_output_uses_existing_post_output_stale() {
             first_info.chunk_length,
             4096,
         )));
-        let end = follow_peer_pool(
-            vec![ConnectedUpstream {
+        let end = FollowPoolFixture::new(&first_info, 1, &first_tx, &first_seed, &store)
+            .continuity(&mut continuity)
+            .known_refill_peers(vec![first_addr])
+            .candidates(&mut candidates)
+            .run(vec![ConnectedUpstream {
                 session: first_session,
                 addr: first_addr,
                 window: window(7, 8),
                 unchoked: false,
                 yourip: None,
-            }],
-            &first_info,
-            &Identity::generate(),
-            1,
-            &first_tx,
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU32::new(0)),
-            &first_seed,
-            &store,
-            &mut continuity,
-            vec![],
-            vec![first_addr],
-            completed_discovery(|_| Box::pin(async { vec![] })),
-            &mut candidates,
-            &Arc::new(AtomicU32::new(0)),
-            None,
-        )
-        .await;
+            }])
+            .await;
         (end, continuity)
     });
     let first_output = tokio::time::timeout(Duration::from_secs(2), first_rx.recv()).await;
@@ -718,32 +674,18 @@ async fn startup_progress_resumed_output_uses_existing_post_output_stale() {
             4096,
         )));
         let mut candidates = SessionCandidates::default();
-        let end = follow_peer_pool(
-            vec![ConnectedUpstream {
+        let end = FollowPoolFixture::new(&second_info, 1, &second_tx, &second_seed, &store)
+            .continuity(&mut resumed)
+            .known_refill_peers(vec![second_addr])
+            .candidates(&mut candidates)
+            .run(vec![ConnectedUpstream {
                 session: second_session,
                 addr: second_addr,
                 window: window(7, 8),
                 unchoked: false,
                 yourip: None,
-            }],
-            &second_info,
-            &Identity::generate(),
-            1,
-            &second_tx,
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU32::new(0)),
-            &second_seed,
-            &store,
-            &mut resumed,
-            vec![],
-            vec![second_addr],
-            completed_discovery(|_| Box::pin(async { vec![] })),
-            &mut candidates,
-            &Arc::new(AtomicU32::new(0)),
-            None,
-        )
-        .await;
+            }])
+            .await;
         (end, resumed)
     });
     let second_result = match tokio::time::timeout(Duration::from_secs(2), &mut second_pool).await {
@@ -1150,36 +1092,23 @@ async fn stale_refill_actor_contract(complete: bool) {
     let pool = tokio::spawn(async move {
         let mut candidates = SessionCandidates::default();
         let (c, _) = Continuity::fresh(&info, 1000, 1001, 1, seed.live_recovery);
-        follow_peer_pool(
-            vec![ConnectedUpstream {
+        let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(
+            info.piece_length,
+            info.chunk_length,
+            4096,
+        )));
+        FollowPoolFixture::new(&info, 1, &tx, &seed, &store)
+            .continuity(&mut Some(c))
+            .refill_candidates(vec![stale_addr])
+            .candidates(&mut candidates)
+            .run(vec![ConnectedUpstream {
                 session: PeerSession::new(client),
                 addr,
                 window: window(1000, 1001),
                 unchoked: false,
                 yourip: None,
-            }],
-            &info,
-            &Identity::generate(),
-            1,
-            &tx,
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU64::new(0)),
-            &Arc::new(AtomicU32::new(0)),
-            &seed,
-            &Arc::new(tokio::sync::Mutex::new(PieceStore::new(
-                info.piece_length,
-                info.chunk_length,
-                4096,
-            ))),
-            &mut Some(c),
-            vec![stale_addr],
-            vec![],
-            completed_discovery(|_| Box::pin(async { vec![] })),
-            &mut candidates,
-            &Arc::new(AtomicU32::new(0)),
-            None,
-        )
-        .await
+            }])
+            .await
     });
     let entered = tokio::time::timeout(Duration::from_secs(2), barrier_rx)
         .await
