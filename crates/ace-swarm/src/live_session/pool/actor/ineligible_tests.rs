@@ -1,5 +1,6 @@
 //! Issue #602: a piece the reassembler completes but cannot publish (its chunks disagree
 //! on the live header, so it is not eligible) must still be completed in the scheduler.
+use super::test_harness::{TestChannels, TestCounters, TestDeps};
 use super::*;
 
 struct Run {
@@ -48,17 +49,13 @@ async fn with_actor<R>(
         warm_peers: WarmPeerCache::memory(),
     };
     let (tx, _output) = mpsc::channel(8);
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let uploaded = Arc::new(AtomicU64::new(0));
-    let served = Arc::new(AtomicU32::new(0));
-    let count = Arc::new(AtomicU32::new(0));
+    let counters = TestCounters::default();
     let (mut continuity, _) = Continuity::fresh(&info, 0, 1, 1, policy);
     assert!(continuity.startup_deadline.is_none(), "steady state");
     assert_eq!(continuity.reasm.next_needed(), 0);
     let mut candidates = SessionCandidates::default();
     let mut discovery = None;
-    let (event_tx, event_rx) = mpsc::channel(128);
-    let (pex_tx, refill_rx) = mpsc::channel(2);
+    let channels = TestChannels::new();
     let addr = ADDR;
     let (commands, mut requests) = mpsc::channel(64);
     let peer = PeerRuntime {
@@ -82,44 +79,18 @@ async fn with_actor<R>(
         },
     );
     continuity.set_peer_unchoked(1, true);
-    let mut actor = PoolActor {
-        output_reservation: None,
-        activation: None,
-        reciprocal: Default::default(),
-        refresh: Default::default(),
-        publication: None,
-        gossip: None,
-        closed_peer_events: BTreeMap::new(),
-        observed_retry: Instant::now(),
-        observed_capacity: (2, 0),
-        refill_closed: true,
-        next_peer_id: 2,
-        loss_count: 0,
-        peers: BTreeMap::from([(1, peer)]),
-        learned_pending: HashSet::new(),
-        learned_connects: tokio::task::JoinSet::new(),
-        inbound: Default::default(),
-        pex_tx,
-        refill_rx,
-        event_rx,
-        event_tx,
-        _stats_guard: LiveStatsGuard(None),
-        live_recovery: policy,
+    let deps = TestDeps {
         info: &info,
         identity: &identity,
-        chunks_per_piece: 2,
-        tx: &tx,
-        downloaded: &downloaded,
-        uploaded: &uploaded,
-        peers_served: &served,
         seed: &seed,
         store: &store,
+        tx: &tx,
+        counters: &counters,
         candidates: &mut candidates,
-        peer_count: &count,
-        reachability: None,
         discovery_run: &mut discovery,
         continuity: &mut continuity,
     };
+    let mut actor = PoolActor::for_test(deps, channels, BTreeMap::from([(1, peer)]));
     let result = f(&mut actor, &mut requests).await;
     shutdown_peer_runtimes(&mut actor.peers).await;
     result

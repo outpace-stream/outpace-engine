@@ -68,15 +68,7 @@ async fn exchange(
     let policy = FetchPolicy {
         allow_non_global: true,
     };
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|cert| {
-        reqwest::Certificate::from_der(cert.as_ref()).expect("bundled TLS root certificate")
-    });
-    let mut builder = reqwest::Client::builder()
-        .tls_certs_only(roots)
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .referer(false)
+    let mut builder = guarded_client_builder()
         .no_gzip()
         .no_brotli()
         .no_deflate()

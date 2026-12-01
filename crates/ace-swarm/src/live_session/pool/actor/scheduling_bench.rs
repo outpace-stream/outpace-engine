@@ -1,5 +1,6 @@
 //! Bounded full-pool scheduler measurement. Synthetic upstreams exchange events and commands
 //! with the real actor over bounded channels, without socket or codec costs.
+use super::test_harness::{TestChannels, TestCounters, TestDeps};
 use super::*;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -145,51 +146,26 @@ async fn run(upstreams: usize, backpressure: bool, measure_allocations: bool) {
         continuity.set_peer_unchoked(id, true);
     }
     let (tx, mut output) = mpsc::channel(1);
-    let (event_tx, event_rx) = mpsc::channel(8);
-    let (pex_tx, refill_rx) = mpsc::channel(1);
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let uploaded = Arc::new(AtomicU64::new(0));
-    let served = Arc::new(AtomicU32::new(0));
-    let count = Arc::new(AtomicU32::new(0));
+    let channels = TestChannels::with_capacity(8, 1);
+    let event_tx = channels.event_tx.clone();
+    let counters = TestCounters::default();
     let mut candidates = SessionCandidates::default();
     let mut discovery = None;
-    let actor = PoolActor {
-        output_reservation: None,
-        activation: None,
-        reciprocal: Default::default(),
-        refresh: Default::default(),
-        publication: None,
-        gossip: None,
-        closed_peer_events: BTreeMap::new(),
-        observed_retry: Instant::now(),
-        observed_capacity: (upstreams, 0),
-        refill_closed: true,
-        next_peer_id: upstreams as u64 + 1,
-        loss_count: 0,
-        peers,
-        learned_pending: HashSet::new(),
-        learned_connects: tokio::task::JoinSet::new(),
-        inbound: Default::default(),
-        pex_tx,
-        refill_rx,
-        event_rx,
-        event_tx: event_tx.clone(),
-        _stats_guard: LiveStatsGuard(None),
-        live_recovery,
+    let deps = TestDeps {
         info: &info,
         identity: &identity,
-        chunks_per_piece: 1,
-        tx: &tx,
-        downloaded: &downloaded,
-        uploaded: &uploaded,
-        peers_served: &served,
         seed: &seed,
         store: &store,
+        tx: &tx,
+        counters: &counters,
         candidates: &mut candidates,
-        peer_count: &count,
-        reachability: None,
         discovery_run: &mut discovery,
         continuity: &mut continuity,
+    };
+    let actor = PoolActor {
+        observed_capacity: (upstreams, 0),
+        chunks_per_piece: 1,
+        ..PoolActor::for_test(deps, channels, peers)
     };
     let mut actor = std::pin::pin!(tokio::task::unconstrained(actor.run()));
     let mut packet = [0xff; PACKET_BYTES];
@@ -259,9 +235,12 @@ async fn run(upstreams: usize, backpressure: bool, measure_allocations: bool) {
     let wall = start.elapsed();
     let cpu = cpu_time() - cpu_start;
     let allocation = ALLOCATIONS.replace(None);
-    assert_eq!(count.load(Ordering::Relaxed) as usize, upstreams);
     assert_eq!(
-        downloaded.load(Ordering::Relaxed),
+        counters.peer_count.load(Ordering::Relaxed) as usize,
+        upstreams
+    );
+    assert_eq!(
+        counters.downloaded.load(Ordering::Relaxed),
         u64::from(WARMUP + PIECES) * PIECE_BYTES as u64 - PACKET_BYTES as u64
     );
     drop(output);

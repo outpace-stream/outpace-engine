@@ -1088,13 +1088,23 @@ mod tests {
         }
     }
 
+    /// Active peers `1..=windows.len()` at `addr()`, inserted in order and then all unchoked.
+    fn unchoked_peers(windows: &[(i64, i64)]) -> ActivePeers {
+        let mut active = ActivePeers::new();
+        for (id, &(min, max)) in (1..).zip(windows) {
+            active.insert(id, addr(), win(min, max));
+        }
+        for id in 1..=windows.len() as u64 {
+            active.set_unchoked(id, true);
+        }
+        active
+    }
+
     #[test]
     fn timeout_rerequest_prefers_a_different_peer_via_spare_capacity() {
         // Peer 1 was asked for piece 5 but never delivered (still in-flight). On re-request,
         // the scheduler must NOT pick peer 1 again while idle peer 2 also covers the piece.
-        let mut ap = ActivePeers::new();
-        ap.insert(1, addr(), win(0, 100));
-        ap.set_unchoked(1, true);
+        let mut ap = unchoked_peers(&[(0, 100)]);
         let mut s = Scheduler::new(4);
         // Only peer 1 is present, so it gets piece 5.
         let first = ap.assign(&mut s, 5, 5);
@@ -1142,9 +1152,7 @@ mod tests {
 
     #[test]
     fn prune_below_clears_stale_slots_after_a_skip() {
-        let mut ap = ActivePeers::new();
-        ap.insert(1, addr(), win(0, 100));
-        ap.set_unchoked(1, true);
+        let mut ap = unchoked_peers(&[(0, 100)]);
         let mut s = Scheduler::new(4);
         ap.assign(&mut s, 0, 3); // pieces 0..=3 in flight on peer 1
         assert_eq!(ap.in_flight_count(1), 4);
@@ -1247,11 +1255,7 @@ mod tests {
 
     #[test]
     fn active_peer_credit_selection_owns_only_eligible_assignments() {
-        let mut active = ActivePeers::new();
-        active.insert(1, addr(), win(10, 11));
-        active.insert(2, addr(), win(14, 14));
-        active.set_unchoked(1, true);
-        active.set_unchoked(2, true);
+        let mut active = unchoked_peers(&[(10, 11), (14, 14)]);
         let mut scheduler = Scheduler::new(4);
 
         let got = active.assign_with_queue_slots(
@@ -1275,12 +1279,8 @@ mod tests {
 
     #[test]
     fn a_timed_out_piece_is_reissued_to_another_covering_peer() {
-        let mut active = ActivePeers::new();
         // Peer 1's narrow window wins piece 10 on the tie-break; peer 2 takes 11 and 12.
-        active.insert(1, addr(), win(0, 10));
-        active.insert(2, addr(), win(0, 12));
-        active.set_unchoked(1, true);
-        active.set_unchoked(2, true);
+        let mut active = unchoked_peers(&[(0, 10), (0, 12)]);
         let mut scheduler = Scheduler::new(4);
         let first = active.assign(&mut scheduler, 10, 12);
         assert!(first.contains(&PeerAssignment {
@@ -1316,11 +1316,7 @@ mod tests {
 
     #[test]
     fn a_released_retry_still_avoids_the_silent_peer() {
-        let mut active = ActivePeers::new();
-        active.insert(1, addr(), win(0, 10));
-        active.insert(2, addr(), win(0, 12));
-        active.set_unchoked(1, true);
-        active.set_unchoked(2, true);
+        let mut active = unchoked_peers(&[(0, 10), (0, 12)]);
         let mut scheduler = Scheduler::new(1);
         let first = active.assign(&mut scheduler, 10, 12);
         assert_eq!(
@@ -1356,11 +1352,7 @@ mod tests {
 
     #[test]
     fn cancelling_an_unsent_retry_releases_only_the_new_peer_slot() {
-        let mut active = ActivePeers::new();
-        active.insert(1, addr(), win(0, 0));
-        active.insert(2, addr(), win(0, 0));
-        active.set_unchoked(1, true);
-        active.set_unchoked(2, true);
+        let mut active = unchoked_peers(&[(0, 0), (0, 0)]);
         let mut scheduler = Scheduler::new(1);
 
         let first = active.assign(&mut scheduler, 0, 0);

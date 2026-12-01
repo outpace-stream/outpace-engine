@@ -1,3 +1,4 @@
+use super::test_harness::{TestChannels, TestCounters, TestDeps};
 use super::*;
 use std::sync::atomic::AtomicBool;
 fn runtime(
@@ -77,15 +78,11 @@ async fn activation_obsolete_completion_preserves_current_peers_and_counters() {
                 .put_chunk_with_header(piece, 0, [0; 8], &[piece as u8, 0xaa]);
         }
         let (tx, mut output) = mpsc::channel(1);
-        let downloaded = Arc::new(AtomicU64::new(0));
-        let uploaded = Arc::new(AtomicU64::new(0));
-        let served = Arc::new(AtomicU32::new(0));
-        let count = Arc::new(AtomicU32::new(0));
+        let counters = TestCounters::default();
         let (mut continuity, _) = Continuity::fresh(&info, 0, 0, 0, policy);
         let mut candidates = SessionCandidates::default();
         let mut discovery = None;
-        let (event_tx, event_rx) = mpsc::channel(128);
-        let (pex_tx, refill_rx) = mpsc::channel(2);
+        let channels = TestChannels::new();
         let (peer1, _commands1, _worker1) = runtime(1);
         let (peer2, _commands2, _worker2) = runtime(2);
         for (id, peer) in [(1, &peer1), (2, &peer2)] {
@@ -100,44 +97,19 @@ async fn activation_obsolete_completion_preserves_current_peers_and_counters() {
                 },
             );
         }
-        let mut actor = PoolActor {
-            output_reservation: None,
-            activation: None,
-            reciprocal: Default::default(),
-            refresh: Default::default(),
-            publication: None,
-            gossip: None,
-            closed_peer_events: BTreeMap::new(),
-            observed_retry: Instant::now(),
-            observed_capacity: (2, 0),
-            refill_closed: true,
-            next_peer_id: 3,
-            loss_count: 0,
-            peers: BTreeMap::from([(1, peer1), (2, peer2)]),
-            learned_pending: HashSet::new(),
-            learned_connects: tokio::task::JoinSet::new(),
-            inbound: Default::default(),
-            pex_tx,
-            refill_rx,
-            event_rx,
-            event_tx,
-            _stats_guard: LiveStatsGuard(None),
-            live_recovery: policy,
+        let deps = TestDeps {
             info: &info,
             identity: &identity,
-            chunks_per_piece: 2,
-            tx: &tx,
-            downloaded: &downloaded,
-            uploaded: &uploaded,
-            peers_served: &served,
             seed: &seed,
             store: &store,
+            tx: &tx,
+            counters: &counters,
             candidates: &mut candidates,
-            peer_count: &count,
-            reachability: None,
             discovery_run: &mut discovery,
             continuity: &mut continuity,
         };
+        let mut actor =
+            PoolActor::for_test(deps, channels, BTreeMap::from([(1, peer1), (2, peer2)]));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = match listener.local_addr().unwrap() {
@@ -276,7 +248,7 @@ async fn activation_obsolete_completion_preserves_current_peers_and_counters() {
         let ids: Vec<_> = actor.peers.keys().copied().collect();
         if matches!(case, 3 | 4 | 11) {
             actor.continuity.admitted_upstreams = 2;
-            count.store(2, Ordering::Relaxed);
+            counters.peer_count.store(2, Ordering::Relaxed);
         }
         let admissions = actor.continuity.admitted_upstreams;
         assert_eq!(actor.activation.as_ref().unwrap().replacement, replacement);
@@ -321,10 +293,10 @@ async fn activation_obsolete_completion_preserves_current_peers_and_counters() {
                 fn publish_position(&self, _: Option<LivePosition>, _: u64) {}
                 fn clear_active_coverage(&self) {}
             }
-            count.store(2, Ordering::Relaxed);
+            counters.peer_count.store(2, Ordering::Relaxed);
             let witness = Arc::new(CompletionWitness {
                 before_prefix: AtomicBool::new(false),
-                count: count.clone(),
+                count: counters.peer_count.clone(),
             });
             actor.continuity.observer = Some(witness.clone());
             // Seed the bounded final-event prefix of an already closed worker.
@@ -380,7 +352,7 @@ async fn activation_obsolete_completion_preserves_current_peers_and_counters() {
             assert_eq!(actor.peers.keys().copied().collect::<Vec<_>>(), [2, 3]);
             assert_eq!(actor.continuity.admitted_upstreams, admissions);
             assert_eq!(actor.loss_count, 0);
-            assert_eq!(count.load(Ordering::Relaxed), 2);
+            assert_eq!(counters.peer_count.load(Ordering::Relaxed), 2);
             assert!(actor.continuity.startup_deadline.is_none());
             assert!(actor.activation.is_none());
             drop(actor);
@@ -466,10 +438,8 @@ async fn full_worker_budget_keeps_healthy_control_and_cancellation_responsive() 
     let identity = Identity::generate();
     let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(4, 2, 4096)));
     let (tx, output) = mpsc::channel(1);
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let uploaded = Arc::new(AtomicU64::new(0));
-    let served = Arc::new(AtomicU32::new(0));
-    let count = Arc::new(AtomicU32::new(1));
+    let counters = TestCounters::default();
+    counters.peer_count.store(1, Ordering::Relaxed);
     let (mut continuity, _) = Continuity::fresh(&info, 7, 8, 1, policy);
     continuity.emitted = 1;
     let admission = continuity.workers.admission();
@@ -480,8 +450,8 @@ async fn full_worker_budget_keeps_healthy_control_and_cancellation_responsive() 
     ];
     let mut candidates = SessionCandidates::default();
     let mut discovery = None;
-    let (events, event_rx) = mpsc::channel(128);
-    let (pex_tx, refill_rx) = mpsc::channel(2);
+    let channels = TestChannels::new();
+    let events = channels.event_tx.clone();
     let (mut healthy, mut commands, witness) = runtime(1);
     healthy.min_piece = 7;
     healthy.max_piece = 8;
@@ -521,8 +491,18 @@ async fn full_worker_budget_keeps_healthy_control_and_cancellation_responsive() 
         &seed.peer_policy,
         admission,
     );
+    let deps = TestDeps {
+        info: &info,
+        identity: &identity,
+        seed: &seed,
+        store: &store,
+        tx: &tx,
+        counters: &counters,
+        candidates: &mut candidates,
+        discovery_run: &mut discovery,
+        continuity: &mut continuity,
+    };
     let mut actor = PoolActor {
-        output_reservation: None,
         activation: Some(activation::Activation {
             addr,
             peer_id: 2,
@@ -531,40 +511,9 @@ async fn full_worker_budget_keeps_healthy_control_and_cancellation_responsive() 
             inbound: false,
             write,
         }),
-        reciprocal: Default::default(),
-        refresh: Default::default(),
-        publication: None,
-        gossip: None,
-        closed_peer_events: BTreeMap::new(),
-        observed_retry: Instant::now(),
         observed_capacity: (1, 0),
-        refill_closed: true,
         next_peer_id: 3,
-        loss_count: 0,
-        peers: BTreeMap::from([(1, healthy)]),
-        learned_pending: HashSet::new(),
-        learned_connects: tokio::task::JoinSet::new(),
-        inbound: Default::default(),
-        pex_tx,
-        refill_rx,
-        event_rx,
-        event_tx: events.clone(),
-        _stats_guard: LiveStatsGuard(None),
-        live_recovery: policy,
-        info: &info,
-        identity: &identity,
-        chunks_per_piece: 2,
-        tx: &tx,
-        downloaded: &downloaded,
-        uploaded: &uploaded,
-        peers_served: &served,
-        seed: &seed,
-        store: &store,
-        candidates: &mut candidates,
-        peer_count: &count,
-        reachability: None,
-        discovery_run: &mut discovery,
-        continuity: &mut continuity,
+        ..PoolActor::for_test(deps, channels, BTreeMap::from([(1, healthy)]))
     };
     let waiting = Arc::new(tokio::sync::Notify::new());
     let activation = crate::live_session::worker_ownership::WAITING_WORKER_SLOT

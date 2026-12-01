@@ -1,80 +1,7 @@
-const TS_PACKET_LEN: usize = 188;
-const TS_SYNC: u8 = 0x47;
+use super::test_harness::{TestChannels, TestCounters, TestDeps};
 use super::*;
+use crate::live_session::ts_test_packets::{pat, pes_nal, pmt, ts};
 use std::cell::RefCell;
-
-fn ts(pid: u16, pusi: bool, rai: bool, payload: &[u8]) -> Vec<u8> {
-    let mut p = vec![0xFFu8; TS_PACKET_LEN];
-    p[0] = TS_SYNC;
-    p[1] = ((pid >> 8) as u8 & 0x1F) | if pusi { 0x40 } else { 0 };
-    p[2] = (pid & 0xFF) as u8;
-    let payload_start = if rai {
-        // adaptation field (1 byte length + 1 flags byte) + payload, AFC = 11
-        p[3] = 0x30;
-        p[4] = 1; // adaptation_field_length = just the flags byte
-        p[5] = 0x40; // random_access_indicator
-        6
-    } else {
-        p[3] = 0x10; // AFC = 01, payload only
-        4
-    };
-    let n = payload.len().min(TS_PACKET_LEN - payload_start);
-    p[payload_start..payload_start + n].copy_from_slice(&payload[..n]);
-    p
-}
-fn psi(pid: u16, section: &[u8]) -> Vec<u8> {
-    let mut payload = vec![0u8]; // pointer_field = 0
-    payload.extend_from_slice(section);
-    ts(pid, true, false, &payload)
-}
-fn pat(pmt_pid: u16) -> Vec<u8> {
-    // section after table_id: tsid(2) + flags(1) + sec#(1) + last#(1) + 1 program(4) + crc(4)
-    let section_length = 5 + 4 + 4;
-    let mut s = vec![0x00u8]; // table_id = PAT
-    s.push(0xB0 | ((section_length >> 8) as u8 & 0x0F));
-    s.push((section_length & 0xFF) as u8);
-    s.extend_from_slice(&[0x00, 0x01]); // transport_stream_id
-    s.push(0xC1); // version 0, current
-    s.push(0x00); // section_number
-    s.push(0x00); // last_section_number
-    s.extend_from_slice(&[0x00, 0x01]); // program_number = 1
-    s.extend_from_slice(&[0xE0 | ((pmt_pid >> 8) as u8 & 0x1F), (pmt_pid & 0xFF) as u8]);
-    s.extend_from_slice(&[0, 0, 0, 0]); // CRC32 placeholder
-    psi(0, &s)
-}
-fn pmt(pmt_pid: u16, video_pid: u16) -> Vec<u8> {
-    pmt_codec(pmt_pid, video_pid, 0x1B) // H.264
-}
-fn pmt_codec(pmt_pid: u16, video_pid: u16, stream_type: u8) -> Vec<u8> {
-    // after table_id: prog#(2)+flags(1)+sec#(1)+last#(1)+pcrpid(2)+pinfolen(2)+stream(5)+crc(4)
-    let section_length = 5 + 4 + 5 + 4;
-    let mut s = vec![0x02u8]; // table_id = PMT
-    s.push(0xB0 | ((section_length >> 8) as u8 & 0x0F));
-    s.push((section_length & 0xFF) as u8);
-    s.extend_from_slice(&[0x00, 0x01]); // program_number
-    s.push(0xC1); // version 0, current
-    s.push(0x00); // section_number
-    s.push(0x00); // last_section_number
-    s.extend_from_slice(&[
-        0xE0 | ((video_pid >> 8) as u8 & 0x1F),
-        (video_pid & 0xFF) as u8,
-    ]); // PCR_PID = video
-    s.extend_from_slice(&[0xF0, 0x00]); // program_info_length = 0
-    s.push(stream_type);
-    s.extend_from_slice(&[
-        0xE0 | ((video_pid >> 8) as u8 & 0x1F),
-        (video_pid & 0xFF) as u8,
-    ]);
-    s.extend_from_slice(&[0xF0, 0x00]); // ES_info_length = 0
-    s.extend_from_slice(&[0, 0, 0, 0]); // CRC32 placeholder
-    psi(pmt_pid, &s)
-}
-fn pes_nal(nal: &[u8]) -> Vec<u8> {
-    let mut pes = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
-    pes.extend_from_slice(&[0x00, 0x00, 0x01]);
-    pes.extend_from_slice(nal);
-    pes
-}
 
 #[derive(Default, Debug)]
 struct Turn {
@@ -212,14 +139,11 @@ async fn schedule(piece_length: usize, pieces: usize, full: bool, close: bool) {
         })
         .unwrap();
     }
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let uploaded = Arc::new(AtomicU64::new(0));
-    let served = Arc::new(AtomicU32::new(0));
-    let count = Arc::new(AtomicU32::new(0));
+    let counters = TestCounters::default();
     let mut candidates = SessionCandidates::default();
     let mut discovery = None;
-    let (event_tx, event_rx) = mpsc::channel(16);
-    let control_events = event_tx.clone();
+    let channels = TestChannels::with_capacity(16, 1);
+    let control_events = channels.event_tx.clone();
     let addr = SocketAddrV4::new([127, 0, 0, 1].into(), 1234);
     let (commands, mut commands_rx) = mpsc::channel(16);
     let worker = tokio::spawn(std::future::pending::<()>());
@@ -258,7 +182,8 @@ async fn schedule(piece_length: usize, pieces: usize, full: bool, close: bool) {
         },
     );
     for _ in 0..8 {
-        event_tx
+        channels
+            .event_tx
             .try_send(PeerEvent::Message {
                 peer_id: 2,
                 addr,
@@ -266,44 +191,22 @@ async fn schedule(piece_length: usize, pieces: usize, full: bool, close: bool) {
             })
             .unwrap();
     }
-    let (pex_tx, refill_rx) = mpsc::channel(1);
-    let actor = PoolActor {
-        output_reservation: None,
-        activation: None,
-        reciprocal: Default::default(),
-        refresh: Default::default(),
-        publication: None,
-        gossip: None,
-        closed_peer_events: BTreeMap::new(),
-        observed_retry: Instant::now(),
-        observed_capacity: (0, 0),
-        refill_closed: true,
-        next_peer_id: 1,
-        loss_count: 0,
-        peers,
-        learned_pending: HashSet::new(),
-        learned_connects: tokio::task::JoinSet::new(),
-        inbound: Default::default(),
-        pex_tx,
-        refill_rx,
-        event_rx,
-        event_tx,
-        _stats_guard: LiveStatsGuard(None),
-        live_recovery: seed.live_recovery,
+    let deps = TestDeps {
         info: &info,
         identity: &identity,
-        chunks_per_piece: 1,
-        tx: &tx,
-        downloaded: &downloaded,
-        uploaded: &uploaded,
-        peers_served: &served,
         seed: &seed,
         store: &store,
+        tx: &tx,
+        counters: &counters,
         candidates: &mut candidates,
-        peer_count: &count,
-        reachability: None,
         discovery_run: &mut discovery,
         continuity: &mut c,
+    };
+    let actor = PoolActor {
+        observed_capacity: (0, 0),
+        next_peer_id: 1,
+        chunks_per_piece: 1,
+        ..PoolActor::for_test(deps, channels, peers)
     };
     COUNTS.scope(RefCell::new(vec![]), async {
         let run = actor.run();
@@ -315,7 +218,7 @@ async fn schedule(piece_length: usize, pieces: usize, full: bool, close: bool) {
             }
             assert!(observer.complete.load(Ordering::Relaxed));
             COUNTS.with(|v| assert!(v.borrow().iter().any(|t| t.pending > 0), "real reserve Pending"));
-            assert_eq!(downloaded.load(Ordering::Relaxed), 0);
+            assert_eq!(counters.downloaded.load(Ordering::Relaxed), 0);
             // Completed statistics must not leave an idle continuation wake.
             std::future::poll_fn(|cx| {
                 assert!(run.as_mut().poll(cx).is_pending());
@@ -460,13 +363,10 @@ async fn actor_capture_fence_freeze_and_retained_operation_recreation() {
         })
         .unwrap();
     }
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let uploaded = Arc::new(AtomicU64::new(0));
-    let served = Arc::new(AtomicU32::new(0));
-    let count = Arc::new(AtomicU32::new(0));
+    let counters = TestCounters::default();
     let mut candidates = SessionCandidates::default();
     let mut discovery = None;
-    let (event_tx, event_rx) = mpsc::channel(16);
+    let channels = TestChannels::with_capacity(16, 1);
 
     let addr = SocketAddrV4::new([127, 0, 0, 1].into(), 1234);
     let (commands, _commands_rx) = mpsc::channel(16);
@@ -506,7 +406,8 @@ async fn actor_capture_fence_freeze_and_retained_operation_recreation() {
         },
     );
     for _ in 0..8 {
-        event_tx
+        channels
+            .event_tx
             .try_send(PeerEvent::Message {
                 peer_id: 2,
                 addr,
@@ -514,44 +415,22 @@ async fn actor_capture_fence_freeze_and_retained_operation_recreation() {
             })
             .unwrap();
     }
-    let (pex_tx, refill_rx) = mpsc::channel(1);
-    let mut actor = PoolActor {
-        output_reservation: None,
-        activation: None,
-        reciprocal: Default::default(),
-        refresh: Default::default(),
-        publication: None,
-        gossip: None,
-        closed_peer_events: BTreeMap::new(),
-        observed_retry: Instant::now(),
-        observed_capacity: (0, 0),
-        refill_closed: true,
-        next_peer_id: 1,
-        loss_count: 0,
-        peers,
-        learned_pending: HashSet::new(),
-        learned_connects: tokio::task::JoinSet::new(),
-        inbound: Default::default(),
-        pex_tx,
-        refill_rx,
-        event_rx,
-        event_tx,
-        _stats_guard: LiveStatsGuard(None),
-        live_recovery: seed.live_recovery,
+    let deps = TestDeps {
         info: &info,
         identity: &identity,
-        chunks_per_piece: 1,
-        tx: &tx,
-        downloaded: &downloaded,
-        uploaded: &uploaded,
-        peers_served: &served,
         seed: &seed,
         store: &store,
+        tx: &tx,
+        counters: &counters,
         candidates: &mut candidates,
-        peer_count: &count,
-        reachability: None,
         discovery_run: &mut discovery,
         continuity: &mut c,
+    };
+    let mut actor = PoolActor {
+        observed_capacity: (0, 0),
+        next_peer_id: 1,
+        chunks_per_piece: 1,
+        ..PoolActor::for_test(deps, channels, peers)
     };
 
     let message = |piece: u32| {
@@ -651,7 +530,7 @@ async fn actor_capture_fence_freeze_and_retained_operation_recreation() {
                 &info,
                 &seed,
                 &store,
-                &downloaded,
+                &counters.downloaded,
                 &tx,
             );
             tokio::pin!(operation);
@@ -668,7 +547,10 @@ async fn actor_capture_fence_freeze_and_retained_operation_recreation() {
             }
             bytes.extend_from_slice(&output.bytes);
         }
-        assert_eq!(downloaded.load(Ordering::Relaxed), bytes.len() as u64);
+        assert_eq!(
+            counters.downloaded.load(Ordering::Relaxed),
+            bytes.len() as u64
+        );
         if done.is_some() {
             assert_eq!(done, Some(true));
             break;
@@ -774,13 +656,10 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
         })
         .unwrap();
     }
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let uploaded = Arc::new(AtomicU64::new(0));
-    let served = Arc::new(AtomicU32::new(0));
-    let count = Arc::new(AtomicU32::new(0));
+    let counters = TestCounters::default();
     let mut candidates = SessionCandidates::default();
     let mut discovery = None;
-    let (event_tx, event_rx) = mpsc::channel(16);
+    let channels = TestChannels::with_capacity(16, 1);
 
     let addr = SocketAddrV4::new([127, 0, 0, 1].into(), 1234);
     let (commands, mut commands_rx) = mpsc::channel(16);
@@ -799,44 +678,22 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
             worker,
         },
     )]);
-    let (pex_tx, refill_rx) = mpsc::channel(1);
-    let mut actor = PoolActor {
-        output_reservation: None,
-        activation: None,
-        reciprocal: Default::default(),
-        refresh: Default::default(),
-        publication: None,
-        gossip: None,
-        closed_peer_events: BTreeMap::new(),
-        observed_retry: Instant::now(),
-        observed_capacity: (0, 0),
-        refill_closed: true,
-        next_peer_id: 1,
-        loss_count: 0,
-        peers,
-        learned_pending: HashSet::new(),
-        learned_connects: tokio::task::JoinSet::new(),
-        inbound: Default::default(),
-        pex_tx,
-        refill_rx,
-        event_rx,
-        event_tx,
-        _stats_guard: LiveStatsGuard(None),
-        live_recovery: seed.live_recovery,
+    let deps = TestDeps {
         info: &info,
         identity: &identity,
-        chunks_per_piece: 1,
-        tx: &tx,
-        downloaded: &downloaded,
-        uploaded: &uploaded,
-        peers_served: &served,
         seed: &seed,
         store: &store,
+        tx: &tx,
+        counters: &counters,
         candidates: &mut candidates,
-        peer_count: &count,
-        reachability: None,
         discovery_run: &mut discovery,
         continuity: &mut c,
+    };
+    let mut actor = PoolActor {
+        observed_capacity: (0, 0),
+        next_peer_id: 1,
+        chunks_per_piece: 1,
+        ..PoolActor::for_test(deps, channels, peers)
     };
 
     let other = SocketAddrV4::new([127, 0, 0, 2].into(), 1234);
@@ -896,7 +753,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
     .await;
     assert!(actor.finish_output(result).is_none());
     assert!(actor.continuity.pending_output.is_empty());
-    assert_eq!(downloaded.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.downloaded.load(Ordering::Relaxed), 0);
     assert!(seed.warm_peers.hints(&info.infohash).is_empty());
     assert!(actor.peers.values().all(|p| !p.produced_output));
     tx.try_send(LiveOutput {
@@ -989,7 +846,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
                 .collect::<Vec<_>>(),
             older_bytes
         );
-        assert_eq!(downloaded.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.downloaded.load(Ordering::Relaxed), 0);
         worker_abort.abort();
         return;
     }
@@ -1115,7 +972,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
                 loop {tokio::select! { _=&mut run=>panic!("early end"), command=commands_rx.recv()=> if matches!(command,Some(PeerCommand::Send(PeerMessage::Unchoke))) {break;} }}
             }).await.unwrap();
             assert_eq!(tx.capacity(), 0);
-            assert_eq!(downloaded.load(Ordering::Relaxed), 0);
+            assert_eq!(counters.downloaded.load(Ordering::Relaxed), 0);
             if close {
                 rx.close();
                 assert!(matches!(
@@ -1153,7 +1010,7 @@ async fn review_credit(signed: bool, completions: bool, close: bool, publication
                 &info,
                 &seed,
                 &store,
-                &downloaded,
+                &counters.downloaded,
                 &tx
             )
             .await

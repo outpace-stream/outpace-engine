@@ -60,32 +60,20 @@ async fn start_pool(enabled: bool) -> PoolCaller {
     let task = tokio::spawn(async move {
         let mut continuity = None;
         let mut candidates = SessionCandidates::default();
-        follow_peer_pool(
-            vec![ConnectedUpstream {
+        FollowPoolFixture::new(&info, 2, &tx, &seed, &task_store)
+            .downloaded(&task_downloaded)
+            .uploaded(&task_uploaded)
+            .peers_served(&task_peers_served)
+            .continuity(&mut continuity)
+            .candidates(&mut candidates)
+            .run(vec![ConnectedUpstream {
                 session: PeerSession::new(client),
                 addr,
                 window: live_pos(7, 7),
                 unchoked: false,
                 yourip: None,
-            }],
-            &info,
-            &Identity::generate(),
-            2,
-            &tx,
-            &task_downloaded,
-            &task_uploaded,
-            &task_peers_served,
-            &seed,
-            &task_store,
-            &mut continuity,
-            vec![],
-            vec![],
-            completed_discovery(|_| Box::pin(async { vec![] })),
-            &mut candidates,
-            &Arc::new(AtomicU32::new(0)),
-            None,
-        )
-        .await
+            }])
+            .await
     });
     let mut peer = PeerSession::new(server).with_timeout(Duration::from_secs(1));
     assert!(matches!(
