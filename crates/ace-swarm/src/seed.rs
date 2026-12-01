@@ -407,7 +407,7 @@ fn extended_summary(eh: &ExtendedHandshake) -> String {
 }
 
 fn hex_preview(bytes: &[u8]) -> String {
-    bytes.iter().take(256).map(|b| format!("{b:02x}")).collect()
+    hex::encode(&bytes[..bytes.len().min(256)])
 }
 
 /// Decides which interested peers to unchoke. Live-appropriate: unchoke up to `max_unchoked`
