@@ -1,15 +1,14 @@
 //! Persistence contract tests against the real filesystem implementation.
 
+use crate::test_dir::TestDir;
 use super::{BroadcastPersist, PersistOperation, PersistedBroadcast, TestPersistIo};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn temp_dir() -> PathBuf {
-    let path = std::env::temp_dir().join(format!("outpace-persist206-{}", rand::random::<u64>()));
-    std::fs::create_dir_all(&path).unwrap();
-    path
+fn temp_dir() -> TestDir {
+    TestDir::new("persist206")
 }
 
 fn sample(reserved_until: Option<u64>) -> PersistedBroadcast {
@@ -203,7 +202,6 @@ fn pull206_persisted_reservation_round_trips_and_legacy_defaults_to_none() {
     ).unwrap();
     assert_eq!(persist.load("legacy").unwrap(), Some(sample(None)));
     assert_eq!(persist.load("missing").unwrap(), None);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -229,7 +227,6 @@ fn pull206_load_all_preserves_bad_record_name_as_an_error() {
 
     let absent = BroadcastPersist::new(&dir.join("absent"));
     assert!(absent.load_all().unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -297,7 +294,6 @@ fn pull206_platform_save_delete_order() {
             failing.save("failed", &sample(Some(128))).is_err(),
             "{operation:?}"
         );
-        let _ = std::fs::remove_dir_all(fresh);
     }
     #[cfg(unix)]
     {
@@ -306,9 +302,7 @@ fn pull206_platform_save_delete_order() {
         observer.fail_directory_sync_after_replace();
         let failing = BroadcastPersist::with_test_io(&fresh, observer);
         assert!(failing.save("uncertain", &sample(Some(128))).is_err());
-        let _ = std::fs::remove_dir_all(fresh);
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -322,7 +316,6 @@ fn pull206_delete_failure_is_visible_and_retryable() {
     assert!(persist.load("retry").unwrap().is_some());
     persist.delete("retry").unwrap();
     assert_eq!(persist.load("retry").unwrap(), None);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -360,7 +353,6 @@ fn pull206_blocked_save_and_delete_are_serialized() {
         None,
         "late save cannot resurrect after delete"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(test)]

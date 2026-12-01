@@ -1,11 +1,8 @@
+use crate::test_dir::TestDir;
 use super::*;
 
-pub(crate) fn temp_dir() -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "outpace-descriptor-fallback-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ))
+pub(crate) fn temp_dir() -> TestDir {
+    TestDir::absent("descriptor-fallback")
 }
 
 /// A synthetic public live descriptor; `marker` varies the infohash.
@@ -244,7 +241,6 @@ async fn record_persists_across_restart_and_fresh_results_replace_stored_ones() 
         assert_eq!(mode(&dir.join(FILE)), 0o600);
     }
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -269,7 +265,6 @@ async fn store_is_bounded_by_entry_count_on_disk_and_in_memory() {
         2,
         "load alone never rewrites"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -296,7 +291,6 @@ async fn unrestorable_descriptors_are_never_stored() {
         assert!(parse(&bytes, now()).unwrap().is_empty());
     }
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -336,7 +330,6 @@ async fn corrupt_or_unsafe_files_are_ignored_and_corrupt_ones_replaced() {
     drop(store);
     assert_eq!(std::fs::read(&outside).unwrap(), bytes);
     let _ = std::fs::remove_file(outside);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -354,7 +347,6 @@ async fn catalog_outage_is_shared_by_every_id_and_cleared_by_an_answer() {
     assert_eq!(store.catalog_outage(), Remembered::No);
     store.settled().await;
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -374,7 +366,6 @@ async fn a_forget_before_load_never_erases_a_later_record() {
     let store = DescriptorFallback::new(&dir, 8);
     assert_eq!(store.lookup(KEY).await.unwrap().0, info(8));
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -398,7 +389,6 @@ async fn a_store_locked_by_another_process_is_reopened_and_merged_later() {
         assert!(store.lookup(key).await.is_some(), "{key:?} persisted");
     }
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -417,7 +407,6 @@ async fn a_fresh_result_that_cannot_be_stored_evicts_the_superseded_one() {
     let store = DescriptorFallback::new(&dir, 8);
     assert!(store.lookup(KEY).await.is_none(), "evicted on disk too");
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -437,7 +426,6 @@ async fn an_unchanged_result_retries_a_write_the_lock_blocked() {
     let store = DescriptorFallback::new(&dir, 8);
     assert_eq!(store.lookup(KEY).await.unwrap().0, info(7));
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -475,7 +463,6 @@ async fn a_forget_survives_a_lock_miss_until_the_disk_reflects_it() {
         );
         assert!(store.lookup([2; 20]).await.is_some());
         drop(store);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -498,7 +485,6 @@ async fn a_lookup_retries_a_store_the_lock_blocked_on_first_load() {
     // No record or forget in between: the lookup alone reopens the store.
     assert_eq!(blocked.lookup(KEY).await.unwrap().0, info(7));
     drop(blocked);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -522,7 +508,6 @@ async fn a_repeated_forget_retries_the_eviction_write_it_still_owes() {
     let store = DescriptorFallback::new(&dir, 8);
     assert!(store.lookup(KEY).await.is_none(), "evicted on disk");
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -555,7 +540,6 @@ async fn an_overflowing_eviction_set_never_restores_a_forgotten_row() {
     let store = DescriptorFallback::new(&dir, 8);
     assert!(store.lookup(KEY).await.is_none(), "evicted on disk");
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -581,7 +565,6 @@ async fn a_lookup_that_reopens_the_store_writes_what_it_still_owes() {
     assert!(store.lookup(KEY).await.is_none(), "evicted on disk");
     assert!(store.lookup([2; 20]).await.is_some(), "recorded on disk");
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -592,7 +575,6 @@ async fn a_cancelled_cold_lookup_still_settles() {
     let _ = tokio::time::timeout(Duration::ZERO, store.lookup(KEY)).await;
     store.settled().await;
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(unix)]
@@ -625,7 +607,6 @@ async fn a_cancelled_reopening_lookup_still_writes_what_it_owes() {
     let store = DescriptorFallback::new(&dir, 8);
     assert!(store.lookup(KEY).await.is_none(), "evicted on disk");
     drop(store);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -779,7 +760,6 @@ async fn a_saved_transport_survives_a_restart_and_a_downgrade_keeps_the_descript
     drop(store);
     let exported = read_for_export(&dir).unwrap();
     assert_eq!((exported.rows.len(), exported.without_transport), (0, 1));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

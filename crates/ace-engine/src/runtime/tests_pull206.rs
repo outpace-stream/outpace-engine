@@ -1,5 +1,6 @@
 //! Entry-owned announcement lifetimes exercised through BroadcastState/Registry.
 
+use crate::test_dir::TestDir;
 use crate::broadcast::{AnnouncerFactory, BroadcastRegistry};
 use crate::broadcast_persist::BroadcastPersist;
 use crate::broadcast_persist::{PersistOperation, TestPersistIo};
@@ -35,10 +36,8 @@ fn state(
     }
 }
 
-fn temp_dir() -> PathBuf {
-    let path = std::env::temp_dir().join(format!("outpace-runtime206-{}", rand::random::<u64>()));
-    std::fs::create_dir_all(&path).unwrap();
-    path
+fn temp_dir() -> TestDir {
+    TestDir::new("runtime206")
 }
 
 #[tokio::test]
@@ -128,7 +127,6 @@ async fn pull206_announcements_are_entry_owned_idempotent_and_canceled_on_shutdo
         "no inbound listener means no announce tasks"
     );
     quiet_state.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -138,7 +136,7 @@ async fn pull206_real_serving_wrapper_stops_owned_listeners_and_preserves_broadc
         crate::config::Config {
             bind: "127.0.0.1:0".parse().unwrap(),
             rtmp_bind: "127.0.0.1:0".parse().unwrap(),
-            data_dir: dir.clone(),
+            data_dir: dir.to_path_buf(),
             networks: vec![],
             enable_inbound: false,
             seed_ttl_secs: 0,
@@ -164,14 +162,13 @@ async fn pull206_real_serving_wrapper_stops_owned_listeners_and_preserves_broadc
         .unwrap()
         .is_some());
     assert!(!seed.serves(&broadcast.infohash));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn pull206_startup_validation_and_unwind() {
     let dir = temp_dir();
     let mut invalid = crate::config::Config {
-        data_dir: dir.clone(),
+        data_dir: dir.to_path_buf(),
         networks: vec![],
         enable_inbound: false,
         seed_ttl_secs: 0,
@@ -198,14 +195,13 @@ async fn pull206_startup_validation_and_unwind() {
         !dir.join("broadcasts").exists(),
         "invalid programmatic declarations must not create persisted broadcast state"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 async fn pull206_build_runtime_validates_sources_without_starting_workers_or_announcers() {
     let dir = temp_dir();
     let mut config = crate::config::Config {
-        data_dir: dir.clone(),
+        data_dir: dir.to_path_buf(),
         networks: vec![],
         enable_inbound: false,
         seed_ttl_secs: 0,
@@ -240,7 +236,6 @@ async fn pull206_build_runtime_validates_sources_without_starting_workers_or_ann
     );
     runtime.broadcasts.shutdown().await.unwrap();
     runtime.manager.shutdown().await;
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 struct IdleSource {
@@ -318,7 +313,7 @@ async fn pull206_restart_attachment_contract_declaration_and_api_only_sources() 
 
             // A declaration is attached only when serving starts, and detaching it suppresses it only
             // for that process. The same current declaration reattaches after a fresh runtime build.
-            let runtime = crate::runtime::build_runtime(serving_config(dir.clone(), true), vec![])
+            let runtime = crate::runtime::build_runtime(serving_config(dir.to_path_buf(), true), vec![])
                 .await
                 .unwrap();
             runtime
@@ -352,7 +347,7 @@ async fn pull206_restart_attachment_contract_declaration_and_api_only_sources() 
                 .unwrap()
                 .unwrap();
 
-            let runtime = crate::runtime::build_runtime(serving_config(dir.clone(), true), vec![])
+            let runtime = crate::runtime::build_runtime(serving_config(dir.to_path_buf(), true), vec![])
                 .await
                 .unwrap();
             runtime
@@ -397,7 +392,7 @@ async fn pull206_restart_attachment_contract_declaration_and_api_only_sources() 
                 .unwrap()
                 .unwrap();
 
-            let runtime = crate::runtime::build_runtime(serving_config(dir.clone(), true), vec![])
+            let runtime = crate::runtime::build_runtime(serving_config(dir.to_path_buf(), true), vec![])
                 .await
                 .unwrap();
             assert!(runtime.broadcasts.registry.get("api-only").await.is_some());
@@ -428,7 +423,7 @@ async fn pull206_restart_attachment_contract_declaration_and_api_only_sources() 
 
             // Removing a declaration leaves it absent on the next rebuild while preserving its
             // descriptor identity under the documented detach/source restart contract.
-            let runtime = crate::runtime::build_runtime(serving_config(dir.clone(), false), vec![])
+            let runtime = crate::runtime::build_runtime(serving_config(dir.to_path_buf(), false), vec![])
                 .await
                 .unwrap();
             assert!(runtime
@@ -440,7 +435,6 @@ async fn pull206_restart_attachment_contract_declaration_and_api_only_sources() 
             assert!(runtime.broadcasts.registry.get("declared").await.is_some());
             runtime.broadcasts.shutdown().await.unwrap();
             runtime.manager.shutdown().await;
-            let _ = std::fs::remove_dir_all(dir);
         })
         .await;
 }
@@ -480,7 +474,7 @@ async fn pull206_startup_failure_unwinds_prior_worker_and_releases_http_listener
             let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let http_addr = probe.local_addr().unwrap();
             drop(probe);
-            let mut config = serving_config(dir.clone(), false);
+            let mut config = serving_config(dir.to_path_buf(), false);
             config.bind = http_addr;
             config
                 .broadcast_sources
@@ -543,7 +537,6 @@ async fn pull206_startup_failure_unwinds_prior_worker_and_releases_http_listener
                 "failed startup must release its HTTP listener"
             );
             drop(rebound);
-            let _ = std::fs::remove_dir_all(dir);
         })
         .await;
 }
@@ -559,7 +552,7 @@ async fn private_runtime_serves_without_binding_peer_port_and_joins_on_shutdown(
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_addr = probe.local_addr().unwrap();
         drop(probe);
-        let mut config = serving_config(dir.clone(), false);
+        let mut config = serving_config(dir.to_path_buf(), false);
         config.bind = http_addr;
         config.networks = vec!["ace".into()];
         config.enable_port_mapping = false;
@@ -593,7 +586,6 @@ async fn private_runtime_serves_without_binding_peer_port_and_joins_on_shutdown(
         let joined = timeout(Duration::from_secs(5), serving).await;
         let rebound = tokio::net::TcpListener::bind(http_addr).await;
         drop(peer_guard);
-        std::fs::remove_dir_all(dir).unwrap();
         joined.expect("private runtime shutdown deadline").unwrap().unwrap();
         assert!(rebound.is_ok(), "HTTP listener must be released after shutdown");
         let bytes = observation.expect("private runtime HTTP startup deadline");
@@ -670,7 +662,7 @@ async fn private_runtime_local_vod_alias_delivers_allowed_peer_bytes_over_native
             }
         }
     });
-    let mut config = serving_config(dir.clone(), false);
+    let mut config = serving_config(dir.to_path_buf(), false);
     config.networks = vec!["ace".into()];
     config.enable_port_mapping = false;
     config.cache_dir = PathBuf::new();
@@ -720,7 +712,6 @@ async fn private_runtime_local_vod_alias_delivers_allowed_peer_bytes_over_native
         server.abort();
         let _ = server.await;
     }
-    std::fs::remove_dir_all(dir).unwrap();
     assert!(
         matches!(closed, Ok(Ok(Ok(())))),
         "owned peer cleanup: {closed:?}"
@@ -798,7 +789,7 @@ async fn private_runtime_local_live_alias_delivers_authenticated_source_and_canc
             .unwrap()
             .await
     });
-    let mut config = serving_config(dir.clone(), false);
+    let mut config = serving_config(dir.to_path_buf(), false);
     config.networks = vec!["ace".into()];
     config.enable_port_mapping = false;
     config.cache_dir = PathBuf::new();
@@ -851,7 +842,6 @@ async fn private_runtime_local_live_alias_delivers_authenticated_source_and_canc
         let _ = source.await;
     }
     drop(lease);
-    std::fs::remove_dir_all(dir).unwrap();
     assert!(
         matches!(closed, Ok(Ok(Err(ace_peer::PeerError::Closed)))),
         "signed source cleanup: {closed:?}"
@@ -897,7 +887,7 @@ async fn serving_shutdown_reports_manager_cleanup_failure() {
         }
     }
     let dir = temp_dir();
-    let mut runtime = crate::runtime::build_runtime(serving_config(dir.clone(), false), vec![])
+    let mut runtime = crate::runtime::build_runtime(serving_config(dir.to_path_buf(), false), vec![])
         .await
         .unwrap();
     assert!(runtime.manager.shutdown().await);
@@ -917,7 +907,6 @@ async fn serving_shutdown_reports_manager_cleanup_failure() {
     let occupancy = manager.admission_status().0;
     drop(held);
     drop(manager);
-    std::fs::remove_dir_all(dir).unwrap();
     let error = result
         .expect("bounded daemon cleanup")
         .expect_err("daemon must not exit successfully after unconfirmed manager cleanup");

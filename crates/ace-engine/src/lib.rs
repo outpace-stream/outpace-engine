@@ -70,6 +70,8 @@ pub mod support;
 pub mod support_config;
 pub mod support_control;
 #[cfg(test)]
+pub(crate) mod test_dir;
+#[cfg(test)]
 pub(crate) mod test_media;
 pub mod testprovider;
 pub mod transport_url;

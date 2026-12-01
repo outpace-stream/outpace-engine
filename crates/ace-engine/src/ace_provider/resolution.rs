@@ -1409,7 +1409,6 @@ mod descriptor_fallback_tests {
         assert!(matches!(again, ResolvedContentId::Provider(stored) if stored == info(7)));
         provider.descriptor_fallback.settled().await;
         drop(provider);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1451,7 +1450,6 @@ mod descriptor_fallback_tests {
             failure.kind,
             StartFailureKind::Resolution(ResolveFailureKind::Network)
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1471,7 +1469,6 @@ mod descriptor_fallback_tests {
             StartFailureKind::Resolution(ResolveFailureKind::Network),
             "the protected answer superseded the stored descriptor"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1484,7 +1481,6 @@ mod descriptor_fallback_tests {
             restarted(&dir, outage()).await,
             Ok(ResolvedContentId::Provider(stored)) if stored == info(8)
         ));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1501,9 +1497,8 @@ mod descriptor_fallback_tests {
         assert!(!private.descriptor_fallback.is_enabled());
         let private = AceProvider::new(Arc::new(Identity::generate()), 0)
             .with_peer_policy(policy())
-            .with_descriptor_fallback(dir.clone(), 8);
+            .with_descriptor_fallback(dir.to_path_buf(), 8);
         assert!(!private.descriptor_fallback.is_enabled());
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -1513,6 +1508,7 @@ mod descriptor_fallback_tests {
 mod catalog_outage_tests {
     use super::*;
     use crate::ace_provider::descriptor_fallback::tests::{info, temp_dir};
+    use crate::test_dir::TestDir;
     use crate::start_failure::StartFailureKind;
     use ace_swarm::resolve::ResolveFailureKind;
     use tokio::time::Instant;
@@ -1583,10 +1579,10 @@ mod catalog_outage_tests {
             .age_for_test(window);
     }
 
-    async fn finish(provider: AceProvider, dir: PathBuf) {
+    async fn finish(provider: AceProvider, dir: TestDir) {
         provider.descriptor_fallback.settled().await;
         drop(provider);
-        let _ = std::fs::remove_dir_all(dir);
+        drop(dir);
     }
 
     #[tokio::test]
@@ -1734,7 +1730,7 @@ mod catalog_outage_tests {
         // before the answer, so no outage is remembered.
         let dir = temp_dir();
         let provider = AceProvider::new(Arc::new(Identity::generate()), 0)
-            .with_descriptor_fallback(dir.clone(), 8);
+            .with_descriptor_fallback(dir.to_path_buf(), 8);
         let first = resolve_with(&provider, ID, async {
             tokio::time::sleep(Duration::from_secs(5)).await;
             outage()
@@ -1797,7 +1793,7 @@ mod provenance_tests {
     async fn content_id_answers_record_the_catalog_fresh_cached_or_saved() {
         let dir = temp_dir();
         let provider = AceProvider::new(Arc::new(Identity::generate()), 0)
-            .with_descriptor_fallback(dir.clone(), 8);
+            .with_descriptor_fallback(dir.to_path_buf(), 8);
         let (_, fresh) = provider
             .resolve_content_id_traced(ID, async { Ok(info(7)) })
             .await
@@ -1824,7 +1820,6 @@ mod provenance_tests {
         assert!(saved.saved_age_secs.is_some(), "a saved copy says so");
         provider.descriptor_fallback.settled().await;
         drop(provider);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 //! Profile identity, raw resume, geometry, and announcement behavior through the real registry.
 
+use crate::test_dir::TestDir;
 use super::{BroadcastRegistry, ProducerKind};
 use crate::broadcast_options::BroadcastOptions;
 use crate::broadcast_persist::BroadcastPersist;
@@ -13,10 +14,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
 
-fn temp_dir() -> PathBuf {
-    let path = std::env::temp_dir().join(format!("outpace-options51-{}", rand::random::<u64>()));
-    std::fs::create_dir_all(&path).unwrap();
-    path
+fn temp_dir() -> TestDir {
+    TestDir::new("options51")
 }
 
 fn profile() -> BTreeMap<String, BroadcastOptions> {
@@ -248,7 +247,6 @@ async fn options51_raw_resume_matching_preserves_transport_key_and_reservation()
     );
     assert_eq!(first.infohash, loaded[0].infohash);
     assert_eq!(loaded[0].cursor.start_piece(), 128);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -281,7 +279,6 @@ async fn options51_legacy_geometry_and_cursor() {
         .unwrap();
     assert_eq!(broadcast.geometry.piece_length, 98_304);
     assert_eq!(broadcast.cursor.start_piece(), 128);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -289,7 +286,7 @@ async fn options51_preflight_precedes_effects_and_enforces_full_piece_budget() {
     for cache_type in [CacheType::Memory, CacheType::Disk] {
         let dir = temp_dir();
         let mut config = crate::config::Config {
-            data_dir: dir.clone(),
+            data_dir: dir.to_path_buf(),
             cache_type,
             cache_dir: dir.join("cache"),
             seed_store_bytes: 131_071,
@@ -304,7 +301,6 @@ async fn options51_preflight_precedes_effects_and_enforces_full_piece_budget() {
         );
         assert!(!dir.join("identity.seed").exists());
         assert!(!dir.join("broadcasts").exists());
-        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -350,7 +346,6 @@ async fn options51_transport_trackers_are_authoritative() {
             .any(|(key, value)| *key == broadcast.infohash && value == &trackers));
     }
     registry.shutdown().await.unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -402,7 +397,6 @@ async fn options51_resumed_announcer_uses_stored_trackers_for_both_keys() {
             }
         }
         state.shutdown().await.unwrap();
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     resume_with_trackers(

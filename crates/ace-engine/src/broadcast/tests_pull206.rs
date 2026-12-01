@@ -1,5 +1,6 @@
 //! Reservation and producer invariants exercised through the real registry and piece store.
 
+use crate::test_dir::TestDir;
 use super::{
     BroadcastError, BroadcastRegistry, ProducerKind, CURSOR_PERSIST_INTERVAL, PIECE_LENGTH,
 };
@@ -116,10 +117,8 @@ impl Drop for ReleaseDiskGate {
     }
 }
 
-fn temp_dir() -> PathBuf {
-    let path = std::env::temp_dir().join(format!("outpace-pull206-{}", rand::random::<u64>()));
-    std::fs::create_dir_all(&path).unwrap();
-    path
+fn temp_dir() -> TestDir {
+    TestDir::new("pull206")
 }
 
 fn ts(bytes: usize) -> Vec<u8> {
@@ -180,7 +179,6 @@ async fn pull206_reservations_survive_repeated_restart() {
     let rec = BroadcastPersist::new(&dir).load("alpha").unwrap().unwrap();
     assert_eq!(rec.reserved_until, Some(CURSOR_PERSIST_INTERVAL * 3));
     assert_eq!(rec.next_piece, CURSOR_PERSIST_INTERVAL * 2);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -228,7 +226,6 @@ async fn pull206_legacy_and_invalid_records() {
         !seed3.serves(&bc.infohash),
         "invalid record must not create seed state"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -265,7 +262,6 @@ async fn pull206_reserve_before_publish() {
         broadcast.cursor.check().is_err(),
         "failed reservation poisons the producer generation"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -328,7 +324,6 @@ async fn pull206_overflow_and_identity_mismatch_fail_closed() {
         .await
         .is_err());
     assert!(!mismatch_seed.serves(&broadcast.infohash));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -515,7 +510,6 @@ async fn pull206_blocked_save_is_fenced_by_delete_and_recreate() {
         "fresh identity is admitted only after settled deletion"
     );
     assert_eq!(recreated.cursor.start_piece(), 0);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -583,7 +577,6 @@ async fn pull206_settled_delete_failure_requires_explicit_retry() {
         recreated.infohash, broadcast.infohash,
         "new identity follows explicit successful retry"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(start_paused = true)]
