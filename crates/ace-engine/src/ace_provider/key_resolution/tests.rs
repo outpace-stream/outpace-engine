@@ -450,3 +450,76 @@ async fn two_default_labels_cannot_share_a_key_name() {
         "explicit beats default"
     );
 }
+
+/// A relay with no upstream and no catalog, looking `key:` names up through `client`.
+fn dht_relay(client: AceProvider) -> Arc<crate::relay::Relay> {
+    let settings = crate::relay::RelaySettings::new("127.0.0.1:0".parse().unwrap())
+        .with_token("relay-token-0123456789")
+        .unwrap();
+    let resolvers = Arc::clone(&client.resolvers);
+    let lookup = super::relay_key_lookup(Arc::new(client));
+    let relay = crate::relay::Relay::with_dht(&settings, resolvers, None, lookup, None);
+    Arc::new(relay)
+}
+
+async fn relay_get(relay: &Arc<crate::relay::Relay>, path: &str) -> (u16, serde_json::Value) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::get(path)
+        .header("authorization", "Bearer relay-token-0123456789")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = relay.router().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn a_relay_answers_a_key_name_from_the_dht_with_no_upstream() {
+    let swarm = Swarm::new(3).await;
+    let publisher = publisher(&swarm);
+    let (payload, infohash) = transport("relayed").await;
+    let seq = put(
+        &swarm,
+        &publisher,
+        &payload,
+        infohash,
+        crate::key_names::unix_now(),
+    )
+    .await;
+    let client = client(&swarm);
+    knows(&client, &payload);
+    let relay = dht_relay(client);
+    let (_, info) = relay_get(&relay, "/v1/info").await;
+    assert_eq!(info["namespaces"], serde_json::json!(["key"]));
+    let (status, body) = relay_get(&relay, &format!("/v1/resolve/{}", name(&publisher))).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["chain"][0]["seq"], seq);
+    // The relay's own lookup: origin `dht`, through no other relay.
+    assert_eq!(body["provenance"]["origin"], "dht");
+    assert_eq!(body["provenance"]["hops"], 0);
+    assert!(body["ttl"].as_u64().unwrap() > 0);
+    // The answer checks end to end, as a client would check it.
+    let set = RecordSet::decode(body.to_string().as_bytes()).unwrap();
+    let name = Name::parse(&name(&publisher)).unwrap();
+    assert!(ace_resolve::record::verify_set(
+        &name,
+        &set,
+        &TransportRules,
+        crate::key_names::unix_now()
+    )
+    .is_ok());
+    assert_eq!(set.content.payload(), payload.as_slice());
+}
+
+#[tokio::test]
+async fn a_relay_answers_an_unpublished_key_name_not_found() {
+    let swarm = Swarm::new(3).await;
+    let relay = dht_relay(client(&swarm));
+    let (status, body) =
+        relay_get(&relay, &format!("/v1/resolve/{}", name(&publisher(&swarm)))).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["negative_ttl"], 60);
+}
