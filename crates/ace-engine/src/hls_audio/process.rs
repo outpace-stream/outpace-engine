@@ -2619,10 +2619,36 @@ mod task4_preflight_tests {
     use super::*;
     use test_support::{fake_prepared_child, process_test_lock, ChildMode};
 
+    /// Restores one environment variable on drop, so a failing assertion cannot leak the
+    /// mutated value into later tests in the same process. Kept local because this file is
+    /// also compiled directly by the `hls_audio_faults` integration test.
+    struct EnvRestore {
+        name: &'static str,
+        old: Option<std::ffi::OsString>,
+    }
+
+    impl EnvRestore {
+        fn capture(name: &'static str) -> Self {
+            Self {
+                name,
+                old: std::env::var_os(name),
+            }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.old.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn preflight_path_resolution_is_canonical_and_survives_path_mutation() {
         let _serial = process_test_lock().await;
-        let old_path = std::env::var_os("PATH");
+        let _path = EnvRestore::capture("PATH");
         let unique = format!(
             "outpace-hls-path-{}-{}",
             std::process::id(),
@@ -2661,10 +2687,6 @@ mod task4_preflight_tests {
             "the mutated PATH no longer contains the binary name"
         );
 
-        match old_path {
-            Some(path) => std::env::set_var("PATH", path),
-            None => std::env::remove_var("PATH"),
-        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2701,7 +2723,7 @@ mod task4_preflight_tests {
     #[tokio::test]
     async fn preflight_requires_each_mpeg_audio_decoder_capability() {
         let _serial = process_test_lock().await;
-        let old = std::env::var_os("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY");
+        let _missing = EnvRestore::capture("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY");
         for missing in ["mp2", "mp3", "ac3"] {
             std::env::set_var("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY", missing);
             let (prepared, _) = fake_prepared_child(ChildMode::CapabilityListing);
@@ -2714,16 +2736,12 @@ mod task4_preflight_tests {
                 "missing required decoder {missing} should be reported exactly"
             );
         }
-        match old {
-            Some(value) => std::env::set_var("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY", value),
-            None => std::env::remove_var("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY"),
-        }
     }
 
     #[tokio::test]
     async fn preflight_accepts_missing_layer_one_decoder_when_required_codecs_exist() {
         let _serial = process_test_lock().await;
-        let old = std::env::var_os("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY");
+        let _missing = EnvRestore::capture("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY");
         std::env::set_var("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY", "mp1");
         let (prepared, _) = fake_prepared_child(ChildMode::CapabilityListing);
         let (_cancel_tx, cancel) = watch::channel(false);
@@ -2734,17 +2752,13 @@ mod task4_preflight_tests {
             Err(HlsPreflightError::Smoke),
             "Layer I absence is not a capability failure; the fake smoke output still fails later"
         );
-        match old {
-            Some(value) => std::env::set_var("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY", value),
-            None => std::env::remove_var("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY"),
-        }
     }
 
     #[tokio::test]
     async fn preflight_runs_all_capability_probes_sequentially_before_smoke() {
         let _serial = process_test_lock().await;
         reset_probe_test_counts();
-        let old = std::env::var_os("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY");
+        let _missing = EnvRestore::capture("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY");
         std::env::remove_var("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY");
         let (prepared, _) = fake_prepared_child(ChildMode::CapabilityListing);
         let (_cancel_tx, cancel) = watch::channel(false);
@@ -2755,17 +2769,13 @@ mod task4_preflight_tests {
         );
         let (started, reaped, pumps, joined) = probe_test_counts();
         assert_eq!((started, reaped, pumps, joined), (6, 6, 18, 18));
-        match old {
-            Some(value) => std::env::set_var("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY", value),
-            None => std::env::remove_var("OUTPACE_TEST_HLS_AUDIO_MISSING_CAPABILITY"),
-        }
     }
 
     #[tokio::test]
     async fn preflight_capability_sequence_obeys_one_ten_second_aggregate_deadline() {
         let _serial = process_test_lock().await;
         reset_probe_test_counts();
-        let old = std::env::var_os("OUTPACE_TEST_HLS_AUDIO_PROBE_DELAY_MS");
+        let _delay = EnvRestore::capture("OUTPACE_TEST_HLS_AUDIO_PROBE_DELAY_MS");
         std::env::set_var("OUTPACE_TEST_HLS_AUDIO_PROBE_DELAY_MS", "2000");
         let (prepared, _) = fake_prepared_child(ChildMode::CapabilityListing);
         let (_cancel_tx, cancel) = watch::channel(false);
@@ -2783,10 +2793,6 @@ mod task4_preflight_tests {
         );
         let (started, reaped, pumps, joined) = probe_test_counts();
         assert_eq!((started, reaped, pumps, joined), (5, 5, 15, 15));
-        match old {
-            Some(value) => std::env::set_var("OUTPACE_TEST_HLS_AUDIO_PROBE_DELAY_MS", value),
-            None => std::env::remove_var("OUTPACE_TEST_HLS_AUDIO_PROBE_DELAY_MS"),
-        }
     }
 
     #[tokio::test]
