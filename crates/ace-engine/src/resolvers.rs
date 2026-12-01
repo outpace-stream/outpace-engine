@@ -19,6 +19,7 @@
 //! source for the bundles imported with `outpace descriptors import`. They are checked the same
 //! way and carry the provenance `bundle`.
 
+use crate::key_names::unix_now;
 use ace_resolve::down::{DownMemory, Remembered, Timings};
 use ace_resolve::record::{Claim, PayloadRules, RecordSet, ACESTREAM_TRANSPORT};
 use ace_resolve::{
@@ -466,12 +467,6 @@ impl fmt::Debug for Resolvers {
             .field("resolvers", &self.list.len())
             .finish_non_exhaustive()
     }
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
 }
 
 impl Resolvers {
