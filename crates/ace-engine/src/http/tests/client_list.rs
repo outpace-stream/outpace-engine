@@ -5,7 +5,7 @@ use axum::extract::connect_info::ConnectInfo;
 use std::net::SocketAddr;
 
 fn from(path: &str, peer: Option<&str>) -> Request<Body> {
-    let mut request = Request::get(path).body(Body::empty()).unwrap();
+    let mut request = get_request(path, None);
     if let Some(peer) = peer {
         let peer: SocketAddr = peer.parse().unwrap();
         request.extensions_mut().insert(ConnectInfo(peer));
@@ -16,7 +16,7 @@ fn from(path: &str, peer: Option<&str>) -> Request<Body> {
 async fn json_at(app: &Router, path: &str) -> serde_json::Value {
     let response = app.clone().oneshot(from(path, None)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK, "{path}");
-    serde_json::from_str(&body_text(response).await).unwrap()
+    response_json(response).await
 }
 
 /// The `clients` count must equal the list length below the cap.
@@ -188,7 +188,7 @@ async fn compat_playback_lists_the_address_of_the_request_that_streams() {
         ))
         .await
         .unwrap();
-    let minted: serde_json::Value = serde_json::from_str(&body_text(minted).await).unwrap();
+    let minted: serde_json::Value = response_json(minted).await;
     let playback_path = minted["response"]["playback_url"]
         .as_str()
         .unwrap()

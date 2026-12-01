@@ -7,12 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 async fn get(app: &Router, path: &str) -> Response {
     app.clone()
-        .oneshot(
-            Request::get(path)
-                .header(header::HOST, "player.example.test:8080")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request(path, Some("player.example.test:8080")))
         .await
         .unwrap()
 }
@@ -20,9 +15,7 @@ async fn get(app: &Router, path: &str) -> Response {
 async fn bytes(response: Response) -> Bytes {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .unwrap()
+    response_bytes(response).await
 }
 
 async fn json_body(response: Response) -> serde_json::Value {

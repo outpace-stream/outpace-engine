@@ -357,15 +357,7 @@ fn stalled_hls_state() -> AppState {
 }
 
 async fn mint_stalled_hls(app: &Router, id: &str) -> (String, String, String) {
-    let start = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/manifest.m3u8?infohash={id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let start = send_get(app, format!("/ace/manifest.m3u8?infohash={id}")).await;
     assert_eq!(start.status(), StatusCode::FOUND);
     let playback = start.headers()[header::LOCATION]
         .to_str()
@@ -397,10 +389,37 @@ fn spawn_stalled_hls_request(
     })
 }
 
-async fn response_bytes(response: Response) -> Bytes {
-    axum::body::to_bytes(response.into_body(), 1 << 20)
+/// An empty-bodied `GET` request, with no `Host` header unless one is given.
+fn get_request<U>(uri: U, host: Option<&str>) -> Request<Body>
+where
+    U: TryInto<axum::http::Uri>,
+    U::Error: Into<axum::http::Error>,
+{
+    let mut request = Request::get(uri);
+    if let Some(host) = host {
+        request = request.header(axum::http::header::HOST, host);
+    }
+    request.body(Body::empty()).unwrap()
+}
+
+/// Sends an empty-bodied `GET` with no `Host` header through a clone of `app`.
+async fn send_get<U>(app: &Router, uri: U) -> Response
+where
+    U: TryInto<axum::http::Uri>,
+    U::Error: Into<axum::http::Error>,
+{
+    app.clone().oneshot(get_request(uri, None)).await.unwrap()
+}
+
+/// Reads at most `limit` body bytes; a larger body fails the test.
+async fn response_bytes_limited(response: Response, limit: usize) -> Bytes {
+    axum::body::to_bytes(response.into_body(), limit)
         .await
         .unwrap()
+}
+
+async fn response_bytes(response: Response) -> Bytes {
+    response_bytes_limited(response, 1 << 20).await
 }
 
 async fn response_text(response: Response) -> String {
@@ -408,13 +427,26 @@ async fn response_text(response: Response) -> String {
     String::from_utf8(body.to_vec()).unwrap()
 }
 
+async fn response_json(response: Response) -> serde_json::Value {
+    serde_json::from_slice(&response_bytes(response).await).unwrap()
+}
+
+async fn response_json_limited(response: Response, limit: usize) -> serde_json::Value {
+    serde_json::from_slice(&response_bytes_limited(response, limit).await).unwrap()
+}
+
 async fn wait_for_hls_playlist(app: &Router, path: &str) -> String {
+    poll_hls_playlist(app, path, None).await
+}
+
+async fn wait_for_hls_playlist_with_host(app: &Router, path: &str, host: &str) -> String {
+    poll_hls_playlist(app, path, Some(host)).await
+}
+
+/// Polls `path` until the playlist lists a segment; every poll must be `200 OK`.
+async fn poll_hls_playlist(app: &Router, path: &str, host: Option<&str>) -> String {
     for _ in 0..50 {
-        let response = app
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = app.clone().oneshot(get_request(path, host)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let playlist = response_text(response).await;
         if playlist.contains(".ts") {
@@ -441,35 +473,6 @@ fn playlist_segment_uri(playlist: &str) -> &str {
         .lines()
         .find(|line| line.ends_with(".ts"))
         .expect("playlist segment")
-}
-
-async fn wait_for_hls_playlist_with_host(app: &Router, path: &str, host: &str) -> String {
-    for _ in 0..50 {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(path)
-                    .header(axum::http::header::HOST, host)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let playlist = response_text(response).await;
-        if playlist.contains(".ts") {
-            return playlist;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    panic!("HLS packager did not produce a segment");
-}
-
-async fn body_text(resp: Response) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    String::from_utf8(bytes.to_vec()).unwrap()
 }
 
 mod private_policy;

@@ -107,7 +107,7 @@ pub fn engine_id(id: &str) -> Result<String, &'static str> {
         .ok_or("a key name is key:<64 hex>[/<label>], with a lowercase label")
 }
 
-/// The current Unix time in seconds.
+/// The current Unix time in whole seconds, or 0 when the system clock is before the epoch.
 pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

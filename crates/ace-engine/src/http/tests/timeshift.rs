@@ -31,20 +31,13 @@ fn history_state_with(history: crate::config::HlsHistoryConfig) -> AppState {
     state
 }
 
-async fn request(app: &Router, path: &str) -> Response {
-    app.clone()
-        .oneshot(Request::get(path).body(Body::empty()).unwrap())
-        .await
-        .unwrap()
-}
-
 async fn json_request(app: &Router, path: &str) -> serde_json::Value {
-    let response = request(app, path).await;
+    let response = send_get(app, path).await;
     assert_eq!(response.status(), StatusCode::OK);
     if path.starts_with("/ace/cmd/") {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     }
-    serde_json::from_slice(&response_bytes(response).await).unwrap()
+    response_json(response).await
 }
 
 fn local_path(url: &str) -> &str {
@@ -99,7 +92,7 @@ async fn replay_is_finite_generation_scoped_and_independent_of_other_viewers() {
     assert_eq!(seek["response"]["view"]["mode"], "replay");
     assert_eq!(seek["response"]["reload_required"], true);
     let replay = local_path(seek["response"]["playback_url"].as_str().unwrap());
-    let playlist = response_text(request(&app, replay).await).await;
+    let playlist = response_text(send_get(&app, replay).await).await;
     assert!(playlist.contains("#EXT-X-ENDLIST"));
     let first = seek["response"]["view"]["snapshot"]["first_seq"]
         .as_u64()
@@ -108,27 +101,30 @@ async fn replay_is_finite_generation_scoped_and_independent_of_other_viewers() {
         .as_u64()
         .unwrap();
     assert_eq!(
-        request(&app, playlist_segment_path(&playlist))
+        send_get(&app, playlist_segment_path(&playlist))
             .await
             .status(),
         StatusCode::OK
     );
     assert_eq!(
-        request(&app, &format!("/ace/tc/{token_a}/1/{}.ts", last + 1))
+        send_get(&app, &format!("/ace/tc/{token_a}/1/{}.ts", last + 1))
             .await
             .status(),
         StatusCode::NOT_FOUND
     );
     if first > 0 {
         assert_eq!(
-            request(&app, &format!("/ace/tc/{token_a}/1/{}.ts", first - 1))
+            send_get(&app, &format!("/ace/tc/{token_a}/1/{}.ts", first - 1))
                 .await
                 .status(),
             StatusCode::NOT_FOUND
         );
     }
-    assert_eq!(request(&app, &live_a).await.status(), StatusCode::GONE);
-    assert_eq!(request(&app, &old_segment).await.status(), StatusCode::GONE);
+    assert_eq!(send_get(&app, &live_a).await.status(), StatusCode::GONE);
+    assert_eq!(
+        send_get(&app, &old_segment).await.status(),
+        StatusCode::GONE
+    );
     let other = wait_for_hls_playlist(&app, &live_b).await;
     assert!(!other.contains("#EXT-X-ENDLIST"));
     let other_first = other
@@ -153,7 +149,7 @@ async fn replay_is_finite_generation_scoped_and_independent_of_other_viewers() {
         )
         .await;
         assert!(!failed["error"].is_null(), "{failed}");
-        assert_eq!(request(&app, replay).await.status(), StatusCode::OK);
+        assert_eq!(send_get(&app, replay).await.status(), StatusCode::OK);
     }
     let stale = json_request(
         &app,
@@ -161,7 +157,7 @@ async fn replay_is_finite_generation_scoped_and_independent_of_other_viewers() {
     )
     .await;
     assert!(!stale["error"].is_null());
-    assert_eq!(request(&app, replay).await.status(), StatusCode::OK);
+    assert_eq!(send_get(&app, replay).await.status(), StatusCode::OK);
 
     let live = json_request(
         &app,
@@ -171,15 +167,18 @@ async fn replay_is_finite_generation_scoped_and_independent_of_other_viewers() {
     assert!(live["error"].is_null(), "{live}");
     assert_eq!(live["response"]["view"]["generation"], 2);
     assert_eq!(live["response"]["view"]["mode"], "live");
-    assert_eq!(request(&app, replay).await.status(), StatusCode::GONE);
+    assert_eq!(send_get(&app, replay).await.status(), StatusCode::GONE);
     let resumed = local_path(live["response"]["playback_url"].as_str().unwrap());
-    assert!(!response_text(request(&app, resumed).await)
+    assert!(!response_text(send_get(&app, resumed).await)
         .await
         .contains("#EXT-X-ENDLIST"));
-    assert_eq!(request(&app, &live_a).await.status(), StatusCode::GONE);
+    assert_eq!(send_get(&app, &live_a).await.status(), StatusCode::GONE);
     json_request(&app, &format!("{command_a}?method=stop")).await;
-    assert_eq!(request(&app, resumed).await.status(), StatusCode::NOT_FOUND);
-    assert_eq!(request(&app, &live_b).await.status(), StatusCode::OK);
+    assert_eq!(
+        send_get(&app, resumed).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(send_get(&app, &live_b).await.status(), StatusCode::OK);
     assert_eq!(
         manager.get("hlsfix", ID).await.unwrap().subscriber_count(),
         1
@@ -201,7 +200,7 @@ async fn disabled_history_and_raw_ts_never_claim_an_archive() {
     assert_eq!(status["response"]["utc_seek"], false);
     let seek = json_request(&app, &format!("{command}?method=timeshift_seek&back=10")).await;
     assert!(!seek["error"].is_null());
-    assert_eq!(request(&app, &live).await.status(), StatusCode::OK);
+    assert_eq!(send_get(&app, &live).await.status(), StatusCode::OK);
 
     let raw = json_request(&app, &format!("/ace/getstream?infohash={ID}&format=json")).await;
     let raw_command = local_path(raw["response"]["command_url"].as_str().unwrap());
@@ -258,7 +257,7 @@ async fn absolute_seek_stays_on_its_media_position_and_rejects_ambiguous_command
     assert_eq!(snapshot.start_ms, old_snapshot.start_ms);
     assert_eq!(snapshot.first_seq, old_snapshot.first_seq);
     assert!(snapshot.end_ms > old_snapshot.end_ms);
-    assert_eq!(request(&app, old_url).await.status(), StatusCode::GONE);
+    assert_eq!(send_get(&app, old_url).await.status(), StatusCode::GONE);
     let replay = local_path(second["response"]["playback_url"].as_str().unwrap());
 
     for query in [
@@ -300,8 +299,8 @@ async fn absolute_seek_stays_on_its_media_position_and_rejects_ambiguous_command
         assert_eq!(unchanged.generation, current.generation);
         assert_eq!(unchanged.history, current.history);
     }
-    assert_eq!(request(&app, replay).await.status(), StatusCode::OK);
-    assert_eq!(request(&app, &other_live).await.status(), StatusCode::OK);
+    assert_eq!(send_get(&app, replay).await.status(), StatusCode::OK);
+    assert_eq!(send_get(&app, &other_live).await.status(), StatusCode::OK);
     let other = leases.hls_view(ID, &other_token).unwrap().0;
     assert_eq!(other.generation, 0);
     assert!(other.history.is_none());
@@ -363,13 +362,13 @@ async fn view_commit_is_compare_and_swap_and_source_replacement_fenced() {
     .await
     .unwrap();
     assert_eq!(
-        request(&app, &format!("/ace/t/{ID}/{token}/1.m3u8"))
+        send_get(&app, &format!("/ace/t/{ID}/{token}/1.m3u8"))
             .await
             .status(),
         StatusCode::GONE
     );
     assert_eq!(
-        request(&app, &format!("/ace/tc/{token}/1/{first_seq}.ts"))
+        send_get(&app, &format!("/ace/tc/{token}/1/{first_seq}.ts"))
             .await
             .status(),
         StatusCode::GONE
@@ -412,9 +411,9 @@ async fn pruned_replay_returns_gone_without_switching_to_live() {
     })
     .await
     .unwrap();
-    assert_eq!(request(&app, replay).await.status(), StatusCode::GONE);
+    assert_eq!(send_get(&app, replay).await.status(), StatusCode::GONE);
     assert_eq!(
-        request(
+        send_get(
             &app,
             &format!("/ace/tc/{token}/1/{}.ts", snapshot.first_seq)
         )

@@ -65,15 +65,9 @@ async fn native_protection_refusals_preserve_policy_text_before_source_work() {
             format!("/vod/fixture/{id}/manifest.m3u8"),
             format!("/vod/fixture/{id}/seg/0.ts"),
         ] {
-            let response = app
-                .clone()
-                .oneshot(Request::get(&path).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
+            let response = send_get(&app, &path).await;
             let status = response.status();
-            let body = axum::body::to_bytes(response.into_body(), 1024)
-                .await
-                .unwrap();
+            let body = response_bytes_limited(response, 1024).await;
             observed.push((
                 path.clone(),
                 status,
@@ -253,13 +247,17 @@ async fn url_protection_preparation_refuses_raw_and_disk_without_leases_or_opens
                 hls_as_ts: None,
                 broadcasts: None,
             };
-            let response = URL_DESCRIPTOR_BYTES.scope(
-                crate::ace_provider::test_support::protection_vod_bytes(premium, disk),
-                router(state).oneshot(Request::get("/ace/getstream?format=json&url=https%3A%2F%2Fexample.invalid%2Fsynthetic").body(Body::empty()).unwrap()),
-            ).await.unwrap();
-            let body = axum::body::to_bytes(response.into_body(), 4096)
+            let response = URL_DESCRIPTOR_BYTES
+                .scope(
+                    crate::ace_provider::test_support::protection_vod_bytes(premium, disk),
+                    router(state).oneshot(get_request(
+                        "/ace/getstream?format=json&url=https%3A%2F%2Fexample.invalid%2Fsynthetic",
+                        None,
+                    )),
+                )
                 .await
                 .unwrap();
+            let body = response_bytes_limited(response, 4096).await;
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["response"], serde_json::Value::Null);
             assert_eq!(

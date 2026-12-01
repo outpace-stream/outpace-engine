@@ -238,10 +238,7 @@ async fn ace_getstream_content_id_returns_a_playback_url_that_streams() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let json: serde_json::Value = response_json(resp).await;
     assert_eq!(json["error"], serde_json::Value::Null);
     assert_eq!(json["response"]["is_live"], 1);
     assert_eq!(json["response"]["is_encrypted"], 0);
@@ -258,11 +255,7 @@ async fn ace_getstream_content_id_returns_a_playback_url_that_streams() {
     assert!(playback_path.starts_with(&format!("/ace/r/cid:{content_id}/")));
     // Keep `app` alive while reading, as in the clean `/streams` tests: the test
     // manager owns the live session.
-    let media = app
-        .clone()
-        .oneshot(Request::get(playback_path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let media = send_get(&app, playback_path).await;
     assert_eq!(media.status(), StatusCode::OK);
     assert_eq!(media.headers()[header::CONTENT_TYPE], "video/mp2t");
     assert!(!media.headers().contains_key("icy-name"));
@@ -317,12 +310,7 @@ async fn acexy_id_json_handshake_accepts_typed_response_and_returned_lifecycle_u
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let envelope: AcexyEnvelope = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let envelope: AcexyEnvelope = serde_json::from_slice(&response_bytes(response).await).unwrap();
     assert!(envelope.error.is_none());
     assert_eq!(envelope.response.infohash, id);
     assert_eq!(envelope.response.client_session_id, -1);
@@ -335,11 +323,8 @@ async fn acexy_id_json_handshake_accepts_typed_response_and_returned_lifecycle_u
         .playback_url
         .strip_prefix("http://localhost:6900")
         .unwrap();
-    let mut playback = app
-        .clone()
-        .oneshot(Request::get(playback_path).body(Body::empty()).unwrap())
+    let mut playback = send_get(&app, playback_path)
         .await
-        .unwrap()
         .into_body()
         .into_data_stream();
     assert_eq!(playback.next().await.unwrap().unwrap()[0], 0x47);
@@ -349,18 +334,9 @@ async fn acexy_id_json_handshake_accepts_typed_response_and_returned_lifecycle_u
         .stat_url
         .strip_prefix("http://localhost:6900")
         .unwrap();
-    let stat = app
-        .clone()
-        .oneshot(Request::get(stat_path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let stat = send_get(&app, stat_path).await;
     assert_eq!(stat.status(), StatusCode::OK);
-    let stat: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(stat.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let stat: serde_json::Value = response_json(stat).await;
     assert_eq!(stat["error"], serde_json::Value::Null);
     assert_eq!(stat["response"]["status"], "dl");
 
@@ -371,19 +347,13 @@ async fn acexy_id_json_handshake_accepts_typed_response_and_returned_lifecycle_u
         .unwrap();
     // The public Android SDK appends `api_version=2` to its stop command.
     let stop = app
-        .oneshot(
-            Request::get(format!("{command_path}?method=stop&api_version=2"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request(
+            format!("{command_path}?method=stop&api_version=2"),
+            None,
+        ))
         .await
         .unwrap();
-    let stop: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(stop.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let stop: serde_json::Value = response_json(stop).await;
     assert_eq!(stop["response"], "ok");
     assert_eq!(stop["error"], serde_json::Value::Null);
 }
@@ -391,20 +361,14 @@ async fn acexy_id_json_handshake_accepts_typed_response_and_returned_lifecycle_u
 #[tokio::test]
 async fn ace_getstream_malformed_json_id_returns_error_envelope() {
     let response = router(ace_compat_state(0))
-        .oneshot(
-            Request::get("/ace/getstream?id=bad&format=json&pid=synthetic-pid")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request(
+            "/ace/getstream?id=bad&format=json&pid=synthetic-pid",
+            None,
+        ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let json: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let json: serde_json::Value = response_json(response).await;
     assert_eq!(json["response"], serde_json::Value::Null);
     assert!(json["error"]
         .as_str()
@@ -426,7 +390,7 @@ async fn ace_compat_playback_and_control_routes_are_gated_off_by_default() {
         "/webui/api/service?method=get_version".into(),
     ] {
         let response = router(fixture_state(0))
-            .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+            .oneshot(get_request(&path, None))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
@@ -441,15 +405,11 @@ async fn ace_getstream_without_format_directly_streams_legacy_id_as_mpegts() {
     let manager = state.manager.clone();
     let app = router(state);
 
-    let response = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/getstream?id={content_id}&use_api_events=1"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = send_get(
+        &app,
+        format!("/ace/getstream?id={content_id}&use_api_events=1"),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp2t");
     assert!(!response.headers().contains_key("icy-name"));
@@ -488,40 +448,23 @@ async fn ace_direct_and_json_playback_share_source_and_disconnect_independently(
         broadcasts: None,
     });
 
-    let minted = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/getstream?format=json&infohash={infohash}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let minted = axum::body::to_bytes(minted.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let minted: serde_json::Value = serde_json::from_slice(&minted).unwrap();
+    let minted = send_get(
+        &app,
+        format!("/ace/getstream?format=json&infohash={infohash}"),
+    )
+    .await;
+    let minted: serde_json::Value = response_json(minted).await;
     let playback_path = minted["response"]["playback_url"]
         .as_str()
         .unwrap()
         .strip_prefix("http://127.0.0.1:6878")
         .unwrap();
-    let mut json_body = app
-        .clone()
-        .oneshot(Request::get(playback_path).body(Body::empty()).unwrap())
+    let mut json_body = send_get(&app, playback_path)
         .await
-        .unwrap()
         .into_body()
         .into_data_stream();
-    let mut direct_body = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/getstream?infohash={infohash}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+    let mut direct_body = send_get(&app, format!("/ace/getstream?infohash={infohash}"))
         .await
-        .unwrap()
         .into_body()
         .into_data_stream();
 
@@ -559,16 +502,9 @@ async fn ace_direct_and_json_playback_share_source_and_disconnect_independently(
 #[tokio::test]
 async fn ace_getstream_errors_are_deterministic_and_do_not_start_sources() {
     async fn get_json(app: &Router, path: &str) -> serde_json::Value {
-        let response = app
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = send_get(app, path).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        serde_json::from_slice(&body).unwrap()
+        response_json(response).await
     }
 
     let state = ace_compat_state(0);
@@ -613,11 +549,10 @@ async fn ace_direct_start_failure_revokes_its_hidden_lease() {
         broadcasts: None,
     });
     let response = app
-        .oneshot(
-            Request::get("/ace/getstream?infohash=0123456789abcdef0123456789abcdef01234567")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request(
+            "/ace/getstream?infohash=0123456789abcdef0123456789abcdef01234567",
+            None,
+        ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -685,11 +620,7 @@ async fn ace_playback_start_failures_are_distinct_from_unregistered_network() {
         let path = format!("/ace/r/0123456789abcdef0123456789abcdef01234567/{token}");
         // A failed start must preserve the lease so the same playback URL can be retried.
         for _ in 0..2 {
-            let response = app
-                .clone()
-                .oneshot(Request::get(&path).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
+            let response = send_get(&app, &path).await;
             assert_eq!(response.status(), status, "{key}");
             if !reason.is_empty() {
                 assert_eq!(
@@ -753,7 +684,7 @@ async fn ace_playback_start_failures_are_distinct_from_unregistered_network() {
         if status == StatusCode::SERVICE_UNAVAILABLE {
             assert_eq!(response.headers()[header::RETRY_AFTER], "1");
         }
-        let body: serde_json::Value = serde_json::from_str(&response_text(response).await).unwrap();
+        let body: serde_json::Value = response_json(response).await;
         assert_eq!(body["error"]["code"], code, "{key}: {body}");
         assert_eq!(body["error"]["category"], category, "{key}: {body}");
         let message = body["error"]["message"].as_str().unwrap();
@@ -800,11 +731,7 @@ async fn ace_playback_unknown_or_expired_tokens_and_networks_still_return_404() 
         format!("/ace/r/{id}/expired"),
         format!("/ace/r/89abcdef0123456789abcdef0123456789abcdef/{token}"),
     ] {
-        let response = app
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = send_get(&app, path).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(response_bytes(response).await.is_empty());
     }
@@ -815,11 +742,7 @@ async fn ace_playback_unknown_or_expired_tokens_and_networks_still_return_404() 
         state.networks = networks;
         state.manager = StreamManager::new(ProviderRegistry::new());
         let response = router(state.clone())
-            .oneshot(
-                Request::get(format!("/ace/r/{id}/{token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(get_request(format!("/ace/r/{id}/{token}"), None))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -833,21 +756,12 @@ async fn ace_getstream_mints_distinct_enforced_tokens() {
     let app = router(ace_compat_state(0));
     let mut tokens = Vec::new();
     for _ in 0..2 {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(format!(
-                    "/ace/getstream?format=json&content_id={content_id}"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let response = send_get(
+            &app,
+            format!("/ace/getstream?format=json&content_id={content_id}"),
+        )
+        .await;
+        let value: serde_json::Value = response_json(response).await;
         tokens.push(
             value["response"]["playback_session_id"]
                 .as_str()
@@ -859,15 +773,7 @@ async fn ace_getstream_mints_distinct_enforced_tokens() {
     assert_eq!(tokens[0].len(), 64);
     assert!(!tokens[0].contains(content_id));
 
-    let playback = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/r/cid:{content_id}/invalid"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let playback = send_get(&app, format!("/ace/r/cid:{content_id}/invalid")).await;
     assert_eq!(playback.status(), StatusCode::NOT_FOUND);
     for path in [
         format!("/ace/stat/cid:{content_id}/invalid"),
@@ -875,15 +781,8 @@ async fn ace_getstream_mints_distinct_enforced_tokens() {
         format!("/ace/cmd/cid:{content_id}/invalid?method=pause"),
         format!("/ace/cmd/cid:{content_id}/invalid"),
     ] {
-        let response = app
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let response = send_get(&app, path).await;
+        let value: serde_json::Value = response_json(response).await;
         assert_eq!(value["response"], serde_json::Value::Null);
         assert_eq!(value["error"], "invalid or expired playback session");
     }
@@ -897,31 +796,19 @@ async fn active_ace_playback_ends_at_its_lease_deadline() {
     let manager = state.manager.clone();
     state.ace_sessions = Arc::new(AceSessionStore::new(Duration::from_millis(30), 4));
     let app = router(state);
-    let minted = app
-        .clone()
-        .oneshot(
-            Request::get(format!(
-                "/ace/getstream?format=json&content_id={content_id}"
-            ))
-            .body(Body::empty())
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = axum::body::to_bytes(minted.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let minted: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let minted = send_get(
+        &app,
+        format!("/ace/getstream?format=json&content_id={content_id}"),
+    )
+    .await;
+    let minted: serde_json::Value = response_json(minted).await;
     let path = minted["response"]["playback_url"]
         .as_str()
         .unwrap()
         .strip_prefix("http://127.0.0.1:6878")
         .unwrap()
         .to_owned();
-    let playback = app
-        .oneshot(Request::get(path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let playback = app.oneshot(get_request(path, None)).await.unwrap();
     let mut body = playback.into_body().into_data_stream();
     assert_eq!(
         manager
@@ -953,34 +840,18 @@ async fn ace_stat_and_stop_track_content_id_session() {
     let state = ace_compat_state(0);
     let manager = state.manager.clone();
     let app = router(state);
-    let minted = app
-        .clone()
-        .oneshot(
-            Request::get(format!(
-                "/ace/getstream?format=json&content_id={content_id}"
-            ))
-            .body(Body::empty())
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = axum::body::to_bytes(minted.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let minted: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let minted = send_get(
+        &app,
+        format!("/ace/getstream?format=json&content_id={content_id}"),
+    )
+    .await;
+    let minted: serde_json::Value = response_json(minted).await;
     let token = minted["response"]["playback_session_id"].as_str().unwrap();
     let stat_path = format!("/ace/stat/cid:{content_id}/{token}");
     // The first poll starts the source in the background and reports start-up.
-    let idle = app
-        .clone()
-        .oneshot(Request::get(&stat_path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let idle = send_get(&app, &stat_path).await;
     assert_eq!(idle.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(idle.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let json: serde_json::Value = response_json(idle).await;
     assert_eq!(json["error"], serde_json::Value::Null);
     assert_eq!(json["response"]["status"], "prebuf");
     assert_eq!(json["response"]["infohash"], content_id);
@@ -989,30 +860,15 @@ async fn ace_stat_and_stop_track_content_id_session() {
         json!({ "title": null, "bitrate": null, "categories": [] })
     );
 
-    let media = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/r/cid:{content_id}/{token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let media = send_get(&app, format!("/ace/r/cid:{content_id}/{token}")).await;
     assert_eq!(media.status(), StatusCode::OK);
     let mut stream = media.into_body().into_data_stream();
     let first = stream.next().await.unwrap().unwrap();
     assert_eq!(first[0], 0x47);
 
-    let running = app
-        .clone()
-        .oneshot(Request::get(&stat_path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let running = send_get(&app, &stat_path).await;
     assert_eq!(running.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(running.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let json: serde_json::Value = response_json(running).await;
     assert_eq!(json["error"], serde_json::Value::Null);
     assert_eq!(json["response"]["status"], "dl");
     assert_eq!(json["response"]["peers"], 1);
@@ -1023,18 +879,14 @@ async fn ace_stat_and_stop_track_content_id_session() {
     assert!(json["response"]["downloaded"].as_u64().unwrap() > 0);
 
     let stop = app
-        .oneshot(
-            Request::get(format!("/ace/cmd/cid:{content_id}/{token}?method=stop"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request(
+            format!("/ace/cmd/cid:{content_id}/{token}?method=stop"),
+            None,
+        ))
         .await
         .unwrap();
     assert_eq!(stop.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(stop.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let json: serde_json::Value = response_json(stop).await;
     assert_eq!(json["error"], serde_json::Value::Null);
     assert_eq!(json["response"], "ok");
     assert!(
@@ -1068,19 +920,8 @@ async fn ace_stop_isolates_two_compat_clients_and_preserves_native_consumer() {
     });
 
     async fn mint(app: &Router, id: &str) -> serde_json::Value {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(format!("/ace/getstream?format=json&infohash={id}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        serde_json::from_slice(&body).unwrap()
+        let response = send_get(app, format!("/ace/getstream?format=json&infohash={id}")).await;
+        response_json(response).await
     }
     let a = mint(&app, id).await;
     let b = mint(&app, id).await;
@@ -1100,29 +941,10 @@ async fn ace_stop_isolates_two_compat_clients_and_preserves_native_consumer() {
         .strip_prefix("http://127.0.0.1:6878")
         .unwrap();
 
-    let mut body_a = app
-        .clone()
-        .oneshot(Request::get(a_path).body(Body::empty()).unwrap())
+    let mut body_a = send_get(&app, a_path).await.into_body().into_data_stream();
+    let mut body_b = send_get(&app, b_path).await.into_body().into_data_stream();
+    let mut native = send_get(&app, format!("/streams/fix/{id}.ts"))
         .await
-        .unwrap()
-        .into_body()
-        .into_data_stream();
-    let mut body_b = app
-        .clone()
-        .oneshot(Request::get(b_path).body(Body::empty()).unwrap())
-        .await
-        .unwrap()
-        .into_body()
-        .into_data_stream();
-    let mut native = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/streams/fix/{id}.ts"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap()
         .into_body()
         .into_data_stream();
     assert!(body_a.next().await.transpose().unwrap().is_some());
@@ -1130,15 +952,7 @@ async fn ace_stop_isolates_two_compat_clients_and_preserves_native_consumer() {
     assert!(native.next().await.transpose().unwrap().is_some());
     assert_eq!(manager.get("fix", id).await.unwrap().subscriber_count(), 3);
 
-    let stopped = app
-        .clone()
-        .oneshot(
-            Request::get(format!("{stop_a}?method=stop"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let stopped = send_get(&app, format!("{stop_a}?method=stop")).await;
     assert_eq!(stopped.status(), StatusCode::OK);
     assert!(body_a.next().await.is_none(), "stopped client A must close");
     assert_eq!(manager.get("fix", id).await.unwrap().subscriber_count(), 2);
@@ -1238,7 +1052,7 @@ async fn measured_stats_schema_reports_units_positions_and_null_timestamps() {
     assert_eq!(pos.get("first_ts"), Some(&serde_json::Value::Null));
     assert_eq!(pos.get("last_ts"), Some(&serde_json::Value::Null));
     let response = stream_status(State(st), Path(("fix".into(), "stats".into()))).await;
-    let native: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+    let native: serde_json::Value = response_json(response).await;
     assert_eq!(native["bitrate"], 12288);
     assert!(pos.get("buffer_complete").is_none());
     let mut expected_native = pos.clone();
@@ -1269,7 +1083,7 @@ async fn native_stats_serializes_missing_recovery_as_null() {
     st.manager = StreamManager::new(registry);
     let _session = st.manager.get_or_start("fix", "stats").await.unwrap();
     let response = stream_status(State(st), Path(("fix".into(), "stats".into()))).await;
-    let native: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+    let native: serde_json::Value = response_json(response).await;
     assert_eq!(native.get("recovery"), Some(&serde_json::Value::Null));
     assert_eq!(native.get("lag"), Some(&serde_json::Value::Null));
 }
@@ -1310,43 +1124,23 @@ async fn admission_compat_errors_lazy_negotiation_and_service_status() {
         format!("/ace/getstream?infohash={id}"),
         format!("/ace/manifest.m3u8?infohash={id}"),
     ] {
-        let response = app
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = send_get(&app, path).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()["retry-after"], "1");
     }
-    let response = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/manifest.m3u8?format=json&infohash={id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), 10000)
-        .await
-        .unwrap();
+    let response = send_get(
+        &app,
+        format!("/ace/manifest.m3u8?format=json&infohash={id}"),
+    )
+    .await;
+    let body = response_bytes_limited(response, 10000).await;
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         value,
         json!({"response": null, "error": "session capacity reached"})
     );
-    let response = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/getstream?format=json&infohash={id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), 10000)
-        .await
-        .unwrap();
+    let response = send_get(&app, format!("/ace/getstream?format=json&infohash={id}")).await;
+    let body = response_bytes_limited(response, 10000).await;
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(
         value["error"].is_null(),
@@ -1357,24 +1151,14 @@ async fn admission_compat_errors_lazy_negotiation_and_service_status() {
         .unwrap()
         .strip_prefix("http://127.0.0.1:6878")
         .unwrap();
-    let response = app
-        .clone()
-        .oneshot(Request::get(playback).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let response = send_get(&app, playback).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()["retry-after"], "1");
     let response = app
-        .oneshot(
-            Request::get("/webui/api/service?method=get_status")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/webui/api/service?method=get_status", None))
         .await
         .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), 10000)
-        .await
-        .unwrap();
+    let body = response_bytes_limited(response, 10000).await;
     let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["result"]["occupied_sessions"], 1);
     assert_eq!(value["result"]["max_sessions"], 1);
@@ -1472,26 +1256,19 @@ async fn stopping_pending_playback_ends_its_request_and_spares_another_viewer() 
     let app = router(state.clone());
     let request = |token: &str| {
         Box::pin(
-            app.clone().oneshot(
-                Request::get(format!("/ace/r/{id}/{token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            ),
+            app.clone()
+                .oneshot(get_request(format!("/ace/r/{id}/{token}"), None)),
         )
     };
     let mut first = request(&stopped);
     let mut second = request(&surviving);
     wait_for_first_open(&mut [&mut first, &mut second], &opens).await;
 
-    let response = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/cmd/{id}/{stopped}?method=stop&api_version=2"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = send_get(
+        &app,
+        format!("/ace/cmd/{id}/{stopped}?method=stop&api_version=2"),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::OK);
     // The stopped viewer is answered while the provider open is still pending.
     let response = tokio::time::timeout(Duration::from_secs(1), first)
@@ -1523,8 +1300,7 @@ async fn assert_pending_playback_expires(direct: bool) {
         let token = state.ace_sessions.mint(id.into(), id.into());
         format!("/ace/r/{id}/{token}")
     };
-    let mut request =
-        Box::pin(router(state.clone()).oneshot(Request::get(path).body(Body::empty()).unwrap()));
+    let mut request = Box::pin(router(state.clone()).oneshot(get_request(path, None)));
     wait_for_first_open(&mut [&mut request], &opens).await;
     tokio::time::advance(Duration::from_secs(2)).await;
     let response = tokio::time::timeout(Duration::from_secs(1), request)
@@ -1560,11 +1336,7 @@ async fn expired_pending_direct_playback_removes_its_hidden_lease() {
     state.ace_sessions = Arc::new(AceSessionStore::new(Duration::from_millis(100), 8));
     let id = "0123456789abcdef0123456789abcdef01234567";
     let mut request = Box::pin(
-        router(state.clone()).oneshot(
-            Request::get(format!("/ace/getstream?infohash={id}"))
-                .body(Body::empty())
-                .unwrap(),
-        ),
+        router(state.clone()).oneshot(get_request(format!("/ace/getstream?infohash={id}"), None)),
     );
     wait_for_first_open(&mut [&mut request], &opens).await;
     assert_eq!(state.ace_sessions.active_count(), 1);

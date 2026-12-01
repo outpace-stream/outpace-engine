@@ -1,6 +1,7 @@
 //! One shared download per stream, fanned out to many subscribers via a broadcast channel.
 //! Exactly one [`TsSource`] is pulled regardless of how many clients are attached.
 
+use crate::key_names::unix_now;
 use crate::provider::{SourceStats, StatsHandle, TsSource};
 use ace_swarm::types::StreamMetadata;
 use bytes::Bytes;
@@ -153,12 +154,6 @@ fn coarse_monotonic_ms() -> u64 {
     }
     let origin = FALLBACK_ORIGIN.get_or_init(std::time::Instant::now);
     u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// A subscription that removes its client entry (and so decrements the live subscriber

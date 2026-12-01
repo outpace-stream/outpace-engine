@@ -45,10 +45,7 @@ async fn error_json(response: axum::response::Response) -> (StatusCode, Value) {
         response.headers().get(CONTENT_TYPE).unwrap(),
         "application/json"
     );
-    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    (status, serde_json::from_slice(&body).unwrap())
+    (status, response_json(response).await)
 }
 
 fn ts_body_for_one_piece() -> Vec<u8> {
@@ -358,15 +355,7 @@ async fn pull206_source_api_contract_get_never_mints_and_unknown_detach_is_idemp
     let registry = app_state.broadcasts.as_ref().unwrap().registry.clone();
     let app = router(app_state);
 
-    let response = app
-        .clone()
-        .oneshot(
-            Request::get("/broadcast/not-created/source")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = send_get(&app, "/broadcast/not-created/source").await;
     let (status, body) = error_json(response).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body, json!({"error":{"code":"source_not_found"}}));
@@ -402,11 +391,7 @@ async fn pull206_source_api_contract_validates_name_before_disabled_state() {
     assert_eq!(body, json!({"error":{"code":"invalid_name"}}));
 
     let response = app
-        .oneshot(
-            Request::get("/broadcast/valid-name/source")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/broadcast/valid-name/source", None))
         .await
         .unwrap();
     let (status, body) = error_json(response).await;
@@ -427,21 +412,14 @@ async fn pull206_source_api_contract_preserves_raw_and_descriptor_success_shapes
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let value: Value = serde_json::from_slice(&body).unwrap();
+    let value: Value = response_json(response).await;
     assert_eq!(value["name"], "source-compat");
     assert!(value["content_id"].as_str().is_some());
     assert!(value["infohash"].as_str().is_some());
     assert!(value.get("source").is_none());
 
     let response = app
-        .oneshot(
-            Request::get("/broadcast/source-compat")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/broadcast/source-compat", None))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -449,9 +427,7 @@ async fn pull206_source_api_contract_preserves_raw_and_descriptor_success_shapes
         response.headers().get(CONTENT_TYPE).unwrap(),
         "application/octet-stream"
     );
-    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(response).await;
     assert!(ace_wire::infohash::is_transport_file(&body));
 }
 
@@ -486,12 +462,7 @@ async fn pull206_source_api_contract_idempotent_attach_status_detach_and_identit
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
-    let first: Value = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let first: Value = response_json(response).await;
     assert_eq!(first.as_object().unwrap().len(), 4);
     assert_eq!(first["name"], "api-source");
     assert!(first["content_id"].as_str().is_some());
@@ -525,12 +496,7 @@ async fn pull206_source_api_contract_idempotent_attach_status_detach_and_identit
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::ACCEPTED);
-    let second: Value = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let second: Value = response_json(response).await;
     assert_eq!(first["content_id"], second["content_id"]);
     assert_eq!(first["infohash"], second["infohash"]);
     assert!(
@@ -538,22 +504,9 @@ async fn pull206_source_api_contract_idempotent_attach_status_detach_and_identit
             >= first["source"]["attempts"].as_u64().unwrap()
     );
 
-    let status_response = app
-        .clone()
-        .oneshot(
-            Request::get("/broadcast/api-source/source")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let status_response = send_get(&app, "/broadcast/api-source/source").await;
     assert_eq!(status_response.status(), StatusCode::OK);
-    let status_value: Value = serde_json::from_slice(
-        &axum::body::to_bytes(status_response.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let status_value: Value = response_json(status_response).await;
     assert_eq!(status_value.as_object().unwrap().len(), 2);
     assert_eq!(status_value["name"], "api-source");
     assert_eq!(status_value["source"].as_object().unwrap().len(), 4);
@@ -617,22 +570,10 @@ async fn pull206_source_api_contract_idempotent_attach_status_detach_and_identit
     assert_eq!(first_delete.unwrap().status(), StatusCode::NO_CONTENT);
     assert_eq!(second_delete.unwrap().status(), StatusCode::NO_CONTENT);
     assert!(registry.get("api-source").await.is_some());
-    let descriptor = app
-        .clone()
-        .oneshot(
-            Request::get("/broadcast/api-source")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let descriptor = send_get(&app, "/broadcast/api-source").await;
     assert_eq!(descriptor.status(), StatusCode::OK);
     let detached = app
-        .oneshot(
-            Request::get("/broadcast/api-source/source")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/broadcast/api-source/source", None))
         .await
         .unwrap();
     let (status, body) = error_json(detached).await;
@@ -761,12 +702,7 @@ async fn pull206_reconnect_signatures_and_tails() {
         .await
         .unwrap();
     assert_eq!(attach.status(), StatusCode::ACCEPTED);
-    let accepted: Value = serde_json::from_slice(
-        &axum::body::to_bytes(attach.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let accepted: Value = response_json(attach).await;
     let infohash = hex::decode(accepted["infohash"].as_str().unwrap()).unwrap();
     let infohash: [u8; 20] = infohash.try_into().unwrap();
 

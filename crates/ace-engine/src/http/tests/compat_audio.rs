@@ -86,15 +86,7 @@ fn audio_state(
 /// Mint one compatibility HLS lease and return `(playlist path, token)`.
 async fn manifest(app: &Router, language: Option<&str>) -> (String, String) {
     let query = language.map_or(String::new(), |l| format!("&preferred_audio_language={l}"));
-    let response = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ace/manifest.m3u8?infohash={ID}{query}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = send_get(app, format!("/ace/manifest.m3u8?infohash={ID}{query}")).await;
     assert_eq!(response.status(), StatusCode::FOUND);
     let path = response.headers()[header::LOCATION]
         .to_str()
@@ -114,19 +106,9 @@ async fn manifest(app: &Router, language: Option<&str>) -> (String, String) {
 /// The audio PIDs carried by the first retained segment of a lease's playlist.
 async fn segment_audio(app: &Router, playlist: &str) -> Vec<u16> {
     let playlist = wait_for_hls_playlist(app, playlist).await;
-    let response = app
-        .clone()
-        .oneshot(
-            Request::get(playlist_segment_path(&playlist))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let response = send_get(app, playlist_segment_path(&playlist)).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), 64 << 20)
-        .await
-        .unwrap();
+    let bytes = response_bytes_limited(response, 64 << 20).await;
     audio_pids(&bytes)
 }
 
@@ -201,11 +183,10 @@ async fn hls_variant_is_retired_after_its_last_lease_stops() {
         let app = app.clone();
         async move {
             let response = app
-                .oneshot(
-                    Request::get(format!("/ace/cmd/{ID}/{token}?method=stop"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
+                .oneshot(get_request(
+                    format!("/ace/cmd/{ID}/{token}?method=stop"),
+                    None,
+                ))
                 .await
                 .unwrap();
             assert!(response_text(response).await.contains("\"ok\""));
@@ -280,11 +261,10 @@ async fn direct_and_json_ts_reorder_only_the_requesting_viewers_pmt() {
     let get = |query: String| {
         let app = app.clone();
         async move {
-            app.oneshot(
-                Request::get(format!("/ace/getstream?infohash={ID}{query}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            app.oneshot(get_request(
+                format!("/ace/getstream?infohash={ID}{query}"),
+                None,
+            ))
             .await
             .unwrap()
         }
@@ -307,18 +287,14 @@ async fn direct_and_json_ts_reorder_only_the_requesting_viewers_pmt() {
     }
     // JSON mode carries the preference on its lease to the returned playback URL.
     let json = get("&format=json&preferred_audio_language=rus".into()).await;
-    let value: serde_json::Value = serde_json::from_str(&response_text(json).await).unwrap();
+    let value: serde_json::Value = response_json(json).await;
     let playback = value["response"]["playback_url"]
         .as_str()
         .unwrap()
         .strip_prefix("http://127.0.0.1:6878")
         .unwrap()
         .to_owned();
-    let response = app
-        .clone()
-        .oneshot(Request::get(playback).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let response = send_get(&app, playback).await;
     assert_eq!(ts_pmt_order(response).await, preferred);
     assert_eq!(
         opens.load(Ordering::SeqCst),
@@ -344,11 +320,7 @@ async fn a_pre_stop_variant_lease_never_reads_the_replacement_packager() {
     assert_eq!(opens.load(Ordering::SeqCst), 2);
     // The old lease's variant was removed by the stop: unavailable, never the new packager.
     for path in [old.as_str(), old_segment.as_str()] {
-        let response = app
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let response = send_get(&app, path).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
     }
     manager.shutdown().await;

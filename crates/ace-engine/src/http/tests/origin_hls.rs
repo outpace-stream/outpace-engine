@@ -74,18 +74,13 @@ fn origin_state_for(manifest_url: &str, resolve_early: bool) -> (AppState, Arc<A
 
 async fn get(state: &AppState, path: &str) -> axum::response::Response {
     router(state.clone())
-        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .oneshot(get_request(path, None))
         .await
         .unwrap()
 }
 
 async fn json(response: axum::response::Response) -> serde_json::Value {
-    serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap()
+    response_json_limited(response, 64 * 1024).await
 }
 
 fn assert_exact_handoff(response: &axum::response::Response, path: &str) {
@@ -344,9 +339,7 @@ async fn managed_relay_serves_a_rewritten_origin_and_stop_releases_it() {
     );
     assert_eq!(playlist.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(playlist.headers()["x-content-type-options"], "nosniff");
-    let bytes = axum::body::to_bytes(playlist.into_body(), 8192)
-        .await
-        .unwrap();
+    let bytes = response_bytes_limited(playlist, 8192).await;
     let manifest = std::str::from_utf8(&bytes).unwrap();
     assert!(!manifest.contains("signature"), "{manifest}");
     assert!(!manifest.contains(&address.to_string()), "{manifest}");
@@ -364,9 +357,7 @@ async fn managed_relay_serves_a_rewritten_origin_and_stop_releases_it() {
     let segment = get(&state, &media).await;
     assert_eq!(segment.status(), StatusCode::OK);
     assert_eq!(
-        axum::body::to_bytes(segment.into_body(), 1024)
-            .await
-            .unwrap(),
+        response_bytes_limited(segment, 1024).await,
         "synthetic segment"
     );
 
@@ -443,9 +434,7 @@ async fn managed_relay_reports_sanitized_upstream_status_for_playlists_and_media
                 let response = get(&state, &playlist).await;
                 assert_eq!(response.status(), StatusCode::OK);
                 assert!(!response.headers().contains_key("x-outpace-upstream-status"));
-                let bytes = axum::body::to_bytes(response.into_body(), 8192)
-                    .await
-                    .unwrap();
+                let bytes = response_bytes_limited(response, 8192).await;
                 std::str::from_utf8(&bytes)
                     .unwrap()
                     .lines()
@@ -465,9 +454,7 @@ async fn managed_relay_reports_sanitized_upstream_status_for_playlists_and_media
             assert!(!format!("{:?}", response.headers()).contains("synthetic-origin"));
             assert!(!response.headers().contains_key(header::SET_COOKIE));
             assert!(!response.headers().contains_key(header::LOCATION));
-            let body = axum::body::to_bytes(response.into_body(), 1024)
-                .await
-                .unwrap();
+            let body = response_bytes_limited(response, 1024).await;
             assert_eq!(body, code);
             assert_eq!(relay.active_count(), 1);
         }
@@ -516,9 +503,7 @@ async fn managed_relay_refuses_non_global_origins_by_default() {
             let response = get(&state, &path).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{origin}");
             assert!(response.headers().get(header::LOCATION).is_none());
-            let body = axum::body::to_bytes(response.into_body(), 1024)
-                .await
-                .unwrap();
+            let body = response_bytes_limited(response, 1024).await;
             assert_eq!(body, "invalid_hls_origin");
         }
         assert_eq!(relay.active_count(), 0);
@@ -812,9 +797,7 @@ async fn hls_as_ts_skips_a_failed_first_segment_and_answers_200() {
     enable_ts(&mut state, loopback());
     let response = get(&state, &format!("/ace/getstream?id={CID}")).await;
     assert_ts_response(&response);
-    let body = axum::body::to_bytes(response.into_body(), 2 * TS_SEGMENT_BYTES)
-        .await
-        .unwrap();
+    let body = response_bytes_limited(response, 2 * TS_SEGMENT_BYTES).await;
     assert_eq!(segment_tags(&body), [7]);
     server.abort();
 }
@@ -849,9 +832,7 @@ async fn hls_as_ts_refuses_non_global_origins_by_default() {
     ] {
         let response = get(&state, &path).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
-        let body = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
+        let body = response_bytes_limited(response, 1024).await;
         assert_eq!(body, "invalid_hls_origin");
     }
     assert_eq!(service.active_viewers(), 0);

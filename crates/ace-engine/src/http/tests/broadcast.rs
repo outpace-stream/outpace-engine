@@ -36,11 +36,7 @@ async fn broadcast_get_404s_until_minted_then_serves_the_transport_bytes() {
     let st = broadcast_state();
     let app = router(st);
 
-    let resp = app
-        .clone()
-        .oneshot(Request::get("/broadcast/x").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let resp = send_get(&app, "/broadcast/x").await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND, "not minted yet");
 
     let put_resp = app
@@ -55,13 +51,11 @@ async fn broadcast_get_404s_until_minted_then_serves_the_transport_bytes() {
     assert_eq!(put_resp.status(), StatusCode::OK);
 
     let get_resp = app
-        .oneshot(Request::get("/broadcast/x").body(Body::empty()).unwrap())
+        .oneshot(get_request("/broadcast/x", None))
         .await
         .unwrap();
     assert_eq!(get_resp.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(get_resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(get_resp).await;
     assert!(
         ace_wire::infohash::is_transport_file(&body),
         "GET /broadcast/{{name}} must serve real transport-file bytes"
@@ -157,9 +151,7 @@ async fn options51_raw_put_conflict_uses_the_existing_http_envelope() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
-    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .unwrap();
+    let body = response_bytes(response).await;
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
         serde_json::json!({"error":{"code":"broadcast_options_conflict"}})
@@ -196,10 +188,7 @@ async fn broadcast_put_mints_and_serves_via_the_shared_seed_registry() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let respbody = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&respbody).unwrap();
+    let json: serde_json::Value = response_json(resp).await;
     let infohash_hex = json["infohash"].as_str().unwrap().to_string();
     assert_eq!(infohash_hex.len(), 40, "a 20-byte infohash, hex-encoded");
     let content_id_hex = json["content_id"].as_str().unwrap().to_string();
@@ -280,10 +269,7 @@ async fn ingested_piece_carries_a_real_verifiable_signature() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let respbody = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&respbody).unwrap();
+    let json: serde_json::Value = response_json(resp).await;
     let infohash_hex = json["infohash"].as_str().unwrap().to_string();
     let mut infohash = [0u8; 20];
     for i in 0..20 {
@@ -390,10 +376,7 @@ async fn broadcast_delete_purges_and_is_idempotent() {
         .await
         .unwrap();
     assert_eq!(put.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(put.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let json: serde_json::Value = response_json(put).await;
     let ih_hex = json["infohash"].as_str().unwrap();
     let mut infohash = [0u8; 20];
     for i in 0..20 {
@@ -416,11 +399,7 @@ async fn broadcast_delete_purges_and_is_idempotent() {
         !seed_registry.serves(&infohash),
         "no longer served after delete"
     );
-    let get = app
-        .clone()
-        .oneshot(Request::get("/broadcast/gone").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let get = send_get(&app, "/broadcast/gone").await;
     assert_eq!(get.status(), StatusCode::NOT_FOUND);
 
     // Deleting again is idempotent.
@@ -476,10 +455,7 @@ async fn post_register(app: &Router, name: &str) -> (StatusCode, serde_json::Val
         .await
         .unwrap();
     let status = response.status();
-    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    (status, serde_json::from_slice(&body).unwrap())
+    (status, response_json(response).await)
 }
 
 /// A registrar that answers `id` once `release` is set, counting its calls. Never networked.
@@ -519,11 +495,7 @@ async fn broadcast_register_route_is_guarded_like_the_other_broadcast_routes() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"]["code"], "broadcast_not_found");
     let get = app
-        .oneshot(
-            Request::get("/broadcast/x/register")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(get_request("/broadcast/x/register", None))
         .await
         .unwrap();
     assert_eq!(get.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -635,10 +607,7 @@ async fn broadcast_register_returns_202_then_200_and_starts_one_registration() {
         .await
         .unwrap();
     assert_eq!(put.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(put.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let body: serde_json::Value = response_json(put).await;
     assert_eq!(body["catalog_content_id"], serde_json::Value::Null);
     let fresh = registry.get("synthetic-reg").await.unwrap();
     assert_ne!(fresh.content_id, bc.content_id, "new identity");
@@ -698,9 +667,7 @@ async fn broadcast_register_refuses_cross_site_browser_requests() {
                 .await
                 .unwrap();
             let status = response.status();
-            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-                .await
-                .unwrap();
+            let body = response_bytes(response).await;
             (
                 status,
                 serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
@@ -726,4 +693,116 @@ async fn broadcast_register_refuses_cross_site_browser_requests() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     registry.shutdown().await.unwrap();
+}
+
+/// Sends one request and returns the status, `Content-Type` and the exact body bytes.
+async fn raw_response(
+    app: &Router,
+    request: Request<Body>,
+) -> (StatusCode, Option<String>, axum::body::Bytes) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .map(|v| v.to_str().unwrap().to_string());
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, content_type, body)
+}
+
+#[tokio::test]
+async fn broadcast_routes_pin_exact_guard_status_codes_and_bodies() {
+    fn request(method: &str, uri: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    }
+    let json = Some("application/json".to_string());
+    let disabled_body = br#"{"error":{"code":"broadcasts_disabled"}}"#.as_slice();
+    let invalid_body = br#"{"error":{"code":"invalid_name"}}"#.as_slice();
+    let guarded = [
+        ("PUT", "/broadcast/{}"),
+        ("DELETE", "/broadcast/{}"),
+        ("GET", "/broadcast/{}/key-name"),
+        ("POST", "/broadcast/{}/register"),
+    ];
+
+    // Disabled: the name is validated before the enabled state.
+    let disabled = router(state());
+    for (method, path) in guarded {
+        let (status, content_type, body) =
+            raw_response(&disabled, request(method, &path.replace("{}", "x"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        assert_eq!(content_type, json, "{method} {path}");
+        assert_eq!(&body[..], disabled_body, "{method} {path}");
+        let (status, content_type, body) = raw_response(
+            &disabled,
+            request(method, &path.replace("{}", "bad%20name")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {path}");
+        assert_eq!(content_type, json, "{method} {path}");
+        assert_eq!(&body[..], invalid_body, "{method} {path}");
+    }
+    // The cross-site check precedes both name and enabled checks on register.
+    let (status, content_type, body) = raw_response(
+        &disabled,
+        Request::post("/broadcast/bad%20name/register")
+            .header(header::HOST, "127.0.0.1:6878")
+            .header(header::ORIGIN, "http://evil.example")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(content_type, json);
+    assert_eq!(&body[..], br#"{"error":{"code":"cross_origin"}}"#);
+
+    // The transport route is a bare 404: no name validation, no JSON, no body.
+    for name in ["x", "bad%20name"] {
+        let (status, content_type, body) =
+            raw_response(&disabled, request("GET", &format!("/broadcast/{name}"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{name}");
+        assert_eq!(content_type, None, "{name}");
+        assert!(body.is_empty(), "{name}");
+    }
+
+    let app = router(broadcast_state());
+    for name in ["never-minted", "bad%20name"] {
+        let (status, content_type, body) =
+            raw_response(&app, request("GET", &format!("/broadcast/{name}"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{name}");
+        assert_eq!(content_type, None, "{name}");
+        assert!(body.is_empty(), "{name}");
+    }
+    let (status, content_type, body) =
+        raw_response(&app, request("GET", "/broadcast/never-minted/key-name")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(content_type, json);
+    assert_eq!(&body[..], br#"{"error":{"code":"broadcast_not_found"}}"#);
+    let (status, _, body) = raw_response(
+        &app,
+        Request::put("/broadcast/no-key")
+            .body(Body::from(vec![0x47u8; 8]))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let (status, content_type, body) =
+        raw_response(&app, request("GET", "/broadcast/no-key/key-name")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(content_type, json);
+    assert_eq!(
+        &body[..],
+        br#"{"error":{"code":"key_name_not_configured"}}"#
+    );
+    let (status, content_type, body) =
+        raw_response(&app, request("POST", "/broadcast/never-minted/register")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(content_type, json);
+    assert_eq!(&body[..], br#"{"error":{"code":"broadcast_not_found"}}"#);
 }

@@ -143,19 +143,14 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
         ..defaults
     };
     config.srt = crate::srt::config::SrtConfig::from_lookup(|name| std::env::var_os(name))?;
-    config.support_sources = match std::env::var("OUTPACE_SUPPORT_SOURCES") {
-        Ok(raw) => crate::support_config::SupportSources::parse(Some(&raw))?,
-        Err(std::env::VarError::NotPresent) => Default::default(),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(crate::support_config::SupportConfigError.into());
-        }
+    config.support_sources = match utf8_env("OUTPACE_SUPPORT_SOURCES", || {
+        crate::support_config::SupportConfigError
+    })? {
+        Some(raw) => crate::support_config::SupportSources::parse(Some(&raw))?,
+        None => Default::default(),
     };
     apply_broadcast_options_env(&mut config, std::env::var("OUTPACE_BROADCAST_OPTIONS"))?;
-    let raw_sources = match std::env::var("OUTPACE_BROADCAST_SOURCES") {
-        Ok(raw) => Some(raw),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => return Err("invalid_source_config".into()),
-    };
+    let raw_sources = utf8_env("OUTPACE_BROADCAST_SOURCES", || "invalid_source_config")?;
     config.broadcast_sources = parse_source_configs(raw_sources.as_deref())?;
     validate_source_map(
         &config.broadcast_sources,
@@ -163,26 +158,18 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
             allow_non_global: config.allow_non_global_broadcast_source,
         },
     )?;
-    if let Ok(bind) = std::env::var("OUTPACE_BIND") {
-        config.bind = bind.parse()?;
-    }
-    match std::env::var("OUTPACE_ALLOWED_HOSTS") {
-        Ok(raw) => {
-            config.allowed_hosts = crate::http::host_guard::AllowedHosts::parse(&raw)
-                .map_err(|error| format!("OUTPACE_ALLOWED_HOSTS {error}"))?;
-        }
-        Err(std::env::VarError::NotPresent) => {}
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err("OUTPACE_ALLOWED_HOSTS must be valid UTF-8".into());
-        }
+    env_override(&mut config.bind, "OUTPACE_BIND")?;
+    if let Some(raw) = utf8_env("OUTPACE_ALLOWED_HOSTS", || {
+        "OUTPACE_ALLOWED_HOSTS must be valid UTF-8"
+    })? {
+        config.allowed_hosts = crate::http::host_guard::AllowedHosts::parse(&raw)
+            .map_err(|error| format!("OUTPACE_ALLOWED_HOSTS {error}"))?;
     }
     if let Ok(raw) = std::env::var("OUTPACE_HOST_CHECK") {
         config.host_check = crate::http::host_guard::HostCheck::parse(&raw)
             .ok_or("OUTPACE_HOST_CHECK must be default or strict")?;
     }
-    if let Ok(bind) = std::env::var("OUTPACE_RTMP_BIND") {
-        config.rtmp_bind = bind.parse()?;
-    }
+    env_override(&mut config.rtmp_bind, "OUTPACE_RTMP_BIND")?;
     if let Ok(dir) = std::env::var("OUTPACE_DATA_DIR") {
         config.data_dir = dir.into();
     }
@@ -193,15 +180,12 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
             .parse()
             .map_err(|_| "invalid OUTPACE_MAX_SESSIONS: expected nonnegative integer")?;
     }
-    if let Ok(v) = std::env::var("OUTPACE_PEER_LISTEN") {
-        config.peer_listen = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_SEED_STORE_BYTES") {
-        config.seed_store_bytes = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_SEED_RETENTION_SECS") {
-        config.seed_retention_secs = v.parse()?;
-    }
+    env_override(&mut config.peer_listen, "OUTPACE_PEER_LISTEN")?;
+    env_override(&mut config.seed_store_bytes, "OUTPACE_SEED_STORE_BYTES")?;
+    env_override(
+        &mut config.seed_retention_secs,
+        "OUTPACE_SEED_RETENTION_SECS",
+    )?;
     if let Ok(v) = std::env::var("OUTPACE_CACHE_TYPE") {
         config.cache_type = match v.as_str() {
             "memory" => CacheType::Memory,
@@ -216,109 +200,115 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
         // now that `OUTPACE_DATA_DIR` may have selected a different root.
         config.cache_dir = config.data_dir.join("cache");
     }
-    if let Ok(v) = std::env::var("OUTPACE_VOD_DISK_RESERVE_BYTES") {
-        config.vod_disk_reserve_bytes = v.parse()?;
+    env_override(
+        &mut config.vod_disk_reserve_bytes,
+        "OUTPACE_VOD_DISK_RESERVE_BYTES",
+    )?;
+    if let Some(v) = parse_env("OUTPACE_PREFETCH_PIECES")? {
+        config.prefetch_pieces = Some(v);
     }
-    if let Ok(v) = std::env::var("OUTPACE_PREFETCH_PIECES") {
-        config.prefetch_pieces = Some(v.parse()?);
-    }
-    if let Ok(v) = std::env::var("OUTPACE_PREBUFFER_MS") {
-        config.startup_buffer.target_ms = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_PREBUFFER_BYTES") {
-        config.startup_buffer.max_bytes = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_PREBUFFER_TIMEOUT_MS") {
-        config.startup_buffer.timeout_ms = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_SESSION_BUFFER") {
-        let n: usize = v.parse()?;
+    env_override(&mut config.startup_buffer.target_ms, "OUTPACE_PREBUFFER_MS")?;
+    env_override(
+        &mut config.startup_buffer.max_bytes,
+        "OUTPACE_PREBUFFER_BYTES",
+    )?;
+    env_override(
+        &mut config.startup_buffer.timeout_ms,
+        "OUTPACE_PREBUFFER_TIMEOUT_MS",
+    )?;
+    if let Some(n) = parse_env::<usize>("OUTPACE_SESSION_BUFFER")? {
         if n == 0 {
             return Err("OUTPACE_SESSION_BUFFER must be >= 1".into());
         }
         config.session_buffer = n;
     }
-    if let Ok(v) = std::env::var("OUTPACE_REQUEST_TIMEOUT_MS") {
-        config.live_recovery.request_timeout_ms = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_STALE_UPSTREAM_TIMEOUT_MS") {
-        config.live_recovery.stale_upstream_timeout_ms = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_REQUEST_CHECK_INTERVAL_MS") {
-        config.live_recovery.request_check_interval_ms = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_MAX_ACTIVE_UPSTREAMS") {
-        config.live_recovery.max_active_upstreams = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_MAX_PARALLEL_CONNECT") {
-        config.live_recovery.max_parallel_connect = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_MAX_PIECE_ADVANCE") {
-        config.live_recovery.max_piece_advance = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_MAX_REASM_PIECES_AHEAD") {
-        config.live_recovery.max_reasm_pieces_ahead = v.parse()?;
-    }
-    if let Some(v) = bool_from_env("OUTPACE_LIVE_AUDIO_NORMALIZE")? {
-        config.live_audio_normalize = v;
-    }
-    if let Some(v) = bool_from_env("OUTPACE_HLS_AUDIO_NORMALIZE")? {
-        config.hls_audio.normalize = v;
-    }
+    env_override(
+        &mut config.live_recovery.request_timeout_ms,
+        "OUTPACE_REQUEST_TIMEOUT_MS",
+    )?;
+    env_override(
+        &mut config.live_recovery.stale_upstream_timeout_ms,
+        "OUTPACE_STALE_UPSTREAM_TIMEOUT_MS",
+    )?;
+    env_override(
+        &mut config.live_recovery.request_check_interval_ms,
+        "OUTPACE_REQUEST_CHECK_INTERVAL_MS",
+    )?;
+    env_override(
+        &mut config.live_recovery.max_active_upstreams,
+        "OUTPACE_MAX_ACTIVE_UPSTREAMS",
+    )?;
+    env_override(
+        &mut config.live_recovery.max_parallel_connect,
+        "OUTPACE_MAX_PARALLEL_CONNECT",
+    )?;
+    env_override(
+        &mut config.live_recovery.max_piece_advance,
+        "OUTPACE_MAX_PIECE_ADVANCE",
+    )?;
+    env_override(
+        &mut config.live_recovery.max_reasm_pieces_ahead,
+        "OUTPACE_MAX_REASM_PIECES_AHEAD",
+    )?;
+    bool_env_override(
+        &mut config.live_audio_normalize,
+        "OUTPACE_LIVE_AUDIO_NORMALIZE",
+    )?;
+    bool_env_override(
+        &mut config.hls_audio.normalize,
+        "OUTPACE_HLS_AUDIO_NORMALIZE",
+    )?;
     if let Some(v) = std::env::var_os("OUTPACE_FFMPEG_PATH") {
         config.hls_audio.ffmpeg_path = v.into();
     }
-    if let Ok(v) = std::env::var("OUTPACE_HLS_SEGMENT_PACKETS") {
-        config.hls.segment_packets = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_HLS_WINDOW_SEGMENTS") {
-        config.hls.window_segments = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_HLS_SEGMENT_DURATION_MS") {
-        config.hls.segment_duration_ms = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_HLS_STARTUP_SEGMENTS") {
-        config.hls.startup_segments = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_HLS_STARTUP_TIMEOUT_MS") {
-        config.hls.startup_timeout_ms = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_HISTORY_SECONDS") {
-        config.hls_history.max_seconds = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_HISTORY_BYTES") {
-        config.hls_history.max_bytes = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_HISTORY_TOTAL_BYTES") {
-        config.hls_history.global_max_bytes = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_MAX_UNCHOKED") {
-        config.max_unchoked = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_MAX_INBOUND") {
-        config.max_inbound_peers = v.parse()?;
-    }
+    env_override(
+        &mut config.hls.segment_packets,
+        "OUTPACE_HLS_SEGMENT_PACKETS",
+    )?;
+    env_override(
+        &mut config.hls.window_segments,
+        "OUTPACE_HLS_WINDOW_SEGMENTS",
+    )?;
+    env_override(
+        &mut config.hls.segment_duration_ms,
+        "OUTPACE_HLS_SEGMENT_DURATION_MS",
+    )?;
+    env_override(
+        &mut config.hls.startup_segments,
+        "OUTPACE_HLS_STARTUP_SEGMENTS",
+    )?;
+    env_override(
+        &mut config.hls.startup_timeout_ms,
+        "OUTPACE_HLS_STARTUP_TIMEOUT_MS",
+    )?;
+    env_override(
+        &mut config.hls_history.max_seconds,
+        "OUTPACE_HISTORY_SECONDS",
+    )?;
+    env_override(&mut config.hls_history.max_bytes, "OUTPACE_HISTORY_BYTES")?;
+    env_override(
+        &mut config.hls_history.global_max_bytes,
+        "OUTPACE_HISTORY_TOTAL_BYTES",
+    )?;
+    env_override(&mut config.max_unchoked, "OUTPACE_MAX_UNCHOKED")?;
+    env_override(&mut config.max_inbound_peers, "OUTPACE_MAX_INBOUND")?;
     apply_inbound_per_stream_env(&mut config, std::env::var("OUTPACE_MAX_INBOUND_PER_STREAM"))?;
-    if let Ok(v) = std::env::var("OUTPACE_SEED_TTL_SECS") {
-        config.seed_ttl_secs = v.parse()?;
-    }
-    if let Some(v) = bool_from_env("OUTPACE_ENABLE_SEEDING")? {
-        config.enable_seeding = v;
-    }
-    if let Some(v) = bool_from_env("OUTPACE_ENABLE_INBOUND")? {
+    env_override(&mut config.seed_ttl_secs, "OUTPACE_SEED_TTL_SECS")?;
+    bool_env_override(&mut config.enable_seeding, "OUTPACE_ENABLE_SEEDING")?;
+    // Read once: the proxy and private-network checks below need the explicit setting, not
+    // just the resolved value.
+    let enable_inbound_env = bool_from_env("OUTPACE_ENABLE_INBOUND")?;
+    if let Some(v) = enable_inbound_env {
         config.enable_inbound = v;
     }
-    if let Some(v) = bool_from_env("OUTPACE_ADOPT_INBOUND")? {
-        config.adopt_inbound = v;
-    }
-    if let Some(v) = bool_from_env("OUTPACE_ENABLE_PORT_MAPPING")? {
+    bool_env_override(&mut config.adopt_inbound, "OUTPACE_ADOPT_INBOUND")?;
+    let enable_port_mapping_env = bool_from_env("OUTPACE_ENABLE_PORT_MAPPING")?;
+    if let Some(v) = enable_port_mapping_env {
         config.enable_port_mapping = v;
     }
-    if let Ok(v) = std::env::var("OUTPACE_PORT_MAP_BACKEND") {
-        config.port_map_backend = v.parse()?;
-    }
-    if let Ok(v) = std::env::var("OUTPACE_PORT_MAP_EXTERNAL_PORT") {
-        config.port_map_external_port = Some(v.parse()?);
+    env_override(&mut config.port_map_backend, "OUTPACE_PORT_MAP_BACKEND")?;
+    if let Some(v) = parse_env("OUTPACE_PORT_MAP_EXTERNAL_PORT")? {
+        config.port_map_external_port = Some(v);
     }
     if let Some(v) = bool_from_env("OUTPACE_ACE_COMPAT")? {
         config.experimental_ace_compat = v;
@@ -328,39 +318,30 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     config.acestream_services = crate::acestream_search::SearchSettings {
         enabled: bool_from_env("OUTPACE_COMPAT_ACESTREAM_SERVICES")?.unwrap_or(false),
     };
-    if let Some(v) = bool_from_env("OUTPACE_BEP9_CONTENT_ID_FALLBACK")? {
-        config.bep9_content_id_fallback = v;
+    bool_env_override(
+        &mut config.bep9_content_id_fallback,
+        "OUTPACE_BEP9_CONTENT_ID_FALLBACK",
+    )?;
+    if let Some(v) = utf8_env("OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES", || {
+        "OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES must be valid UTF-8"
+    })? {
+        config.descriptor_fallback_entries = v.parse().map_err(|_| {
+            format!("OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES must be an integer from 0 to {MAX_DESCRIPTOR_FALLBACK_ENTRIES}")
+        })?;
+        validate_descriptor_fallback_entries(config.descriptor_fallback_entries)?;
     }
-    match std::env::var("OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES") {
-        Ok(v) => {
-            config.descriptor_fallback_entries = v.parse().map_err(|_| {
-                format!("OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES must be an integer from 0 to {MAX_DESCRIPTOR_FALLBACK_ENTRIES}")
-            })?;
-            validate_descriptor_fallback_entries(config.descriptor_fallback_entries)?;
-        }
-        Err(std::env::VarError::NotPresent) => {}
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err("OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES must be valid UTF-8".into());
-        }
-    }
-    if let Some(v) = bool_from_env("OUTPACE_BROADCAST_CATALOG_REGISTER")? {
-        config.broadcast_catalog_register = v;
-    }
-    if let Some(v) = bool_from_env("OUTPACE_BROADCAST_KEY_NAMES")? {
-        config.broadcast_key_names = v;
-    }
-    if let Some(v) = bool_from_env("OUTPACE_MANAGED_HLS")? {
-        config.managed_hls = v;
-    }
-    if let Some(v) = bool_from_env("OUTPACE_HLS_AS_TS")? {
-        config.hls_as_ts = v;
-    }
-    if let Some(v) = bool_from_env("OUTPACE_METRICS")? {
-        config.metrics = v;
-    }
-    if let Some(v) = bool_from_env("OUTPACE_ENABLE_CAST")? {
-        config.enable_cast = v;
-    }
+    bool_env_override(
+        &mut config.broadcast_catalog_register,
+        "OUTPACE_BROADCAST_CATALOG_REGISTER",
+    )?;
+    bool_env_override(
+        &mut config.broadcast_key_names,
+        "OUTPACE_BROADCAST_KEY_NAMES",
+    )?;
+    bool_env_override(&mut config.managed_hls, "OUTPACE_MANAGED_HLS")?;
+    bool_env_override(&mut config.hls_as_ts, "OUTPACE_HLS_AS_TS")?;
+    bool_env_override(&mut config.metrics, "OUTPACE_METRICS")?;
+    bool_env_override(&mut config.enable_cast, "OUTPACE_ENABLE_CAST")?;
     config.proxy = crate::outbound_proxy::settings_from_env()?;
     config.catalog_hosts = catalog_hosts_from_env(std::env::var("OUTPACE_CATALOG_HOSTS"))?;
     config.resolvers =
@@ -368,8 +349,8 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     config.relay = crate::relay::RelaySettings::from_env()?;
     crate::outbound_proxy::normalize_proxy_env(
         &mut config,
-        bool_from_env("OUTPACE_ENABLE_INBOUND")?,
-        bool_from_env("OUTPACE_ENABLE_PORT_MAPPING")?,
+        enable_inbound_env,
+        enable_port_mapping_env,
     )?;
     // Preserve presence: explicit public-network settings conflict, implicit defaults normalize.
     let private_peers = optional_private_env("OUTPACE_PRIVATE_PEERS")?;
@@ -378,8 +359,8 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
         &mut config,
         private_peers.as_deref(),
         private_descriptors.as_deref(),
-        bool_from_env("OUTPACE_ENABLE_INBOUND")?,
-        bool_from_env("OUTPACE_ENABLE_PORT_MAPPING")?,
+        enable_inbound_env,
+        enable_port_mapping_env,
         std::env::var_os("OUTPACE_TRACKERS").is_some(),
     )?;
     if config.peer_policy.is_private() {
@@ -412,33 +393,23 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
 fn catalog_hosts_from_env(
     raw: Result<String, std::env::VarError>,
 ) -> Result<ace_swarm::catalog_hosts::CatalogHosts, Box<dyn std::error::Error>> {
-    match raw {
-        Ok(raw) => ace_swarm::catalog_hosts::CatalogHosts::parse(&raw)
+    match utf8_value(raw, || "OUTPACE_CATALOG_HOSTS must be valid UTF-8")? {
+        Some(raw) => ace_swarm::catalog_hosts::CatalogHosts::parse(&raw)
             .map_err(|error| format!("OUTPACE_CATALOG_HOSTS {error}").into()),
-        Err(std::env::VarError::NotPresent) => Ok(Default::default()),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err("OUTPACE_CATALOG_HOSTS must be valid UTF-8".into())
-        }
+        None => Ok(Default::default()),
     }
 }
 
 fn optional_private_env(name: &'static str) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    match std::env::var(name) {
-        Ok(raw) => Ok(Some(raw)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err("invalid private network setting".into()),
-    }
+    Ok(utf8_env(name, || "invalid private network setting")?)
 }
 
 fn apply_broadcast_options_env(
     config: &mut Config,
     raw: Result<String, std::env::VarError>,
 ) -> Result<(), BroadcastOptionsError> {
-    config.broadcast_options = match raw {
-        Ok(raw) => parse_broadcast_options(Some(&raw))?,
-        Err(std::env::VarError::NotPresent) => parse_broadcast_options(None)?,
-        Err(std::env::VarError::NotUnicode(_)) => return Err(BroadcastOptionsError),
-    };
+    config.broadcast_options =
+        parse_broadcast_options(utf8_value(raw, || BroadcastOptionsError)?.as_deref())?;
     Ok(())
 }
 
@@ -446,16 +417,10 @@ fn apply_inbound_per_stream_env(
     config: &mut Config,
     raw: Result<String, std::env::VarError>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    match raw {
-        Ok(value) => {
-            config.max_inbound_per_stream = value.parse::<usize>().map_err(|_| {
-                "OUTPACE_MAX_INBOUND_PER_STREAM must be an unsigned integer fitting usize"
-            })?;
-        }
-        Err(std::env::VarError::NotPresent) => {}
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err("OUTPACE_MAX_INBOUND_PER_STREAM must be valid UTF-8".into());
-        }
+    if let Some(value) = utf8_value(raw, || "OUTPACE_MAX_INBOUND_PER_STREAM must be valid UTF-8")? {
+        config.max_inbound_per_stream = value.parse::<usize>().map_err(|_| {
+            "OUTPACE_MAX_INBOUND_PER_STREAM must be an unsigned integer fitting usize"
+        })?;
     }
     Ok(())
 }
@@ -476,6 +441,57 @@ fn validate_descriptor_fallback_entries(entries: usize) -> Result<(), Box<dyn st
             "OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES must be at most {MAX_DESCRIPTOR_FALLBACK_ENTRIES}"
         )
         .into());
+    }
+    Ok(())
+}
+
+/// A strictly read variable: unset is `None`, a non-UTF-8 value is the caller's error.
+fn utf8_env<E>(name: &str, non_unicode: impl FnOnce() -> E) -> Result<Option<String>, E> {
+    utf8_value(std::env::var(name), non_unicode)
+}
+
+/// [`utf8_env`] over an already read value, for helpers that take the lookup result.
+fn utf8_value<E>(
+    raw: Result<String, std::env::VarError>,
+    non_unicode: impl FnOnce() -> E,
+) -> Result<Option<String>, E> {
+    match raw {
+        Ok(raw) => Ok(Some(raw)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(non_unicode()),
+    }
+}
+
+/// Parse a variable with [`FromStr`](std::str::FromStr). Unset and non-UTF-8 values both read
+/// as absent (the historical `if let Ok(v) = std::env::var(..)` behavior); a parse failure
+/// returns the parser's own error unchanged.
+fn parse_env<T>(name: &str) -> Result<Option<T>, Box<dyn std::error::Error>>
+where
+    T: std::str::FromStr,
+    T::Err: Into<Box<dyn std::error::Error>>,
+{
+    match std::env::var(name) {
+        Ok(raw) => raw.parse().map(Some).map_err(Into::into),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Overwrite `slot` when [`parse_env`] finds a value.
+fn env_override<T>(slot: &mut T, name: &str) -> Result<(), Box<dyn std::error::Error>>
+where
+    T: std::str::FromStr,
+    T::Err: Into<Box<dyn std::error::Error>>,
+{
+    if let Some(value) = parse_env(name)? {
+        *slot = value;
+    }
+    Ok(())
+}
+
+/// Overwrite `slot` when [`bool_from_env`] finds a value.
+fn bool_env_override(slot: &mut bool, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(value) = bool_from_env(name)? {
+        *slot = value;
     }
     Ok(())
 }
@@ -1737,11 +1753,7 @@ async fn reachability_status_loop(
 }
 
 fn hex_node_id(identity: &ace_wire::identity::Identity) -> String {
-    identity
-        .node_id()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex::encode(identity.node_id())
 }
 
 #[cfg(test)]

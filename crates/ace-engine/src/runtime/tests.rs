@@ -1774,3 +1774,50 @@ async fn reachability_monitor_is_absent_when_inbound_is_disabled() {
         "no reachability monitor when inbound serving is disabled"
     );
 }
+
+#[test]
+fn utf8_value_separates_missing_from_non_unicode() {
+    assert_eq!(
+        utf8_value(Ok("x".to_owned()), || "bad"),
+        Ok(Some("x".to_owned()))
+    );
+    assert_eq!(
+        utf8_value(Err(std::env::VarError::NotPresent), || "bad"),
+        Ok(None)
+    );
+    assert_eq!(
+        utf8_value(
+            Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                "x"
+            ))),
+            || "bad"
+        ),
+        Err("bad")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn env_override_keeps_lossy_lookup_and_parser_errors() {
+    use std::os::unix::ffi::OsStrExt;
+    const NAME: &str = "OUTPACE_SEED_TTL_SECS";
+    let _lock = ENV_LOCK.lock().unwrap();
+    let _restore = EnvRestore::clear(&[NAME]);
+
+    let mut slot = 7u64;
+    env_override(&mut slot, NAME).unwrap();
+    assert_eq!(slot, 7, "unset keeps the default");
+
+    std::env::set_var(NAME, std::ffi::OsStr::from_bytes(b"9\xff"));
+    env_override(&mut slot, NAME).unwrap();
+    assert_eq!(slot, 7, "non-UTF-8 reads as unset, as before");
+
+    std::env::set_var(NAME, "42");
+    env_override(&mut slot, NAME).unwrap();
+    assert_eq!(slot, 42);
+
+    std::env::set_var(NAME, "nope");
+    let error = env_override(&mut slot, NAME).unwrap_err().to_string();
+    assert_eq!(error, "nope".parse::<u64>().unwrap_err().to_string());
+    assert_eq!(slot, 42, "a parse failure leaves the slot untouched");
+}

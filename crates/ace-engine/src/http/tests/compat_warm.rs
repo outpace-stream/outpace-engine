@@ -83,17 +83,10 @@ fn warm_state(pending: bool, outcome: Outcome, sessions: AceSessionStore) -> War
     }
 }
 
-async fn get(app: &Router, path: &str) -> Response {
-    app.clone()
-        .oneshot(Request::get(path).body(Body::empty()).unwrap())
-        .await
-        .unwrap()
-}
-
 async fn get_json(app: &Router, path: &str) -> serde_json::Value {
-    let response = get(app, path).await;
+    let response = send_get(app, path).await;
     assert_eq!(response.status(), StatusCode::OK);
-    serde_json::from_slice(&response_bytes(response).await).unwrap()
+    response_json(response).await
 }
 
 /// The returned URLs, as paths. Clients must treat them as opaque, as this does.
@@ -174,7 +167,7 @@ async fn horus_style_client_starts_a_cold_stream_with_one_open() {
         assert_eq!(held.subscriber_count(), 0, "the warm hold is not a viewer");
         assert_eq!(held.support_pin_count(), 1);
 
-        let media = get(&warm.app, &lease.playback).await;
+        let media = send_get(&warm.app, &lease.playback).await;
         assert_eq!(media.status(), StatusCode::OK);
         let mut body = media.into_body().into_data_stream();
         assert_eq!(body.next().await.unwrap().unwrap()[0], 0x47);
@@ -483,7 +476,7 @@ async fn a_warm_start_that_resolves_to_an_hls_origin_reports_dl_and_redirects() 
         // Nothing local is held, but playback_url works, so a client waiting for dl proceeds.
         assert!(!warm.state.ace_sessions.warm_held(&lease.token));
         assert!(warm.state.manager.list().await.is_empty());
-        let playback = get(&warm.app, &lease.playback).await;
+        let playback = send_get(&warm.app, &lease.playback).await;
         assert!(playback.status().is_redirection(), "{}", playback.status());
         warm.state.manager.shutdown().await;
     })

@@ -57,18 +57,8 @@ fn app_state(provider: Arc<dyn StreamProvider>) -> AppState {
     }
 }
 
-async fn get(app: &Router, path: &str) -> Response {
-    app.clone()
-        .oneshot(Request::get(path).body(Body::empty()).unwrap())
-        .await
-        .unwrap()
-}
-
 async fn json_body(response: Response) -> serde_json::Value {
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
-        .await
-        .unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    response_json_limited(response, 1 << 16).await
 }
 
 #[tokio::test]
@@ -101,7 +91,7 @@ async fn native_start_failures_return_typed_json_and_status_retains_them() {
     for suffix in [".ts", ".m3u8", ""] {
         let app = router(app_state(Arc::new(FailingProvider)));
         for (id, status, code) in cases {
-            let response = get(&app, &format!("/streams/fail/{id}{suffix}")).await;
+            let response = send_get(&app, &format!("/streams/fail/{id}{suffix}")).await;
             assert_eq!(response.status(), status, "{id}{suffix}");
             assert_eq!(
                 response.headers()[header::CONTENT_TYPE],
@@ -117,7 +107,7 @@ async fn native_start_failures_return_typed_json_and_status_retains_them() {
             assert!(!message.contains("diagnostic"), "{id}{suffix}: {message}");
 
             // The failure outlives the (never created) session on the status route.
-            let response = get(&app, &format!("/streams/fail/{id}/status")).await;
+            let response = send_get(&app, &format!("/streams/fail/{id}/status")).await;
             assert_eq!(response.status(), StatusCode::OK, "{id}");
             let status_body = json_body(response).await;
             assert_eq!(status_body["phase"], "failed", "{id}: {status_body}");
@@ -130,7 +120,7 @@ async fn native_start_failures_return_typed_json_and_status_retains_them() {
         }
     }
     let app = router(app_state(Arc::new(FailingProvider)));
-    let response = get(&app, "/streams/fail/unresolvable.ts").await;
+    let response = send_get(&app, "/streams/fail/unresolvable.ts").await;
     assert_eq!(
         json_body(response).await["error"]["message"],
         "synthetic user-facing reason"
@@ -141,7 +131,7 @@ async fn native_start_failures_return_typed_json_and_status_retains_them() {
 async fn an_offline_refusal_before_open_is_retained_on_status() {
     for suffix in [".ts", ".m3u8", ""] {
         let app = router(app_state(Arc::new(FailingProvider)));
-        let response = get(&app, &format!("/streams/fail/refused{suffix}")).await;
+        let response = send_get(&app, &format!("/streams/fail/refused{suffix}")).await;
         assert_eq!(
             response.status(),
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -152,7 +142,7 @@ async fn an_offline_refusal_before_open_is_retained_on_status() {
             "unresolvable",
             "{suffix}"
         );
-        let response = get(&app, "/streams/fail/refused/status").await;
+        let response = send_get(&app, "/streams/fail/refused/status").await;
         assert_eq!(response.status(), StatusCode::OK, "{suffix}");
         let body = json_body(response).await;
         assert_eq!(body["phase"], "failed", "{suffix}: {body}");
@@ -211,7 +201,7 @@ async fn a_session_whose_normalization_failed_before_output_reports_failed() {
         ("admission", "capacity", "audio conversion capacity reached"),
     ] {
         state.manager.get_or_start("norm", id).await.unwrap();
-        let response = get(&app, &format!("/streams/norm/{id}/status")).await;
+        let response = send_get(&app, &format!("/streams/norm/{id}/status")).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
         assert_eq!(body["phase"], "failed", "{id}: {body}");
@@ -225,22 +215,22 @@ async fn a_session_whose_normalization_failed_before_output_reports_failed() {
 async fn unknown_network_start_is_typed_not_found_and_leaves_no_status() {
     let app = router(app_state(Arc::new(FailingProvider)));
     for path in ["/streams/nope/x.ts", "/streams/nope/x.m3u8"] {
-        let response = get(&app, path).await;
+        let response = send_get(&app, path).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         assert_eq!(json_body(response).await["error"]["code"], "not_found");
     }
-    let response = get(&app, "/streams/nope/x/status").await;
+    let response = send_get(&app, "/streams/nope/x/status").await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn vod_failures_return_typed_json_with_unchanged_statuses() {
     let app = router(state());
-    let response = get(&app, "/vod/nope/x").await;
+    let response = send_get(&app, "/vod/nope/x").await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(json_body(response).await["error"]["code"], "not_found");
     // The test network has no VOD path: an internal failure, still a 502.
-    let response = get(&app, "/vod/test/x").await;
+    let response = send_get(&app, "/vod/test/x").await;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
     assert_eq!(json_body(response).await["error"]["code"], "internal");
@@ -329,7 +319,7 @@ impl StreamProvider for GatedProvider {
 }
 
 async fn phase(app: &Router) -> (StatusCode, serde_json::Value) {
-    let response = get(app, "/streams/gate/chan/status").await;
+    let response = send_get(app, "/streams/gate/chan/status").await;
     let status = response.status();
     if status != StatusCode::OK {
         return (status, serde_json::Value::Null);
@@ -359,7 +349,7 @@ async fn status_reports_each_phase_from_the_start_request_through_playing() {
 
     let request = tokio::spawn({
         let app = app.clone();
-        async move { get(&app, "/streams/gate/chan.ts").await }
+        async move { send_get(&app, "/streams/gate/chan.ts").await }
     });
     provider.entered.notified().await;
     assert_eq!(phase(&app).await, (StatusCode::OK, json!("resolving")));
@@ -386,7 +376,7 @@ async fn status_reports_each_phase_from_the_start_request_through_playing() {
     })
     .await
     .expect("first media output reaches playing");
-    let body = json_body(get(&app, "/streams/gate/chan/status").await).await;
+    let body = json_body(send_get(&app, "/streams/gate/chan/status").await).await;
     assert!(body["error"].is_null(), "{body}");
     assert_eq!(body["peers"], 1);
     drop(response);
@@ -408,7 +398,7 @@ async fn cancelled_start_leaves_no_status_record() {
     let app = router(state.clone());
     let request = tokio::spawn({
         let app = app.clone();
-        async move { get(&app, "/streams/gate/chan.ts").await }
+        async move { send_get(&app, "/streams/gate/chan.ts").await }
     });
     provider.entered.notified().await;
     assert_eq!(phase(&app).await, (StatusCode::OK, json!("resolving")));
@@ -447,7 +437,7 @@ async fn a_provider_error_after_stop_leaves_no_status_record() {
         let request = tokio::spawn({
             let app = app.clone();
             let path = format!("/streams/gate/chan{suffix}");
-            async move { get(&app, &path).await }
+            async move { send_get(&app, &path).await }
         });
         provider.entered.notified().await;
         assert_eq!(
@@ -508,7 +498,7 @@ impl StreamProvider for EndingProvider {
 }
 
 async fn status_of(app: &Router, id: &str) -> (StatusCode, serde_json::Value) {
-    let response = get(app, &format!("/streams/end/{id}/status")).await;
+    let response = send_get(app, &format!("/streams/end/{id}/status")).await;
     let status = response.status();
     if status != StatusCode::OK {
         return (status, serde_json::Value::Null);
@@ -603,7 +593,7 @@ async fn a_session_retired_after_normalization_failed_reports_failed() {
     state.manager.get_or_start("norm", "child").await.unwrap();
     state.manager.reap_idle_at(Instant::now()).await;
     assert!(state.manager.get("norm", "child").await.is_none());
-    let response = get(&app, "/streams/norm/child/status").await;
+    let response = send_get(&app, "/streams/norm/child/status").await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = json_body(response).await;
     assert_eq!(body["phase"], "failed", "{body}");

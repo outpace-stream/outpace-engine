@@ -9,6 +9,17 @@ pub struct StreamMetadata {
     pub categories: Vec<String>,
 }
 
+/// The admission policy [`StreamInfo`] and [`VodInfo`] share: protected content is refused.
+fn ensure_playable(
+    protection: Option<ace_wire::protection::Protection>,
+) -> Result<(), crate::resolve::ResolveError> {
+    if protection == Some(ace_wire::protection::Protection::Protected) {
+        Err(crate::resolve::ResolveError::ProtectedContent)
+    } else {
+        Ok(())
+    }
+}
+
 /// What a stream needs to be downloaded, from the transport file (or known directly).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamInfo {
@@ -38,11 +49,7 @@ pub struct StreamInfo {
 impl StreamInfo {
     /// Shared admission policy, including descriptors restored from caches.
     pub fn ensure_playable(&self) -> Result<(), crate::resolve::ResolveError> {
-        if self.protection == Some(ace_wire::protection::Protection::Protected) {
-            Err(crate::resolve::ResolveError::ProtectedContent)
-        } else {
-            Ok(())
-        }
+        ensure_playable(self.protection)
     }
 
     /// Number of chunks per piece (`piece_length / chunk_length`).
@@ -92,11 +99,7 @@ pub struct VodInfo {
 impl VodInfo {
     /// Shared admission policy, including descriptors restored from caches.
     pub fn ensure_playable(&self) -> Result<(), crate::resolve::ResolveError> {
-        if self.protection == Some(ace_wire::protection::Protection::Protected) {
-            Err(crate::resolve::ResolveError::ProtectedContent)
-        } else {
-            Ok(())
-        }
+        ensure_playable(self.protection)
     }
 
     /// Chunks (request blocks) per full piece (`piece_length / chunk_length`).

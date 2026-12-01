@@ -59,7 +59,7 @@ fn private_file(path: &Path, bytes: &[u8]) {
 
 #[test]
 fn rows_round_trip_including_a_real_source_key() {
-    let time = now();
+    let time = unix_now();
     for info in [info(7), signed_info()] {
         let stored = Stored {
             at: time,
@@ -76,7 +76,7 @@ fn rows_round_trip_including_a_real_source_key() {
 
 #[test]
 fn bounded_parser_rejects_corrupt_hostile_and_oversized_files() {
-    let time = now();
+    let time = unix_now();
     assert_eq!(parse(&file(&[row(time)]), time).unwrap().len(), 1);
     let mut cases: Vec<(&str, Vec<u8>)> = vec![
         ("missing header", row(time).into_bytes()),
@@ -261,7 +261,7 @@ async fn store_is_bounded_by_entry_count_on_disk_and_in_memory() {
     drop(store);
     let bytes = std::fs::read(dir.join(FILE)).unwrap();
     assert_eq!(
-        parse(&bytes, now()).unwrap().len(),
+        parse(&bytes, unix_now()).unwrap().len(),
         2,
         "load alone never rewrites"
     );
@@ -288,7 +288,7 @@ async fn unrestorable_descriptors_are_never_stored() {
     assert_eq!(store.len_for_test(), 0);
     // Each one evicts whatever the disk held for the id, so the file may exist, but empty.
     if let Ok(bytes) = std::fs::read(dir.join(FILE)) {
-        assert!(parse(&bytes, now()).unwrap().is_empty());
+        assert!(parse(&bytes, unix_now()).unwrap().is_empty());
     }
     drop(store);
 }
@@ -307,7 +307,7 @@ async fn corrupt_or_unsafe_files_are_ignored_and_corrupt_ones_replaced() {
     store.settled().await;
     drop(store);
     let bytes = std::fs::read(dir.join(FILE)).unwrap();
-    assert_eq!(parse(&bytes, now()).unwrap().len(), 1);
+    assert_eq!(parse(&bytes, unix_now()).unwrap().len(), 1);
 
     // A world-readable file, or a symlink in its place, is never trusted or replaced.
     use std::os::unix::fs::PermissionsExt;
@@ -613,7 +613,7 @@ async fn a_cancelled_reopening_lookup_still_writes_what_it_owes() {
 fn kept_transports_live_in_their_own_file_and_leave_the_descriptors_file_unchanged() {
     let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(1_048_576);
     let signed = ace_swarm::resolve::stream_info_from_transport(&transport).unwrap();
-    let time = now();
+    let time = unix_now();
     let with = Stored {
         at: time,
         info: signed.clone(),
@@ -655,7 +655,7 @@ fn rows_with_a_pre_release_transport_field_are_still_read() {
     // Loads keep it unchecked; padded so the legacy row is longer than a ten-field line may be.
     let mut transport = transport;
     transport.resize(MAX_ENTRY_BYTES / 2 + 1, 0);
-    let time = now();
+    let time = unix_now();
     let other = [0x02; 20];
     let plain = encode_row(
         &other,
@@ -749,7 +749,7 @@ async fn a_saved_transport_survives_a_restart_and_a_downgrade_keeps_the_descript
     assert_eq!(&*exported.rows[0].transport, transport.as_slice());
     // An older version reads only the descriptors file; it holds no transport bytes.
     let descriptors = std::fs::read(dir.join(FILE)).unwrap();
-    assert!(parse(&descriptors, now()).unwrap().contains_key(&key));
+    assert!(parse(&descriptors, unix_now()).unwrap().contains_key(&key));
     assert!(!String::from_utf8(descriptors)
         .unwrap()
         .contains(&hex::encode(&transport[..32])));
