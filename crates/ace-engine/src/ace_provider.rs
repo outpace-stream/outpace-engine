@@ -28,6 +28,7 @@ mod live;
 #[cfg(test)]
 use live::AceSource;
 mod key_resolution;
+pub use key_resolution::relay_key_lookup;
 mod metadata_lookup;
 #[cfg(test)]
 pub(crate) use metadata_lookup::with_metadata_discovery_for_test;
