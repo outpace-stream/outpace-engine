@@ -1419,6 +1419,22 @@ pub(super) fn ace_selected_stream(
     params: &HashMap<String, String>,
 ) -> Result<AceStreamSelection, &'static str> {
     validate_source_options(params)?;
+    // A `key:` name (#616) is accepted wherever a content id or infohash is.
+    if let Some(id) = ["content_id", "infohash", "id"]
+        .into_iter()
+        .filter_map(|key| ace_nonempty_param(params, key))
+        .find(|id| crate::key_names::is_key_id(id))
+    {
+        let route = crate::key_names::engine_id(id).map_err(|_| "invalid key name")?;
+        return Ok(AceStreamSelection {
+            public_id: route.clone(),
+            playback_id: route.clone(),
+            session_key: route,
+            content_id: None,
+            metadata: StreamMetadata::default(),
+            hls_origin: None,
+        });
+    }
     if let Some(content_id) = ace_nonempty_param(params, "content_id") {
         let content_id = ace_normalized_hex_id(content_id).ok_or("invalid content_id")?;
         return Ok(AceStreamSelection {

@@ -661,6 +661,8 @@ async fn options51_api_pull_attach_uses_the_named_profile() {
                     quality: Some("HD".to_owned()),
                     categories: Some(vec![]),
                     register: false,
+                    key_name: false,
+                    key_label: None,
                 },
             ),
         ]))

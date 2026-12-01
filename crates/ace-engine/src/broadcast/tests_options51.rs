@@ -30,6 +30,8 @@ fn profile() -> BTreeMap<String, BroadcastOptions> {
             quality: Some("HD".into()),
             categories: Some(vec![]),
             register: false,
+            key_name: false,
+            key_label: None,
         },
     );
     options

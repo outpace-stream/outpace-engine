@@ -521,6 +521,10 @@ pub struct BroadcastRegistry {
     /// Catalog content ids by the broadcast's own transport hash. Keyed by transport, so a
     /// deleted and recreated name can never report the old identity's id.
     catalog_ids: Arc<StdMutex<BTreeMap<[u8; 20], [u8; 20]>>>,
+    /// Publishes `key:` names (#616); `None` unless a broadcast may have one.
+    key_publisher: StdMutex<Option<Arc<crate::key_names::Publisher>>>,
+    /// `OUTPACE_BROADCAST_KEY_NAMES`: every broadcast gets a key name, not only opted-in ones.
+    key_names_all: AtomicBool,
     #[cfg(test)]
     source_hooks: StdMutex<crate::broadcast_pull::SourceTestHooks>,
     #[cfg(test)]
@@ -675,6 +679,8 @@ impl BroadcastRegistry {
             catalog_registration: AtomicBool::new(false),
             catalog_allowed: AtomicBool::new(true),
             catalog_ids: Arc::new(StdMutex::new(BTreeMap::new())),
+            key_publisher: StdMutex::new(None),
+            key_names_all: AtomicBool::new(false),
             #[cfg(test)]
             source_hooks: StdMutex::new(crate::broadcast_pull::SourceTestHooks::default()),
             #[cfg(test)]
@@ -1589,8 +1595,100 @@ impl BroadcastRegistry {
         if self.catalog_registration.load(Ordering::SeqCst) || bc.cursor.register_intent() {
             self.start_registration(&entry, &mut tasks, name, bc);
         }
+        self.start_key_name(&entry, &mut tasks, name, bc);
         data.announcing = true;
         Ok(())
+    }
+
+    /// Install the `key:` name publisher; `all` gives every broadcast a key name.
+    pub(crate) fn set_key_publisher(
+        &self,
+        publisher: Option<Arc<crate::key_names::Publisher>>,
+        all: bool,
+    ) {
+        *self.key_publisher.lock().unwrap() = publisher;
+        self.key_names_all.store(all, Ordering::SeqCst);
+    }
+
+    /// The label `name`'s key name uses (`Some(None)` for no label), or `None` when the
+    /// broadcast has no key name. The default label is the broadcast name in lowercase.
+    fn key_label(&self, name: &str) -> Option<Option<String>> {
+        let profile = self.options.get(name);
+        let wanted = self.key_names_all.load(Ordering::SeqCst)
+            || profile.is_some_and(|options| options.key_name || options.key_label.is_some());
+        if !wanted {
+            return None;
+        }
+        Some(
+            match profile.and_then(|options| options.key_label.as_deref()) {
+                Some("") => None,
+                Some(label) => Some(label.to_owned()),
+                None => Some(name.to_ascii_lowercase()),
+            },
+        )
+    }
+
+    /// `name`'s `key:` name and its publishing status, once it is being published.
+    pub fn key_name_status(&self, name: &str) -> Option<crate::key_names::PublishStatus> {
+        self.key_publisher
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|publisher| publisher.status(name))
+    }
+
+    /// The `key:` name `name` has or will have once it announces, without its status.
+    pub fn key_name(&self, name: &str) -> Option<String> {
+        if let Some(status) = self.key_name_status(name) {
+            return Some(status.name);
+        }
+        let publisher = self.key_publisher.lock().unwrap().clone()?;
+        let label = self.key_label(name)?;
+        let label = label.as_deref();
+        label
+            .is_none_or(ace_resolve::name::valid_label)
+            .then(|| publisher.name(label))
+    }
+
+    /// Start publishing `name`'s key name, if it has one: one task, cancelled with the entry.
+    fn start_key_name(
+        &self,
+        entry: &BroadcastEntry,
+        tasks: &mut Vec<JoinHandle<()>>,
+        name: &str,
+        bc: &Broadcast,
+    ) {
+        let Some(publisher) = self.key_publisher.lock().unwrap().clone() else {
+            return;
+        };
+        let Some(label) = self.key_label(name) else {
+            return;
+        };
+        let token = match publisher.claim(name, label.as_deref()) {
+            Ok(token) => token,
+            Err(error) => {
+                crate::alog!("[keyname] {name}: no key name ({})", error.code());
+                return;
+            }
+        };
+        crate::alog!(
+            "[keyname] {name}: publishing {}",
+            publisher.name(label.as_deref())
+        );
+        let run = Arc::clone(&publisher).run(
+            name.to_owned(),
+            label,
+            Arc::clone(&bc.transport_bytes),
+            Some(bc.infohash),
+        );
+        let broadcast = name.to_owned();
+        let mut cancel = entry.state.cancel.subscribe();
+        let task = tokio::spawn(async move {
+            tokio::select! { biased; () = cancelled(&mut cancel) => {}, () = run => {} }
+            publisher.release(&broadcast, token);
+        });
+        entry.aborters.lock().unwrap().push(task.abort_handle());
+        tasks.push(task);
     }
 
     pub fn cleanup_deadline(&self) -> tokio::time::Instant {
@@ -1919,6 +2017,45 @@ impl std::fmt::Display for BroadcastStartupError {
 impl std::error::Error for BroadcastStartupError {}
 
 /// Read-only startup policy: never generates keys, creates stores or advances reservations.
+/// Load the broadcast key and install the `key:` name publisher when any broadcast may have a
+/// key name: `OUTPACE_BROADCAST_KEY_NAMES` or a profile with `key_name` or `key_label`. A key
+/// that cannot be read or created stops startup. Private peer mode uses no DHT, so it
+/// publishes no key name.
+pub(crate) fn configure_key_names(
+    registry: &BroadcastRegistry,
+    config: &Config,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let wanted = config.broadcast_key_names
+        || config
+            .broadcast_options
+            .values()
+            .any(|options| options.key_name || options.key_label.is_some());
+    if !wanted {
+        return Ok(());
+    }
+    if config.peer_policy.is_private() {
+        crate::alog!("[keyname] key names need the DHT, which private peer mode does not use: not publishing any");
+        return Ok(());
+    }
+    let seed = crate::key_names::load_or_create_seed(&config.data_dir).map_err(|error| {
+        format!(
+            "cannot read or create the broadcast key {}: {error}",
+            crate::key_names::seed_path(&config.data_dir).display()
+        )
+    })?;
+    let publisher = crate::key_names::Publisher::new(
+        seed,
+        ace_swarm::dht::item::Nodes::Mainline,
+        crate::key_names::PublishTimings::DEFAULT,
+    );
+    crate::alog!(
+        "[keyname] broadcast key loaded; key names start with key:{}",
+        hex::encode(publisher.public_key())
+    );
+    registry.set_key_publisher(Some(Arc::new(publisher)), config.broadcast_key_names);
+    Ok(())
+}
+
 pub(crate) fn preflight_broadcasts(config: &Config) -> Result<(), BroadcastStartupError> {
     let enough = |piece_length| {
         if config.seed_store_bytes < piece_length {

@@ -24,7 +24,7 @@ RFC 8174.
 4. [Payload media types](#4-payload-media-types)
 5. [HTTP API `/v1`](#5-http-api-v1)
 6. [Bundle files](#6-bundle-files)
-7. [Client behaviour](#7-client-behaviour)
+7. [Client behaviour](#7-client-behaviour) (7.4: [`key:` names in the DHT](#74-key-names-in-the-dht))
 8. [Relay behaviour](#8-relay-behaviour)
 9. [Privacy considerations](#9-privacy-considerations)
 10. [Security considerations](#10-security-considerations)
@@ -1142,6 +1142,67 @@ particular:
 - an imported bundle is its own source, with its own provenance. It is not merged into
   the stores it was exported from.
 
+### 7.4 `key:` names in the DHT
+
+This section fixes how a pointer travels through the BitTorrent DHT (BEP 44). The record rules
+are in [§3.4](#34-pointer-record) and the checks in [§7.1](#71-checking-an-answer); nothing
+here relaxes them.
+
+**Lookup.** A client looks the name up with a BEP 44 `get` for the mutable item at
+`SHA-1(public key || salt)`, salt = label ([§2.5](#25-key-self-certifying-names)).
+
+1. Every reply is checked as a BEP 44 item first: `k` equals the name's key, `v` is at most
+   1000 bytes of canonical bencode, `seq` is not negative, and `sig` verifies strictly over
+   the BEP 44 signing input. Replies that fail are ignored (and counted, so a client can tell
+   an empty DHT from one serving only bad items).
+2. The client keeps the verified item with the highest `seq`. A `seq` above `2^53 - 1` makes
+   the pointer invalid ([§3.4](#34-pointer-record)).
+3. Lookups are bounded: a time budget, a cap on queries sent and in flight, and an early stop
+   once enough nodes returned a verified item at the highest `seq` seen. A client MUST NOT
+   send the `get` with a `seq` floor equal to the `seq` it holds when it needs the value
+   again: nodes then omit `v`.
+4. The pointer alone is then checked (§7.1 `key:` steps 1 to 4). An expired pointer means the
+   name is not published now: it is a not-found answer from the DHT, not misbehaviour.
+5. If the client already accepted a higher `seq` for the name, it keeps using that answer
+   while it has not expired ([§7.2](#72-source-chain)), and fetches nothing.
+6. Otherwise the client fetches the content `h` names, from any source: its own stores, a
+   resolver (`GET /v1/resolve/sha256:<hex(h)>`), a bundle, or, for media types with a peer
+   retrieval convention, peers under the `b` locator. Each candidate payload is checked
+   against `h` before use.
+7. The pointer and the content form a record set with origin `dht`
+   ([§7.3](#73-provenance)), which passes every §7.1 check, sequence memory included, before
+   it is used.
+
+A DHT lookup that finds nothing is a not-found answer, with no negative TTL. A DHT the client
+cannot use at all (no network path, an outbound proxy without UDP) is unavailable.
+
+**Where the DHT sits in a chain.** The publisher writes pointers to the DHT, so it holds the
+newest `seq`; resolvers and relays are caches that may lag, and a bundle is a snapshot.
+Clients SHOULD therefore start the DHT first, start resolvers after a short stagger (Outpace
+uses 3 s, and starts them at once when the DHT lookup ends without an answer), and ask bundles
+only once every other source ended without an answer. Sequence memory is shared by every
+source, so an older pointer is never used, whichever source delivered it.
+
+**Publishing.** A publisher stores its pointer with a BEP 44 `put` on the nodes closest to the
+target that handed out write tokens.
+
+- `seq` MUST increase with every new `v`. Unix time in seconds at signing is RECOMMENDED, as
+  BEP 44 suggests: it keeps rising across restarts without being stored. A publisher also
+  stays above every `seq` it signed or saw in the process; if a `put` walk finds a higher
+  `seq` in the DHT (a clock that went back), it signs above it.
+- A `put` walk that finds a different `v` under the `seq` about to be written does not write:
+  that is a conflict ([§7.1](#71-checking-an-answer) step 7), and the publisher signs a new
+  pointer with a higher `seq` instead.
+- BEP 44 nodes drop items after about two hours. A publisher re-puts the same item (the same
+  `seq`, `v` and `sig`, which nodes accept as a refresh) well within that, and signs a new
+  pointer (new `x`, higher `seq`) before `x` comes close. For live streams, `x` SHOULD be at
+  most a few days ahead ([§10](#10-security-considerations)). Outpace re-puts every 45 minutes,
+  uses `x` = signing time + 2 days and re-signs once less than a day remains.
+- A restarted publisher whose content changed (a new descriptor) signs a pointer to the new
+  hash with a higher `seq` at once; the name does not change.
+- The publisher's private key is its name: it is stored owner-only and never leaves the
+  publisher.
+
 ## 8. Relay behaviour
 
 A relay is a resolver whose answers come from its own source chain, which can include
@@ -1432,6 +1493,14 @@ importer expecting the bundle key rejects. Any byte after the signature line, an
 member in the signature line, or a second entry named
 `acestream:0123456789abcdef0123456789abcdef01234567` rejects the whole bundle.
 
+**Sequence files.** `tests/vectors/open-resolver/key-demo-seq6.json` and `key-demo-seq8.json`
+are the [§11.3](#113-pointer-record) record set with the `seq` 6 and `seq` 8 signatures. Each
+verifies on its own. Checked in the order 7, 6, 8, 7 by one client: 7 is accepted, 6 is
+rejected as older, 8 replaces 7, and 7 is then rejected as older. A different `v` signed under
+`seq` 8 by the same key is then a conflict, and the `seq` 8 pointer stays in use. Signing the
+§11.3 `v` with the publisher seed reproduces each signature byte for byte (ed25519 is
+deterministic), so the vectors also test a signer.
+
 Implementations SHOULD turn these vectors into tests (#613, #615, #616). Test fixtures
 built from them stay synthetic, and generated bundles are committed only when they
 contain nothing but these synthetic values.
@@ -1445,6 +1514,8 @@ contain nothing but these synthetic values.
 | pointer `v` | 1000 bytes (BEP 44) |
 | pointer `seq` | `0 ..= 2^53 - 1` |
 | pointer expiry `x` | at most 30 days (2,592,000 s) ahead, plus `S` |
+| DHT `get` for a `key:` name | bounded in time and queries (Outpace: 8 s, the walk's query cap, stop after 4 agreeing replies) |
+| DHT republish | well within the ~2 h BEP 44 item lifetime (Outpace: every 45 min) |
 | attestation `a` | 1024 bytes; validity at most 30 days; SHOULD be at most 24 hours for live mappings |
 | attestations per chain | 4 |
 | bencode nesting in `v` and `a` | 8 |

@@ -42,6 +42,7 @@ pub mod hls;
 pub mod hls_as_ts;
 pub mod hls_audio;
 pub mod http;
+pub mod key_names;
 mod live_stats;
 pub mod local_descriptors;
 pub mod magnet;

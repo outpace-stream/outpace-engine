@@ -82,6 +82,8 @@ async fn options51_raw_put_uses_the_named_profile() {
                     quality: Some("HD".to_owned()),
                     categories: Some(vec![]),
                     register: false,
+                    key_name: false,
+                    key_label: None,
                 },
             ),
         ]))

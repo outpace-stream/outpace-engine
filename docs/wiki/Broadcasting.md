@@ -188,9 +188,14 @@ With Compose, forward it through `compose.override.yml`; see
 | `quality` | `auto`, `SD` or `HD` | `auto` |
 | `categories` | up to 32 distinct labels of 1–128 bytes | `["other"]` |
 | `register` | `true` or `false` (edge) | `false` |
+| `key_name` | `true` or `false` (edge) | `false` |
+| `key_label` | a [key name](#key-names) label, or `null`/`""` for none (edge); implies `key_name` | The broadcast name in lowercase |
 
 Unknown fields, wrong types and out-of-range values stop startup with
 `invalid_broadcast_options`.
+
+`key_name` and `key_label` give the broadcast a [key name](#key-names). Like `register`, they
+aren't part of the descriptor. Two profiles can't use the same label.
 
 `register: true` opts the broadcast into [catalog
 registration](#registering-with-the-acestream-catalog). Unlike the other fields it isn't part
@@ -273,6 +278,69 @@ curl -X POST http://127.0.0.1:6878/broadcast/my-channel/register
   and public key, and makes the broadcast discoverable by its catalog id. There is no
   unregister call. It is off by default and never runs in
   [private peer mode](Private-Peer-Mode), whatever a broadcast has saved.
+
+## Key names
+
+(edge) A **key name** is a stream name your daemon owns and nobody can delist:
+
+```text
+key:<public key>/<label>
+key:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/my-channel
+```
+
+The public key belongs to an ed25519 key kept in the data directory, so the name stays the same
+when the daemon restarts, and also when the broadcast is deleted and recreated with a new
+descriptor (and a new content id and infohash). Viewers keep the same name; there is no catalog
+and no resolver to trust. The name is checked end to end: whoever answers a lookup, the answer
+must carry your signature. See the
+[open resolver protocol](https://github.com/outpace-stream/outpace-engine/blob/main/docs/protocol/open-resolver-v1.md#25-key-self-certifying-names)
+for the format.
+
+Turn it on for one broadcast with `outpace broadcast <name> --key-name` (optionally
+`--key-label <label>`), or with `"key_name": true` or `"key_label": "…"` in its
+[profile](#broadcast-profiles). `OUTPACE_BROADCAST_KEY_NAMES=1` gives every broadcast one. It is
+off by default.
+
+- **The key.** The seed is created on first use as `key-name.ed25519` in the
+  data directory (`OUTPACE_DATA_DIR`, see [Storage and cache](Configuration#storage-and-cache)) as 64 hex digits. On Linux and macOS it is
+  created `0600`, and Outpace refuses to start if anyone else can read it. On Windows it takes
+  the data directory's permissions, which `outpace service install` makes private. **Back it
+  up**: whoever holds it can publish under your names, and losing it loses the names. One key
+  serves every broadcast of the daemon; each broadcast uses its own label.
+- **The label** is 1–64 lowercase letters, digits, `.`, `_` or `-`, starting with a letter or
+  digit. It defaults to the broadcast name in lowercase. A broadcast name that isn't a valid
+  label (one starting with `_`, say) needs an explicit `key_label`. An empty label (`null` or
+  `""`, or `--key-label ""`) gives the bare `key:<public key>`. A label already in use by another
+  broadcast is refused and logged as `key_label_in_use`.
+- **Publishing.** While the broadcast is announcing, Outpace signs a pointer to its current
+  descriptor and stores it in the BitTorrent DHT ([BEP 44](https://www.bittorrent.org/beps/bep_0044.html)),
+  then stores it again every 45 minutes, because DHT nodes drop items after about two hours.
+  Each pointer is valid for 2 days and is re-signed once a day. Its sequence number is the
+  current Unix time, kept rising within the process, so a restarted or recreated broadcast
+  always replaces the older pointer. A put no node acknowledges is retried after 30 seconds,
+  doubling up to 45 minutes. One timer per keyed broadcast; nothing else runs.
+- **Retrieval.** The DHT holds the pointer only. Viewers fetch the descriptor by its hash from
+  your broadcast's peers (outpace broadcasts serve it over the peer wire), or from an
+  [open resolver](Resolvers#key-names) that has it. Inbound peer serving must be on, as for any
+  broadcast.
+- **Stopping.** A deleted broadcast's name stops answering once its last pointer expires (at
+  most 2 days). A recreated broadcast takes the name over at once.
+- **Not in private peer mode** and not while the [outbound proxy](Outbound-Proxy) is active:
+  both keep Outpace off the DHT.
+
+`outpace broadcast` prints the name, an `outpace play` command and a native URL. On a running
+daemon, `GET /broadcast/<name>/key-name` reports it:
+
+```bash
+curl http://127.0.0.1:6878/broadcast/my-channel/key-name
+# {"name":"my-channel","key_name":"key:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/my-channel",
+#  "route_id":"key:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef~my-channel","publishing":true,"seq":1796083200,
+#  "published_at":1796083203,"acknowledged":8,"error":null}
+```
+
+`error` is `no_dht_acknowledgement`, `stale_seq`, `seq_conflict` or `put_refused` after a
+failed put. A broadcast without a key name gets `404 key_name_not_configured`. The raw-HTTP
+`PUT` response also carries `key_name` (`null` without one). Log lines start with `[keyname]`.
 
 ## Watching a broadcast
 

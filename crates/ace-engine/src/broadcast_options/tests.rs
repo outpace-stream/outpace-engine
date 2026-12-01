@@ -362,3 +362,30 @@ fn register_is_an_optional_boolean_profile_key() {
     }
     .matches_descriptor(&descriptor));
 }
+
+#[test]
+fn key_name_options_parse_and_labels_stay_unique() {
+    let parse = crate::broadcast_options::parse_broadcast_options;
+    let profiles = parse(Some(
+        r#"{"a":{"key_name":true},"b":{"key_label":"news"},"c":{"key_label":null}}"#,
+    ))
+    .unwrap();
+    assert!(profiles["a"].key_name && profiles["a"].key_label.is_none());
+    assert_eq!(profiles["b"].key_label.as_deref(), Some("news"));
+    assert_eq!(
+        profiles["c"].key_label.as_deref(),
+        Some(""),
+        "null is the bare name"
+    );
+    let long = format!(r#"{{"a":{{"key_label":"{}"}}}}"#, "a".repeat(65));
+    for bad in [
+        r#"{"a":{"key_label":"News"}}"#,
+        r#"{"a":{"key_label":"-x"}}"#,
+        r#"{"a":{"key_name":"yes"}}"#,
+        r#"{"a":{"key_label":"news"},"b":{"key_label":"news"}}"#,
+        r#"{"a":{"key_label":null},"b":{"key_label":""}}"#,
+        long.as_str(),
+    ] {
+        assert!(parse(Some(bad)).is_err(), "{bad}");
+    }
+}

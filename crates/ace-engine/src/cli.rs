@@ -131,6 +131,15 @@ pub struct BroadcastArgs {
     /// kept on later runs; only deleting the broadcast clears it.
     #[arg(long)]
     pub register: bool,
+    /// Give this broadcast a self-certifying key: name, published in the BitTorrent DHT and
+    /// kept across restarts: key:<this daemon's broadcast key>/<label>. The key is created in
+    /// the data directory on first use. Not available in private peer mode.
+    #[arg(long)]
+    pub key_name: bool,
+    /// The key: name's label (implies --key-name). Defaults to the broadcast name in lowercase;
+    /// an empty value gives the bare key:<public key>.
+    #[arg(long, value_name = "LABEL")]
+    pub key_label: Option<String>,
 }
 
 fn parse_broadcast_name(value: &str) -> Result<String, String> {
@@ -146,7 +155,8 @@ fn parse_broadcast_name(value: &str) -> Result<String, String> {
 pub struct PlayArgs {
     // Clap uses this text verbatim for CLI help; preserve the angle-bracket placeholder.
     #[allow(rustdoc::invalid_html_tags)]
-    /// acestream://<content-id> URL or HTTP(S) transport-file URL. `acestream:?infohash=` and
+    /// acestream://<content-id> URL, key:<public-key>[/<label>] name, or HTTP(S) transport-file
+    /// URL. A key: name is resolved through the DHT and any configured open resolvers. `acestream:?infohash=` and
     /// magnet inputs resolve live descriptors through the authenticated catalog, requiring
     /// the descriptor to match the requested infohash. Remote Outpace broadcast Ace links require
     /// OUTPACE_BEP9_CONTENT_ID_FALLBACK=1; transport-file URLs are also supported.
@@ -188,6 +198,9 @@ impl PlaybackTarget {
                     file_index: None,
                 })
                 .ok_or_else(|| "invalid local descriptor alias".into());
+        }
+        if crate::key_names::is_key_id(input) {
+            return key_target(input);
         }
         if let Some(rest) = input.strip_prefix("acestream://") {
             let rest = rest.split('#').next().unwrap_or("");
@@ -468,8 +481,13 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
         name,
         public_host,
         register,
+        key_name,
+        key_label,
     } = args;
     let mut config = broadcast_config(crate::runtime::config_from_env()?)?;
+    if key_name || key_label.is_some() {
+        crate::cli::apply_key_name_flags(&mut config, &name, key_label)?;
+    }
     allow_public_host(&mut config, public_host.as_deref())?;
     let peers = crate::runtime::bootstrap_peers_from_env();
     let runtime = crate::runtime::build_runtime(config, peers).await?;
@@ -526,6 +544,12 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
             catalog_id.as_deref(),
         )
     );
+    if let Some(key_name) = runtime.broadcasts.registry.key_name(&name) {
+        eprint!(
+            "{}",
+            key_name_output(&key_name, &transport_host, bind.port())
+        );
+    }
     if registering && catalog_id.is_none() {
         eprintln!(
             "Catalog registration: on. The catalog acestream:// link for stock AceStream clients \
@@ -534,6 +558,50 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
     }
 
     crate::runtime::serve_http(runtime).await
+}
+
+/// Opt `name` into a key: name for this run, keeping the rest of its profile.
+fn apply_key_name_flags(
+    config: &mut crate::config::Config,
+    name: &str,
+    key_label: Option<String>,
+) -> Result<(), String> {
+    if key_label
+        .as_deref()
+        .is_some_and(|label| !label.is_empty() && !ace_resolve::name::valid_label(label))
+    {
+        return Err(
+            "--key-label must be 1-64 lowercase letters, digits, '.', '_' or '-', starting with a letter or digit"
+                .into(),
+        );
+    }
+    let mut profiles = config.broadcast_options.clone();
+    let profile = profiles.entry(name.to_owned()).or_default();
+    profile.key_name = true;
+    if key_label.is_some() {
+        profile.key_label = key_label;
+    }
+    crate::broadcast_options::validate_broadcast_options(&profiles)
+        .map_err(|_| "--key-label is already used by another broadcast profile".to_owned())?;
+    config.broadcast_options = profiles;
+    Ok(())
+}
+
+/// The key: name lines of the broadcast banner.
+fn key_name_output(key_name: &str, host: &str, port: u16) -> String {
+    let route = crate::key_names::engine_id(key_name).unwrap_or_else(|_| key_name.to_owned());
+    format!(
+        concat!(
+            "Key name: {key_name}\n",
+            "Play it with: outpace play {key_name}\n",
+            "HTTP: http://{host}:{port}/streams/ace/{route}.ts\n",
+            "The key name stays the same across restarts and survives new descriptors.\n"
+        ),
+        key_name = key_name,
+        host = host,
+        port = port,
+        route = route,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -746,7 +814,18 @@ async fn write_vod_output(
     Ok(())
 }
 
+/// A `key:` name (#616), in either spelling: its route form is the provider id.
+fn key_target(id: &str) -> Result<PlaybackTarget, String> {
+    Ok(PlaybackTarget {
+        provider_id: crate::key_names::engine_id(id)?,
+        file_index: None,
+    })
+}
+
 fn content_id_target(id: &str) -> Result<PlaybackTarget, String> {
+    if crate::key_names::is_key_id(id) {
+        return key_target(id);
+    }
     let id = normalize_hex40(id)?;
     Ok(PlaybackTarget {
         provider_id: format!("cid:{id}"),
@@ -755,6 +834,9 @@ fn content_id_target(id: &str) -> Result<PlaybackTarget, String> {
 }
 
 fn infohash_target(id: &str) -> Result<PlaybackTarget, String> {
+    if crate::key_names::is_key_id(id) {
+        return key_target(id);
+    }
     Ok(PlaybackTarget {
         provider_id: normalize_hex40(id)?,
         file_index: None,
@@ -967,7 +1049,9 @@ mod tests {
             .render_long_help()
             .to_string();
         let play_flat = play.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(play_flat.contains("acestream://<content-id> URL or HTTP(S) transport-file URL"));
+        assert!(play_flat.contains(
+            "acestream://<content-id> URL, key:<public-key>[/<label>] name, or HTTP(S) transport-file URL"
+        ));
         assert!(play_flat.contains("authenticated catalog"));
         assert!(play_flat.contains("match the requested infohash"));
         assert!(play.contains("verified VOD"));
@@ -1191,6 +1275,52 @@ mod tests {
         let (stock_at, outpace_at) = (with.find(&stock).unwrap(), with.find(&outpace).unwrap());
         assert!(stock_at < outpace_at, "catalog link comes first: {with}");
         assert!(with.contains(&format!("Catalog content ID: {catalog_id}\n")));
+    }
+
+    #[test]
+    fn play_accepts_key_names_in_either_spelling() {
+        let key = hex::encode(ace_resolve::bundle::public_key(&[7; 32]));
+        let route = format!("key:{key}~news");
+        for input in [
+            format!("key:{key}/news"),
+            route.clone(),
+            format!("acestream:?content_id=key:{key}~news"),
+        ] {
+            assert_eq!(PlaybackTarget::parse(&input).unwrap().provider_id, route);
+        }
+        assert_eq!(
+            PlaybackTarget::parse(&format!("key:{key}"))
+                .unwrap()
+                .provider_id,
+            format!("key:{key}")
+        );
+        assert!(PlaybackTarget::parse(&format!("key:{key}/News")).is_err());
+    }
+
+    #[test]
+    fn broadcast_key_name_flags_opt_in_and_check_the_label() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Broadcast(args) => (args.key_name, args.key_label),
+            _ => unreachable!(),
+        };
+        assert_eq!(parse(&["outpace", "broadcast", "sports"]), (false, None));
+        assert_eq!(
+            parse(&["outpace", "broadcast", "sports", "--key-name"]),
+            (true, None)
+        );
+        let mut config = crate::config::Config::default();
+        crate::cli::apply_key_name_flags(&mut config, "Sports", Some("live".into())).unwrap();
+        let profile = &config.broadcast_options["Sports"];
+        assert!(profile.key_name);
+        assert_eq!(profile.key_label.as_deref(), Some("live"));
+        assert!(
+            crate::cli::apply_key_name_flags(&mut config, "other", Some("Bad".into())).is_err()
+        );
+        assert!(
+            crate::cli::apply_key_name_flags(&mut config, "other", Some("live".into())).is_err(),
+            "labels are unique"
+        );
+        crate::cli::apply_key_name_flags(&mut config, "other", Some(String::new())).unwrap();
     }
 
     #[test]

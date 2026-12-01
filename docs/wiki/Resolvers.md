@@ -88,6 +88,34 @@ Each entry is a URL followed by optional space-separated options:
 - **Caching.** An answer is reused for the `ttl` the resolver gives (at most a day), then
   revalidated with its `ETag`. Answers are kept in memory only, at most 64 per resolver.
 
+## Key names
+
+(edge) A [key name](Broadcasting#key-names), `key:<public key>[/<label>]`, is a stream name a
+broadcaster owns. It needs no catalog and no trusted resolver: every answer must carry the
+owner's ed25519 signature, so any source may answer, and resolvers and bundles are only
+untrusted caches.
+
+- **The DHT first.** A start for a key name looks the name's pointer up in the BitTorrent DHT
+  at once (BEP 44, at most 8 seconds, stopping after 4 agreeing replies), checks its
+  signature and expiry, and then fetches the descriptor it names by hash: from this daemon's own
+  broadcasts, from a resolver (`GET /v1/resolve/sha256:<hash>`), or from the broadcaster's peers
+  over the peer wire. The answer's `resolution.source` is `dht`.
+- **Resolvers 3 seconds later**, the next one 3 seconds after that, and at once if the DHT
+  lookup ended without an answer. They are asked for the key name itself. The DHT goes first
+  because the broadcaster writes there, so it holds the newest pointer; a resolver may lag.
+- **Bundles last**, only once every other source ended without an answer: a bundle is a
+  snapshot, and its pointer is probably older.
+- **Newer wins.** Pointers carry a sequence number. Outpace remembers the highest one it
+  accepted for each name (up to 1024 names, for the life of the process) and never uses an
+  older pointer from any source. When the DHT only has an older one, the answer already accepted
+  keeps playing while it hasn't expired.
+- **Not found** means no source holds a current pointer. A broadcaster's pointers are valid for
+  2 days, so a stopped broadcast's name stops answering within that time.
+- **Not in private peer mode**, which uses neither the DHT nor resolvers, and no DHT lookup
+  while the [outbound proxy](Outbound-Proxy) is active (resolvers are still asked).
+- **Privacy.** A DHT lookup tells the DHT nodes near the name which name you look up, and your
+  address. The name itself is public.
+
 ## What is checked
 
 Every answer is checked before use, whatever the resolver:
@@ -97,6 +125,9 @@ Every answer is checked before use, whatever the resolver:
   descriptor must carry an RSA source key that parses, so every piece is signature-checked.
   HLS-origin, multi-file and protected descriptors are rejected;
 - an infohash answer must derive that infohash;
+- a key name's pointer must carry a valid signature by the name's key, be unexpired and no
+  older than one already accepted, and name the descriptor's hash (and its infohash and peer
+  locator, when it gives them);
 - attestations, when present, must be valid and unexpired (with 5 minutes of clock skew), and
   never older than one already seen for the same id and key.
 

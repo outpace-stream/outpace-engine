@@ -427,7 +427,8 @@ pub fn router_with_services(
                 .get(broadcast_transport)
                 .delete(broadcast_delete),
         )
-        .route("/broadcast/{name}/register", post(broadcast_register));
+        .route("/broadcast/{name}/register", post(broadcast_register))
+        .route("/broadcast/{name}/key-name", get(broadcast_key_name));
     if compat {
         router = router
             .route("/ace/getstream", get(ace_getstream))
