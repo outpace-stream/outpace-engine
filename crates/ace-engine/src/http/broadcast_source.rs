@@ -1,26 +1,14 @@
 //! Native source routes have a deliberately small, sanitized JSON error surface.
 use super::*;
-use crate::broadcast::{valid_broadcast_name, BroadcastError};
+use crate::broadcast::BroadcastError;
 use crate::broadcast_pull::{validate_source, BroadcastSourceConfig, MAX_SOURCE_REQUEST_BYTES};
-
-fn source_error(status: StatusCode, code: &'static str) -> Response {
-    (status, Json(json!({"error":{"code":code}}))).into_response()
-}
 
 fn source_state<'a>(
     state: &'a AppState,
     name: &str,
     attaching: bool,
 ) -> Result<&'a BroadcastState, Box<Response>> {
-    if !valid_broadcast_name(name) {
-        return Err(Box::new(broadcast_error(BroadcastError::InvalidName)));
-    }
-    let Some(bs) = &state.broadcasts else {
-        return Err(Box::new(source_error(
-            StatusCode::NOT_FOUND,
-            "broadcasts_disabled",
-        )));
-    };
+    let bs = broadcast_guard(state, name)?;
     bs.registry
         .source_preflight(name, attaching)
         .map_err(|error| Box::new(broadcast_error(error)))?;
@@ -56,7 +44,7 @@ pub(super) async fn broadcast_source_put(
         })
     });
     if !json_type {
-        return source_error(
+        return broadcast_error_code(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "source_content_type_required",
         );
@@ -77,20 +65,22 @@ pub(super) async fn broadcast_source_put(
         };
         let frame = match frame {
             Ok(frame) => frame,
-            Err(_) => return source_error(StatusCode::BAD_REQUEST, "invalid_source_config"),
+            Err(_) => {
+                return broadcast_error_code(StatusCode::BAD_REQUEST, "invalid_source_config")
+            }
         };
         if frame.len() > MAX_SOURCE_REQUEST_BYTES.saturating_sub(bytes.len()) {
-            return source_error(StatusCode::PAYLOAD_TOO_LARGE, "source_request_too_large");
+            return broadcast_error_code(StatusCode::PAYLOAD_TOO_LARGE, "source_request_too_large");
         }
         bytes.extend_from_slice(&frame);
     }
     let config = match serde_json::from_slice::<BroadcastSourceConfig>(&bytes) {
         Ok(config) => config,
-        Err(_) => return source_error(StatusCode::BAD_REQUEST, "invalid_source_config"),
+        Err(_) => return broadcast_error_code(StatusCode::BAD_REQUEST, "invalid_source_config"),
     };
     let config = match validate_source(config, bs.registry.source_policy()) {
         Ok(config) => config,
-        Err(error) => return source_error(StatusCode::BAD_REQUEST, error.code()),
+        Err(error) => return broadcast_error_code(StatusCode::BAD_REQUEST, error.code()),
     };
     match bs.attach_source(&name, config).await {
         Ok((bc, source)) => (
@@ -119,7 +109,7 @@ pub(super) async fn broadcast_source_get(
     };
     match bs.source_status(&name).await {
         Ok(Some(source)) => Json(json!({"name":name,"source":source})).into_response(),
-        Ok(None) => source_error(StatusCode::NOT_FOUND, "source_not_found"),
+        Ok(None) => broadcast_error_code(StatusCode::NOT_FOUND, "source_not_found"),
         Err(error) => broadcast_error(error),
     }
 }

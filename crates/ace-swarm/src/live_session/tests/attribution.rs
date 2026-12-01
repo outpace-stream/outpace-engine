@@ -164,26 +164,10 @@ impl Swarm {
                 info.chunk_length,
                 4096,
             )));
-            follow_peer_pool(
-                upstreams,
-                &info,
-                &Identity::generate(),
-                CHUNKS,
-                &tx,
-                &Arc::new(AtomicU64::new(0)),
-                &Arc::new(AtomicU64::new(0)),
-                &Arc::new(AtomicU32::new(0)),
-                &seed,
-                &store,
-                &mut None,
-                vec![],
-                vec![],
-                completed_discovery(|_| Box::pin(async { vec![] })),
-                &mut candidates,
-                &Arc::new(AtomicU32::new(0)),
-                None,
-            )
-            .await;
+            FollowPoolFixture::new(&info, CHUNKS, &tx, &seed, &store)
+                .candidates(&mut candidates)
+                .run(upstreams)
+                .await;
             candidates
         });
         Self {

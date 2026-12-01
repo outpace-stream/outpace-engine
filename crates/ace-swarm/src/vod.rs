@@ -251,37 +251,28 @@ mod tests {
 
 #[cfg(test)]
 mod seeder_tests {
+    use super::test_support::{answer_handshake, bind_loopback, full_bitfield, vod_content};
     use super::*;
     use crate::types::VodInfo;
     use ace_wire::handshake::Handshake;
     use ace_wire::message::PeerMessage;
     use std::net::SocketAddrV4;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     // Build `total_len` bytes of content and a matching VodInfo (piece hashes over that content).
     fn make_content(piece_length: u64, chunk_length: u64, total_len: u64) -> (Vec<u8>, VodInfo) {
-        let content: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
-        let piece_count = total_len.div_ceil(piece_length);
-        let mut piece_hashes = Vec::new();
-        for p in 0..piece_count {
-            let start = (p * piece_length) as usize;
-            let end = ((p + 1) * piece_length).min(total_len) as usize;
-            let h: [u8; 20] = Sha1::digest(&content[start..end]).into();
-            piece_hashes.push(h);
-        }
-        let info = VodInfo {
-            protection: None,
-            infohash: [0x42; 20],
-            peer_protocol: Default::default(),
-            piece_length,
-            chunk_length,
-            trackers: vec![],
-            piece_hashes,
-            total_length: total_len,
-            files: None,
-        };
-        (content, info)
+        vod_content([0x42; 20], piece_length, chunk_length, total_len)
+    }
+
+    /// Fault injection for [`spawn_faulty_seeder`].
+    #[derive(Clone, Copy, Default)]
+    struct SeederFaults {
+        /// Corrupt the first byte of piece 0's first block.
+        tamper: bool,
+        /// Sleep before answering each block request.
+        block_delay: Option<Duration>,
+        /// Drop the connection on a request for one more distinct piece than this.
+        pieces_per_conn: Option<usize>,
     }
 
     // A minimal standard-BitTorrent seeder. Accepts connections in a loop (so a client that
@@ -292,11 +283,24 @@ mod seeder_tests {
         tamper: bool,
         block_delay: Option<Duration>,
     ) -> SocketAddrV4 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = match listener.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
+        spawn_faulty_seeder(
+            content,
+            info,
+            SeederFaults {
+                tamper,
+                block_delay,
+                pieces_per_conn: None,
+            },
+        )
+        .await
+    }
+
+    async fn spawn_faulty_seeder(
+        content: Vec<u8>,
+        info: VodInfo,
+        faults: SeederFaults,
+    ) -> SocketAddrV4 {
+        let (listener, addr) = bind_loopback().await;
         tokio::spawn(async move {
             loop {
                 let (mut sock, _) = match listener.accept().await {
@@ -306,25 +310,22 @@ mod seeder_tests {
                 let content = content.clone();
                 let info = info.clone();
                 tokio::spawn(async move {
-                    let mut hs = [0u8; ace_wire::handshake::HANDSHAKE_LEN];
-                    if sock.read_exact(&mut hs).await.is_err() {
-                        return;
-                    }
-                    let reply =
-                        Handshake::new(info.infohash, ace_wire::handshake::random_peer_id())
-                            .encode();
-                    if sock.write_all(&reply).await.is_err() {
+                    if !answer_handshake(
+                        &mut sock,
+                        info.infohash,
+                        ace_wire::handshake::random_peer_id(),
+                    )
+                    .await
+                    {
                         return;
                     }
                     // Full bitfield (all pieces), MSB-first, then unchoke.
-                    let nbytes = (info.piece_count() as usize).div_ceil(8);
-                    let mut bits = vec![0u8; nbytes];
-                    for p in 0..info.piece_count() as usize {
-                        bits[p / 8] |= 0x80 >> (p % 8);
-                    }
+                    let bits = full_bitfield(info.piece_count() as usize);
                     let _ = sock.write_all(&PeerMessage::Bitfield(bits).encode()).await;
                     let _ = sock.write_all(&PeerMessage::Unchoke.encode()).await;
                     // Answer requests until the peer disconnects.
+                    let mut served: std::collections::HashSet<u32> =
+                        std::collections::HashSet::new();
                     let mut buf: Vec<u8> = Vec::new();
                     let mut tmp = [0u8; 4096];
                     loop {
@@ -338,7 +339,15 @@ mod seeder_tests {
                                         length,
                                     } = msg
                                     {
-                                        if let Some(delay) = block_delay {
+                                        if let Some(pieces_per_conn) = faults.pieces_per_conn {
+                                            if !served.contains(&index) {
+                                                if served.len() >= pieces_per_conn {
+                                                    return; // drop: force a reconnect
+                                                }
+                                                served.insert(index);
+                                            }
+                                        }
+                                        if let Some(delay) = faults.block_delay {
                                             tokio::time::sleep(delay).await;
                                         }
                                         let start = (index as u64 * info.piece_length
@@ -346,7 +355,7 @@ mod seeder_tests {
                                             as usize;
                                         let end = start + length as usize;
                                         let mut block = content[start..end].to_vec();
-                                        if tamper && index == 0 && begin == 0 {
+                                        if faults.tamper && index == 0 && begin == 0 {
                                             block[0] ^= 0xff;
                                         }
                                         let piece = PeerMessage::Piece {
@@ -426,11 +435,7 @@ mod seeder_tests {
     }
 
     async fn spawn_silent_peer(infohash: [u8; 20], complete_handshake: bool) -> SocketAddrV4 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = match listener.local_addr().unwrap() {
-            std::net::SocketAddr::V4(addr) => addr,
-            _ => unreachable!(),
-        };
+        let (listener, addr) = bind_loopback().await;
         tokio::spawn(async move {
             loop {
                 let (mut sock, _) = listener.accept().await.unwrap();
@@ -454,32 +459,18 @@ mod seeder_tests {
     }
 
     fn fast_timeouts() -> VodTimeouts {
-        VodTimeouts {
-            connect: Duration::from_millis(100),
-            handshake: Duration::from_millis(100),
-            unchoke: Duration::from_millis(100),
-            block_progress: Duration::from_millis(100),
-            write: Duration::from_millis(100),
-        }
+        super::test_support::uniform_timeouts(Duration::from_millis(100))
     }
 
     async fn spawn_chattering_peer(infohash: [u8; 20]) -> SocketAddrV4 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = match listener.local_addr().unwrap() {
-            std::net::SocketAddr::V4(addr) => addr,
-            _ => unreachable!(),
-        };
+        let (listener, addr) = bind_loopback().await;
         tokio::spawn(async move {
             loop {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 tokio::spawn(async move {
-                    let mut hs = [0u8; ace_wire::handshake::HANDSHAKE_LEN];
-                    if sock.read_exact(&mut hs).await.is_err() {
-                        return;
-                    }
-                    let reply =
-                        Handshake::new(infohash, ace_wire::handshake::random_peer_id()).encode();
-                    if sock.write_all(&reply).await.is_err() {
+                    if !answer_handshake(&mut sock, infohash, ace_wire::handshake::random_peer_id())
+                        .await
+                    {
                         return;
                     }
                     loop {
@@ -616,88 +607,15 @@ mod seeder_tests {
         info: VodInfo,
         pieces_per_conn: usize,
     ) -> SocketAddrV4 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = match listener.local_addr().unwrap() {
-            std::net::SocketAddr::V4(a) => a,
-            _ => unreachable!(),
-        };
-        tokio::spawn(async move {
-            loop {
-                let (mut sock, _) = match listener.accept().await {
-                    Ok(v) => v,
-                    Err(_) => break,
-                };
-                let content = content.clone();
-                let info = info.clone();
-                tokio::spawn(async move {
-                    let mut hs = [0u8; ace_wire::handshake::HANDSHAKE_LEN];
-                    if sock.read_exact(&mut hs).await.is_err() {
-                        return;
-                    }
-                    let reply =
-                        Handshake::new(info.infohash, ace_wire::handshake::random_peer_id())
-                            .encode();
-                    if sock.write_all(&reply).await.is_err() {
-                        return;
-                    }
-                    let nbytes = (info.piece_count() as usize).div_ceil(8);
-                    let mut bits = vec![0u8; nbytes];
-                    for p in 0..info.piece_count() as usize {
-                        bits[p / 8] |= 0x80 >> (p % 8);
-                    }
-                    let _ = sock.write_all(&PeerMessage::Bitfield(bits).encode()).await;
-                    let _ = sock.write_all(&PeerMessage::Unchoke.encode()).await;
-                    let mut served: std::collections::HashSet<u32> =
-                        std::collections::HashSet::new();
-                    let mut buf: Vec<u8> = Vec::new();
-                    let mut tmp = [0u8; 4096];
-                    loop {
-                        loop {
-                            match PeerMessage::decode(&buf) {
-                                Ok(Some((msg, used))) => {
-                                    buf.drain(..used);
-                                    if let PeerMessage::Request {
-                                        index,
-                                        begin,
-                                        length,
-                                    } = msg
-                                    {
-                                        if !served.contains(&index) {
-                                            if served.len() >= pieces_per_conn {
-                                                return; // drop: force a reconnect
-                                            }
-                                            served.insert(index);
-                                        }
-                                        let start = (index as u64 * info.piece_length
-                                            + begin as u64)
-                                            as usize;
-                                        let end = start + length as usize;
-                                        let block = content[start..end].to_vec();
-                                        let piece = PeerMessage::Piece {
-                                            index,
-                                            begin,
-                                            block,
-                                        }
-                                        .encode();
-                                        if sock.write_all(&piece).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                }
-                                Ok(None) => break,
-                                Err(_) => return,
-                            }
-                        }
-                        let n = match sock.read(&mut tmp).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => n,
-                        };
-                        buf.extend_from_slice(&tmp[..n]);
-                    }
-                });
-            }
-        });
-        addr
+        spawn_faulty_seeder(
+            content,
+            info,
+            SeederFaults {
+                pieces_per_conn: Some(pieces_per_conn),
+                ..SeederFaults::default()
+            },
+        )
+        .await
     }
 
     #[tokio::test]
@@ -734,10 +652,7 @@ mod seeder_tests {
     #[tokio::test]
     async fn private_vod_downloads_verified_range_from_allowed_owned_peer() {
         let (content, info) = make_content(1024, 512, 1024);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let std::net::SocketAddr::V4(endpoint) = listener.local_addr().unwrap() else {
-            unreachable!()
-        };
+        let (listener, endpoint) = bind_loopback().await;
         let policy =
             crate::peer_policy::PeerPolicy::from_private_peers(Some(&endpoint.to_string()))
                 .unwrap();
@@ -816,10 +731,7 @@ mod seeder_tests {
     #[tokio::test]
     async fn private_vod_denies_unlisted_range_peer_without_connecting() {
         let (_, info) = make_content(1024, 512, 1024);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let std::net::SocketAddr::V4(endpoint) = listener.local_addr().unwrap() else {
-            unreachable!()
-        };
+        let (listener, endpoint) = bind_loopback().await;
         let port = if endpoint.port() == 1 { 2 } else { 1 };
         let policy =
             crate::peer_policy::PeerPolicy::from_private_peers(Some(&format!("127.0.0.1:{port}")))
@@ -843,3 +755,5 @@ mod seeder_tests {
 
 #[cfg(test)]
 mod concurrency_tests;
+#[cfg(test)]
+mod test_support;

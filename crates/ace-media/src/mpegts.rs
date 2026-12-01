@@ -747,7 +747,7 @@ fn ts_pusi(pkt: &[u8]) -> bool {
 }
 
 /// Byte offset of the payload within `pkt`, or `None` if the packet carries no payload.
-fn ts_payload_offset(pkt: &[u8]) -> Option<usize> {
+pub(crate) fn ts_payload_offset(pkt: &[u8]) -> Option<usize> {
     let afc = (pkt[3] >> 4) & 0x03;
     let start = match afc {
         0b01 => 4,                   // payload only

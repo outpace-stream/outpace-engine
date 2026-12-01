@@ -30,7 +30,13 @@ pub struct ApiRequest<'a> {
     /// The target must be on this host: every resolved address must be loopback, and the
     /// proxy is never used.
     pub loopback_only: bool,
+    /// Sent as `Open-Resolver-Via` when a relay forwards a lookup: the relays it has passed,
+    /// so a relay that sees itself refuses a loop (spec §8).
+    pub via: Option<&'a str>,
 }
+
+/// The request header a relay forwards its loop guard in (spec §8).
+pub const VIA_HEADER: &str = "open-resolver-via";
 
 /// One reply: the status, the headers the protocol uses, and the whole body.
 #[derive(Debug)]
@@ -62,15 +68,7 @@ async fn exchange(
     let policy = FetchPolicy {
         allow_non_global: true,
     };
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|cert| {
-        reqwest::Certificate::from_der(cert.as_ref()).expect("bundled TLS root certificate")
-    });
-    let mut builder = reqwest::Client::builder()
-        .tls_certs_only(roots)
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .referer(false)
+    let mut builder = guarded_client_builder()
         .no_gzip()
         .no_brotli()
         .no_deflate()
@@ -114,6 +112,10 @@ async fn exchange(
     if let Some(etag) = request.if_none_match {
         let value = HeaderValue::from_str(etag).map_err(|_| FetchError::InvalidSourceConfig)?;
         headers.insert(header::IF_NONE_MATCH, value);
+    }
+    if let Some(via) = request.via {
+        let value = HeaderValue::from_str(via).map_err(|_| FetchError::InvalidSourceConfig)?;
+        headers.insert(header::HeaderName::from_static(VIA_HEADER), value);
     }
     let response = client
         .get(url.clone())
@@ -227,6 +229,7 @@ mod tests {
             connect_timeout: Duration::from_secs(5),
             deadline: Duration::from_secs(5),
             loopback_only: true,
+            via: None,
         })
         .await
     }
@@ -251,5 +254,44 @@ mod tests {
         .await;
         let reply = get(&url).await.unwrap();
         assert_eq!(reply.cache_control.as_deref(), Some("private, max-age=0"));
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_lookup_carries_its_via_header() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 4096];
+            let read = stream.read(&mut request).await.unwrap();
+            let _ = stream
+                .write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n")
+                .await;
+            String::from_utf8_lossy(&request[..read]).to_ascii_lowercase()
+        });
+        let url = FetchUrl::parse_source(
+            &format!("http://{addr}/v1/resolve/x"),
+            FetchPolicy {
+                allow_non_global: true,
+            },
+        )
+        .unwrap();
+        api_get(ApiRequest {
+            url: &url,
+            bearer: None,
+            if_none_match: None,
+            max_body: 4096,
+            connect_timeout: Duration::from_secs(5),
+            deadline: Duration::from_secs(5),
+            loopback_only: true,
+            via: Some("0123456789abcdef"),
+        })
+        .await
+        .unwrap();
+        let request = seen.await.unwrap();
+        assert!(
+            request.contains("open-resolver-via: 0123456789abcdef\r\n"),
+            "{request}"
+        );
     }
 }

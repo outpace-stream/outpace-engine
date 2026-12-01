@@ -130,11 +130,9 @@ fn text_field<'a>(value: &'a Value, key: &str, limit: usize) -> Result<&'a str, 
 
 fn normalize_item(item: &Value) -> Result<Value, SearchError> {
     let infohash = text_field(item, "infohash", 40)?;
-    if infohash.len() != 40 || !infohash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(SearchError::InvalidResponse);
-    }
+    let infohash = crate::hex_id::normalize_hex40(infohash).ok_or(SearchError::InvalidResponse)?;
     let mut out = Map::new();
-    out.insert("infohash".into(), json!(infohash.to_ascii_lowercase()));
+    out.insert("infohash".into(), json!(infohash));
     out.insert("name".into(), json!(text_field(item, "name", 256)?));
     for (key, limit) in [("categories", 64), ("countries", 16), ("languages", 16)] {
         if let Some(values) = item.get(key) {

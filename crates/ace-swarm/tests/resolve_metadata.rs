@@ -10,22 +10,11 @@ use ace_wire::identity::Identity;
 use ace_wire::infohash::{infohash_of_transport, transport_file_hash};
 use ace_wire::message::PeerMessage;
 use ace_wire::ut_metadata::{data_piece, MetadataMessage, METADATA_BLOCK_LEN};
-use cbc::cipher::{block_padding::Pkcs7, BlockModeEncrypt, KeyIvInit};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use transport::make_transport;
 
-/// Wrap raw bencode into an `AceStreamTransport` file under the global key/IV.
-fn make_transport(plaintext: &[u8]) -> Vec<u8> {
-    type Enc = cbc::Encryptor<aes::Aes128>;
-    let body = Enc::new_from_slices(
-        &ace_wire::transport::TRANSPORT_KEY,
-        &ace_wire::transport::TRANSPORT_IV,
-    )
-    .unwrap()
-    .encrypt_padded_vec::<Pkcs7>(plaintext);
-    let mut out = b"AceStreamTransport\x00\x02".to_vec();
-    out.extend_from_slice(&body);
-    out
-}
+#[path = "support/transport.rs"]
+mod transport;
 
 /// The peer's extended handshake: advertises `ut_metadata` id 5 and the blob size.
 fn peer_extended_handshake(metadata_size: usize) -> Vec<u8> {
