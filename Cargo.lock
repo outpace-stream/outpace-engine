@@ -24,6 +24,8 @@ dependencies = [
  "form_urlencoded",
  "futures",
  "hex",
+ "hyper",
+ "hyper-util",
  "libc",
  "rand",
  "roxmltree",

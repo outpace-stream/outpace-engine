@@ -593,3 +593,28 @@ fn a_pointer_is_checked_alone_before_its_content_is_fetched() {
         Err(VerifyError::Malformed)
     );
 }
+
+#[test]
+fn a_submitted_set_may_leave_its_content_out() {
+    let full = RecordSet::decode(KEY_DEMO.trim_end().as_bytes()).unwrap();
+    // With content, it is the record set itself.
+    let submitted = Submitted::decode(KEY_DEMO.trim_end().as_bytes()).unwrap();
+    assert_eq!(submitted.content.as_ref(), Some(&full.content));
+    assert_eq!(submitted.clone().into_set(|| None), Some(full.clone()));
+    // Without, the caller supplies what it holds, or there is no set.
+    let mut json: serde_json::Value = serde_json::from_str(KEY_DEMO).unwrap();
+    json.as_object_mut().unwrap().remove("content");
+    let bare = Submitted::decode(json.to_string().as_bytes()).unwrap();
+    assert_eq!(bare.content, None);
+    assert_eq!(bare.chain, full.chain);
+    assert_eq!(bare.clone().into_set(|| None), None);
+    assert_eq!(bare.into_set(|| Some(full.content.clone())), Some(full));
+    // A record set without content is still not a record set.
+    assert_eq!(
+        RecordSet::decode(json.to_string().as_bytes()),
+        Err(DecodeError::Json)
+    );
+    // A malformed content record is refused, not dropped.
+    json["content"] = serde_json::json!({"type": "content", "hash": "sha256:00"});
+    assert!(Submitted::decode(json.to_string().as_bytes()).is_err());
+}
