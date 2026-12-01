@@ -286,6 +286,21 @@ fn a_corrupt_seed_is_an_error_never_replaced() {
 }
 
 #[test]
+fn private_writes_flush_the_directory_through_the_shared_helper() {
+    // `File::sync_all` requests F_FULLFSYNC on macOS, which directories need not support;
+    // the shared helper issues a plain fsync there (#673).
+    let dir = tmp_dir("dir-flush");
+    crate::dir_sync::take_synced();
+    write_private(&dir.join("created"), b"one\n", false).unwrap();
+    write_private(&dir.join("replaced"), b"two\n", true).unwrap();
+    // On Windows the helper is a no-op, so routing through it keeps that behaviour.
+    assert_eq!(
+        crate::dir_sync::take_synced(),
+        vec![dir.to_path_buf(), dir.to_path_buf()]
+    );
+}
+
+#[test]
 fn a_seed_written_meanwhile_is_kept_not_replaced() {
     let dir = tmp_dir("race");
     let path = seed_path(&dir);
