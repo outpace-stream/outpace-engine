@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ace-engine"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "ace-log",
  "ace-media",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "ace-fuzz"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "ace-media",
  "ace-wire",
@@ -55,15 +55,15 @@ dependencies = [
 
 [[package]]
 name = "ace-log"
-version = "1.5.0"
+version = "1.5.1"
 
 [[package]]
 name = "ace-media"
-version = "1.5.0"
+version = "1.5.1"
 
 [[package]]
 name = "ace-peer"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "ace-wire",
  "bytes",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "ace-resolve"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "base64ct",
  "ed25519-dalek",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "ace-swarm"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "ace-log",
  "ace-media",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "ace-tracker"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "hex",
  "rand",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "ace-wire"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "aes",
  "cbc",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "bouncecast"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "png",
  "pollster",
@@ -2400,7 +2400,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swarmtest"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "ace-tracker",
  "ace-wire",

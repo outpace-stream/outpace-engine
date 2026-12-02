@@ -470,7 +470,7 @@ curl "http://127.0.0.1:6878/ace/getstream?content_id=0123456789abcdef0123456789a
 Each `format=json` or HLS request creates a **lease**:
 
 - A lease expires **six hours** after it is created. Using it doesn't extend it.
-- An HLS lease (from `/ace/manifest.m3u8`) also ends after **60 seconds** with no request for
+- From v1.5.1, an HLS lease (from `/ace/manifest.m3u8`) also ends after **60 seconds** with no request for
   its playlist or segments, no read of its `stat_url`, no `timeshift_status`, `timeshift_seek` or
   `timeshift_live` command, and no playlist request still being answered. Players reload the
   playlist every few seconds, so this only ends a lease whose player has stopped or stayed

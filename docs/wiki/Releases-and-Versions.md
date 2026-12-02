@@ -28,7 +28,7 @@ for scope, upgrades and validation limits.
 - **Curated notes:** for releases that have them, in
   [`docs/releases/`](https://github.com/outpace-stream/outpace-engine/tree/main/docs/releases)
   (including `1.0.0.md`, `1.0.1.md`, `1.0.2.md`, `1.0.3.md`, `1.1.0.md`, `1.2.0.md`, `1.2.1.md`,
-  `1.3.0.md`, `1.4.0.md` and `1.5.0.md`).
+  `1.3.0.md`, `1.4.0.md`, `1.5.0.md` and `1.5.1.md`).
 - **Milestones:** <https://github.com/outpace-stream/outpace-engine/milestones> track what each
   version covers.
 
@@ -63,6 +63,15 @@ build.
 | `X.Y.Z-minimal`, `minimal` | Like `X.Y.Z` and `latest` | amd64, arm64, arm/v7 | Smaller `scratch` image. |
 | `edge` | With every merge to `main` | amd64 | Testing unreleased features. |
 | `sha-<commit>` | No | amd64 | Pinning one specific `main` build. |
+
+## v1.5.1 fixes
+
+A patch release with no new features or default changes:
+
+- A stream opened through `/ace/manifest.m3u8` now stops when its player stops. Its lease ends
+  after 60 seconds with no playlist, segment, `stat_url` or timeshift request, instead of holding
+  the stream for six hours (#686, #687). A player paused for longer than that has to request
+  `/ace/manifest.m3u8` again. See [Leases](Playing-Streams#leases).
 
 ## v1.5.0 changes
 
