@@ -14,6 +14,10 @@ const ACE_TOKEN_CAPACITY: usize = 4096;
 /// A warm hold ends when its stat URL goes unpolled this long before playback opens. Clients
 /// that wait for `dl` poll about once a second, so this only ends abandoned holds.
 const WARM_POLL_IDLE: Duration = Duration::from_secs(60);
+/// An HLS lease ends when none of its URLs has been requested for this long and no request is
+/// in flight. HLS players reload the playlist every target duration, so only a player that has
+/// stopped (or paused) goes this long; a plain player never calls `command_url?method=stop`.
+const HLS_LEASE_IDLE: Duration = Duration::from_secs(60);
 
 pub(super) struct AceLease {
     playback_id: String,
@@ -113,6 +117,31 @@ pub(super) enum LeaseAudio {
 struct HlsViewState {
     view: AceHlsView,
     changed: tokio::sync::watch::Sender<u64>,
+    /// When a request on this lease last started or finished.
+    last_access: Instant,
+    /// Requests on this lease still being served, such as a playlist waiting for startup.
+    /// The lease never idles out while one is in flight.
+    in_flight: u32,
+}
+
+impl HlsViewState {
+    /// When this lease idles out if nothing requests it; `None` while a request is in flight.
+    fn idle_deadline(&self, idle: Duration) -> Option<Instant> {
+        (self.in_flight == 0).then(|| self.last_access + idle)
+    }
+}
+
+/// Marks one request on an HLS lease as in flight. Dropping it records the request's end as
+/// activity, so the idle bound counts from when the player was last served.
+pub(super) struct HlsActivity<'a> {
+    store: &'a AceSessionStore,
+    token: &'a str,
+}
+
+impl Drop for HlsActivity<'_> {
+    fn drop(&mut self) {
+        self.store.end_hls_request(self.token, Instant::now());
+    }
 }
 
 /// One viewer's playback view, independent of the shared source and of other viewers.
@@ -163,6 +192,7 @@ pub struct AceSessionStore {
     ttl: Duration,
     capacity: usize,
     warm_poll_idle: Duration,
+    hls_idle: Duration,
     /// A single weak-reference reaper handles every HLS deadline for this store. Mutations bump
     /// the watch generation so capacity eviction, stop, and revoke cancel its current sleep and
     /// make it recalculate the next live deadline.
@@ -193,6 +223,7 @@ impl AceSessionStore {
             ttl,
             capacity,
             warm_poll_idle: WARM_POLL_IDLE,
+            hls_idle: HLS_LEASE_IDLE,
             hls_reaper_signal,
             hls_reaper_started: AtomicBool::new(false),
             hls_reaper_workers: Arc::new(AtomicUsize::new(0)),
@@ -202,6 +233,12 @@ impl AceSessionStore {
     #[cfg(test)]
     pub(super) fn with_warm_poll_idle(mut self, idle: Duration) -> Self {
         self.warm_poll_idle = idle;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_hls_idle(mut self, idle: Duration) -> Self {
+        self.hls_idle = idle;
         self
     }
 
@@ -279,7 +316,7 @@ impl AceSessionStore {
                 let Some(store) = weak_store.upgrade() else {
                     break;
                 };
-                let deadline = store.next_pinned_expiry();
+                let deadline = store.next_pinned_expiry(Instant::now());
                 drop(store);
 
                 match deadline {
@@ -287,7 +324,7 @@ impl AceSessionStore {
                         tokio::select! {
                             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                                 if let Some(store) = weak_store.upgrade() {
-                                    store.purge_expired(Instant::now());
+                                    store.reap(Instant::now());
                                 } else {
                                     break;
                                 }
@@ -309,9 +346,11 @@ impl AceSessionStore {
         });
     }
 
-    /// The next deadline of a lease that keeps a source alive: an HLS pin's expiry, or the
-    /// earlier of a warm hold's expiry and its poll idle bound.
-    fn next_pinned_expiry(&self) -> Option<Instant> {
+    /// The next deadline of a lease that keeps a source alive: the earlier of an HLS pin's
+    /// expiry and its idle bound, or the earlier of a warm hold's expiry and its poll idle bound.
+    /// A lease with a request in flight is checked again one idle bound from `now`, so ending a
+    /// request never has to wake the reaper.
+    fn next_pinned_expiry(&self, now: Instant) -> Option<Instant> {
         self.leases
             .lock()
             .unwrap()
@@ -319,7 +358,15 @@ impl AceSessionStore {
             .filter_map(|lease| {
                 let warm = lease.warm.idle_deadline(self.warm_poll_idle);
                 if lease._hls_pin.is_some() {
-                    Some(lease.expires_at)
+                    let idle = lease
+                        .hls_view
+                        .as_ref()
+                        .map_or(now + self.hls_idle, |state| {
+                            state
+                                .idle_deadline(self.hls_idle)
+                                .unwrap_or(now + self.hls_idle)
+                        });
+                    Some(idle.min(lease.expires_at))
                 } else {
                     warm.map(|idle| idle.min(lease.expires_at))
                 }
@@ -330,6 +377,47 @@ impl AceSessionStore {
     fn wake_hls_reaper(&self) {
         self.hls_reaper_signal
             .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// The reaper's pass: expiry, then idle HLS leases. Only the reaper ends idle leases, at
+    /// the deadline it sleeps until, so per-request purges keep their single expiry check.
+    fn reap(&self, now: Instant) {
+        self.purge_expired(now);
+        self.release_idle_hls(now);
+    }
+
+    /// End HLS leases whose player stopped requesting them, the same way expiry does: the pin
+    /// goes, and the stream is torn down after the usual grace once nobody else holds it.
+    fn release_idle_hls(&self, now: Instant) {
+        let mut leases = self.leases.lock().unwrap();
+        let idle: Vec<_> = leases
+            .iter()
+            .filter(|(_, lease)| {
+                lease.hls_view.as_ref().is_some_and(|state| {
+                    state
+                        .idle_deadline(self.hls_idle)
+                        .is_some_and(|deadline| deadline <= now)
+                })
+            })
+            .map(|(token, _)| token.clone())
+            .collect();
+        let released: Vec<_> = idle
+            .iter()
+            .filter_map(|token| leases.remove(token))
+            .collect();
+        drop(leases);
+        for lease in &released {
+            let _ = lease.cancel.send(true);
+        }
+        let count = released.len();
+        // Their viewer pins go here, outside the lock.
+        drop(released);
+        if count > 0 {
+            crate::alog!(
+                "[ace] released {count} HLS lease(s) idle for {:?}",
+                self.hls_idle
+            );
+        }
     }
 
     fn purge_expired(&self, now: Instant) {
@@ -403,6 +491,8 @@ impl AceSessionStore {
         let hls_view = hls_pin.is_some().then(|| HlsViewState {
             view: AceHlsView::live(),
             changed: tokio::sync::watch::channel(0).0,
+            last_access: now,
+            in_flight: 0,
         });
         leases.insert(
             token,
@@ -541,6 +631,10 @@ impl AceSessionStore {
             .get_mut(token)
             .filter(|lease| lease.playback_id == playback_id)?;
         lease.warm.touch(now);
+        // A client that polls its stat URL is still using its HLS lease, even while paused.
+        if let Some(state) = lease.hls_view.as_mut() {
+            state.last_access = now;
+        }
         let poll = match &lease.warm {
             WarmState::Cold if lease._hls_pin.is_none() => {
                 lease.warm_epoch = lease.warm_epoch.wrapping_add(1);
@@ -639,6 +733,40 @@ impl AceSessionStore {
         drop(released);
     }
 
+    /// Mark a request on an authorized HLS lease as in flight until the returned guard drops,
+    /// for a request that may wait longer than the idle bound (a playlist waiting for startup).
+    /// `None` for unknown, expired or non-HLS leases, which have no idle bound.
+    pub(super) fn hls_activity<'a>(
+        &'a self,
+        playback_id: &str,
+        token: &'a str,
+    ) -> Option<HlsActivity<'a>> {
+        // No purge here: the request's own authorization checks already purge, and an
+        // expired lease this marks is removed with its counter all the same.
+        let now = Instant::now();
+        let mut leases = self.leases.lock().unwrap();
+        let state = leases
+            .get_mut(token)
+            .filter(|lease| lease.playback_id == playback_id)?
+            .hls_view
+            .as_mut()?;
+        state.last_access = now;
+        state.in_flight = state.in_flight.saturating_add(1);
+        Some(HlsActivity { store: self, token })
+    }
+
+    fn end_hls_request(&self, token: &str, now: Instant) {
+        let mut leases = self.leases.lock().unwrap();
+        let Some(state) = leases
+            .get_mut(token)
+            .and_then(|lease| lease.hls_view.as_mut())
+        else {
+            return;
+        };
+        state.last_access = now;
+        state.in_flight = state.in_flight.saturating_sub(1);
+    }
+
     #[cfg(test)]
     pub(super) fn warm_held(&self, token: &str) -> bool {
         self.leases
@@ -650,18 +778,23 @@ impl AceSessionStore {
 
     /// The current HLS view of an authorized HLS lease, plus a receiver that changes on the
     /// next committed transition. `None` for unknown, expired or non-HLS leases.
+    ///
+    /// Every playlist, segment and timeshift request authorizes through this lookup, so it is
+    /// also where an HLS lease records activity: its idle bound costs no extra lookup.
     pub(super) fn hls_view(
         &self,
         playback_id: &str,
         token: &str,
     ) -> Option<(AceHlsView, tokio::sync::watch::Receiver<u64>)> {
-        self.purge_expired(Instant::now());
-        let leases = self.leases.lock().unwrap();
+        let now = Instant::now();
+        self.purge_expired(now);
+        let mut leases = self.leases.lock().unwrap();
         let state = leases
-            .get(token)
+            .get_mut(token)
             .filter(|lease| lease.playback_id == playback_id)?
             .hls_view
-            .as_ref()?;
+            .as_mut()?;
+        state.last_access = now;
         Some((state.view.clone(), state.changed.subscribe()))
     }
 

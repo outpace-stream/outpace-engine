@@ -197,7 +197,8 @@ next to the `clients` count:
 - `since` is when that viewer started, in Unix seconds.
 - A direct MPEG-TS player is one entry for as long as it stays connected. An
   `/ace/manifest.m3u8` HLS viewer is one entry for its playback lease, recorded from the
-  request that opened it, and leaves when the lease is stopped or expires. A TV you [cast](Casting)
+  request that opened it, and leaves when the lease is stopped, expires or
+  [goes idle](#leases). A TV you [cast](Casting)
   to is listed under the TV's address. Native `.m3u8` viewers aren't listed.
 - At most 64 entries are listed; `clients` stays exact beyond that.
 
@@ -469,6 +470,14 @@ curl "http://127.0.0.1:6878/ace/getstream?content_id=0123456789abcdef0123456789a
 Each `format=json` or HLS request creates a **lease**:
 
 - A lease expires **six hours** after it is created. Using it doesn't extend it.
+- An HLS lease (from `/ace/manifest.m3u8`) also ends after **60 seconds** with no request for
+  its playlist or segments, no read of its `stat_url`, no `timeshift_status`, `timeshift_seek` or
+  `timeshift_live` command, and no playlist request still being answered. Players reload the
+  playlist every few seconds, so this only ends a lease whose player has stopped or stayed
+  paused, which most players do without calling `method=stop`. After that, its playlist and
+  segment URLs answer `404`, and its `stat_url` and `command_url` answer `200` with
+  `"error": "invalid or expired playback session"`. Request `/ace/manifest.m3u8` again to
+  resume. An app that pauses for longer can keep its lease by reading `stat_url`.
 - At most 4096 leases are kept; the oldest go first.
 - `method=stop` ends that lease only. Other viewers keep playing.
 - Leases live in memory, so a restart invalidates them. The app has to request new URLs.
