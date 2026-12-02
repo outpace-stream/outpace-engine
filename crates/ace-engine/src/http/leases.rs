@@ -172,7 +172,7 @@ impl AceHlsView {
     }
 }
 
-/// Owns a hidden direct-playback lease for exactly as long as its HTTP body exists.
+/// Owns a hidden direct-playback lease while opening the request and serving its body.
 pub(super) struct AceDirectLeaseGuard {
     pub(super) sessions: Arc<AceSessionStore>,
     pub(super) playback_id: String,
@@ -193,6 +193,7 @@ pub struct AceSessionStore {
     capacity: usize,
     warm_poll_idle: Duration,
     hls_idle: Duration,
+    direct_ts_startup_timeout: Option<Duration>,
     /// A single weak-reference reaper handles every HLS deadline for this store. Mutations bump
     /// the watch generation so capacity eviction, stop, and revoke cancel its current sleep and
     /// make it recalculate the next live deadline.
@@ -224,10 +225,20 @@ impl AceSessionStore {
             capacity,
             warm_poll_idle: WARM_POLL_IDLE,
             hls_idle: HLS_LEASE_IDLE,
+            direct_ts_startup_timeout: None,
             hls_reaper_signal,
             hls_reaper_started: AtomicBool::new(false),
             hls_reaper_workers: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub(crate) fn with_direct_ts_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.direct_ts_startup_timeout = (!timeout.is_zero()).then_some(timeout);
+        self
+    }
+
+    pub(super) fn direct_ts_startup_timeout(&self) -> Option<Duration> {
+        self.direct_ts_startup_timeout
     }
 
     #[cfg(test)]
