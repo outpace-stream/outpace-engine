@@ -237,10 +237,11 @@ impl AceProvider {
             peers_served: stats_peers_served,
             metadata,
         };
-        Ok(StartupBufferedSource::new(
+        Ok(StartupBufferedSource::for_live(
             Box::new(source),
             startup_buffer,
             bitrate,
+            resolved_at,
         ))
     }
 }
