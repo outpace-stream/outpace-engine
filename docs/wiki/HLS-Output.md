@@ -170,9 +170,10 @@ starts fresh. The stream's `/status` shows the state under `normalization`, for 
 
 `/ace/manifest.m3u8` uses the same packager and settings as `/streams/.../.m3u8`. It adds
 tokenised playlist and segment URLs (`/ace/m/...`, `/ace/c/...`) tied to a
-[lease](Playing-Streams#leases), and [timeshift](Timeshift) controls. A lease whose player
-stops requesting its playlist and segments ends after 60 seconds, so the stream stops after the
-usual idle grace even when the player never sends `method=stop`. Segment URLs in its
+[lease](Playing-Streams#leases), and [timeshift](Timeshift) controls. A lease ends after 60
+seconds with no playback or control activity (see [Leases](Playing-Streams#leases)), so a
+stopped player's stream stops after the usual idle grace even when it never sends
+`method=stop`. Segment URLs in its
 playlists are absolute and built from the request's `Host` header.
 
 Native playlists use root-relative paths (`/streams/ace/<id>/seg/<n>.ts`). They work through a
