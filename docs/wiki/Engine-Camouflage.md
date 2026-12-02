@@ -62,7 +62,7 @@ origins](Managed-HLS-Origins) (relay and HLS-as-TS), search, the network-locatio
 [casting](Casting) to LAN renderers. No request type picks its own.
 
 - **Off (the default):** `outpace/<version>`, the version `get_version` reports, for example
-  `outpace/1.5.0`.
+  `outpace/1.5.1`.
 - **On:** the official engine's fixed User-Agent for the claimed version,
   `Mozilla/5.0 (Linux) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.50
   Safari/537.36 AceStream/<version>`, or `OUTPACE_ACESTREAM_IDENTITY_USER_AGENT` when set.

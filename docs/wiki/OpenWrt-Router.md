@@ -32,7 +32,7 @@ and the engine stays down until you run `/etc/init.d/outpace restart`. The steps
 cd /tmp
 wget -O outpace-src.tar.gz https://github.com/outpace-stream/outpace-engine/archive/refs/heads/main.tar.gz
 tar -xzf outpace-src.tar.gz
-sh outpace-engine-main/packaging/openwrt/install.sh 1.5.0
+sh outpace-engine-main/packaging/openwrt/install.sh 1.5.1
 ```
 
 The installer reads the architecture from `/etc/openwrt_release` (`aarch64_cortex-a53` on the
