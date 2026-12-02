@@ -169,7 +169,7 @@ fall behind what's retained:
 | Replay segment that has been pruned | `410` |
 | Replay playlist whose start has been pruned | `410` (never silently shortened) |
 | Replay prepared before the stream restarted | `410` |
-| Stopped or expired lease, stream gone | `404` |
+| Stopped, expired or [idle](Playing-Streams#leases) lease, stream gone | `404` |
 | Seek target not retained, or nothing decodable yet | In-band `error`, view unchanged |
 
 Missing media is **never** replaced with live media. When a player gets `410`, show a message

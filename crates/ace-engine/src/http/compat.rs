@@ -330,6 +330,8 @@ async fn ace_hls_view_playback(
     generation: Option<u64>,
     timeout: Duration,
 ) -> Response {
+    // Held for the whole request: a playlist that waits for startup never idles its lease out.
+    let _activity = s.ace_sessions.hls_activity(id, token);
     let (view, mut changed) = match authorized_view(&s, id, token, generation) {
         Ok(view) => view,
         Err(status) => return status.into_response(),

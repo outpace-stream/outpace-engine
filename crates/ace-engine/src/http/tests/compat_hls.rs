@@ -743,3 +743,254 @@ async fn ace_hls_returns_404_after_a_segment_leaves_the_native_window() {
         StatusCode::NOT_FOUND
     );
 }
+
+/// `state` with an HLS lease idle bound short enough for a test to cross.
+fn with_hls_idle(mut state: AppState, ttl: Duration, idle: Duration) -> AppState {
+    state.ace_sessions = Arc::new(AceSessionStore::new(ttl, 8).with_hls_idle(idle));
+    state
+}
+
+/// Wait (bounded) until the store holds `count` leases.
+async fn wait_for_active_leases(sessions: &AceSessionStore, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sessions.active_count() != count {
+        assert!(
+            Instant::now() < deadline,
+            "expected {count} active lease(s), still {}",
+            sessions.active_count()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn redirect_path(response: &Response) -> String {
+    response.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .strip_prefix("http://127.0.0.1:6878")
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn ace_hls_idle_lease_releases_its_viewer_and_lets_the_stream_tear_down() {
+    let id = "0123456789abcdef0123456789abcdef01234567";
+    let state = with_hls_idle(
+        ace_hls_state(Duration::from_secs(60), 8),
+        Duration::from_secs(60 * 60),
+        Duration::from_millis(150),
+    );
+    let manager = state.manager.clone();
+    let sessions = state.ace_sessions.clone();
+    let app = router(state);
+
+    let start = send_get(&app, format!("/ace/manifest.m3u8?infohash={id}")).await;
+    assert_eq!(start.status(), StatusCode::FOUND);
+    let playback = redirect_path(&start);
+    wait_for_hls_playlist(&app, &playback).await;
+    assert_eq!(
+        manager.get("hlsfix", id).await.unwrap().subscriber_count(),
+        1
+    );
+    // While the lease holds its viewer, the manager's idle sweep keeps the stream.
+    manager
+        .reap_idle_at(Instant::now() + Duration::from_secs(120))
+        .await;
+    assert!(manager.get("hlsfix", id).await.is_some());
+
+    // The player stops: no playlist, segment, stat or command request reaches the lease.
+    wait_for_active_leases(&sessions, 0).await;
+    assert_eq!(
+        manager.get("hlsfix", id).await.unwrap().subscriber_count(),
+        0,
+        "an idle HLS lease must release its viewer pin"
+    );
+    let streams = response_json(send_get(&app, "/streams").await).await;
+    assert_eq!(streams["streams"][0]["clients"], 0);
+    assert_eq!(
+        send_get(&app, &playback).await.status(),
+        StatusCode::NOT_FOUND,
+        "an idled-out lease no longer authorizes its playlist"
+    );
+
+    manager
+        .reap_idle_at(Instant::now() + Duration::from_secs(120))
+        .await;
+    assert!(
+        manager.get("hlsfix", id).await.is_none(),
+        "with no viewer left, the idle sweep tears the stream down"
+    );
+}
+
+#[tokio::test]
+async fn ace_hls_playlist_and_segment_requests_keep_the_lease_alive() {
+    let id = "0123456789abcdef0123456789abcdef01234567";
+    let idle = Duration::from_millis(150);
+    let state = with_hls_idle(
+        ace_hls_state(Duration::from_secs(60), 8),
+        Duration::from_secs(60 * 60),
+        idle,
+    );
+    let manager = state.manager.clone();
+    let sessions = state.ace_sessions.clone();
+    let app = router(state);
+
+    let start = send_get(&app, format!("/ace/manifest.m3u8?infohash={id}")).await;
+    let playback = redirect_path(&start);
+    let playlist = wait_for_hls_playlist(&app, &playback).await;
+    let segment_path = playlist_segment_path(&playlist).to_owned();
+
+    // Playlist reloads alone, then segment fetches alone, each for several idle bounds.
+    for path in [&playback, &segment_path] {
+        let until = Instant::now() + idle * 4;
+        while Instant::now() < until {
+            send_get(&app, path).await;
+            tokio::time::sleep(idle / 4).await;
+        }
+        assert_eq!(
+            sessions.active_count(),
+            1,
+            "requests on {path} keep the lease"
+        );
+        assert_eq!(
+            manager.get("hlsfix", id).await.unwrap().subscriber_count(),
+            1
+        );
+    }
+
+    wait_for_active_leases(&sessions, 0).await;
+    assert_eq!(
+        manager.get("hlsfix", id).await.unwrap().subscriber_count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn ace_hls_stat_polls_keep_a_json_lease_alive() {
+    let id = "0123456789abcdef0123456789abcdef01234567";
+    let idle = Duration::from_millis(150);
+    let state = with_hls_idle(
+        ace_hls_state(Duration::from_secs(60), 8),
+        Duration::from_secs(60 * 60),
+        idle,
+    );
+    let manager = state.manager.clone();
+    let sessions = state.ace_sessions.clone();
+    let app = router(state);
+
+    let started = response_json(
+        send_get(
+            &app,
+            format!("/ace/manifest.m3u8?format=json&infohash={id}"),
+        )
+        .await,
+    )
+    .await;
+    let stat = started["response"]["stat_url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("http://127.0.0.1:6878")
+        .unwrap()
+        .to_owned();
+
+    let until = Instant::now() + idle * 4;
+    while Instant::now() < until {
+        let polled = response_json(send_get(&app, &stat).await).await;
+        assert!(polled["error"].is_null(), "{polled}");
+        tokio::time::sleep(idle / 4).await;
+    }
+    assert_eq!(sessions.active_count(), 1);
+    assert_eq!(
+        manager.get("hlsfix", id).await.unwrap().subscriber_count(),
+        1
+    );
+
+    wait_for_active_leases(&sessions, 0).await;
+    let expired = response_json(send_get(&app, &stat).await).await;
+    assert_eq!(expired["error"], "invalid or expired playback session");
+}
+
+#[tokio::test]
+async fn ace_hls_in_flight_playlist_wait_holds_the_lease_until_it_ends() {
+    let id = "0123456789abcdef0123456789abcdef01234567";
+    let idle = Duration::from_millis(50);
+    let state = with_hls_idle(stalled_hls_state(), Duration::from_secs(60 * 60), idle);
+    let sessions = state.ace_sessions.clone();
+    let app = router(state.clone());
+    let (playback_id, manifest, _) = mint_stalled_hls(&app, id).await;
+
+    let request = spawn_stalled_hls_request(state, playback_id, manifest);
+    tokio::time::sleep(idle * 4).await;
+    assert!(
+        !request.is_finished(),
+        "the playlist must still be waiting for startup"
+    );
+    assert_eq!(
+        sessions.active_count(),
+        1,
+        "a request in flight is activity: its lease must not idle out under it"
+    );
+
+    // The player gives up. The idle bound now counts from the end of that request.
+    request.abort();
+    let _ = request.await;
+    wait_for_active_leases(&sessions, 0).await;
+}
+
+/// Bounded synthetic cost of compatibility HLS request handling: playlist plus segment pairs
+/// through the router, with other leases in the store. Run in release mode:
+/// `cargo test --release --locked -p ace-engine compat_hls_request_measurement -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "release-mode measurement"]
+async fn compat_hls_request_measurement() {
+    const PAIRS: u32 = 5_000;
+    const OTHER_LEASES: usize = 256;
+    let id = "0123456789abcdef0123456789abcdef01234567";
+    let mut state = ace_hls_state(Duration::from_secs(60 * 60), OTHER_LEASES + 8);
+    state.ace_sessions = Arc::new(AceSessionStore::new(
+        Duration::from_secs(60 * 60),
+        OTHER_LEASES + 8,
+    ));
+    for n in 0..OTHER_LEASES {
+        state
+            .ace_sessions
+            .mint(format!("other{n}"), format!("other{n}"));
+    }
+    let app = router(state);
+    let start = send_get(&app, format!("/ace/manifest.m3u8?infohash={id}")).await;
+    let playback = start.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .strip_prefix("http://127.0.0.1:6878")
+        .unwrap()
+        .to_owned();
+    wait_for_hls_playlist(&app, &playback).await;
+
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        let (mut ok, mut missing) = (0_u32, 0_u32);
+        let began = Instant::now();
+        for _ in 0..PAIRS {
+            let playlist = send_get(&app, &playback).await;
+            assert_eq!(playlist.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(playlist.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let playlist = std::str::from_utf8(&body).unwrap();
+            let segment = send_get(&app, playlist_segment_path(playlist)).await;
+            if segment.status() == StatusCode::OK {
+                ok += 1;
+            } else {
+                missing += 1;
+            }
+        }
+        let per_pair = began.elapsed() / PAIRS;
+        eprintln!("compat_hls_request_measurement: {per_pair:?}/pair (segments ok={ok} missing={missing})");
+        samples.push(per_pair);
+    }
+    samples.sort();
+    eprintln!(
+        "compat_hls_request_measurement: median {:?}/pair",
+        samples[2]
+    );
+}
