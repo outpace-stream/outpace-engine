@@ -81,14 +81,25 @@ impl TsSource for AceSource {
     }
 }
 impl AceProvider {
-    // Shared resolved-live entry point; injected discovery keeps protocol regressions offline.
+    // Injected discovery keeps protocol regressions offline.
+    #[cfg(test)]
     pub(super) async fn open_resolved(
         &self,
         id: &str,
         info: StreamInfo,
         discovery: PeerDiscovery,
     ) -> Result<Box<dyn TsSource>, ProviderError> {
-        let resolved_at = Instant::now();
+        self.open_resolved_at(id, info, discovery, Instant::now())
+            .await
+    }
+
+    pub(super) async fn open_resolved_at(
+        &self,
+        id: &str,
+        info: StreamInfo,
+        discovery: PeerDiscovery,
+        resolved_at: Instant,
+    ) -> Result<Box<dyn TsSource>, ProviderError> {
         // Bootstrap peers are the proven/direct path and must be tried without waiting for
         // tracker/DHT discovery. Background refill can still discover more peers after start.
         let mut initial_run = None;
