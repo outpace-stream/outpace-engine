@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -57,6 +58,13 @@ fn release_event(reason: ReleaseReason, duration: Duration, queued_bytes: usize)
     )
 }
 
+static NEXT_STARTUP_ID: AtomicU64 = AtomicU64::new(1);
+
+struct StartupTrace {
+    id: u64,
+    resolved_at: Instant,
+}
+
 struct StartupReservoir {
     config: StartupBufferConfig,
     /// Raw transport descriptor rate in bytes/s; measured source stats remain bits/s.
@@ -68,6 +76,7 @@ struct StartupReservoir {
     /// Absolute startup origin: the first real media byte. Gaps discard queued media, not
     /// the elapsed waiting time, so repeated gaps cannot re-arm the deadline.
     first_byte_at: Option<Instant>,
+    trace: Option<StartupTrace>,
     release_clock_duration: Option<Duration>,
     release_bytes: usize,
     phase: Phase,
@@ -83,6 +92,7 @@ impl StartupReservoir {
             clock: SelectedPcrClock::new(),
             partial: Vec::with_capacity(TS_PACKET_LEN),
             first_byte_at: None,
+            trace: None,
             release_clock_duration: None,
             release_bytes: 0,
             phase: if config.target_ms == 0 {
@@ -109,7 +119,7 @@ impl StartupReservoir {
             }
             return reason;
         }
-        self.first_byte_at.get_or_insert_with(Instant::now);
+        self.note_first_media();
 
         if let Some(retain_from) = self.observe_bytes(&chunk) {
             self.discard_prefix(retain_from, &mut chunk);
@@ -127,6 +137,21 @@ impl StartupReservoir {
             self.release(reason);
         }
         reason
+    }
+
+    fn note_first_media(&mut self) {
+        if self.first_byte_at.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        self.first_byte_at = Some(now);
+        if let Some(trace) = &self.trace {
+            crate::alog!(
+                "[prebuffer] first live TS startup_id={} since_resolved_ms={}",
+                trace.id,
+                now.saturating_duration_since(trace.resolved_at).as_millis()
+            );
+        }
     }
 
     /// Observe complete packets and return the combined queued/current byte offset of the last
@@ -271,10 +296,20 @@ impl StartupReservoir {
         ) {
             crate::alog!("[prebuffer] startup buffer released early: {:?}", reason);
         }
-        crate::alog!(
-            "{}",
-            release_event(reason, self.duration(), self.queued_bytes)
-        );
+        let event = release_event(reason, self.duration(), self.queued_bytes);
+        if let Some(trace) = &self.trace {
+            let now = Instant::now();
+            let collect_ms = self
+                .first_byte_at
+                .map_or(0, |first| now.saturating_duration_since(first).as_millis());
+            crate::alog!(
+                "{event} startup_id={} since_resolved_ms={} collect_ms={collect_ms}",
+                trace.id,
+                now.saturating_duration_since(trace.resolved_at).as_millis()
+            );
+        } else {
+            crate::alog!("{event}");
+        }
         self.release_clock_duration = self.clock.elapsed();
         self.release_bytes = self.queued_bytes;
         self.phase = Phase::Draining(reason);
@@ -337,6 +372,26 @@ impl StartupBufferedSource {
         config: StartupBufferConfig,
         bitrate: Option<u64>,
     ) -> Box<dyn TsSource> {
+        Box::new(Self::wrap(inner, config, bitrate))
+    }
+
+    pub(crate) fn for_live(
+        inner: Box<dyn TsSource>,
+        config: StartupBufferConfig,
+        bitrate: Option<u64>,
+        resolved_at: std::time::Instant,
+    ) -> Box<dyn TsSource> {
+        let mut source = Self::wrap(inner, config, bitrate);
+        if config.target_ms > 0 {
+            source.reservoir.trace = Some(StartupTrace {
+                id: NEXT_STARTUP_ID.fetch_add(1, Ordering::Relaxed),
+                resolved_at: resolved_at.into(),
+            });
+        }
+        Box::new(source)
+    }
+
+    fn wrap(inner: Box<dyn TsSource>, config: StartupBufferConfig, bitrate: Option<u64>) -> Self {
         let stats = Arc::new(StartupStatsReader {
             inner: inner.stats_handle(),
             observed: Mutex::new(StartupObservation {
@@ -344,14 +399,14 @@ impl StartupBufferedSource {
                 reservoir_ms: Some(0),
             }),
         });
-        Box::new(Self {
+        Self {
             inner,
             stats,
             reservoir: StartupReservoir::new(config, bitrate),
             pending_discontinuity: false,
             released_chunk_discontinuity: false,
             resolution: None,
-        })
+        }
     }
 
     fn publish_stats(&self) {
