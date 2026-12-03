@@ -83,8 +83,16 @@ The logs show which stage is slow:
 [ace] discovery stage=first-candidates after_resolution_ms=... count=...
 [ace] discovery stage=tcp-connected
 [ace] discovery stage=first-source-output
-[prebuffer] startup buffer released: reason=TargetDuration duration_ms=... queued_bytes=...
+[prebuffer] first live TS startup_id=1 since_resolved_ms=...
+[prebuffer] startup buffer released: reason=TargetDuration duration_ms=... queued_bytes=... startup_id=1 since_resolved_ms=... collect_ms=...
 ```
+
+For an Ace swarm with prebuffering enabled, match the two `[prebuffer]` lines by
+`startup_id` within one daemon run. `since_resolved_ms` is wall time after the
+descriptor was resolved, so the first TS line includes peer discovery and waiting
+for media. `collect_ms` is wall time spent collecting after the first TS reached
+the reservoir. `duration_ms` still reports the amount of media retained when the
+reservoir released. A source that ends before delivering TS has no first TS line.
 
 The `reason` on the `[prebuffer]` line tells you why playback started:
 
