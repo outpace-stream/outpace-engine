@@ -482,6 +482,7 @@ OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
 | `OUTPACE_ACE_COMPAT` | `true` | boolean | all | Serves `/ace/*`, `/server/api` and `/webui/api/service`. Set `0` or `false` to turn them off; they then return `404`. Required for [Timeshift](Timeshift) seeking. The default was `false` up to 1.2.1. |
+| `OUTPACE_ACE_TS_STARTUP_TIMEOUT_MS` | `0` | integer `0`–`600000` | next | An opt-in first-media deadline for direct Ace live TS GET requests. It starts after Outpace subscribes to the source. See [Direct TS startup](Playing-Streams#direct-ts-startup). |
 | `OUTPACE_EXPERIMENTAL_ACE_COMPAT` | unset | boolean | all | Deprecated old name. Read only when `OUTPACE_ACE_COMPAT` is unset. Set the alias to `0` or `false` to disable compatibility in that case. The canonical variable takes precedence. |
 
 ### AceStream search services

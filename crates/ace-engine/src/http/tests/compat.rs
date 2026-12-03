@@ -1230,6 +1230,132 @@ fn pending_start_state() -> (
     (state, opens, release)
 }
 
+fn first_media_state(skip: usize, timeout: Duration) -> AppState {
+    let mut state = ace_compat_state(skip);
+    state.ace_sessions =
+        Arc::new(AceSessionStore::default().with_direct_ts_startup_timeout(timeout));
+    state
+}
+
+const DIRECT_TS_TEST_PATH: &str = "/ace/getstream?id=0123456789abcdef0123456789abcdef01234567";
+
+#[tokio::test]
+async fn direct_ts_ready_response_preserves_the_first_gated_chunk() {
+    async fn first_chunk(timeout: Duration) -> Bytes {
+        use futures::StreamExt;
+        let state = first_media_state(0, timeout);
+        let app = router(state.clone());
+        let response =
+            tokio::time::timeout(Duration::from_secs(2), send_get(&app, DIRECT_TS_TEST_PATH))
+                .await
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let chunk = body.next().await.unwrap().unwrap();
+        drop(body);
+        assert!(state.ace_sessions.leases.lock().unwrap().is_empty());
+        state.manager.shutdown().await;
+        chunk
+    }
+
+    assert_eq!(
+        first_chunk(Duration::ZERO).await,
+        first_chunk(Duration::from_secs(1)).await
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_ts_head_skips_media_wait_and_get_timeout_detaches_only_its_viewer() {
+    let state = first_media_state(FIXTURE.len(), Duration::from_secs(5));
+    let app = router(state.clone());
+    let id = format!("cid:{}", DIRECT_TS_TEST_PATH.split_once('=').unwrap().1);
+    let (session, sibling) = state.manager.get_or_subscribe("fix", &id).await.unwrap();
+
+    let head = axum::http::Request::head(DIRECT_TS_TEST_PATH)
+        .body(Body::empty())
+        .unwrap();
+    let head = tokio::time::timeout(Duration::from_secs(1), app.clone().oneshot(head))
+        .await
+        .expect("HEAD must not wait for live media")
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    drop(head);
+
+    let opened = tokio::time::Instant::now();
+    let response = send_get(&app, DIRECT_TS_TEST_PATH).await;
+    assert!(opened.elapsed() >= Duration::from_secs(5));
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+    assert!(state.ace_sessions.leases.lock().unwrap().is_empty());
+    assert_eq!(session.subscriber_count(), 1);
+    drop(sibling);
+    state.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_ts_disconnect_before_headers_releases_the_lease() {
+    use tokio::io::AsyncWriteExt;
+
+    let state = first_media_state(FIXTURE.len(), Duration::from_secs(30));
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = tokio::net::TcpStream::connect(server.local_addr().unwrap())
+        .await
+        .unwrap();
+    let app = router(state.clone());
+    let owner = tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
+    client
+        .write_all(
+            format!("GET {DIRECT_TS_TEST_PATH} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+
+    let leases = &state.ace_sessions.leases;
+    let wait_for_lease_count = |count: usize| async move {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if leases.lock().unwrap().len() == count {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("unexpected number of direct playback leases");
+    };
+    wait_for_lease_count(1).await;
+    drop(client);
+    wait_for_lease_count(0).await;
+    owner.abort();
+    state.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_ts_deliberate_stop_before_headers_is_gone() {
+    let state = first_media_state(FIXTURE.len(), Duration::from_secs(30));
+    let id = format!("cid:{}", DIRECT_TS_TEST_PATH.split_once('=').unwrap().1);
+    let (session, sibling) = state.manager.get_or_subscribe("fix", &id).await.unwrap();
+    let app = router(state.clone());
+    let mut request = Box::pin(send_get(&app, DIRECT_TS_TEST_PATH));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while session.subscriber_count() < 2 {
+            assert!(futures::poll!(&mut request).is_pending());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the direct request must join before it is stopped");
+    assert!(state.manager.stop_checked("fix", &id).await.unwrap());
+    let response = tokio::time::timeout(Duration::from_secs(2), request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::GONE);
+    assert!(state.ace_sessions.leases.lock().unwrap().is_empty());
+    drop(sibling);
+    state.manager.shutdown().await;
+}
+
 async fn wait_for_first_open<F: std::future::Future + Unpin>(
     requests: &mut [&mut F],
     opens: &std::sync::atomic::AtomicUsize,

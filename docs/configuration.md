@@ -275,6 +275,10 @@ Other environment variables parsed by the daemon include:
 - `OUTPACE_EXPERIMENTAL_ACE_COMPAT` - deprecated fallback, parsed only when
   `OUTPACE_ACE_COMPAT` is unset, with the same strict boolean rules. Rename it to
   `OUTPACE_ACE_COMPAT` when migrating; an unused invalid alias is ignored.
+- `OUTPACE_ACE_TS_STARTUP_TIMEOUT_MS` - wait for the first output chunk on a direct raw
+  live TS `GET /ace/getstream` after opening or joining the source. Accepts an integer from
+  `0` to `600000` milliseconds. The default `0` disables the wait. Timeout or EOF before
+  output returns `503` with `Retry-After: 1`. See [direct TS startup](wiki/Playing-Streams.md#direct-ts-startup).
 - `OUTPACE_COMPAT_ACESTREAM_SERVICES` - enables `GET /search` and its external stream-name index
   requests, default off; strict boolean. Independent of `OUTPACE_ACE_COMPAT`. Enabling it in
   private peer mode fails startup. Queries and the server address are exposed to the external

@@ -522,8 +522,12 @@ pub(super) async fn ace_stream_session_response(
     direct_lease: Option<AceDirectLeaseGuard>,
     startup_timeout: std::time::Duration,
     audio_language: Option<ace_media::audio::AudioLanguage>,
+    first_media_timeout: Option<Duration>,
 ) -> Response {
     let state = session.playback_state();
+    let first_media = first_media_timeout
+        .filter(|_| state.is_none())
+        .map(|timeout| (timeout, cancel.clone()));
     if let Some(state) = &state {
         let deadline = (tokio::time::Instant::now() + startup_timeout)
             .min(tokio::time::Instant::from_std(expires_at));
@@ -565,9 +569,45 @@ pub(super) async fn ace_stream_session_response(
             }
         },
     );
+    let body = if let Some((timeout, mut lease_stop)) = first_media {
+        use futures::StreamExt;
+
+        let started = tokio::time::Instant::now();
+        let mut session_stop = session.cancellation_receiver();
+        let mut stream = Box::pin(stream);
+        let first = tokio::select! {
+            biased;
+            _ = session_stop.wait_for(|stopped| *stopped) => return StatusCode::GONE.into_response(),
+            _ = lease_stop.wait_for(|stopped| *stopped) => return StatusCode::GONE.into_response(),
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(expires_at)) => {
+                return StatusCode::GONE.into_response();
+            }
+            _ = tokio::time::sleep_until(started + timeout) => None,
+            chunk = stream.next() => chunk,
+        };
+        let Some(first) = first else {
+            crate::alog!(
+                "[streams] direct TS ended before first output after {}ms",
+                started.elapsed().as_millis()
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "1")],
+                "live TS unavailable before first media",
+            )
+                .into_response();
+        };
+        crate::alog!(
+            "[streams] direct TS first output after {}ms",
+            started.elapsed().as_millis()
+        );
+        Body::from_stream(futures::stream::once(futures::future::ready(first)).chain(stream))
+    } else {
+        Body::from_stream(stream)
+    };
     Response::builder()
         .header(header::CONTENT_TYPE, "video/mp2t")
-        .body(Body::from_stream(stream))
+        .body(body)
         .unwrap()
 }
 
@@ -939,6 +979,7 @@ mod normalization_tests {
                 None,
                 Duration::from_secs(1),
                 None,
+                None,
             )
             .await;
             (response, Some(owner))
@@ -998,6 +1039,7 @@ mod normalization_tests {
                     cancel,
                     None,
                     Duration::from_secs(1),
+                    None,
                     None,
                 )
                 .await
@@ -1086,6 +1128,7 @@ mod normalization_tests {
             None,
             Duration::from_secs(1),
             ace_media::audio::AudioLanguage::parse("rus"),
+            None,
         )
         .await;
         let mut body = response.into_body().into_data_stream();

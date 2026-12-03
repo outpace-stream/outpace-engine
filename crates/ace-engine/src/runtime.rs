@@ -325,6 +325,13 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
     } else if let Some(v) = bool_from_env("OUTPACE_EXPERIMENTAL_ACE_COMPAT")? {
         config.experimental_ace_compat = v;
     }
+    env_override(
+        &mut config.ace_ts_startup_timeout_ms,
+        "OUTPACE_ACE_TS_STARTUP_TIMEOUT_MS",
+    )?;
+    if config.ace_ts_startup_timeout_ms > 600_000 {
+        return Err("OUTPACE_ACE_TS_STARTUP_TIMEOUT_MS must be between 0 and 600000".into());
+    }
     config.acestream_services = crate::acestream_search::SearchSettings {
         enabled: bool_from_env("OUTPACE_COMPAT_ACESTREAM_SERVICES")?.unwrap_or(false),
     };
@@ -1353,7 +1360,11 @@ async fn serve_http_inner(
         manager,
         networks: networks.clone(),
         resolve_content_ids_in_getstream: true,
-        ace_sessions: Arc::new(crate::http::AceSessionStore::default()),
+        ace_sessions: Arc::new(
+            crate::http::AceSessionStore::default().with_direct_ts_startup_timeout(
+                std::time::Duration::from_millis(config.ace_ts_startup_timeout_ms),
+            ),
+        ),
         experimental_ace_compat: config.experimental_ace_compat,
         search,
         origin_hls,
