@@ -386,6 +386,20 @@ Selectors are tried in this order: `content_id`, `infohash`, `id` (an alias for 
 `url`, `magnet`. A [key name](#what-you-can-play) is accepted in `content_id`, `infohash` or `id`
 (from v1.5.0), and takes precedence there. URL-encode `url=` and `magnet=` values.
 
+### Direct TS startup
+
+Set `OUTPACE_ACE_TS_STARTUP_TIMEOUT_MS` to make a direct `GET /ace/getstream` for raw swarm TS
+wait until the viewer's first output chunk is ready before sending `200`. The timer starts
+after Outpace opens or joins the stream. If the timeout expires or the source ends before it
+emits a chunk, Outpace returns `503` with `Retry-After: 1`. Stopping the session during the wait
+returns `410`. Other viewers keep their subscriptions if this request times out.
+
+The default of `0` sends headers as soon as the subscription opens. Choose a timeout shorter
+than your client's or reverse proxy's response-header timeout, allowing time for descriptor
+resolution and peer discovery before the subscription opens. The option applies to direct
+GET playback of raw live TS. HEAD, JSON leases, HLS, and audio-normalized streams use their
+existing startup behavior.
+
 ### Audio language
 
 From v1.4.0, both routes accept `preferred_audio_language=<code>`, a three-letter ISO 639-2 code

@@ -58,6 +58,7 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_HISTORY_SECONDS`](Configuration#timeshift) | `0` (off) | all | How far back viewers can rewind, up to 3600 seconds. |
 | [`OUTPACE_HISTORY_TOTAL_BYTES`](Configuration#timeshift) | 256 MiB | all | Timeshift memory shared by all sources. |
 | [`OUTPACE_HLS_AS_TS`](Configuration#managed-hls-origins) | `false` | 1.5.0 | Serve HLS-origin descriptors from `/ace/getstream` as MPEG-TS. |
+| [`OUTPACE_ACE_TS_STARTUP_TIMEOUT_MS`](Configuration#acestream-compatibility-api) | `0` | next | Wait for initial media on direct Ace live TS GET requests. |
 | [`OUTPACE_HLS_AUDIO_NORMALIZE`](Configuration#audio-normalisation) | `false` | all | Convert AC3 and MPEG audio to AAC for live HLS. |
 | [`OUTPACE_HLS_SEGMENT_DURATION_MS`](Configuration#hls) | `5000` | all | Target HLS segment length. |
 | [`OUTPACE_HLS_SEGMENT_PACKETS`](Configuration#hls) | `65536` | all | Size ceiling per segment, in 188-byte packets. |

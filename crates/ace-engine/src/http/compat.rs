@@ -7,6 +7,7 @@ use ace_swarm::resolve::HlsOrigin;
 pub(super) async fn ace_getstream(
     State(s): State<AppState>,
     client: ClientAddr,
+    method: axum::http::Method,
     headers: HeaderMap,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
@@ -78,55 +79,53 @@ pub(super) async fn ace_getstream(
         .into_response();
     }
 
-    // A direct request owns an ordinary compatibility lease, just like a caller that follows
-    // the JSON playback URL. The body holds exactly one StreamManager subscription, so dropping
-    // it detaches this caller without stopping a shared source or another compatibility client.
-    let Some((session_key, expires_at, mut cancel)) = s.ace_sessions.playback(&playback_id, &token)
+    // Own the hidden lease before waiting on a provider. The response body takes ownership
+    // after opening, so dropping either a pending request or the body detaches only this viewer.
+    let direct_lease = AceDirectLeaseGuard {
+        sessions: s.ace_sessions.clone(),
+        playback_id,
+        token,
+    };
+    let Some((session_key, expires_at, mut cancel)) = s
+        .ace_sessions
+        .playback(&direct_lease.playback_id, &direct_lease.token)
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
     let Some(opened) = open_for_lease(&s, &network, &session_key, expires_at, &mut cancel).await
     else {
-        // This request minted the hidden lease, so it must remove it even once expired;
-        // `revoke` is an authorization check and refuses an expired lease.
-        s.ace_sessions.remove_owned(&playback_id, &token);
         return StatusCode::NOT_FOUND.into_response();
     };
-    let language = s.ace_sessions.ts_audio_language(&token);
+    let language = s.ace_sessions.ts_audio_language(&direct_lease.token);
     match opened {
         Ok(session) => {
             client.record(&session.1);
+            let first_media_timeout = match method {
+                axum::http::Method::GET => s.ace_sessions.direct_ts_startup_timeout(),
+                _ => None,
+            };
             ace_stream_session_response(
                 session,
                 expires_at,
                 cancel,
-                Some(AceDirectLeaseGuard {
-                    sessions: s.ace_sessions.clone(),
-                    playback_id,
-                    token,
-                }),
+                Some(direct_lease),
                 s.manager.hls_startup_timeout(),
                 language,
+                first_media_timeout,
             )
             .await
         }
 
-        Err(ProviderError::CapacityExhausted) => {
-            s.ace_sessions.revoke(&playback_id, &token);
-            super::streams::capacity_error()
-        }
+        Err(ProviderError::CapacityExhausted) => super::streams::capacity_error(),
         Err(ProviderError::DirectHls(origin)) => {
-            s.ace_sessions.revoke(&playback_id, &token);
+            drop(direct_lease);
             match origin_ts_direct(&s, &origin.manifest_url, None).await {
                 Some(response) => response,
                 None => resolved_origin_redirect(&s, &origin.manifest_url).await,
             }
         }
-        Err(_) => {
-            s.ace_sessions.revoke(&playback_id, &token);
-            StatusCode::NOT_FOUND.into_response()
-        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -573,6 +572,7 @@ pub(super) async fn ace_playback(
                 None,
                 s.manager.hls_startup_timeout(),
                 s.ace_sessions.ts_audio_language(&token),
+                None,
             )
             .await
         }

@@ -514,6 +514,8 @@ config_with_root_redaction! {
     /// the deprecated `OUTPACE_EXPERIMENTAL_ACE_COMPAT` alias. The field name is retained
     /// for Rust and serialized configuration compatibility; native APIs remain primary.
     pub experimental_ace_compat: bool,
+    /// Optional post-subscription first-media deadline for direct Ace live TS requests.
+    pub ace_ts_startup_timeout_ms: u64,
     /// Explicit native external search opt-in; no operator API key is required.
     pub acestream_services: crate::acestream_search::SearchSettings,
     /// Serve resolved origin HLS through a bounded local relay instead of handing the client
@@ -641,6 +643,7 @@ impl Default for Config {
             port_map_backend: ace_swarm::portmap::PortMapBackend::Auto,
             port_map_external_port: None,
             experimental_ace_compat: true,
+            ace_ts_startup_timeout_ms: 0,
             acestream_services: Default::default(),
             managed_hls: false,
             hls_as_ts: false,

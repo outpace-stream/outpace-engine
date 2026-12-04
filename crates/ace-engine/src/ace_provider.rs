@@ -833,9 +833,10 @@ impl StreamProvider for AceProvider {
         crate::alog!("[ace] discovery stage=open-request");
         let (info, resolution) = self.resolve_for_open(id).await?;
         info.ensure_playable().map_err(ProviderStartFailure::from)?;
+        let resolved_at = Instant::now();
         crate::alog!(
             "[ace] discovery stage=resolved resolve_ms={}",
-            opening.elapsed().as_millis()
+            resolved_at.duration_since(opening).as_millis()
         );
         resolution::log_provenance(&resolution);
         progress.resolved();
@@ -846,14 +847,18 @@ impl StreamProvider for AceProvider {
             && ace_swarm::proxy::active().is_none())
         .then(|| info.clone());
         let discovery = self.live_discovery(&info);
-        let opened = match self.open_resolved(id, info, discovery).await {
+        let opened = match self
+            .open_resolved_at(id, info, discovery, resolved_at)
+            .await
+        {
             Err(ProviderError::NoPeers(_))
                 if retry.is_some() && ace_swarm::proxy::engage_fallback() =>
             {
                 let info = retry.expect("checked above");
                 crate::alog!("[proxy] retrying the live start through the proxy");
                 let discovery = self.live_discovery(&info);
-                self.open_resolved(id, info, discovery).await
+                self.open_resolved_at(id, info, discovery, resolved_at)
+                    .await
             }
             other => other,
         };

@@ -120,7 +120,7 @@ need not be JSON.
 
 | GET route | Supported behavior | Failure context |
 | --- | --- | --- |
-| `/ace/getstream` | Missing/empty `format`: direct TS. `format=json`: new playback/stat/command URLs, session fields and metadata. | Selector/format/no-network errors: HTTP 200, `response: null`. Direct source-start failure: HTTP 404. |
+| `/ace/getstream` | Missing/empty `format`: direct TS. `format=json`: new playback/stat/command URLs, session fields and metadata. | Selector/format/no-network errors: HTTP 200, `response: null`. Direct source-start failure: HTTP 404. With `OUTPACE_ACE_TS_STARTUP_TIMEOUT_MS` enabled, a raw direct TS GET returns 503 on timeout or EOF before its first output chunk, or 410 when stopped during the wait. |
 | `/ace/r/<id>/<token>` | Leased TS; opening it starts or joins the source. | Invalid, wrong-content, stopped, expired or evicted lease: 404. Start failures: 404/422/502 as below. |
 | `/ace/manifest.m3u8` | Missing/empty `format` or `format=redirect`: HTTP 302 to a stable playlist. `format=json`: HLS playback/stat/command URLs and session metadata. | Selector/format/no-network errors: HTTP 200, `response: null`. Source/packager-start failure: 404, including JSON mode. |
 | `/ace/m/<id>/<token>.m3u8` | Token-authenticated live media playlist; absolute segment URLs; `no-store`. | Invalid lease or removed packager: 404. Not ready, stalled/recovering or failed packager: 503 with `Retry-After: 1`; authorization/expiry takes precedence. After a committed timeshift transition: 410. |
