@@ -20,7 +20,7 @@ docker run --rm --name outpace \
   -p 127.0.0.1:6878:6878 \
   -p 8621:8621/tcp \
   -v outpace-data:/var/lib/outpace \
-  ghcr.io/outpace-stream/outpace-engine:1.5.0
+  ghcr.io/outpace-stream/outpace-engine:1.5.1
 ```
 
 - `127.0.0.1:6878` publishes the HTTP API **only on this machine**. The API has no
