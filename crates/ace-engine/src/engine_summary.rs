@@ -56,7 +56,10 @@ impl EngineSummary {
             "seeding": config.enable_seeding,
             "inbound": config.enable_inbound && !private,
             "adopt_inbound": config.adopt_inbound && config.enable_inbound && !private,
-            "port_mapping": config.enable_port_mapping && config.enable_inbound && !private,
+            "port_mapping": config.enable_port_mapping
+                && config.enable_inbound
+                && !private
+                && config.port_map_backend != ace_swarm::portmap::PortMapBackend::None,
             "broadcast_catalog_register": config.broadcast_catalog_register && !private,
             "broadcast_key_names": config.broadcast_key_names,
             "resolver_relay": config.relay.is_some(),

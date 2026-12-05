@@ -142,6 +142,8 @@ async fn never_exposes_secrets_or_paths() {
         ..Config::default()
     };
     config.srt.passphrase_file = Some("/sentinel/srt-passphrase-file".into());
+    config.peer_policy =
+        ace_swarm::peer_policy::PeerPolicy::from_private_peers(Some("127.0.0.1:1234")).unwrap();
     config.acestream_identity = crate::config::AcestreamIdentitySettings {
         enabled: true,
         device_id: Some("sentinel-device-id".into()),
@@ -169,6 +171,7 @@ async fn never_exposes_secrets_or_paths() {
         "sentinel-hardware",
         "sentinel-user-agent",
         "/sentinel/",
+        "127.0.0.1:1234",
     ] {
         assert!(!text.contains(secret), "{secret} leaked: {text}");
     }

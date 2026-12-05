@@ -96,7 +96,7 @@ network. It always answers `200`.
 
 ```json
 {
-  "version": "1.5.1",
+  "version": "1.5.2",
   "build": {"os": "linux", "arch": "x86_64", "debug": false, "srt_support": false, "allocator": "jemalloc"},
   "uptime_seconds": 3600,
   "memory": {"allocator": "jemalloc", "allocated": 41943040, "active": 50331648,
@@ -146,7 +146,7 @@ The counters above are examples; the config values are the defaults.
 | `memory` | Allocator counters in bytes, as in `/debug/memstats`. Only `allocator` (`system`) on builds without jemalloc; a counter that could not be read is `null`. |
 | `networks` | Provider networks, as in `/networks`. |
 | `sessions` | `active_sessions` (running streams), `viewers` (their subscribers), `occupied_sessions` and `max_sessions` (`null` is unlimited), as in `/streams`. |
-| `features` | `true` when a feature is on and its routes or listeners are running. A dashboard can hide the section of any feature that is `false`. `hls_as_ts` needs compat on; `search`, `inbound`, `adopt_inbound`, `port_mapping` and `broadcast_catalog_register` are `false` in [private peer mode](Private-Peer-Mode). |
+| `features` | `true` when a feature is on and its routes or listeners are running. A dashboard can hide the section of any feature that is `false`. `hls_as_ts` needs compat on; `search`, `inbound`, `adopt_inbound`, `port_mapping` and `broadcast_catalog_register` are `false` in [private peer mode](Private-Peer-Mode). `port_mapping` is also `false` with the `none` backend. `timeshift` means HLS history is recorded; the compat timeshift routes additionally need compat on. |
 | `config.listen` | Configured HTTP, RTMP, SRT, peer and resolver relay addresses (`null` when off). |
 | `config.http`, `config.peers`, `config.cache`, `config.hls` | Host check, peer limits, port mapping, seed store and HLS limits. See [Configuration](Configuration) and [Environment Variables](Environment-Variables). |
 | `config.proxy`, `config.srt`, `config.resolvers` | The proxy mode, SRT limits and resolver counts. |
