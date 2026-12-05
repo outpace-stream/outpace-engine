@@ -47,8 +47,10 @@ New here? Start with the [FAQ](FAQ) or [Getting Started](Getting-Started).
 ## What Outpace is not
 
 - It does **not** play premium, encrypted or protected content. That is a permanent non-goal.
-- It is **not** a full clone of the closed engine. There are no accounts, subscriptions, web UI,
-  EPG or general channel catalogues. The compatibility API is a documented subset.
+- It is **not** a full clone of the closed engine. There are no accounts, subscriptions, EPG or
+  general channel catalogues. The compatibility API is a documented subset.
+- The engine itself stays headless. A separate web [Dashboard](Dashboard), outpace-dash, is
+  under construction as its own container.
 - [Stream-name search](Stream-Search) is a separate, default-off external services adapter.
   It needs no operator API key and uses external HTTP services; it does
   not bundle a UI or catalog.
@@ -81,6 +83,7 @@ New here? Start with the [FAQ](FAQ) or [Getting Started](Getting-Started).
 | Run it on a router, NAS or Raspberry Pi | [Routers and Small Devices](Routers-and-Small-Devices) |
 | Replace an existing AceStream engine | [Migrating from AceStream Engine](Migrating-from-AceStream-Engine) |
 | Keep sources warm and monitor the daemon | [Support Sources and Operations](Support-Sources-and-Operations) |
+| Monitor and manage engines from a browser (upcoming) | [Dashboard](Dashboard) |
 | Fix a problem or read the logs | [Troubleshooting](Troubleshooting) |
 | Check what version has which feature | [Releases and Versions](Releases-and-Versions) |
 | Run it on an Android phone, tablet or TV box | [Android App](Android-App) |

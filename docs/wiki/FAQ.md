@@ -17,8 +17,8 @@ For playing public live streams, yes. It's an independent, open-source implement
 works with Ace Stream content ids and `acestream://` links. It can also serve the common
 engine HTTP routes that existing apps call, through a compatibility mode that is on by default.
 
-It isn't a full clone. It doesn't play premium or encrypted content, and it has no accounts, web
-UI or EPG. [Optional stream-name search](Stream-Search) requires a separate services opt-in.
+It isn't a full clone. It doesn't play premium or encrypted content, and it has no accounts or
+EPG. A web [Dashboard](Dashboard) is under construction as a separate container. [Optional stream-name search](Stream-Search) requires a separate services opt-in.
 It needs no operator API key. See
 [what's different](Migrating-from-AceStream-Engine#whats-different).
 
@@ -128,8 +128,8 @@ No. Only public, unencrypted content is supported, and that won't change.
 ## What are the main differences and limitations compared with the official engine?
 
 - **Content:** only public, unencrypted streams.
-- **No application features:** no accounts, subscriptions, web UI, remote control,
-  channel lists or EPG.
+- **No application features:** no accounts, subscriptions, remote control, channel lists or
+  EPG. The engine is headless; a separate web [Dashboard](Dashboard) is under construction.
 - **Search is separate:** [service-backed name search](Stream-Search) needs a default-off opt-in
   and uses external plain HTTP services. No operator API key is required; HTTP compatibility
   alone does not enable it.
