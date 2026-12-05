@@ -11,7 +11,7 @@ const PLACEHOLDER_ID: &str = "0123456789abcdef0123456789abcdef01234567";
 async fn get_engine(config: &Config) -> (StatusCode, Option<String>, Value) {
     let app = mount(
         Router::new(),
-        EngineSummary::from_config(config),
+        EngineSummary::from_config(config, vec!["ace".to_owned()]),
         StreamManager::new(ProviderRegistry::new()),
     );
     let response = app
@@ -90,6 +90,12 @@ async fn features_follow_what_is_mounted() {
     assert_eq!(body["features"]["inbound"], false);
     assert_eq!(body["config"]["peers"]["mode"], "private");
     assert_eq!(body["config"]["peers"]["allowed_peer_count"], 1);
+    // No inbound listener and no DHT key-name publisher in private mode.
+    assert!(body["config"]["listen"]["peer"].is_null());
+    config.broadcast_key_names = true;
+    let (_, _, body) = get_engine(&config).await;
+    assert_eq!(body["features"]["broadcast_key_names"], false);
+    assert_eq!(body["networks"], json!(["ace"]));
 }
 
 #[tokio::test]

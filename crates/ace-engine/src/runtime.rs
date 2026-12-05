@@ -1568,7 +1568,7 @@ async fn serve_http_inner(
         let mut app = crate::http::router_with_services(state, support, cast);
         app = crate::engine_summary::mount(
             app,
-            crate::engine_summary::EngineSummary::from_config(&config),
+            crate::engine_summary::EngineSummary::from_config(&config, networks.clone()),
             manager.clone(),
         );
         if config.metrics {

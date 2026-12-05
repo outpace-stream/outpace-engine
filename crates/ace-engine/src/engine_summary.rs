@@ -30,8 +30,9 @@ pub struct EngineSummary {
 
 impl EngineSummary {
     /// Build the summary of `config`, deriving each feature flag the way the router and the
-    /// runtime decide whether to mount or start that feature.
-    pub fn from_config(config: &Config) -> Self {
+    /// runtime decide whether to mount or start that feature. `networks` is the registered
+    /// provider list, the same one `/networks` reports.
+    pub fn from_config(config: &Config, networks: Vec<String>) -> Self {
         let private = config.peer_policy.is_private();
         let compat = config.experimental_ace_compat;
         let audio = config.normalization_config();
@@ -61,7 +62,13 @@ impl EngineSummary {
                 && !private
                 && config.port_map_backend != ace_swarm::portmap::PortMapBackend::None,
             "broadcast_catalog_register": config.broadcast_catalog_register && !private,
-            "broadcast_key_names": config.broadcast_key_names,
+            // Mirrors `configure_key_names`: wanted globally or by any profile, never in private mode.
+            "broadcast_key_names": !private
+                && (config.broadcast_key_names
+                    || config
+                        .broadcast_options
+                        .values()
+                        .any(|options| options.key_name || options.key_label.is_some())),
             "resolver_relay": config.relay.is_some(),
         });
         let summary = json!({
@@ -69,7 +76,7 @@ impl EngineSummary {
                 "http": config.bind.to_string(),
                 "rtmp": config.rtmp_bind.to_string(),
                 "srt": config.srt.bind.map(|bind| bind.to_string()),
-                "peer": config.peer_listen.to_string(),
+                "peer": (config.enable_inbound && !private).then(|| config.peer_listen.to_string()),
                 "resolver_relay": config.relay.as_ref().map(|relay| relay.bind.to_string()),
             },
             "http": {
@@ -131,7 +138,7 @@ impl EngineSummary {
             "private_descriptors_set": !config.private_descriptors.is_empty(),
         });
         Self {
-            networks: config.networks.clone(),
+            networks,
             features,
             config: summary,
         }
