@@ -1829,7 +1829,7 @@ async fn recent_hls_playlist_access_survives_idle_reap() {
     let pkg = m.get_or_start_hls("test", "active-hls").await.unwrap();
     let before_access = Instant::now();
     pkg.set_last_access_for_test(before_access - m.grace);
-    let _playlist = pkg.playlist("test", "active-hls");
+    let _playlist = pkg.playlist("active-hls");
 
     m.reap_idle_at(before_access + m.grace / 2).await;
 

@@ -477,7 +477,7 @@ impl OriginHistory {
             return Err(HlsHistoryError::Gone);
         }
         // Bound the generated representation before a seek commits its new view.
-        // The estimate includes the fixed token and maximum decimal selectors.
+        // The per-record estimate bounds each relative segment URI and its decimal selectors.
         let mut estimated = 512 + records.len() * 200;
         for pair in records.windows(2) {
             let changes = pair[1]
@@ -498,7 +498,6 @@ impl OriginHistory {
     }
     pub(super) fn replay(
         &mut self,
-        token: &str,
         generation: u64,
         resource: &str,
         now: Instant,
@@ -525,7 +524,7 @@ impl OriginHistory {
                 }
                 discontinuity = record.discontinuity;
                 output.push_str(&format!(
-                    "#EXTINF:{:.9},\n/origin-hls/{token}/replay/{generation}/{seq}.ts\n",
+                    "#EXTINF:{:.9},\n./{seq}.ts\n",
                     record.duration.as_secs_f64()
                 ));
             }
@@ -765,7 +764,7 @@ mod tests {
             (10, 12, 0, 6000)
         );
         let frozen = history
-            .replay("viewer", view.generation, "index.m3u8", now)
+            .replay(view.generation, "index.m3u8", now)
             .unwrap()
             .0;
         assert!(std::str::from_utf8(&frozen)
@@ -775,16 +774,13 @@ mod tests {
         history.capture(14, &bytes, bytes.len(), now);
         assert_eq!(
             history
-                .replay("viewer", view.generation, "index.m3u8", now)
+                .replay(view.generation, "index.m3u8", now)
                 .unwrap()
                 .0,
             frozen
         );
         assert_eq!(
-            history
-                .replay("viewer", view.generation, "11.ts", now)
-                .unwrap()
-                .0,
+            history.replay(view.generation, "11.ts", now).unwrap().0,
             bytes
         );
         assert!(history
@@ -802,7 +798,7 @@ mod tests {
         ));
         history.live("viewer", Some(1)).unwrap();
         assert!(matches!(
-            history.replay("viewer", 1, "11.ts", now),
+            history.replay(1, "11.ts", now),
             Err(OriginError::History(HlsHistoryError::Gone))
         ));
     }
@@ -826,9 +822,7 @@ mod tests {
             )
             .unwrap();
         history.observe(1, true, &metadata(3, 2), now);
-        assert!(history
-            .replay("viewer", view.generation, "index.m3u8", now)
-            .is_err());
+        assert!(history.replay(view.generation, "index.m3u8", now).is_err());
         assert_eq!(history.used, 0);
         history.capture(4, &bytes, bytes.len(), now);
         history.capture(5, &bytes, bytes.len(), now);
@@ -841,9 +835,7 @@ mod tests {
             )
             .unwrap();
         history.observe(1, true, &metadata(20, 2), now);
-        assert!(history
-            .replay("viewer", view.generation, "index.m3u8", now)
-            .is_err());
+        assert!(history.replay(view.generation, "index.m3u8", now).is_err());
         history.capture(21, &bytes, bytes.len(), now);
         history.prune(now + Duration::from_secs(61));
         assert_eq!(history.used, 0);
@@ -868,7 +860,7 @@ mod tests {
         let view = a
             .seek("a", OriginSeekTarget::PositionMs(0), None, now)
             .unwrap();
-        let (body, owner) = a.replay("a", view.generation, "1.ts", now).unwrap();
+        let (body, owner) = a.replay(view.generation, "1.ts", now).unwrap();
         let held = body.slice(..188);
         drop(body);
         drop(owner);
@@ -897,26 +889,18 @@ mod tests {
             .unwrap();
         history.capture(4, &bytes, bytes.len(), now);
         assert_eq!(history.used, bytes.len() * 2);
-        assert!(history
-            .replay("viewer", view.generation, "index.m3u8", now)
-            .is_err());
+        assert!(history.replay(view.generation, "index.m3u8", now).is_err());
         assert!(
-            history
-                .replay("viewer", view.generation, "2.ts", now)
-                .is_ok(),
+            history.replay(view.generation, "2.ts", now).is_ok(),
             "consumed-prefix pruning does not revoke retained unread segments"
         );
         history.observe(0, true, &metadata(1, 3), now);
         history.capture(2, &bytes, bytes.len(), now);
         assert!(
-            history
-                .replay("viewer", view.generation, "index.m3u8", now)
-                .is_err(),
+            history.replay(view.generation, "index.m3u8", now).is_err(),
             "an identical manifest must not revive a pruned snapshot prefix"
         );
-        assert!(history
-            .replay("viewer", view.generation, "1.ts", now)
-            .is_err());
+        assert!(history.replay(view.generation, "1.ts", now).is_err());
     }
     #[test]
     fn capture_tickets_survive_sliding_windows_and_view_changes() {

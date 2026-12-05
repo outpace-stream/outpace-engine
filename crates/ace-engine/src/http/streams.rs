@@ -236,7 +236,10 @@ pub(super) async fn stream_segment(
 async fn stream_start_error(s: &AppState, e: ProviderError) -> Response {
     let status = match &e {
         ProviderError::DirectHls(origin) => {
-            return super::compat::resolved_origin_redirect(s, &origin.manifest_url).await
+            // Native start routes are `/streams/{network}/{file}`: `../../` is the engine
+            // root relative to that path, so a managed lease redirect stays prefix-safe.
+            return super::compat::resolved_origin_redirect(s, &origin.manifest_url, "../../")
+                .await;
         }
         ProviderError::CapacityExhausted => StatusCode::SERVICE_UNAVAILABLE,
         ProviderError::ProtectedContent
@@ -289,10 +292,8 @@ pub(super) async fn stream_file_with_hls_timeout(
         };
         return match s.manager.get_or_start_hls(&network, &id).await {
             Ok(pkg) => {
-                let prefix = format!(
-                    "/streams/{network}/{}/seg",
-                    native_public_stream_id(&network, &id)
-                );
+                let prefix =
+                    crate::hls::native_live_segment_prefix(&native_public_stream_id(&network, &id));
                 let playlist = await_hls_playlist(&pkg, timeout, &prefix, true).await;
                 if !s
                     .manager
