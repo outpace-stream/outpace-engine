@@ -42,7 +42,7 @@ POST bodies must be empty. Accepted commands return HTTP 202 with `running` (des
 and `epoch`. This acknowledges the command; it does **not** claim source cleanup has finished.
 Poll status for the observed transition. Unknown declarations return 404 and cannot be created
 through HTTP. A browser request whose `Origin` differs from the `Host` is refused with 403
-`cross_origin` before any other check; clients that send no `Origin` are unaffected.
+`cross_origin` before name and body validation; clients that send no `Origin` are unaffected.
 Invalid/nonempty bodies are rejected without changing intent; body validation
 has finite time and frame limits. Repeating an unchanged desired command is idempotent.
 
