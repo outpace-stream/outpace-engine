@@ -133,6 +133,7 @@ impl Swarm {
                 window: live_pos(PIECE as i64, PIECE as i64),
                 unchoked: true,
                 yourip: None,
+                client: Default::default(),
             });
         }
         let observer = TestObserver::new(

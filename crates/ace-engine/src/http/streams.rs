@@ -160,6 +160,76 @@ pub(super) async fn stream_status(
     }
 }
 
+/// `GET /streams/{network}/{id}/peers` — one row per connected upstream peer of a running
+/// session (#700). A separate route, so `/status` pollers never pay for the per-peer copy.
+/// A start that has no session yet (or any more) reports no peers; 404 when neither exists.
+pub(super) async fn stream_peers(
+    State(s): State<AppState>,
+    Path((network, id)): Path<(String, String)>,
+) -> Response {
+    let id = match native_stream_id(&network, &id) {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
+    };
+    // Same lookup order as the status route.
+    let attempt = s.manager.start_status(&network, &id);
+    let peers: Vec<_> = match s.manager.get(&network, &id).await {
+        Some(session) => session.peers().iter().map(peer_json).collect(),
+        None if attempt
+            .or_else(|| s.manager.start_status(&network, &id))
+            .is_some() =>
+        {
+            Vec::new()
+        }
+        None => return StatusCode::NOT_FOUND.into_response(),
+    };
+    Json(json!({
+        "network": network,
+        "id": native_public_stream_id(&network, &id),
+        "peers": peers,
+    }))
+    .into_response()
+}
+
+fn peer_json(row: &crate::provider::PeerStatsRow) -> serde_json::Value {
+    use ace_swarm::live_session::{PeerDirection, PeerSource};
+    let peer = &row.peer;
+    json!({
+        "address": peer.addr.map(|addr| addr.to_string()),
+        "direction": match peer.direction {
+            PeerDirection::Outbound => "out",
+            PeerDirection::Inbound => "in",
+        },
+        "source": peer.source.map(|source| match source {
+            PeerSource::Discovery => "discovery",
+            PeerSource::Pex => "pex",
+            PeerSource::SourceAnnounce => "source_announce",
+            PeerSource::WarmCache => "warm_cache",
+            PeerSource::Incoming => "incoming",
+        }),
+        "client": {
+            "version": peer.client.version,
+            "platform": peer.client.platform,
+        },
+        "distance_from_source": peer.distance_from_source,
+        "seeder": peer.distance_from_source == Some(0),
+        "am_choking": peer.am_choking,
+        "am_interested": true,
+        "peer_choking": peer.peer_choking,
+        "peer_interested": peer.peer_interested,
+        "window": {
+            "min_piece": peer.min_piece,
+            "max_piece": peer.max_piece,
+        },
+        "has_percent": row.has_percent.map(|share| (share * 10.0).round() / 10.0),
+        "download_rate": row.download_rate,
+        "upload_rate": row.upload_rate,
+        "downloaded": peer.downloaded,
+        "uploaded": peer.uploaded,
+        "connected_ms": u64::try_from(peer.connected_for.as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
 /// A playing session whose source is still open but has published nothing for
 /// [`OUTPUT_STALL_AFTER`] (for example when every upstream peer is gone).
 fn output_stalled(phase: StartPhase, idle: Option<Duration>) -> bool {

@@ -632,3 +632,109 @@ async fn engine_shutdown_leaves_a_stopped_record_for_status_readers() {
     assert_eq!(body["phase"], "ended", "{body}");
     assert_eq!(body["reason"], "stopped", "{body}");
 }
+
+/// A live source with one connected upstream, as the swarm provider reports it (#700).
+struct PeerListProvider;
+struct PeerListSource(Arc<PeerListStats>);
+struct PeerListStats {
+    table: ace_swarm::live_session::PeerTable,
+    _peer: ace_swarm::live_session::SyntheticPeer,
+}
+
+impl StatsReader for PeerListStats {
+    fn snapshot(&self) -> SourceStats {
+        SourceStats {
+            peers: 1,
+            ..SourceStats::default()
+        }
+    }
+    fn peers(&self) -> Vec<crate::provider::PeerStatsRow> {
+        self.table
+            .snapshot()
+            .into_iter()
+            .map(|peer| crate::provider::PeerStatsRow {
+                peer,
+                download_rate: 7,
+                upload_rate: 3,
+                has_percent: Some(100.0 / 3.0),
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl TsSource for PeerListSource {
+    async fn next(&mut self) -> Option<Bytes> {
+        std::future::pending().await
+    }
+    fn stats(&self) -> SourceStats {
+        self.0.snapshot()
+    }
+    fn stats_handle(&self) -> Option<crate::provider::StatsHandle> {
+        Some(self.0.clone())
+    }
+}
+
+#[async_trait]
+impl StreamProvider for PeerListProvider {
+    fn network(&self) -> &'static str {
+        "peerlist"
+    }
+    async fn open(&self, _id: &str) -> Result<Box<dyn TsSource>, ProviderError> {
+        let table = ace_swarm::live_session::PeerTable::new();
+        let peer = table.register_synthetic(
+            std::net::SocketAddrV4::new([192, 0, 2, 9].into(), 8621),
+            4,
+            9,
+        );
+        peer.add_downloaded(1500);
+        Ok(Box::new(PeerListSource(Arc::new(PeerListStats {
+            table,
+            _peer: peer,
+        }))))
+    }
+}
+
+#[tokio::test]
+async fn peers_route_lists_connected_peers_separately_from_status() {
+    let state = app_state(Arc::new(PeerListProvider));
+    let app = router(state.clone());
+    let response = send_get(&app, "/streams/peerlist/chan/peers").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "no session yet");
+
+    state
+        .manager
+        .get_or_start("peerlist", "chan")
+        .await
+        .unwrap();
+    let response = send_get(&app, "/streams/peerlist/chan/peers").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["network"], "peerlist");
+    assert_eq!(body["id"], "chan");
+    let peers = body["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 1, "{body}");
+    let peer = &peers[0];
+    assert_eq!(peer["address"], "192.0.2.9:8621");
+    assert_eq!(peer["direction"], "out");
+    assert_eq!(peer["source"], "discovery");
+    assert_eq!(peer["client"], json!({"version": null, "platform": null}));
+    assert_eq!(peer["distance_from_source"], 1);
+    assert_eq!(peer["seeder"], false);
+    assert_eq!(peer["am_choking"], true);
+    assert_eq!(peer["am_interested"], true);
+    assert_eq!(peer["peer_choking"], false);
+    assert_eq!(peer["peer_interested"], false);
+    assert_eq!(peer["window"], json!({"min_piece": 4, "max_piece": 9}));
+    assert_eq!(peer["has_percent"], 33.3);
+    assert_eq!(peer["download_rate"], 7);
+    assert_eq!(peer["upload_rate"], 3);
+    assert_eq!(peer["downloaded"], 1500);
+    assert_eq!(peer["uploaded"], 0);
+    assert!(peer["connected_ms"].is_u64(), "{peer}");
+
+    let status = json_body(send_get(&app, "/streams/peerlist/chan/status").await).await;
+    assert_eq!(status["peers"], 1);
+    assert!(status.get("peer_list").is_none(), "status stays unchanged");
+    state.manager.shutdown().await;
+}

@@ -866,6 +866,15 @@ impl PoolActor<'_> {
                 if inbound {
                     self.inbound.adopted = Some((peer_id, addr));
                     self.inbound.last_addr = Some(addr);
+                    runtime
+                        .stats
+                        .stats()
+                        .set_origin(PeerDirection::Inbound, PeerSource::Incoming);
+                } else {
+                    runtime
+                        .stats
+                        .stats()
+                        .set_origin(PeerDirection::Outbound, self.candidates.peer_source(addr));
                 }
                 self.peers.insert(peer_id, runtime);
                 self.refresh
@@ -914,18 +923,20 @@ impl PoolActor<'_> {
     }
 
     async fn on_interested(&mut self, peer_id: u64) {
-        let should_unchoke = if self.seed.enabled {
-            self.peers
-                .get_mut(&peer_id)
-                .map(|peer| {
-                    let first = !peer.unchoked_peer;
-                    peer.unchoked_peer = true;
-                    first
-                })
-                .unwrap_or(false)
-        } else {
-            false
-        };
+        let should_unchoke = self
+            .peers
+            .get_mut(&peer_id)
+            .map(|peer| {
+                peer.stats.stats().set_peer_interested(true);
+                if !self.seed.enabled {
+                    return false;
+                }
+                let first = !peer.unchoked_peer;
+                peer.unchoked_peer = true;
+                peer.stats.stats().set_am_unchoked(true);
+                first
+            })
+            .unwrap_or(false);
         // A full queue drops the Unchoke; forget it so their next Interested
         // retries. A closed worker's loss is accounted by its terminal event.
         if should_unchoke
@@ -940,7 +951,15 @@ impl PoolActor<'_> {
         {
             if let Some(peer) = self.peers.get_mut(&peer_id) {
                 peer.unchoked_peer = false;
+                peer.stats.stats().set_am_unchoked(false);
             }
+        }
+    }
+
+    /// Update one pool peer's statistics (#700), if it is still in the pool.
+    fn peer_stat(&self, peer_id: u64, update: impl FnOnce(&PeerStats)) {
+        if let Some(peer) = self.peers.get(&peer_id) {
+            update(peer.stats.stats());
         }
     }
 
@@ -982,6 +1001,7 @@ impl PoolActor<'_> {
         match msg {
             PeerMessage::Unchoke => {
                 self.continuity.set_peer_unchoked(peer_id, true);
+                self.peer_stat(peer_id, |stats| stats.set_peer_unchoked(true));
                 crate::alog!(
                     "[ace] {addr}: UNCHOKE -> scheduling from piece {} toward head {}",
                     self.continuity.reasm.next_needed(),
@@ -996,6 +1016,10 @@ impl PoolActor<'_> {
             }
             PeerMessage::Choke => {
                 self.continuity.set_peer_unchoked(peer_id, false);
+                self.peer_stat(peer_id, |stats| stats.set_peer_unchoked(false));
+            }
+            PeerMessage::NotInterested => {
+                self.peer_stat(peer_id, |stats| stats.set_peer_interested(false));
             }
             PeerMessage::Have(p) => {
                 let old_head = self.continuity.request_head();

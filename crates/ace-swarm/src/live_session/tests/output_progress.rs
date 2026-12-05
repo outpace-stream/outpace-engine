@@ -23,6 +23,7 @@ async fn pair() -> (ConnectedUpstream, PeerSession<TcpStream>, TcpStream) {
             window: live_pos(7, 8),
             unchoked: true,
             yourip: None,
+            client: Default::default(),
         },
         PeerSession::new(TcpStream::from_std(remote).unwrap()),
         raw,

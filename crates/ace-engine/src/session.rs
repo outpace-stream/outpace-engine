@@ -449,6 +449,13 @@ impl StreamSession {
         }
     }
 
+    /// Connected peers of a live source, read lock-free from its statistics handle (#700).
+    pub fn peers(&self) -> Vec<crate::provider::PeerStatsRow> {
+        self.live_stats
+            .as_ref()
+            .map_or_else(Vec::new, |reader| reader.peers())
+    }
+
     pub async fn stats(&self) -> SourceStats {
         if let Some(reader) = &self.live_stats {
             return reader.snapshot();

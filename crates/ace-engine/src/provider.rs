@@ -67,9 +67,27 @@ pub struct LivePositionStats {
     pub buffer_complete: bool,
 }
 
+/// One connected peer of a live source with its measured rates (#700).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerStatsRow {
+    pub peer: ace_swarm::live_session::PeerSnapshot,
+    /// Received piece bytes per second, averaged like `SourceStats::download_rate`.
+    pub download_rate: u64,
+    /// Reciprocally served bytes per second.
+    pub upload_rate: u64,
+    /// Share of the pieces still needed, up to the request head, inside the peer's advertised
+    /// window; `None` before the source has a position.
+    pub has_percent: Option<f64>,
+}
+
 /// Independently readable; implementations must never lock the source across an await.
 pub trait StatsReader: Send + Sync {
     fn snapshot(&self) -> SourceStats;
+    /// Connected peers, for `/streams/{network}/{id}/peers`. Sources without peers (and
+    /// fallbacks that cache a snapshot) report none; decorators forward their inner reader.
+    fn peers(&self) -> Vec<PeerStatsRow> {
+        Vec::new()
+    }
 }
 pub type StatsHandle = Arc<dyn StatsReader>;
 

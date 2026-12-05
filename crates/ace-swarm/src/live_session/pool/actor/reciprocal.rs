@@ -359,6 +359,7 @@ mod tests {
                 unchoked_peer: false,
                 produced_output: false,
                 seen_ids: HashSet::new(),
+                stats: Default::default(),
                 commands,
                 worker: runtime_worker,
             },
@@ -580,6 +581,9 @@ impl PoolActor<'_> {
             {
                 self.uploaded
                     .fetch_add(reply.media_bytes as u64, Ordering::Relaxed);
+                if let Some(peer) = self.peers.get(&id) {
+                    peer.stats.stats().add_uploaded(reply.media_bytes);
+                }
                 self.peers_served
                     .store(self.peers.len() as u32, Ordering::Relaxed);
             }

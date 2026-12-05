@@ -37,6 +37,8 @@ struct Candidate {
     /// Like a rejection, later retry bookkeeping (a productive-output reset, say) cannot
     /// make the peer eligible before it.
     held_until: Option<Instant>,
+    /// First learned from the warm-peer cache. Reported only (#700); never ranks the peer.
+    warm: bool,
 }
 
 impl Candidate {
@@ -121,7 +123,37 @@ impl SessionCandidates {
             retry_at: rejected_until.unwrap_or(now),
             rejected_until,
             held_until: None,
+            warm: false,
         });
+    }
+
+    /// [`learn`](Self::learn) a warm-peer cache hint, remembering that origin when the
+    /// address is new to the session.
+    pub(super) fn learn_warm(&mut self, addr: SocketAddrV4, kind: CandidateKind) {
+        let known = self.entries.iter().any(|c| c.addr == addr);
+        self.learn(addr, kind);
+        if !known {
+            if let Some(candidate) = self.entries.iter_mut().find(|c| c.addr == addr) {
+                candidate.warm = true;
+            }
+        }
+    }
+
+    /// How the session learned `addr`, for per-peer statistics (#700).
+    pub(super) fn peer_source(&self, addr: SocketAddrV4) -> super::PeerSource {
+        use super::PeerSource;
+        match self.entries.iter().find(|candidate| candidate.addr == addr) {
+            Some(candidate) if candidate.warm => PeerSource::WarmCache,
+            Some(Candidate {
+                kind: CandidateKind::Source,
+                ..
+            }) => PeerSource::SourceAnnounce,
+            Some(Candidate {
+                kind: CandidateKind::Pex,
+                ..
+            }) => PeerSource::Pex,
+            _ => PeerSource::Discovery,
+        }
     }
 
     pub(super) fn eligible(&self, now: Instant) -> Vec<SocketAddrV4> {

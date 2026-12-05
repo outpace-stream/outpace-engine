@@ -72,6 +72,7 @@ async fn start_pool(enabled: bool) -> PoolCaller {
                 window: live_pos(7, 7),
                 unchoked: false,
                 yourip: None,
+                client: Default::default(),
             }])
             .await
     });

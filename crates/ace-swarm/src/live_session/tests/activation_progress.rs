@@ -100,6 +100,7 @@ async fn diagnostic(pressure: bool, close: bool, media: bool) {
             window: live_pos(7, 8),
             unchoked: false,
             yourip: Some(std::net::Ipv4Addr::new(192, 0, 2, 1).into()),
+            client: Default::default(),
         })),
         addr,
         pending: pending.clone(),
@@ -127,6 +128,7 @@ async fn diagnostic(pressure: bool, close: bool, media: bool) {
                     window: live_pos(7, 8),
                     unchoked: false,
                     yourip: None,
+                    client: Default::default(),
                 }])
                 .await;
         }),

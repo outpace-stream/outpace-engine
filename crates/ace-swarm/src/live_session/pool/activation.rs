@@ -249,6 +249,7 @@ mod tests {
                     },
                     unchoked: false,
                     yourip: Some(std::net::Ipv4Addr::new(192, 0, 2, 1).into()),
+                    client: Default::default(),
                 },
                 0,
                 1,
@@ -302,6 +303,7 @@ async fn private_activation_and_gossip_wire_do_not_advertise_inbound_port() {
                     },
                     unchoked: false,
                     yourip: None,
+                    client: Default::default(),
                 };
                 let identity = Identity::generate();
                 let mut remote = PeerSession::new(remote);

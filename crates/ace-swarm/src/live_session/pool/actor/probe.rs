@@ -350,6 +350,10 @@ impl PoolActor<'_> {
         self.candidates
             .cool_down(addr, now + refresh::LAGGING_PEER_COOLDOWN);
         self.candidates.admitted(runtime.addr);
+        runtime.stats.stats().set_origin(
+            PeerDirection::Outbound,
+            self.candidates.peer_source(runtime.addr),
+        );
         let replacement_max = runtime.max_piece;
         self.peers.insert(job.peer_id, runtime);
         self.refresh

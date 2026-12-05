@@ -19,6 +19,7 @@ pub(super) fn update_runtime_window(
 ) {
     if let Some(peer) = peers.get_mut(&peer_id) {
         peer.max_piece = peer.max_piece.max(max_piece);
+        peer.stats.stats().set_max_piece(peer.max_piece);
         continuity.update_peer_window(peer_id, peer.min_piece, peer.max_piece);
         continuity.refresh_trusted_head();
     }

@@ -15,6 +15,7 @@ async fn pair() -> (ConnectedUpstream, PeerSession<TcpStream>) {
             window: live_pos(7, 8),
             unchoked: true,
             yourip: None,
+            client: Default::default(),
         },
         PeerSession::new(remote),
     )
