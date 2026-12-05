@@ -466,7 +466,8 @@ async fn ace_and_native_hls_return_the_same_retained_segment_bytes() {
     assert_eq!(native_manifest.status(), StatusCode::OK);
     let native_playlist = response_text(native_manifest).await;
     assert!(
-        playlist_segment_uri(&native_playlist).starts_with(&format!("/streams/hlsfix/{id}/seg/"))
+        resolved_segment_path(&format!("/streams/hlsfix/{id}.m3u8"), &native_playlist)
+            .starts_with(&format!("/streams/hlsfix/{id}/seg/"))
     );
     assert!(Arc::ptr_eq(
         &compat_packager,

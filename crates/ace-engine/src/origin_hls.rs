@@ -519,9 +519,7 @@ impl OriginHls {
             if *session.cancel.borrow() {
                 return Err(OriginError::NotFound);
             }
-            let data = inner
-                .history
-                .replay(token, generation, resource, Instant::now())?;
+            let data = inner.history.replay(generation, resource, Instant::now())?;
             inner.pending += 1;
             inner
                 .resources
@@ -917,7 +915,7 @@ impl OriginHls {
             .iter()
             .map(|key| {
                 let (id, suffix) = selected[key];
-                format!("/origin-hls/{token}/{id}{suffix}")
+                format!("./{id}{suffix}")
             })
             .collect();
         let replay_segments: Vec<_> = replay_segments

@@ -325,7 +325,7 @@ every piece before sending it:
 | --- | --- |
 | `GET /vod/ace/cid:<id>` | The whole file, with `Content-Length` and `Accept-Ranges: bytes`. Single byte ranges (`206`) work, so players can seek. An unsatisfiable range gives `416`. |
 | `GET /vod/ace/cid:<id>/manifest.m3u8` | A static HLS playlist for the file. |
-| `GET /vod/ace/cid:<id>/seg/<n>.ts` | One verified HLS segment. |
+| `GET /vod/ace/cid:<id>/seg/<n>.ts` | One verified HLS segment. The playlist lists these as relative `./seg/<n>.ts` URLs. |
 
 Each route also takes `?index=<n>` to pick one file of a multi-file torrent; see
 [Multi-file VOD](#multi-file-vod).

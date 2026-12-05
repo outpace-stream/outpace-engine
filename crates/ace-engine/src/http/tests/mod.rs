@@ -469,6 +469,16 @@ fn playlist_segment_path(playlist: &str) -> &str {
     &after_scheme[path_start..]
 }
 
+/// First segment of a playlist fetched from `manifest`, resolved the way a player resolves it.
+fn resolved_segment_path(manifest: &str, playlist: &str) -> String {
+    let uri = playlist_segment_uri(playlist);
+    assert!(
+        uri.starts_with("./"),
+        "native segment URI is not ./-relative: {uri}"
+    );
+    crate::test_url::resolve(manifest, uri)
+}
+
 fn playlist_segment_uri(playlist: &str) -> &str {
     playlist
         .lines()
