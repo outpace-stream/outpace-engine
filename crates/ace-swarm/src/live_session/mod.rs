@@ -7,9 +7,9 @@ use output_clock::{EffectiveInstant, FirstOutput, OutputBudget, OutputBudgetCloc
 mod observation;
 mod options;
 mod peer_stats;
-pub use peer_stats::{
-    PeerClient, PeerDirection, PeerSnapshot, PeerSource, PeerTable, SyntheticPeer,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use peer_stats::SyntheticPeer;
+pub use peer_stats::{PeerClient, PeerDirection, PeerSnapshot, PeerSource, PeerTable};
 use peer_stats::{PeerFacts, PeerStats, PeerStatsEntry};
 
 pub use observation::{LiveCounters, LiveObserver, LivePosition, RecoveryEvent};
