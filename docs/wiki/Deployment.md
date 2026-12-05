@@ -290,8 +290,12 @@ A proxy is the usual way to add TLS and authentication. Things to get right:
 
 - **Don't buffer streams.** Turn off response buffering, and allow long reads: a live TS
   response never ends.
-- **Native routes** use root-relative URLs (`/streams/...`). Serve Outpace at the root of its own
-  host name, not under a sub-path.
+- **Native HLS** playlists (live, VOD and managed origins) use relative segment and playlist
+  URLs, and a native start that hands off to a managed origin redirects with a relative
+  `Location`, so HLS playback also works under a sub-path that the proxy strips before
+  forwarding. Other native responses, such as the JSON `playback_url`, `stop_url` and
+  `command_url` of a managed origin, still return root-relative paths, so serve Outpace at the
+  root of its own host name when clients follow those.
 - **Allow the public name.** If the proxy forwards the client's `Host` (Caddy and Traefik do by
   default, nginx does with `proxy_set_header Host $host`), add that name to
   `OUTPACE_ALLOWED_HOSTS`. Without it every request gets `403 Forbidden`. See

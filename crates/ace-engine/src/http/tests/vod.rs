@@ -263,9 +263,19 @@ async fn vod_manifest_serves_a_terminated_vod_playlist() {
     let body = response_bytes(resp).await;
     let text = std::str::from_utf8(&body).unwrap();
     assert!(text.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
-    assert!(text.contains("/vod/memvod/x/seg/0.ts"));
-    assert!(text.contains("/vod/memvod/x/seg/2.ts"));
-    assert!(!text.contains("/vod/memvod/x/seg/3.ts"));
+    let segments: Vec<String> = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|uri| crate::test_url::resolve("/vod/memvod/x/manifest.m3u8", uri))
+        .collect();
+    assert_eq!(
+        segments,
+        [
+            "/vod/memvod/x/seg/0.ts",
+            "/vod/memvod/x/seg/1.ts",
+            "/vod/memvod/x/seg/2.ts"
+        ]
+    );
     assert!(text.trim_end().ends_with("#EXT-X-ENDLIST"));
 }
 
@@ -646,7 +656,11 @@ async fn vod_hls_selector_round_trips_from_manifest_into_every_segment() {
     let (status, _, body) = get(&app, "/vod/multivod/x/manifest.m3u8?index=3", None).await;
     assert_eq!(status, StatusCode::OK);
     let text = std::str::from_utf8(&body).unwrap().to_owned();
-    let segments: Vec<&str> = text.lines().filter(|l| l.starts_with("/vod/")).collect();
+    let segments: Vec<String> = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|uri| crate::test_url::resolve("/vod/multivod/x/manifest.m3u8?index=3", uri))
+        .collect();
     // 1500 file bytes over 564-byte segments: 3 segments, all selecting file 3.
     assert_eq!(
         segments,
@@ -657,7 +671,7 @@ async fn vod_hls_selector_round_trips_from_manifest_into_every_segment() {
         ]
     );
     let mut joined = Vec::new();
-    for segment in segments {
+    for segment in &segments {
         let (status, headers, body) = get(&app, segment, None).await;
         assert_eq!(status, StatusCode::OK, "{segment}");
         assert_eq!(headers[header::CONTENT_TYPE], "video/mp2t");
@@ -692,15 +706,12 @@ async fn single_file_hls_without_a_selector_is_unchanged_and_index_zero_is_carri
             ..crate::config::HlsConfig::default()
         },
     );
-    assert_eq!(
-        std::str::from_utf8(&body).unwrap(),
-        layout.playlist("memvod", "x")
-    );
-    assert!(!layout.playlist("memvod", "x").contains('?'));
+    assert_eq!(std::str::from_utf8(&body).unwrap(), layout.playlist());
+    assert!(!layout.playlist().contains('?'));
 
     let (_, _, body) = get(&app, "/vod/memvod/x/manifest.m3u8?index=0", None).await;
     let text = std::str::from_utf8(&body).unwrap();
-    assert!(text.contains("/vod/memvod/x/seg/1.ts?index=0\n"));
+    assert!(text.contains("\n./seg/1.ts?index=0\n"));
     let (status, _, body) = get(&app, "/vod/memvod/x/seg/1.ts?index=0", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(&body[..], &data[564..1128]);
