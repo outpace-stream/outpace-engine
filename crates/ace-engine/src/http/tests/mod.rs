@@ -28,6 +28,7 @@ mod protection;
 mod search;
 mod server_api;
 mod start_status;
+mod start_stream;
 mod support;
 mod timeshift;
 mod vod;

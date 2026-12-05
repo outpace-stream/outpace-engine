@@ -17,10 +17,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::{watch, Mutex};
 
 mod hls_variants;
+mod warm;
 mod worker;
 pub use hls_variants::HlsVariantPin;
 #[cfg(test)]
 pub(crate) use hls_variants::MAX_AUDIO_VARIANTS;
+pub use warm::{WarmStart, WARM_HOLD};
 pub(crate) use worker::{shutdown_source, wait_cleanup, CleanupTracker, WorkerControl};
 
 /// A resolved VOD plus its last-access time (for idle expiry), keyed by `(network, id)`.
@@ -222,6 +224,8 @@ pub struct StreamManager {
     shutting_down: std::sync::atomic::AtomicBool,
     /// Bounded record of in-progress and recently failed live starts for the status route.
     start_attempts: Arc<crate::start_status::StartAttempts>,
+    /// Viewer-less starts held until their warm deadline (see [`warm`]).
+    warm: warm::WarmHolds,
 }
 
 impl StreamManager {
@@ -493,6 +497,7 @@ impl StreamManager {
             reaper: StdMutex::new(None),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             start_attempts: Arc::default(),
+            warm: Default::default(),
         })
     }
 
@@ -1661,6 +1666,7 @@ impl StreamManager {
             self.shutting_down
                 .store(true, std::sync::atomic::Ordering::Release);
             self.disable_support_controls(None);
+            self.warm.clear();
             if let Some(reaper) = self.reaper.lock().unwrap().take() {
                 reaper.cancel();
                 controls.push(reaper);

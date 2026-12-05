@@ -86,6 +86,73 @@ pub(super) async fn delete_stream(
     }
 }
 
+/// How long `POST /streams/{network}/{id}` waits for its start to settle before it answers
+/// `202`. Fast refusals (capacity, protection, an unknown stream) settle well within it and get
+/// their typed error; a start still resolving or connecting answers `202` with its phase.
+const START_RESPONSE_WAIT: Duration = Duration::from_millis(500);
+
+/// `POST /streams/{network}/{id}` — start (or keep warm) a stream with no viewer attached
+/// (issue #703). Takes the same `{id}` selectors as `GET`, including a `.ts`/`.m3u8` suffix.
+/// Answers with the status-route body: `200` when the session is running, `202` while it is
+/// still starting, or the typed start failure of a `GET` (`503` capacity with Retry-After,
+/// `422`, `404`). The stream stops [`WARM_HOLD`](crate::manager::WARM_HOLD) after it started,
+/// or after the latest `POST`, unless a viewer has joined by then. A cross-site browser
+/// request (an `Origin` other than the `Host`) gets `403 cross_origin`.
+pub(super) async fn start_stream(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path((network, file)): Path<(String, String)>,
+) -> Response {
+    // POST needs no CORS preflight, so refuse a web page starting streams on this engine.
+    if super::cross_site(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {
+                "code": "cross_origin",
+                "message": "cross-site requests may not start streams",
+            }})),
+        )
+            .into_response();
+    }
+    let raw_id = file
+        .strip_suffix(".ts")
+        .or_else(|| file.strip_suffix(".m3u8"))
+        .unwrap_or(&file);
+    let id = match native_stream_id(&network, raw_id) {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
+    };
+    if let crate::manager::WarmStart::Started(outcome) = s.manager.start_warm(&network, &id) {
+        let settled = tokio::time::timeout(START_RESPONSE_WAIT, outcome).await;
+        if let Ok(Ok(Err(error))) = settled {
+            return stream_start_error(&s, error).await;
+        }
+    }
+    let running = s.manager.get(&network, &id).await.is_some();
+    let mut response = stream_status(State(s), Path((network.clone(), raw_id.to_owned()))).await;
+    if response.status() == StatusCode::NOT_FOUND {
+        // The start has not recorded its attempt yet.
+        response = Json(json!({
+            "network": network,
+            "id": native_public_stream_id(&network, &id),
+            "phase": StartPhase::Resolving.as_str(),
+            "error": null,
+            "reason": null,
+            "idle_ms": null,
+            "stalled": false,
+            "clients": 0,
+            "client_list": [],
+            "peers": 0,
+            "network_path": ace_swarm::proxy::path(),
+        }))
+        .into_response();
+    }
+    if response.status() == StatusCode::OK && !running {
+        *response.status_mut() = StatusCode::ACCEPTED;
+    }
+    response
+}
+
 /// `GET /streams/{network}/{id}/status` — `phase`, output liveness (`idle_ms`, `stalled`) and
 /// stats for a running session, or the recorded attempt when no session answers yet or any
 /// more: `resolving`/`connecting`, `failed` with a typed `error`, or `ended` with a `reason`.
