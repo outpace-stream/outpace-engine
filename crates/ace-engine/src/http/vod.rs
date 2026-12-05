@@ -277,7 +277,7 @@ pub(super) async fn vod_manifest(
     let layout = crate::hls::VodHlsLayout::new(vod.content_length(), s.manager.hls_config());
     (
         [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
-        layout.playlist_for_file(&network, &id, selector),
+        layout.playlist_for_file(selector),
     )
         .into_response()
 }

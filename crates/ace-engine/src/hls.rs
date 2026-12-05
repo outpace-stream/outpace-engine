@@ -958,9 +958,12 @@ impl HlsPackager {
         self.wait_available(timeout).await == HlsStatus::Ready
     }
 
-    /// Render the live media playlist; segment URIs are absolute under the given prefix.
-    pub fn playlist(&self, network: &str, id: &str) -> String {
-        self.playlist_with_segment_prefix(&format!("/streams/{network}/{id}/seg"))
+    /// Render the native live media playlist served at `/streams/{network}/{id}.m3u8`.
+    /// Segment URIs are relative to that manifest (`./{id}/seg/{n}.ts`), so they resolve
+    /// under any path prefix a reverse proxy adds; the leading `./` keeps an id containing
+    /// `:` from parsing as a URL scheme.
+    pub fn playlist(&self, id: &str) -> String {
+        self.playlist_with_segment_prefix(&native_live_segment_prefix(id))
     }
 
     /// Record native HLS demand before a newly created packager is returned to its caller.
@@ -1134,15 +1137,17 @@ impl VodHlsLayout {
 
     /// Render the VOD media playlist: a static `#EXT-X-PLAYLIST-TYPE:VOD` list of every segment,
     /// terminated by `#EXT-X-ENDLIST`. Per-segment `#EXTINF` durations are the nominal segment
-    /// duration, with the trailing partial segment scaled by its byte fraction.
-    pub fn playlist(&self, network: &str, id: &str) -> String {
-        self.playlist_for_file(network, id, None)
+    /// duration, with the trailing partial segment scaled by its byte fraction. Segment URIs
+    /// (`./seg/{n}.ts`) are relative to `/vod/{network}/{id}/manifest.m3u8`, so they resolve
+    /// under any reverse-proxy path prefix.
+    pub fn playlist(&self) -> String {
+        self.playlist_for_file(None)
     }
 
     /// [`Self::playlist`] for an explicitly selected file: every segment URL carries the same
     /// `?index=N`, so each segment request selects that file again. `None` renders exactly
     /// the selector-free playlist.
-    pub fn playlist_for_file(&self, network: &str, id: &str, index: Option<u32>) -> String {
+    pub fn playlist_for_file(&self, index: Option<u32>) -> String {
         let selector = index
             .map(|index| format!("?index={index}"))
             .unwrap_or_default();
@@ -1157,11 +1162,18 @@ impl VodHlsLayout {
             let (start, end) = self.segment_range(i).expect("i < count");
             let dur = self.seg_duration * (end - start + 1) as f32 / self.seg_bytes as f32;
             out.push_str(&format!("#EXTINF:{dur:.3},\n"));
-            out.push_str(&format!("/vod/{network}/{id}/seg/{i}.ts{selector}\n"));
+            out.push_str(&format!("./seg/{i}.ts{selector}\n"));
         }
         out.push_str("#EXT-X-ENDLIST\n");
         out
     }
+}
+
+/// Segment prefix for the native live playlist served at `/streams/{network}/{id}.m3u8`:
+/// relative to that manifest's directory (`/streams/{network}/`), with a leading `./` so an id
+/// containing `:` (`cid:`, `ih:`, `key:...~label`) cannot parse as a URL scheme.
+pub(crate) fn native_live_segment_prefix(public_id: &str) -> String {
+    format!("./{public_id}/seg")
 }
 
 #[cfg(test)]
@@ -1593,9 +1605,7 @@ mod tests {
             .iter()
             .map(|packet| packet.as_slice())
             .any(|pkt| ts_pid(pkt) == 777));
-        assert!(p
-            .playlist("test", "synthetic")
-            .contains("#EXT-X-DISCONTINUITY"));
+        assert!(p.playlist("synthetic").contains("#EXT-X-DISCONTINUITY"));
     }
 
     #[test]
@@ -1648,9 +1658,7 @@ mod tests {
             .iter()
             .map(|packet| packet.as_slice())
             .any(|pkt| ts_pid(pkt) == 777));
-        assert!(p
-            .playlist("test", "synthetic")
-            .contains("#EXT-X-DISCONTINUITY"));
+        assert!(p.playlist("synthetic").contains("#EXT-X-DISCONTINUITY"));
     }
 
     #[test]
@@ -1670,9 +1678,7 @@ mod tests {
             .iter()
             .map(|packet| packet.as_slice())
             .any(|pkt| ts_pid(pkt) == 777));
-        assert!(p
-            .playlist("test", "synthetic")
-            .contains("#EXT-X-DISCONTINUITY"));
+        assert!(p.playlist("synthetic").contains("#EXT-X-DISCONTINUITY"));
     }
 
     #[test]
@@ -1693,9 +1699,7 @@ mod tests {
             .iter()
             .map(|packet| packet.as_slice())
             .any(|pkt| ts_pid(pkt) == AUDIO_PID));
-        assert!(p
-            .playlist("test", "synthetic")
-            .contains("#EXT-X-DISCONTINUITY"));
+        assert!(p.playlist("synthetic").contains("#EXT-X-DISCONTINUITY"));
     }
 
     #[test]
@@ -1762,9 +1766,7 @@ mod tests {
                 .iter()
                 .map(|packet| packet.as_slice())
                 .any(|pkt| ts_pid(pkt) == AUDIO_PID));
-            assert!(p
-                .playlist("test", "synthetic")
-                .contains("#EXT-X-DISCONTINUITY"));
+            assert!(p.playlist("synthetic").contains("#EXT-X-DISCONTINUITY"));
         }
     }
 
@@ -1787,9 +1789,7 @@ mod tests {
             .iter()
             .map(|packet| packet.as_slice())
             .any(|pkt| ts_pid(pkt) == 777));
-        assert!(p
-            .playlist("test", "synthetic")
-            .contains("#EXT-X-DISCONTINUITY"));
+        assert!(p.playlist("synthetic").contains("#EXT-X-DISCONTINUITY"));
     }
 
     #[test]
@@ -1897,7 +1897,7 @@ mod tests {
         assert_eq!(&segment[TS_PACKET..TS_PACKET * 2], &fresh_pmt);
         assert_eq!(&segment[TS_PACKET * 2..TS_PACKET * 3], &marked_access);
         assert_eq!(
-            p.playlist("test", "event-marker")
+            p.playlist("event-marker")
                 .matches("#EXT-X-DISCONTINUITY\n")
                 .count(),
             1
@@ -1941,7 +1941,7 @@ mod tests {
             .map(|packet| packet.as_slice())
             .any(|packet| packet == genuine_marker));
         assert_eq!(
-            p.playlist("test", "unmarked-resume")
+            p.playlist("unmarked-resume")
                 .matches("#EXT-X-DISCONTINUITY\n")
                 .count(),
             2
@@ -1973,9 +1973,7 @@ mod tests {
         assert_eq!(&segment[..TS_PACKET], &pat);
         assert_eq!(&segment[TS_PACKET..TS_PACKET * 2], &pmt);
         assert_eq!(&segment[TS_PACKET * 2..], &restarted_access);
-        assert!(p
-            .playlist("test", "ceiling")
-            .contains("#EXT-X-DISCONTINUITY"));
+        assert!(p.playlist("ceiling").contains("#EXT-X-DISCONTINUITY"));
         let st = p.state.lock().unwrap();
         assert!(st.cur.len() <= p.max_segment_bytes);
         assert!(st
@@ -2016,7 +2014,7 @@ mod tests {
         assert_eq!(segment.len(), 5 * TS_PACKET);
         assert_eq!(&segment[..TS_PACKET], &pat);
         assert_eq!(&segment[TS_PACKET..TS_PACKET * 2], &pmt);
-        assert!(!p.playlist("test", "peaky").contains("#EXT-X-DISCONTINUITY"));
+        assert!(!p.playlist("peaky").contains("#EXT-X-DISCONTINUITY"));
     }
 
     #[test]
@@ -2188,7 +2186,7 @@ mod tests {
             .collect();
         drop(state);
 
-        let playlist = p.playlist("test", "synthetic");
+        let playlist = p.playlist("synthetic");
         assert!(playlist.contains("#EXT-X-START:TIME-OFFSET=-29.000,PRECISE=NO"));
     }
 
@@ -2199,7 +2197,7 @@ mod tests {
         let stale = Instant::now() - Duration::from_secs(60);
 
         p.state.lock().unwrap().last_access = Some(stale);
-        let _playlist = p.playlist("test", "active");
+        let _playlist = p.playlist("active");
         assert!(p
             .state
             .lock()
@@ -2853,7 +2851,7 @@ mod tests {
 
         assert_eq!(p.segment(0).unwrap().len(), 4 * TS_PACKET);
         assert_eq!(p.segment(1).unwrap()[2 * TS_PACKET + 12], 3);
-        let playlist = p.playlist("test", "timed");
+        let playlist = p.playlist("timed");
         assert_eq!(playlist.matches("#EXTINF:1.200,").count(), 2);
         assert!(playlist.contains("#EXT-X-TARGETDURATION:2"));
     }
@@ -2870,9 +2868,7 @@ mod tests {
         p.feed(&input);
 
         assert_eq!(p.segment(0).unwrap().len(), 1302 * TS_PACKET);
-        assert!(p
-            .playlist("test", "default-ceiling")
-            .contains("#EXTINF:5.200,"));
+        assert!(p.playlist("default-ceiling").contains("#EXTINF:5.200,"));
     }
 
     #[test]
@@ -2924,7 +2920,7 @@ mod tests {
         assert_eq!(&first[..TS_PACKET], &pat(PMT_PID));
         assert_eq!(p.state.lock().unwrap().cur.len(), 3 * TS_PACKET);
         assert_eq!(
-            p.playlist("test", "bounded-gap")
+            p.playlist("bounded-gap")
                 .matches("#EXT-X-DISCONTINUITY")
                 .count(),
             1
@@ -2944,12 +2940,7 @@ mod tests {
 
         assert_eq!(p.segment(0).unwrap().len(), 4 * TS_PACKET);
         assert_eq!(p.segment(1).unwrap()[2 * TS_PACKET + 6], 3);
-        assert_eq!(
-            p.playlist("test", "split-pcr")
-                .matches("#EXTINF:1.200,")
-                .count(),
-            2
-        );
+        assert_eq!(p.playlist("split-pcr").matches("#EXTINF:1.200,").count(), 2);
     }
 
     #[test]
@@ -2962,7 +2953,7 @@ mod tests {
         p.feed(&pcr_packet(VIDEO_PID, 63_000, true, false, 2));
         p.feed(&pcr_packet(VIDEO_PID, 171_000, true, false, 3));
 
-        let playlist = p.playlist("test", "wrap");
+        let playlist = p.playlist("wrap");
         assert!(playlist.contains("#EXTINF:1.200,"));
         assert_eq!(playlist.matches("#EXT-X-DISCONTINUITY").count(), 0);
     }
@@ -2981,7 +2972,7 @@ mod tests {
         p.feed(&pcr_packet(VIDEO_PID, 1_008_000, true, false, 5));
 
         assert_eq!(p.segment(0).unwrap()[2 * TS_PACKET + 12], 4);
-        let playlist = p.playlist("test", "disc");
+        let playlist = p.playlist("disc");
         assert!(playlist.contains("#EXT-X-DISCONTINUITY\n#EXTINF:1.200,"));
     }
 
@@ -3018,7 +3009,7 @@ mod tests {
         p.feed(&pcr_packet(100, 108_000, true, false, 3));
         p.feed(&pcr_packet(100, 216_000, true, false, 4));
 
-        let playlist = p.playlist("test", "multiprogram");
+        let playlist = p.playlist("multiprogram");
         assert_eq!(playlist.matches("#EXT-X-DISCONTINUITY").count(), 0);
         assert_eq!(playlist.matches("#EXTINF:1.200,").count(), 2);
     }
@@ -3041,7 +3032,7 @@ mod tests {
         p.feed(&pcr_packet(AUDIO_PID, 0, false, false, 4));
         p.feed(&pcr_packet(VIDEO_PID, 216_000, true, false, 5));
 
-        let playlist = p.playlist("test", "lookahead-clock");
+        let playlist = p.playlist("lookahead-clock");
         assert_eq!(playlist.matches("#EXT-X-DISCONTINUITY").count(), 0);
         assert_eq!(playlist.matches("#EXTINF:1.200,").count(), 2);
         assert!(p.segment(1).is_some());
@@ -3062,29 +3053,69 @@ mod tests {
         p.feed(&pmt(PMT_PID, VIDEO_PID));
         p.feed(&pcr_packet(VIDEO_PID, 0, true, false, 1));
         p.feed(&pcr_packet(VIDEO_PID, 180_000, true, false, 2));
-        assert!(p
-            .playlist("test", "target")
-            .contains("#EXT-X-TARGETDURATION:2"));
+        assert!(p.playlist("target").contains("#EXT-X-TARGETDURATION:2"));
 
         p.feed(&pcr_packet(VIDEO_PID, 270_000, true, false, 3));
-        assert!(p
-            .playlist("test", "target")
-            .contains("#EXT-X-TARGETDURATION:2"));
+        assert!(p.playlist("target").contains("#EXT-X-TARGETDURATION:2"));
     }
 
     #[test]
     fn fills_segments_and_slides_window() {
         let p = pkg();
         feed_clean_run(&p, 0, 5);
-        let pl = p.playlist("test", "abc");
+        let pl = p.playlist("abc");
         assert!(pl.contains("#EXT-X-MEDIA-SEQUENCE:2"));
-        assert!(pl.contains("/streams/test/abc/seg/2.ts"));
-        assert!(pl.contains("/streams/test/abc/seg/4.ts"));
+        assert!(pl.contains("\n./abc/seg/2.ts\n"));
+        assert!(pl.contains("\n./abc/seg/4.ts\n"));
         assert!(!pl.contains("seg/1.ts"));
         // Evicted + future segments are gone; retained ones are PAT + PMT + access point.
         assert!(p.segment(1).is_none());
         assert_eq!(p.segment(3).unwrap().len(), 3 * TS_PACKET);
         assert!(p.segment(99).is_none());
+    }
+
+    /// Native live segment URIs resolve against the manifest URL to the segment route, with or
+    /// without a reverse-proxy path prefix, even for ids containing `:` and `~`.
+    #[test]
+    fn live_segment_uris_are_prefix_safe_relative_references() {
+        use crate::test_url::resolve;
+        let p = pkg();
+        feed_clean_run(&p, 0, 1);
+        let id = "key:0123456789abcdef0123456789abcdef01234567~label";
+        let pl = p.playlist(id);
+        let uri = pl
+            .lines()
+            .find(|line| line.ends_with(".ts"))
+            .expect("segment");
+        assert!(uri.starts_with("./"), "{uri}");
+        for prefix in ["", "/e/home"] {
+            assert_eq!(
+                resolve(&format!("http://h{prefix}/streams/ace/{id}.m3u8"), uri),
+                format!("http://h{prefix}/streams/ace/{id}/seg/0.ts")
+            );
+        }
+    }
+
+    #[test]
+    fn vod_segment_uris_are_prefix_safe_relative_references() {
+        use crate::test_url::resolve;
+        let layout = VodHlsLayout::new(1500, vod_config());
+        let id = "cid:0123456789abcdef0123456789abcdef01234567";
+        for (index, query) in [(None, ""), (Some(3), "?index=3")] {
+            let pl = layout.playlist_for_file(index);
+            let uris: Vec<_> = pl.lines().filter(|l| !l.starts_with('#')).collect();
+            assert_eq!(uris.len(), 3);
+            for prefix in ["", "/e/home"] {
+                let manifest = format!("http://h{prefix}/vod/ace/{id}/manifest.m3u8{query}");
+                for (i, uri) in uris.iter().enumerate() {
+                    assert!(uri.starts_with("./"), "{uri}");
+                    assert_eq!(
+                        resolve(&manifest, uri),
+                        format!("http://h{prefix}/vod/ace/{id}/seg/{i}.ts{query}")
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -3094,10 +3125,10 @@ mod tests {
         p.discontinuity();
         feed_clean_run(&p, 1_000_000, 1);
 
-        let native = p.playlist("test", "abc");
+        let native = p.playlist("abc");
         let compat = p.compatibility_playlist_with_segment_prefix("/ace/c/client-token");
 
-        assert!(native.contains("/streams/test/abc/seg/0.ts"));
+        assert!(native.contains("\n./abc/seg/0.ts\n"));
         assert!(compat.contains("/ace/c/client-token/0.ts"));
         assert!(compat.contains("/ace/c/client-token/1.ts"));
         let native_metadata: Vec<_> = native
@@ -3125,9 +3156,9 @@ mod tests {
         ]
         .concat();
         p.feed(&stream[..stream.len() - 1]);
-        assert!(p.playlist("test", "x").lines().all(|l| !l.contains("seg/")));
+        assert!(p.playlist("x").lines().all(|l| !l.contains("seg/")));
         p.feed(&stream[stream.len() - 1..]);
-        assert!(p.playlist("test", "x").contains("seg/0.ts"));
+        assert!(p.playlist("x").contains("seg/0.ts"));
     }
 
     #[test]
@@ -3140,11 +3171,9 @@ mod tests {
 
         assert_eq!(p.segment(0).unwrap().len(), 3 * TS_PACKET);
         assert_eq!(p.segment(1).unwrap().len(), 3 * TS_PACKET);
-        let playlist = p.playlist("test", "gap");
+        let playlist = p.playlist("gap");
         assert_eq!(playlist.matches("#EXT-X-DISCONTINUITY").count(), 1);
-        assert!(
-            playlist.contains("#EXT-X-DISCONTINUITY\n#EXTINF:1.200,\n/streams/test/gap/seg/0.ts")
-        );
+        assert!(playlist.contains("#EXT-X-DISCONTINUITY\n#EXTINF:1.200,\n./gap/seg/0.ts"));
     }
 
     #[test]
@@ -3153,14 +3182,14 @@ mod tests {
         feed_one_clean_segment(&p);
         p.discontinuity();
         feed_clean_run(&p, 1_000_000, 3);
-        let retained = p.playlist("test", "slide");
+        let retained = p.playlist("slide");
         assert!(retained.contains("#EXT-X-MEDIA-SEQUENCE:1"));
         assert_eq!(retained.matches("#EXT-X-DISCONTINUITY").count(), 1);
 
         for i in 4..=6 {
             p.feed(&video_access_packet(VIDEO_PID, 1_000_000 + i * 108_000));
         }
-        let evicted = p.playlist("test", "slide");
+        let evicted = p.playlist("slide");
         assert!(evicted.contains("#EXT-X-MEDIA-SEQUENCE:4"));
         assert!(evicted.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1"));
         assert_eq!(evicted.matches("#EXT-X-DISCONTINUITY\n").count(), 0);
@@ -3183,7 +3212,7 @@ mod tests {
         p.discontinuity();
         feed_clean_run(&p, 2_000_000, 1);
 
-        let playlist = p.playlist("test", "repeat");
+        let playlist = p.playlist("repeat");
         assert_eq!(playlist.matches("#EXT-X-DISCONTINUITY").count(), 2);
         assert!(playlist.contains("seg/0.ts"));
         assert!(playlist.contains("seg/1.ts"));
@@ -3210,7 +3239,7 @@ mod tests {
             p.feed(&video_access_packet(VIDEO_PID, i * 270_000));
         }
 
-        let pl = p.playlist("test", "abc");
+        let pl = p.playlist("abc");
 
         assert!(pl.contains("#EXT-X-TARGETDURATION:3"));
         assert!(pl.contains("#EXTINF:3.000,"));
@@ -3252,13 +3281,13 @@ mod tests {
     #[test]
     fn vod_playlist_is_a_terminated_vod_list_of_every_segment() {
         // 1500 bytes => 3 segments; last is 372/564 of a full 2.0s segment.
-        let pl = VodHlsLayout::new(1500, vod_config()).playlist("memvod", "abc");
+        let pl = VodHlsLayout::new(1500, vod_config()).playlist();
         assert!(pl.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
         assert!(pl.contains("#EXT-X-TARGETDURATION:2"));
         assert!(pl.contains("#EXT-X-MEDIA-SEQUENCE:0"));
-        assert!(pl.contains("/vod/memvod/abc/seg/0.ts"));
-        assert!(pl.contains("/vod/memvod/abc/seg/2.ts"));
-        assert!(!pl.contains("/vod/memvod/abc/seg/3.ts"));
+        assert!(pl.contains("\n./seg/0.ts\n"));
+        assert!(pl.contains("\n./seg/2.ts\n"));
+        assert!(!pl.contains("seg/3.ts"));
         assert!(pl.trim_end().ends_with("#EXT-X-ENDLIST"));
         // Full segments advertise the nominal 2.0s; the trailing partial is scaled by bytes.
         assert!(pl.contains("#EXTINF:2.000,"));

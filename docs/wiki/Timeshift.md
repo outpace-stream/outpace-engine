@@ -198,7 +198,7 @@ compatibility HLS:
 - Status reports `kind: "retained_origin_ts"` and `time_basis: "observed_media_duration"`.
 - A seek returns `/origin-hls/<token>/replay/<generation>/index.m3u8`, served only from retained
   bytes. It never re-fetches the origin, so it still works after the origin has deleted the
-  segment.
+  segment. Its segment URLs are relative (`./<sequence>.ts`).
 - **The original `/origin-hls/<token>/0.m3u8` stays the live URL.** `timeshift_live` returns it
   again. Only replay URLs from older generations return `410`.
 - Check `history.seekable_start_ms` before seeking. A supported playlist doesn't mean any media

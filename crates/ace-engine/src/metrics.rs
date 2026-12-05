@@ -164,7 +164,7 @@ async fn metrics(State(state): State<MetricsState>) -> Response {
     not(target_os = "android"),
     target_pointer_width = "64"
 ))]
-fn allocator_stats() -> Vec<(&'static str, u64)> {
+pub(crate) fn allocator_stats() -> Vec<(&'static str, u64)> {
     use tikv_jemalloc_ctl::{epoch, stats};
     if epoch::advance().is_err() {
         return Vec::new();
@@ -187,7 +187,7 @@ fn allocator_stats() -> Vec<(&'static str, u64)> {
     not(target_os = "android"),
     target_pointer_width = "64"
 )))]
-fn allocator_stats() -> Vec<(&'static str, u64)> {
+pub(crate) fn allocator_stats() -> Vec<(&'static str, u64)> {
     Vec::new()
 }
 

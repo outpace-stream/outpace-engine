@@ -627,11 +627,11 @@ async fn native_content_id_hls_aliases_share_segments_and_delete() {
     let response = send_get(&app, format!("/streams/ace/{upper}.m3u8")).await;
     assert_eq!(response.status(), StatusCode::OK);
     let playlist = response_text(response).await;
-    let segment = playlist_segment_path(&playlist);
+    let segment = resolved_segment_path(&format!("/streams/ace/{upper}.m3u8"), &playlist);
     assert!(segment.starts_with(&format!("/streams/ace/{canonical}/seg/")));
     let alias_segment = segment.replace(&canonical, &upper);
     let mut bodies = Vec::new();
-    for path in [segment, alias_segment.as_str()] {
+    for path in [segment.as_str(), alias_segment.as_str()] {
         let response = send_get(&app, path).await;
         assert_eq!(response.status(), StatusCode::OK);
         bodies.push(response_bytes(response).await);
@@ -657,8 +657,17 @@ async fn native_infohash_hls_emits_roundtrippable_explicit_urls() {
     let response = send_get(&app, format!("/streams/ace/{explicit}.m3u8")).await;
     assert_eq!(response.status(), StatusCode::OK);
     let playlist = response_text(response).await;
-    let path = playlist_segment_path(&playlist);
+    let manifest = format!("/streams/ace/{explicit}.m3u8");
+    let path = resolved_segment_path(&manifest, &playlist);
     assert!(path.starts_with(&format!("/streams/ace/{explicit}/seg/")));
+    // Behind a path-prefixed reverse proxy the same URI resolves under the prefix.
+    assert_eq!(
+        crate::test_url::resolve(
+            &format!("http://proxy.test/e/home{manifest}"),
+            playlist_segment_uri(&playlist)
+        ),
+        format!("http://proxy.test/e/home{path}")
+    );
     let response = send_get(&app, path).await;
     assert_eq!(response.status(), StatusCode::OK);
     let response = send_get(&app, format!("/streams/ace/{explicit}/status")).await;

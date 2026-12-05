@@ -135,7 +135,7 @@ class FakeApiTests(unittest.TestCase):
                 elif self.path.endswith(".m3u8"):
                     type(self).sequence += 1
                     seq = type(self).sequence
-                    body = (f"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXTINF:1,\n/streams/ace/cid:x/seg/{seq}.ts\n").encode()
+                    body = (f"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXTINF:1,\n./cid:x/seg/{seq}.ts\n").encode()
                 elif self.path == "/debug/memstats":
                     body = b'{"allocator":"jemalloc","epoch_error":null,"allocated":100}'
                 else:
@@ -355,7 +355,7 @@ class FakeApiTests(unittest.TestCase):
                 if self.path.endswith(".m3u8"):
                     type(self).calls += 1
                     seq = type(self).calls
-                    body = f"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXTINF:1,\n/streams/ace/cid:x/seg/{seq}.ts\n".encode()
+                    body = f"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXTINF:1,\n./cid:x/seg/{seq}.ts\n".encode()
                 else:
                     if type(self).calls == 1:
                         time.sleep(.02)
@@ -427,7 +427,7 @@ class FakeApiTests(unittest.TestCase):
         class Source(BaseHTTPRequestHandler):
             def do_GET(self):
                 time.sleep(.08)
-                body = b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1,\n/streams/ace/cid:x/seg/1.ts\n"
+                body = b"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1,\n./cid:x/seg/1.ts\n"
                 self.send_response(200); self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 try:
@@ -471,7 +471,7 @@ class FakeApiTests(unittest.TestCase):
                 type(self).calls += 1
                 if self.path.endswith(".m3u8"):
                     seq = min(type(self).calls, 2)
-                    body = f"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXTINF:1,\n/streams/ace/cid:x/seg/{seq}.ts\n".encode()
+                    body = f"#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{seq}\n#EXTINF:1,\n./cid:x/seg/{seq}.ts\n".encode()
                 else:
                     body = b"segment"
                 self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)

@@ -176,8 +176,10 @@ stopped player's stream stops after the usual idle grace even when it never send
 `method=stop`. Segment URLs in its
 playlists are absolute and built from the request's `Host` header.
 
-Native playlists use root-relative paths (`/streams/ace/<id>/seg/<n>.ts`). They work through a
-reverse proxy on the same host name, but not under a sub-path.
+Native playlists use relative segment URLs (`./<id>/seg/<n>.ts` in `/streams/ace/<id>.m3u8`),
+so players resolve them against the playlist URL. They work through a reverse proxy on the same
+host name and under a sub-path. VOD playlists (`./seg/<n>.ts`) and
+[managed origin](Managed-HLS-Origins#managed-relay) playlists do the same.
 
 ### Choosing an audio language
 
