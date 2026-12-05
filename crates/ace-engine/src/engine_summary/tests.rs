@@ -195,3 +195,131 @@ async fn never_exposes_secrets_or_paths() {
     assert_eq!(body["features"]["support_sources"], true);
     assert_eq!(body["features"]["resolver_relay"], true);
 }
+
+async fn get_engine_summary(summary: EngineSummary) -> Value {
+    let app = mount(
+        Router::new(),
+        summary,
+        StreamManager::new(ProviderRegistry::new()),
+    );
+    let response = app
+        .oneshot(Request::get("/engine").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn network_reports_disabled_subsystems_without_live_handles() {
+    let (_, _, body) = get_engine(&Config::default()).await;
+    let network = &body["network"];
+    assert_eq!(network["mode"], "public");
+    assert_eq!(network["inbound"], json!({ "enabled": false }));
+    assert_eq!(
+        network["port_mapping"],
+        json!({ "enabled": false, "state": "disabled" })
+    );
+    let dht = &network["dht"];
+    assert!(dht["bootstrap"].is_string());
+    assert!(dht["lookups_started"].is_u64());
+    assert!(dht["lookups_in_flight"].is_u64());
+    assert!(dht["cached_nodes"].is_u64());
+}
+
+#[tokio::test]
+async fn network_reports_private_mode_as_disabled() {
+    let config = Config {
+        peer_policy: ace_swarm::peer_policy::PeerPolicy::from_private_peers(Some("127.0.0.1:1234"))
+            .unwrap(),
+        ..Config::default()
+    };
+    let (_, _, body) = get_engine(&config).await;
+    let network = &body["network"];
+    assert_eq!(network["mode"], "private");
+    assert_eq!(network["inbound"]["enabled"], false);
+    assert_eq!(network["port_mapping"]["state"], "disabled");
+    assert_eq!(network["dht"]["enabled"], false);
+    assert_eq!(network["dht"]["disabled_reason"], "private");
+}
+
+#[tokio::test]
+async fn network_reads_live_listener_reachability_and_mapping_state() {
+    use ace_swarm::portmap::{PortMapState, PortMapStatus};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let accepting = Arc::new(AtomicBool::new(true));
+    let monitor = Arc::new(ReachabilityMonitor::new());
+    let (status_tx, status_rx) = tokio::sync::watch::channel(PortMapStatus::default());
+    let config = Config {
+        enable_port_mapping: true,
+        ..Config::default()
+    };
+    let summary = EngineSummary::from_config(&config, vec!["ace".to_owned()]).with_network(|n| {
+        n.inbound(InboundListener {
+            bound: "0.0.0.0:8621".parse().unwrap(),
+            accepting: accepting.clone(),
+        })
+        .reachability(Some(monitor.clone()))
+        .port_mapping(Some(status_rx))
+    });
+    let summary = Arc::new(summary);
+    let read = || async { get_engine_summary((*summary).clone()).await["network"].clone() };
+
+    let network = read().await;
+    assert_eq!(network["inbound"]["enabled"], true);
+    assert_eq!(network["inbound"]["bound"], "0.0.0.0:8621");
+    assert_eq!(network["inbound"]["accepting"], true);
+    assert_eq!(network["inbound"]["accepted_total"], 0);
+    assert_eq!(network["inbound"]["reachable"], false);
+    assert!(network["inbound"]["observed_ip"].is_null());
+    assert_eq!(network["inbound"]["cross_check"], "skipped");
+    assert_eq!(network["port_mapping"]["enabled"], true);
+    assert_eq!(network["port_mapping"]["backend"], "auto");
+    assert_eq!(network["port_mapping"]["state"], "probing");
+    assert!(network["port_mapping"]["protocol"].is_null());
+
+    // Each request reads the state the network tasks publish at that moment.
+    let external = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+    let refreshed = UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+    status_tx.send_replace(PortMapStatus {
+        state: PortMapState::Mapped,
+        protocol: Some("pcp"),
+        external_ip: Some(external),
+        external_port: Some(8621),
+        lease_seconds: Some(3600),
+        last_refresh: Some(refreshed),
+        expires_at: Some(refreshed + std::time::Duration::from_secs(3600)),
+        last_error: Some("upnp"),
+    });
+    monitor.note_inbound_peer();
+    monitor.observe_yourip(external);
+    let network = read().await;
+    let mapping = &network["port_mapping"];
+    assert_eq!(mapping["state"], "mapped");
+    assert_eq!(mapping["protocol"], "pcp");
+    assert_eq!(mapping["external_ip"], "203.0.113.7");
+    assert_eq!(mapping["external_port"], 8621);
+    assert_eq!(mapping["lease_seconds"], 3600);
+    assert_eq!(mapping["last_refresh_unix"], 1_000);
+    assert_eq!(mapping["expires_unix"], 4_600);
+    assert_eq!(mapping["last_error"], "upnp");
+    assert_eq!(network["inbound"]["accepted_total"], 1);
+    assert_eq!(network["inbound"]["reachable"], true);
+    assert_eq!(network["inbound"]["observed_ip"], "203.0.113.7");
+    assert_eq!(network["inbound"]["observed_agreeing"], 1);
+    assert_eq!(network["inbound"]["cross_check"], "match");
+
+    status_tx.send_modify(|status| {
+        status.state = PortMapState::Expired;
+        status.external_ip = None;
+        status.external_port = None;
+    });
+    accepting.store(false, Ordering::Relaxed);
+    let network = read().await;
+    assert_eq!(network["port_mapping"]["state"], "expired");
+    assert_eq!(network["inbound"]["accepting"], false);
+    assert_eq!(network["inbound"]["cross_check"], "skipped");
+}

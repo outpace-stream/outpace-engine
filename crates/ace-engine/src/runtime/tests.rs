@@ -1875,3 +1875,18 @@ fn path_variables_accept_non_utf8() {
     std::env::set_var("OUTPACE_CACHE_DIR", &cache);
     assert_eq!(config_from_env().unwrap().cache_dir, cache);
 }
+
+#[tokio::test]
+async fn accepting_guard_clears_the_flag_when_the_serve_task_is_cancelled() {
+    let accepting = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = accepting.clone();
+    let task = tokio::spawn(async move {
+        let _accepting = AcceptingGuard(flag);
+        std::future::pending::<()>().await;
+    });
+    tokio::task::yield_now().await;
+    assert!(accepting.load(std::sync::atomic::Ordering::Relaxed));
+    task.abort();
+    let _ = task.await;
+    assert!(!accepting.load(std::sync::atomic::Ordering::Relaxed));
+}

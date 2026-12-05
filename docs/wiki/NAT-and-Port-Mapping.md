@@ -92,6 +92,46 @@ It turns to `yes` once a real peer has dialled in, which can take a while on qui
 After 10 minutes with no inbound peers, a `HINT` line names the advertised port and lists the
 usual causes.
 
+### Checking the mapping from the API
+
+[`GET /engine`](Support-Sources-and-Operations#engine-summary) reports the same state without
+reading logs. `network.inbound` shows the listener, `accepted_total` inbound peers and the
+reachability cross-check; `network.port_mapping.state` is one of:
+
+| State | Meaning |
+| --- | --- |
+| `disabled` | Port mapping is off, inbound serving is off, the backend is `none`, or private peer mode is on. |
+| `probing` | Looking for the router and asking for the first mapping. |
+| `mapped` | The router granted the mapping. `protocol` is `upnp`, `natpmp` or `pcp`; `external_ip` is `null` with plain NAT-PMP, which does not report it. Outpace renews it at half the lease. |
+| `failed` | Every backend failed. Outpace carries on without a mapping. |
+| `expired` | Renewals kept failing until the lease ran out, so the port is no longer mapped. |
+
+`last_error` keeps the most recent failure as a code, never the router's message: `upnp`,
+`natpmp`, `no_gateway` (no default route or LAN address found) or `invalid_port`. It stays set
+after a later success, so compare it with `state`.
+
+```bash
+curl -s http://127.0.0.1:6878/engine | jq .network
+```
+
+### DHT state
+
+Outpace uses the BitTorrent DHT as a lookup client: it walks toward each stream from the
+well-known bootstrap routers and keeps no routing table. `network.dht` in `GET /engine` reports:
+
+- `cached_nodes`: nodes that answered in the last 15 minutes (at most 32), kept as a fallback
+  when the routers don't lead anywhere;
+- `bootstrap`: `pending` before the first lookup finishes, `ok` once a router answered,
+  `unanswered` when the routers resolved but none replied, `unresolved` when no router name
+  resolved;
+- `lookups_started` and `lookups_in_flight`: peer lookups, DHT announces and key-name lookups and publishes;
+- `last_response_unix` and `last_success_unix`: the last answer from any node, and the last one
+  that carried peers or a key-name record.
+
+The DHT is off (`enabled: false`) in private peer mode and while an
+[outbound proxy](Outbound-Proxy) carries traffic, since the proxy has no UDP path for it.
+Repeated `unanswered` or `unresolved` usually means UDP or DNS is blocked, often by a VPN.
+
 ## Double NAT and CGNAT
 
 If your router's WAN address is itself private (for example `100.64.x.x` or `10.x.x.x`), your

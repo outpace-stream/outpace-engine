@@ -12,6 +12,7 @@ use crate::resolver::Resolver;
 use ace_wire::bencode::Bencode;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
@@ -592,13 +593,27 @@ impl Inflight {
 /// at [`NODE_CACHE_CAP`] entries and kept in memory only.
 pub(crate) struct NodeCache {
     nodes: std::sync::Mutex<VecDeque<(SocketAddrV4, Instant)>>,
+    /// Status counters for the walks that share this cache: the global cache's are the
+    /// process's mainline DHT status, a test's local cache keeps its own.
+    stats: DhtStats,
 }
 
 impl NodeCache {
     pub(crate) const fn new() -> Self {
         Self {
             nodes: std::sync::Mutex::new(VecDeque::new()),
+            stats: DhtStats::new(),
         }
+    }
+
+    /// How many remembered nodes are still younger than [`NODE_CACHE_MAX_AGE`] at `now`.
+    /// Read-only: expired entries are left for the walk's own [`NodeCache::fresh`] to drop.
+    fn fresh_len(&self, now: Instant) -> usize {
+        let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+        nodes
+            .iter()
+            .filter(|(_, seen)| now.saturating_duration_since(*seen) < NODE_CACHE_MAX_AGE)
+            .count()
     }
 
     /// The process-wide cache the real walks share.
@@ -656,6 +671,145 @@ impl NodeCache {
             .take(limit)
             .collect()
     }
+}
+
+/// How the most recent decisive walk fared with the bootstrap routers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapState {
+    /// No mainline walk has reached a verdict yet.
+    Pending,
+    /// A bootstrap router answered.
+    Ok,
+    /// Routers resolved, but none answered before the walk ended.
+    Unanswered,
+    /// No router hostname resolved before the walk ended.
+    Unresolved,
+}
+
+impl BootstrapState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BootstrapState::Pending => "pending",
+            BootstrapState::Ok => "ok",
+            BootstrapState::Unanswered => "unanswered",
+            BootstrapState::Unresolved => "unresolved",
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => BootstrapState::Ok,
+            2 => BootstrapState::Unanswered,
+            3 => BootstrapState::Unresolved,
+            _ => BootstrapState::Pending,
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            BootstrapState::Pending => 0,
+            BootstrapState::Ok => 1,
+            BootstrapState::Unanswered => 2,
+            BootstrapState::Unresolved => 3,
+        }
+    }
+}
+
+/// Mainline DHT status counters. Walks update them with relaxed atomic stores at most once
+/// per correlated reply; status reads only load them.
+pub(crate) struct DhtStats {
+    lookups_started: AtomicU64,
+    lookups_in_flight: AtomicUsize,
+    bootstrap: AtomicU8,
+    /// Unix seconds of the last correlated reply; `0` for never.
+    last_response_unix: AtomicU64,
+    /// Unix seconds of the last reply that carried peers or an accepted item; `0` for never.
+    last_success_unix: AtomicU64,
+}
+
+impl DhtStats {
+    const fn new() -> Self {
+        Self {
+            lookups_started: AtomicU64::new(0),
+            lookups_in_flight: AtomicUsize::new(0),
+            bootstrap: AtomicU8::new(0),
+            last_response_unix: AtomicU64::new(0),
+            last_success_unix: AtomicU64::new(0),
+        }
+    }
+
+    /// Count a walk as started and in flight until the guard drops, so a walk whose future
+    /// is cancelled mid-way still leaves the in-flight count.
+    fn begin(&self) -> LookupGuard<'_> {
+        self.lookups_started.fetch_add(1, Ordering::Relaxed);
+        self.lookups_in_flight.fetch_add(1, Ordering::Relaxed);
+        LookupGuard { stats: self }
+    }
+
+    fn set_bootstrap(&self, state: BootstrapState) {
+        self.bootstrap.store(state.as_u8(), Ordering::Relaxed);
+    }
+
+    fn note_response(&self, success: bool) {
+        let now = unix_now();
+        self.last_response_unix.store(now, Ordering::Relaxed);
+        if success {
+            self.last_success_unix.store(now, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self, cached_nodes: usize) -> DhtStatus {
+        let unix = |value: u64| (value != 0).then_some(value);
+        DhtStatus {
+            lookups_started: self.lookups_started.load(Ordering::Relaxed),
+            lookups_in_flight: self.lookups_in_flight.load(Ordering::Relaxed),
+            bootstrap: BootstrapState::from_u8(self.bootstrap.load(Ordering::Relaxed)),
+            last_response_unix: unix(self.last_response_unix.load(Ordering::Relaxed)),
+            last_success_unix: unix(self.last_success_unix.load(Ordering::Relaxed)),
+            cached_nodes,
+        }
+    }
+}
+
+struct LookupGuard<'a> {
+    stats: &'a DhtStats,
+}
+
+impl Drop for LookupGuard<'_> {
+    fn drop(&mut self) {
+        self.stats.lookups_in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs().max(1))
+}
+
+/// A snapshot of the process's mainline DHT activity. Outpace is a lookup client with no
+/// routing table, so the closest thing to one is [`DhtStatus::cached_nodes`]: recently
+/// answering nodes kept for the dead-end recovery round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DhtStatus {
+    /// Mainline walks (peer lookups, announces, BEP-44 items) started since launch.
+    pub lookups_started: u64,
+    /// Mainline walks running right now.
+    pub lookups_in_flight: usize,
+    pub bootstrap: BootstrapState,
+    /// Unix seconds of the last correlated reply from any node.
+    pub last_response_unix: Option<u64>,
+    /// Unix seconds of the last reply that carried peers or an accepted BEP-44 item.
+    pub last_success_unix: Option<u64>,
+    /// Nodes that answered within the last 15 minutes, at most 32.
+    pub cached_nodes: usize,
+}
+
+/// The process's mainline DHT status. Cheap: a few atomic loads and a brief lock on the
+/// 32-entry node cache, which walks touch only at their end and in the recovery round.
+pub fn status() -> DhtStatus {
+    let cache = NodeCache::global();
+    cache.stats.snapshot(cache.fresh_len(Instant::now()))
 }
 
 /// The answering nodes one walk hands to the [`NodeCache`]: those that returned peers first,
@@ -775,6 +929,8 @@ async fn dht_walk_owned<R: Into<WalkStep>>(
     let mut next_txid: u16 = 0;
     let mut buf = [0u8; 2048];
     let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    let stats = cache.map(|cache| &cache.stats);
+    let _lookup = stats.map(DhtStats::begin);
     crate::alog!("[dht] seeded {} bootstrap node(s)", frontier.len());
 
     // Paced by responses (#384): keep up to MAX_ACTIVE queries outstanding, sending the next
@@ -988,6 +1144,9 @@ async fn dht_walk_owned<R: Into<WalkStep>>(
         responded.insert(src);
         if let Some(node) = bootstraps.iter_mut().find(|node| node.addr == src) {
             node.answered = true;
+            if let Some(stats) = stats {
+                stats.set_bootstrap(BootstrapState::Ok);
+            }
         } else {
             answered.note(src, !resp.peers.is_empty(), Instant::now());
         }
@@ -1004,6 +1163,9 @@ async fn dht_walk_owned<R: Into<WalkStep>>(
         }
         let step: WalkStep = on_response(src, &resp).into();
         metrics.items_accepted += usize::from(step.accepted);
+        if let Some(stats) = stats {
+            stats.note_response(!resp.peers.is_empty() || step.accepted);
+        }
         if step.stop {
             break 'walk;
         }
@@ -1011,6 +1173,17 @@ async fn dht_walk_owned<R: Into<WalkStep>>(
 
     if let Some(before) = recovery_started_at {
         metrics.recovery_peers = metrics.peers_discovered - before;
+    }
+    // A walk the proxy cut short says nothing about the routers.
+    if let Some(stats) = stats.filter(|_| crate::proxy::active().is_none()) {
+        // A walk that ran to its end gives the verdict; a router answer already set `Ok`.
+        if !bootstraps.iter().any(|node| node.answered) {
+            stats.set_bootstrap(if metrics.bootstrap_seeded == 0 {
+                BootstrapState::Unresolved
+            } else {
+                BootstrapState::Unanswered
+            });
+        }
     }
     if let Some(cache) = cache {
         // A router can answer as a referral before its own lookup finishes and be noted
@@ -3606,6 +3779,150 @@ mod tests {
             announced > 0,
             "no node handed us a token to announce back with"
         );
+    }
+
+    // --- Status reporting (#704) ---
+
+    fn status_of(cache: &NodeCache) -> DhtStatus {
+        cache.stats.snapshot(cache.fresh_len(Instant::now()))
+    }
+
+    #[tokio::test]
+    async fn status_starts_pending_and_records_an_answering_router() {
+        let cache = NodeCache::new();
+        assert_eq!(
+            status_of(&cache),
+            DhtStatus {
+                lookups_started: 0,
+                lookups_in_flight: 0,
+                bootstrap: BootstrapState::Pending,
+                last_response_unix: None,
+                last_success_unix: None,
+                cached_nodes: 0,
+            }
+        );
+        let router_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let router = v4_addr(&router_sock);
+        let peer: SocketAddrV4 = "10.0.0.9:9999".parse().unwrap();
+        let server = answer_once(router_sock, move |txid| response_with(txid, &[peer], &[]));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        dht_walk_from_bootstrap_seeds(
+            &[0; 20],
+            Duration::from_secs(2),
+            &client,
+            vec![router],
+            Some(&cache),
+            |_, response| !response.peers.is_empty(),
+        )
+        .await;
+        server.abort();
+        let status = status_of(&cache);
+        assert_eq!(status.lookups_started, 1);
+        assert_eq!(status.lookups_in_flight, 0);
+        assert_eq!(status.bootstrap, BootstrapState::Ok);
+        assert!(status.last_response_unix.is_some());
+        assert_eq!(status.last_success_unix, status.last_response_unix);
+        // The router itself is never cached: the recovery round asks it anyway.
+        assert_eq!(status.cached_nodes, 0);
+    }
+
+    #[tokio::test]
+    async fn status_reports_unanswered_routers_and_no_success() {
+        let cache = NodeCache::new();
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        dht_walk_from_bootstrap_seeds(
+            &[0; 20],
+            SLOT_TIMEOUT + Duration::from_millis(200),
+            &client,
+            vec![v4_addr(&silent)],
+            Some(&cache),
+            |_, _| false,
+        )
+        .await;
+        let status = status_of(&cache);
+        assert_eq!(status.bootstrap, BootstrapState::Unanswered);
+        assert_eq!(status.last_response_unix, None);
+        assert_eq!(status.last_success_unix, None);
+        assert_eq!(status.lookups_in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn status_reports_unresolved_routers_and_a_reply_without_peers() {
+        let cache = NodeCache::new();
+        let remembered_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remembered = v4_addr(&remembered_sock);
+        let server = answer_once(remembered_sock, |txid| response_with(txid, &[], &[]));
+        cache.record(&[remembered], Instant::now());
+        let resolver = Resolver::controlled(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no such host",
+            ))
+        });
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        dht_walk_with_bootstraps(
+            &[0; 20],
+            Duration::from_secs(2),
+            &client,
+            &["router.invalid:1"],
+            resolver,
+            Some(&cache),
+            |_, _| false,
+        )
+        .await;
+        server.abort();
+        let status = status_of(&cache);
+        assert_eq!(status.bootstrap, BootstrapState::Unresolved);
+        assert!(status.last_response_unix.is_some());
+        assert_eq!(status.last_success_unix, None);
+        assert_eq!(status.cached_nodes, 1);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_walk_leaves_the_in_flight_count() {
+        let cache: &'static NodeCache = Box::leak(Box::new(NodeCache::new()));
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let seed = v4_addr(&silent);
+        let walk = tokio::spawn(async move {
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            dht_walk_from_bootstrap_seeds(
+                &[0; 20],
+                Duration::from_secs(30),
+                &client,
+                vec![seed],
+                Some(cache),
+                |_, _| false,
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while cache.stats.snapshot(0).lookups_in_flight == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("walk counted as in flight");
+        walk.abort();
+        let _ = walk.await;
+        let status = status_of(cache);
+        assert_eq!(status.lookups_started, 1);
+        assert_eq!(status.lookups_in_flight, 0);
+        // Cancelled before any verdict: the bootstrap state is untouched.
+        assert_eq!(status.bootstrap, BootstrapState::Pending);
+        drop(silent);
+    }
+
+    #[test]
+    fn fresh_len_ignores_expired_nodes_without_dropping_them() {
+        let cache = NodeCache::new();
+        let now = Instant::now();
+        cache.record(&[addr(1)], now);
+        if let Some(old) = now.checked_sub(NODE_CACHE_MAX_AGE) {
+            cache.record(&[addr(2)], old);
+            assert_eq!(cache.fresh_len(now), 1);
+            assert_eq!(cache.nodes.lock().unwrap().len(), 2);
+        }
     }
 }
 
