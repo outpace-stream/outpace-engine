@@ -459,10 +459,8 @@ pub(super) fn observe_live_window(
     };
     let dict = if root.get(b"max_piece").is_some() {
         &root
-    } else if let Some(dict) = root.get(b"mi") {
-        dict
     } else {
-        return None;
+        root.get(b"mi")?
     };
     let value = |key: &[u8]| {
         dict.get(key)
