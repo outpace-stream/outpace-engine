@@ -343,12 +343,19 @@ async fn managed_relay_serves_a_rewritten_origin_and_stop_releases_it() {
     let manifest = std::str::from_utf8(&bytes).unwrap();
     assert!(!manifest.contains("signature"), "{manifest}");
     assert!(!manifest.contains(&address.to_string()), "{manifest}");
-    let media = manifest
+    let uri = manifest
         .lines()
         .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .unwrap()
-        .to_owned();
+        .unwrap();
+    assert!(uri.starts_with("./"), "{uri}");
+    let media = crate::test_url::resolve(&playlist_path, uri);
     assert!(media.starts_with("/origin-hls/"));
+    let token = playlist_path.split('/').nth(2).unwrap();
+    assert_eq!(
+        crate::test_url::resolve(&format!("http://proxy.test/e/home{playlist_path}"), uri),
+        format!("http://proxy.test/e/home{media}")
+    );
+    assert!(media.starts_with(&format!("/origin-hls/{token}/")));
     assert_eq!(
         get(&state, &format!("{media}?reload=1")).await.status(),
         StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -435,12 +442,12 @@ async fn managed_relay_reports_sanitized_upstream_status_for_playlists_and_media
                 assert_eq!(response.status(), StatusCode::OK);
                 assert!(!response.headers().contains_key("x-outpace-upstream-status"));
                 let bytes = response_bytes_limited(response, 8192).await;
-                std::str::from_utf8(&bytes)
+                let uri = std::str::from_utf8(&bytes)
                     .unwrap()
                     .lines()
-                    .find(|line| line.starts_with("/origin-hls/"))
-                    .unwrap()
-                    .to_owned()
+                    .find(|line| line.starts_with("./"))
+                    .unwrap();
+                crate::test_url::resolve(&playlist, uri)
             } else {
                 playlist
             };
@@ -475,10 +482,22 @@ async fn managed_relay_redirects_late_resolution_to_local_leases() {
     for path in &paths {
         let response = get(&state, path).await;
         assert_eq!(response.status(), StatusCode::FOUND, "{path}");
-        assert!(response.headers()[header::LOCATION]
-            .to_str()
-            .unwrap()
-            .starts_with("/origin-hls/"));
+        let location = response.headers()[header::LOCATION].to_str().unwrap();
+        if path.starts_with("/ace/") {
+            // Compatibility routes keep their root-absolute redirect unchanged.
+            assert!(location.starts_with("/origin-hls/"), "{location}");
+        } else {
+            // Native routes redirect relative to the request, so a proxy prefix survives.
+            assert!(location.starts_with("../../origin-hls/"), "{location}");
+            for prefix in ["", "/e/home"] {
+                let target = crate::test_url::resolve(&format!("http://h{prefix}{path}"), location);
+                assert!(
+                    target.starts_with(&format!("http://h{prefix}/origin-hls/")),
+                    "{target}"
+                );
+                assert!(target.ends_with("/0.m3u8"), "{target}");
+            }
+        }
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(state.ace_sessions.active_count(), 0, "{path}");
         assert!(state.manager.list().await.is_empty());

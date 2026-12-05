@@ -816,6 +816,27 @@ async fn worker_rejects_invalid_reserved_and_layer_one_headers_before_child_laun
     }
 }
 
+/// First segment URI of a playlist fetched from `manifest_path`, resolved the way a player
+/// resolves it: native playlists emit `./`-relative URIs, compat playlists absolute URLs.
+fn first_segment_path(manifest_path: &str, playlist: &[u8]) -> String {
+    let uri = first_playlist_uri(playlist);
+    if let Some(rest) = uri
+        .strip_prefix("http://")
+        .or_else(|| uri.strip_prefix("https://"))
+    {
+        return rest[rest.find('/').expect("absolute URI has a path")..].to_owned();
+    }
+    if uri.starts_with('/') {
+        return uri;
+    }
+    let relative = uri
+        .strip_prefix("./")
+        .expect("segment URI is root or ./-relative");
+    let path = manifest_path.split('?').next().unwrap();
+    let dir = &path[..=path.rfind('/').expect("manifest path has a directory")];
+    format!("{dir}{relative}")
+}
+
 fn first_playlist_uri(playlist: &[u8]) -> String {
     std::str::from_utf8(playlist)
         .unwrap()
@@ -910,7 +931,7 @@ async fn generated_ac3_and_mpeg_audio_are_normalized_with_copy_video_and_correct
             axum::http::StatusCode::OK,
             "{name}: native HLS route"
         );
-        let native_segment_path = first_playlist_uri(&native_playlist);
+        let native_segment_path = first_segment_path(&native_path, &native_playlist);
         let redirect = app
             .clone()
             .oneshot(
@@ -938,7 +959,7 @@ async fn generated_ac3_and_mpeg_audio_are_normalized_with_copy_video_and_correct
             axum::http::StatusCode::OK,
             "{name}: compatibility playlist route"
         );
-        let compat_segment_path = first_playlist_uri(&compat_playlist);
+        let compat_segment_path = first_segment_path(&compat_playlist_path, &compat_playlist);
         let (native_segment_status, native_segment) = route_body(&app, &native_segment_path).await;
         let (compat_segment_status, compat_segment) = route_body(&app, &compat_segment_path).await;
         assert_eq!(
@@ -1302,7 +1323,7 @@ async fn generated_recovery_switches_ac3_to_mp2_across_native_and_compat_routes(
     let boundary_playlist = media.playlist_with_segment_prefix("/segments");
     let (initial_seq, initial_count) = playlist_sequence_and_count(&boundary_playlist);
     let old = media.segment(initial_seq).expect("old segment retained");
-    let old_path = first_playlist_uri(&native_initial);
+    let old_path = first_segment_path(&native, &native_initial);
     let (old_status, old_http) = route_body(&app, &old_path).await;
     assert_eq!(old_status, axum::http::StatusCode::OK);
     assert_eq!(old_http, old.as_ref());

@@ -122,7 +122,7 @@ pub(super) async fn ace_getstream(
             drop(direct_lease);
             match origin_ts_direct(&s, &origin.manifest_url, None).await {
                 Some(response) => response,
-                None => resolved_origin_redirect(&s, &origin.manifest_url).await,
+                None => resolved_origin_redirect(&s, &origin.manifest_url, "/").await,
             }
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
@@ -608,7 +608,7 @@ pub(super) async fn ace_playback(
                     if !s.ace_sessions.revoke(&id, &token) {
                         return StatusCode::NOT_FOUND.into_response();
                     }
-                    return resolved_origin_redirect(&s, &origin.manifest_url).await;
+                    return resolved_origin_redirect(&s, &origin.manifest_url, "/").await;
                 }
                 ProviderError::NotFound => (StatusCode::NOT_FOUND, "NotFound", ""),
                 ProviderError::ProtectedContent => (
@@ -1366,10 +1366,22 @@ async fn origin_hls_response(
 }
 
 /// Redirect a late-resolved origin: through a fresh relay lease when managed, else directly.
-pub(super) async fn resolved_origin_redirect(s: &AppState, url: &str) -> Response {
+///
+/// `engine_root` is how the requested route reaches the engine root: `"/"` keeps the
+/// compatibility routes' root-absolute `Location`, while native routes pass a relative path
+/// (`"../../"` from `/streams/{network}/{file}`) so the redirect survives a reverse-proxy
+/// path prefix.
+pub(super) async fn resolved_origin_redirect(
+    s: &AppState,
+    url: &str,
+    engine_root: &str,
+) -> Response {
     match &s.origin_hls {
         Some(relay) => match relay.start(url).await {
-            Ok(playback) => origin_hls_redirect(&playback.playback_url),
+            Ok(playback) => origin_hls_redirect(&format!(
+                "{engine_root}{}",
+                playback.playback_url.trim_start_matches('/')
+            )),
             Err(error) => origin_hls_error(error),
         },
         None => origin_hls_redirect(url),

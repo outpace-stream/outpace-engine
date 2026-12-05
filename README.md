@@ -79,7 +79,9 @@ uses Ace Stream names only to describe protocol compatibility.
 What it isn't:
 
 - It doesn't play premium or encrypted content.
-- It has no accounts, EPG or web UI.
+- It has no accounts or EPG. The engine is headless; a separate
+  [web dashboard](https://github.com/outpace-stream/outpace-engine/wiki/Dashboard) is under
+  construction.
 - Stream-name search is a separate, default-off external services adapter. No
   operator API key is needed; see
   [search setup and limits](https://github.com/outpace-stream/outpace-engine/wiki/Stream-Search).

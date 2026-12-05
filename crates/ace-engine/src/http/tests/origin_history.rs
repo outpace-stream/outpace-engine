@@ -22,12 +22,17 @@ async fn json_body(response: Response) -> serde_json::Value {
     serde_json::from_slice(&bytes(response).await).unwrap()
 }
 
-fn media_urls(playlist: &[u8]) -> Vec<String> {
+/// Media URIs of a playlist fetched from `base`, each checked to be `./`-relative and resolved
+/// the way a player resolves it.
+fn media_urls(base: &str, playlist: &[u8]) -> Vec<String> {
     std::str::from_utf8(playlist)
         .unwrap()
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_owned)
+        .map(|uri| {
+            assert!(uri.starts_with("./"), "{uri}");
+            crate::test_url::resolve(base, uri)
+        })
         .collect()
 }
 
@@ -135,7 +140,7 @@ async fn origin_history_http_replays_deleted_media_and_revokes_only_its_view() {
     state.origin_hls = Some(relay);
     let app = router(state);
     let playlist = bytes(get(&app, &playback.playback_url).await).await;
-    let media = media_urls(&playlist);
+    let media = media_urls(&playback.playback_url, &playlist);
     assert_eq!(media.len(), 2);
     // Request completion order must not become the retained media timeline.
     for url in media.iter().rev() {
@@ -165,8 +170,10 @@ async fn origin_history_http_replays_deleted_media_and_revokes_only_its_view() {
     assert!(std::str::from_utf8(&snapshot)
         .unwrap()
         .contains("#EXT-X-ENDLIST"));
-    let retained = media_urls(&snapshot);
+    let retained = media_urls(replay, &snapshot);
     assert_eq!(retained.len(), 2);
+    let replay_dir = &replay[..=replay.rfind('/').unwrap()];
+    assert!(retained.iter().all(|url| url.starts_with(replay_dir)));
     for url in &retained {
         let response = app
             .clone()

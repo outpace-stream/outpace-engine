@@ -89,9 +89,12 @@ failure and is looked up again on the next start.
 Set `OUTPACE_MANAGED_HLS=1` (and restart) to have Outpace fetch the origin itself and serve it
 through a local relay:
 
-- Playback routes redirect to a per-viewer relay URL, `/origin-hls/<token>/0.m3u8`.
+- Playback routes redirect to a per-viewer relay URL, `/origin-hls/<token>/0.m3u8`. The
+  compatibility routes (`/ace/...`) send that root-relative path; the native
+  `/streams/<network>/<id>` routes send the relative `../../origin-hls/<token>/0.m3u8`, so the
+  redirect also works behind a reverse proxy sub-path.
 - Outpace rewrites the playlists, so variants, alternate renditions, I-frame playlists, segments
-  and init maps all point back at the relay. **Origin URLs and their signatures never reach the
+  and init maps all point back at the relay, as relative `./<n>.<ext>` URLs. **Origin URLs and their signatures never reach the
   player.**
 - Media sequence numbers, discontinuities, programme date-time, byte ranges and `ENDLIST` pass
   through unchanged.
