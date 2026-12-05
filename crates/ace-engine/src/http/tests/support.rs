@@ -114,6 +114,64 @@ async fn native_support_commands_are_declared_only_idempotent_and_private() {
     assert!(service.shutdown().await);
     assert!(manager.shutdown().await);
 }
+#[tokio::test]
+async fn native_support_commands_refuse_cross_site_browser_requests() {
+    let (app, service, manager) = configured().await;
+    let initial = service.status()[0].epoch;
+    let post = |action: &'static str, origin: Option<&'static str>| {
+        let mut request = Request::post(format!("/support/synthetic/{action}"))
+            .header(header::HOST, "127.0.0.1:6878");
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            (response.status(), response_bytes(response).await)
+        }
+    };
+    for action in ["start", "stop"] {
+        for origin in ["http://evil.example", "null", "http://127.0.0.1:9999"] {
+            let (status, body) = post(action, Some(origin)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{action} {origin}");
+            assert_eq!(&body[..], br#"{"error":{"code":"cross_origin"}}"#);
+        }
+    }
+    // An undeclared name is refused the same way, so the answer reveals no declarations.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/support/not-declared/start")
+                .header(header::HOST, "127.0.0.1:6878")
+                .header(header::ORIGIN, "http://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        service.status()[0].epoch,
+        initial,
+        "refusal changes no intent"
+    );
+
+    // Same-origin browser requests and native clients without Origin are accepted.
+    for origin in [Some("http://127.0.0.1:6878"), None] {
+        for (action, running) in [("stop", false), ("start", true)] {
+            let (status, body) = post(action, origin).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{action} {origin:?}");
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["running"], running, "{action} {origin:?}");
+        }
+    }
+    assert!(service.status()[0].epoch > initial);
+    assert!(service.shutdown().await);
+    assert!(manager.shutdown().await);
+}
 #[tokio::test(start_paused = true)]
 async fn native_support_rejects_body_bytes_empty_frame_floods_and_stalled_bodies() {
     let (app, service, manager) = configured().await;
