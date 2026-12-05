@@ -51,14 +51,13 @@ VLC, Kodi, Dispatcharr and casting keep using the engine directly.
 ## Running it next to the engine
 
 The planned setup is a second service in the same Compose project as the engine's
-[`compose.yml`](Deployment#docker-compose). Until the dashboard's first release there is no image
-to pull; this sketch shows the intended shape:
+[`compose.yml`](Deployment#docker-compose), added through a `compose.override.yml` next to it.
+Until the dashboard's first release there is no image to pull; this sketch shows the intended
+shape:
 
 ```yaml
+# compose.override.yml, next to the shipped compose.yml
 services:
-  outpace:
-    # the engine service from compose.yml, unchanged
-
   dash:
     image: ghcr.io/outpace-stream/outpace-dash   # pin a release once one exists
     environment:
