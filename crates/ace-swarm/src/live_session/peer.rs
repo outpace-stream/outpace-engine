@@ -62,6 +62,7 @@ pub(super) async fn peer_worker_with_stats<S>(
                             let _ = events.send(PeerEvent::Lost { peer_id, addr }).await;
                             return;
                         }
+                        stats.observe_sent(&msg);
                     }
                     Some(PeerCommand::LiveHave(piece)) => {
                         let frame = ace_wire::live_codec::live_have_frame(piece);
@@ -76,10 +77,9 @@ pub(super) async fn peer_worker_with_stats<S>(
             message = session.read_message() => {
                 match message {
                     Ok(msg) => {
-                        // One relaxed add per received block; no lookup, lock or allocation.
-                        if let PeerMessage::Piece { block, .. } = &msg {
-                            stats.add_downloaded(block.len());
-                        }
+                        // Relaxed atomics on this peer's own entry: no lookup, lock or
+                        // allocation, and no work for the single pool actor.
+                        stats.observe_received(&msg);
                         if events.send(PeerEvent::Message { peer_id, addr, msg }).await.is_err() {
                             return;
                         }

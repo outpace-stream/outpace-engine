@@ -686,6 +686,10 @@ impl StreamProvider for PeerListProvider {
             std::net::SocketAddrV4::new([192, 0, 2, 9].into(), 8621),
             4,
             9,
+            ace_swarm::live_session::PeerClient {
+                version: Some((1 << 53) + 1),
+                platform: None,
+            },
         );
         peer.add_downloaded(1500);
         Ok(Box::new(PeerListSource(Arc::new(PeerListStats {
@@ -718,7 +722,11 @@ async fn peers_route_lists_connected_peers_separately_from_status() {
     assert_eq!(peer["address"], "192.0.2.9:8621");
     assert_eq!(peer["direction"], "out");
     assert_eq!(peer["source"], "discovery");
-    assert_eq!(peer["client"], json!({"version": null, "platform": null}));
+    assert_eq!(
+        peer["client"],
+        json!({"version": "9007199254740993", "platform": null}),
+        "client codes above 2^53 survive JSON exactly"
+    );
     assert_eq!(peer["distance_from_source"], 1);
     assert_eq!(peer["seeder"], false);
     assert_eq!(peer["am_choking"], true);

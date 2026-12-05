@@ -208,7 +208,8 @@ trusted network, as [Deployment](Deployment) recommends.
 ### Connected peers
 
 `GET /streams/<network>/<id>/peers` lists the swarm peers a running live stream is connected
-to, one row per peer. It's a separate route so that pollers of `/status` don't pay for it.
+to, one row per peer. It's available in `edge`, not yet in a numbered release. It's a separate
+route so that pollers of `/status` don't pay for it.
 Like `/status`, it never starts a stream: it returns `404` when the stream isn't running and
 has no recent start attempt, and an empty `peers` list while the stream is still starting.
 
@@ -219,7 +220,7 @@ curl http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/
 ```json
 {"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567",
  "peers": [{"address": "192.0.2.9:8621", "direction": "out", "source": "pex",
-            "client": {"version": 3017100, "platform": 2}, "distance_from_source": 2,
+            "client": {"version": "3017100", "platform": "2"}, "distance_from_source": 2,
             "seeder": false, "am_choking": true, "am_interested": true,
             "peer_choking": false, "peer_interested": true,
             "window": {"min_piece": 1200, "max_piece": 1299}, "has_percent": 100.0,
@@ -232,15 +233,15 @@ curl http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/
 | `address` | The peer's IP and port. `null` in [private peer mode](Private-Peer-Mode), which never exposes peer endpoints. |
 | `direction` | `out` when Outpace dialled the peer, `in` when the peer dialled Outpace and was adopted as a source (`OUTPACE_ADOPT_INBOUND`). |
 | `source` | How the address was first learned: `discovery` (DHT, trackers or catalog; Outpace doesn't record which), `pex` (peer exchange), `source_announce` (announced as a source node by another peer), `warm_cache` (a peer that served this stream before), or `incoming`. |
-| `client` | The AceStream `version` and `platform` codes from the peer's handshake, or `null` when it sent none. |
+| `client` | The AceStream `version` and `platform` codes from the peer's handshake, as decimal strings (a peer can send integers too large for a JavaScript number), or `null` when it sent none. |
 | `distance_from_source` | Hops from the broadcaster in the peer's handshake (`0` is the broadcaster itself), or `null`. |
 | `seeder` | `true` when the peer is the broadcaster (`distance_from_source` is `0`). A live stream has no complete copies, so this is the closest meaning. |
 | `am_choking`, `am_interested` | Outpace's side: whether it still chokes the peer (it unchokes peers it serves back while seeding), and whether it asked for data (always `true` for a connected source). |
 | `peer_choking`, `peer_interested` | The peer's side: whether it chokes Outpace, and whether it asked Outpace for data. |
 | `window` | The range of pieces the peer advertises. |
-| `has_percent` | Share of the pieces Outpace still needs, up to the live edge it requests to, that the peer advertises. `null` until the stream has a position. |
+| `has_percent` | Share of the piece range Outpace is requesting, from the next piece it outputs (`livepos.pos`) to its request head (`livepos.last`), that the peer advertises. Pieces Outpace already holds in that range still count. `null` until the stream has a position. |
 | `download_rate`, `upload_rate` | Bytes per second over the last few seconds, sampled once a second. A peer that just connected shows `0` until its second sample. |
-| `downloaded`, `uploaded` | Bytes received from the peer in piece messages, and media bytes sent to it while seeding. |
+| `downloaded`, `uploaded` | Piece-message payload bytes received from the peer, and written to it while seeding. |
 | `connected_ms` | How long the connection has been open. |
 
 The list covers the peers the stream downloads from. Peers that only download from Outpace

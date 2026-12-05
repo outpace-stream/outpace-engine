@@ -463,9 +463,16 @@ fn sliding_window_observations_do_not_change_scheduler_coverage() {
     // Scheduler/head-only updates must not restore the old observational minimum.
     c.update_peer_window(1, 100, 300);
     assert_eq!(c.active_peers.coverage_bounds(), Some((150, 250)));
-    observe_live_window(&mut c, 1, b"d9:max_piecei250e9:min_piecei180ee");
+    // The same parsed bounds feed per-peer statistics (#700).
+    assert_eq!(
+        observe_live_window(&mut c, 1, b"d9:max_piecei250e9:min_piecei180ee"),
+        Some((180, 250))
+    );
     assert_eq!(c.active_peers.coverage_bounds(), Some((180, 250)));
-    observe_live_window(&mut c, 1, b"d9:max_piecei250e9:min_piecei-1ee");
+    assert_eq!(
+        observe_live_window(&mut c, 1, b"d9:max_piecei250e9:min_piecei-1ee"),
+        None
+    );
     assert_eq!(c.active_peers.coverage_bounds(), None);
 }
 

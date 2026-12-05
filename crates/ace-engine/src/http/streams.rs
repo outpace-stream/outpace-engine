@@ -208,8 +208,9 @@ fn peer_json(row: &crate::provider::PeerStatsRow) -> serde_json::Value {
             PeerSource::Incoming => "incoming",
         }),
         "client": {
-            "version": peer.client.version,
-            "platform": peer.client.platform,
+            // Peer-supplied integers can exceed what a JavaScript number holds exactly.
+            "version": peer.client.version.map(|v| v.to_string()),
+            "platform": peer.client.platform.map(|v| v.to_string()),
         },
         "distance_from_source": peer.distance_from_source,
         "seeder": peer.distance_from_source == Some(0),

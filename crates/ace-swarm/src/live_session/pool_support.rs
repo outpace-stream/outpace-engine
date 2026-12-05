@@ -19,7 +19,6 @@ pub(super) fn update_runtime_window(
 ) {
     if let Some(peer) = peers.get_mut(&peer_id) {
         peer.max_piece = peer.max_piece.max(max_piece);
-        peer.stats.stats().set_max_piece(peer.max_piece);
         continuity.update_peer_window(peer_id, peer.min_piece, peer.max_piece);
         continuity.refresh_trusted_head();
     }
@@ -448,24 +447,31 @@ pub(super) fn poll_closed_peer_event(
     Some(event)
 }
 
-pub(super) fn observe_live_window(c: &mut Continuity, peer: u64, payload: &[u8]) {
+/// Record a peer's advertised `mi` window for the scheduler; returns both bounds when the
+/// payload carried them.
+pub(super) fn observe_live_window(
+    c: &mut Continuity,
+    peer: u64,
+    payload: &[u8],
+) -> Option<(u64, u64)> {
     let Ok((root, _)) = ace_wire::bencode::Bencode::parse_prefix(payload) else {
-        return;
+        return None;
     };
     let dict = if root.get(b"max_piece").is_some() {
         &root
     } else if let Some(dict) = root.get(b"mi") {
         dict
     } else {
-        return;
+        return None;
     };
     let value = |key: &[u8]| {
         dict.get(key)
             .and_then(ace_wire::bencode::Bencode::as_int)
             .and_then(|value| u64::try_from(value).ok())
     };
-    c.active_peers
-        .observe_window(peer, value(b"min_piece").zip(value(b"max_piece")));
+    let bounds = value(b"min_piece").zip(value(b"max_piece"));
+    c.active_peers.observe_window(peer, bounds);
+    bounds
 }
 
 #[cfg(test)]

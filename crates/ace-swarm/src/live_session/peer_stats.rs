@@ -4,6 +4,7 @@
 //! matching event; nothing on the receive path takes a lock, allocates or spawns. The membership
 //! list is locked only when a pool peer is admitted or dropped, and when a reader snapshots it.
 //! It holds at most one entry per active upstream, so it is bounded by the pool size.
+use ace_wire::message::PeerMessage;
 use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -88,22 +89,27 @@ pub(crate) struct PeerFacts {
 pub(crate) struct PeerStats {
     key: u64,
     facts: PeerFacts,
+    /// The table listing this peer; dangling for detached statistics.
+    table: Weak<TableInner>,
     connected_at: Instant,
     downloaded: AtomicU64,
     uploaded: AtomicU64,
+    min_piece: AtomicU64,
     max_piece: AtomicU64,
     flags: AtomicU8,
     origin: AtomicU8,
 }
 
 impl PeerStats {
-    fn new(key: u64, facts: PeerFacts) -> Self {
+    fn new(key: u64, facts: PeerFacts, table: Weak<TableInner>) -> Self {
         Self {
             key,
             facts,
+            table,
             connected_at: Instant::now(),
             downloaded: AtomicU64::new(0),
             uploaded: AtomicU64::new(0),
+            min_piece: AtomicU64::new(facts.min_piece),
             max_piece: AtomicU64::new(facts.max_piece),
             flags: AtomicU8::new(if facts.peer_unchoked {
                 PEER_UNCHOKED
@@ -124,9 +130,43 @@ impl PeerStats {
         self.uploaded.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
+    /// Account one message the peer worker received, before it is forwarded to the pool
+    /// actor. Data, HAVE and choke/interest frames only touch this peer's own atomics, so the
+    /// single pool actor does no extra work for them.
     #[inline]
-    pub(crate) fn set_max_piece(&self, piece: u64) {
-        self.max_piece.store(piece, Ordering::Relaxed);
+    pub(crate) fn observe_received(&self, msg: &PeerMessage) {
+        match msg {
+            PeerMessage::Piece { block, .. } => self.add_downloaded(block.len()),
+            PeerMessage::Have(piece) => self.raise_max_piece(u64::from(*piece)),
+            PeerMessage::Unknown { id: 4, payload } if payload.len() == 8 => {
+                let piece = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                self.raise_max_piece(u64::from(piece));
+            }
+            PeerMessage::Choke => self.set_flag(PEER_UNCHOKED, false),
+            PeerMessage::Unchoke => self.set_flag(PEER_UNCHOKED, true),
+            PeerMessage::Interested => self.set_flag(PEER_INTERESTED, true),
+            PeerMessage::NotInterested => self.set_flag(PEER_INTERESTED, false),
+            _ => {}
+        }
+    }
+
+    /// Account one message the peer worker wrote: piece payload sent while seeding.
+    #[inline]
+    pub(crate) fn observe_sent(&self, msg: &PeerMessage) {
+        if let PeerMessage::Piece { block, .. } = msg {
+            self.add_uploaded(block.len());
+        }
+    }
+
+    #[inline]
+    fn raise_max_piece(&self, piece: u64) {
+        self.max_piece.fetch_max(piece, Ordering::Relaxed);
+    }
+
+    /// A full window the peer advertised (`mi`): both bounds move, the upper one never back.
+    pub(crate) fn set_window(&self, min_piece: u64, max_piece: u64) {
+        self.min_piece.store(min_piece, Ordering::Relaxed);
+        self.raise_max_piece(max_piece);
     }
 
     #[inline]
@@ -136,14 +176,6 @@ impl PeerStats {
         } else {
             self.flags.fetch_and(!flag, Ordering::Relaxed);
         }
-    }
-
-    pub(crate) fn set_peer_unchoked(&self, on: bool) {
-        self.set_flag(PEER_UNCHOKED, on);
-    }
-
-    pub(crate) fn set_peer_interested(&self, on: bool) {
-        self.set_flag(PEER_INTERESTED, on);
     }
 
     pub(crate) fn set_am_unchoked(&self, on: bool) {
@@ -189,7 +221,7 @@ impl PeerStats {
             client: facts.client,
             distance_from_source: (facts.distance_from_source >= 0)
                 .then_some(facts.distance_from_source),
-            min_piece: facts.min_piece,
+            min_piece: self.min_piece.load(Ordering::Relaxed),
             max_piece: self.max_piece.load(Ordering::Relaxed),
             peer_choking: flags & PEER_UNCHOKED == 0,
             peer_interested: flags & PEER_INTERESTED != 0,
@@ -221,8 +253,10 @@ impl PeerTable {
     /// Copy every connected peer's statistics. Locks the membership list only for the copy.
     pub fn snapshot(&self) -> Vec<PeerSnapshot> {
         let now = Instant::now();
-        let redact = self.0.redact.load(Ordering::Relaxed);
         let peers = self.0.peers.lock().unwrap_or_else(|e| e.into_inner());
+        // Read under the membership lock: a snapshot that sees a private session's peer also
+        // sees the redaction the pool set before registering it.
+        let redact = self.0.redact.load(Ordering::Relaxed);
         peers
             .iter()
             .map(|peer| peer.snapshot(now, redact))
@@ -236,32 +270,30 @@ impl PeerTable {
 
     pub(crate) fn register(&self, facts: PeerFacts) -> PeerStatsEntry {
         let key = self.0.next_key.fetch_add(1, Ordering::Relaxed);
-        let stats = Arc::new(PeerStats::new(key, facts));
+        let stats = Arc::new(PeerStats::new(key, facts, Arc::downgrade(&self.0)));
         self.0
             .peers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(stats.clone());
-        PeerStatsEntry {
-            stats,
-            table: Arc::downgrade(&self.0),
-        }
+        PeerStatsEntry(stats)
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl PeerTable {
-    /// List a synthetic outbound peer, for readers' tests in other crates. Not used by the
-    /// engine; the pool registers real peers at admission.
-    #[doc(hidden)]
+    /// List a synthetic outbound peer, for readers' tests in other crates (`test-support`
+    /// feature, never enabled in release builds). The pool registers real peers at admission.
     pub fn register_synthetic(
         &self,
         addr: SocketAddrV4,
         min_piece: u64,
         max_piece: u64,
+        client: PeerClient,
     ) -> SyntheticPeer {
         let entry = self.register(PeerFacts {
             addr,
-            client: PeerClient::default(),
+            client,
             distance_from_source: 1,
             min_piece,
             max_piece,
@@ -275,9 +307,10 @@ impl PeerTable {
 }
 
 /// A synthetic table entry; dropping it removes the peer. See [`PeerTable::register_synthetic`].
-#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub struct SyntheticPeer(PeerStatsEntry);
 
+#[cfg(any(test, feature = "test-support"))]
 impl SyntheticPeer {
     pub fn add_downloaded(&self, bytes: usize) {
         self.0.stats().add_downloaded(bytes);
@@ -285,45 +318,44 @@ impl SyntheticPeer {
     pub fn add_uploaded(&self, bytes: usize) {
         self.0.stats().add_uploaded(bytes);
     }
+    pub fn set_window(&self, min_piece: u64, max_piece: u64) {
+        self.0.stats().set_window(min_piece, max_piece);
+    }
 }
 
-/// One admitted peer's statistics; dropping it removes the peer from its table.
-pub(crate) struct PeerStatsEntry {
-    stats: Arc<PeerStats>,
-    table: Weak<TableInner>,
-}
+/// One admitted peer's statistics; dropping it removes the peer from its table. One pointer,
+/// so it adds 8 bytes to each pool peer's runtime.
+pub(crate) struct PeerStatsEntry(Arc<PeerStats>);
 
 impl PeerStatsEntry {
     pub(crate) fn stats(&self) -> &Arc<PeerStats> {
-        &self.stats
+        &self.0
     }
 }
 
 impl Default for PeerStatsEntry {
     /// Statistics no table lists, for pool peers built outside the admission path (tests).
     fn default() -> Self {
-        Self {
-            stats: Arc::new(PeerStats::new(
-                0,
-                PeerFacts {
-                    addr: SocketAddrV4::new([0, 0, 0, 0].into(), 0),
-                    client: PeerClient::default(),
-                    distance_from_source: -1,
-                    min_piece: 0,
-                    max_piece: 0,
-                    peer_unchoked: false,
-                },
-            )),
-            table: Weak::new(),
-        }
+        Self(Arc::new(PeerStats::new(
+            0,
+            PeerFacts {
+                addr: SocketAddrV4::new([0, 0, 0, 0].into(), 0),
+                client: PeerClient::default(),
+                distance_from_source: -1,
+                min_piece: 0,
+                max_piece: 0,
+                peer_unchoked: false,
+            },
+            Weak::new(),
+        )))
     }
 }
 
 impl Drop for PeerStatsEntry {
     fn drop(&mut self) {
-        if let Some(table) = self.table.upgrade() {
+        if let Some(table) = self.0.table.upgrade() {
             let mut peers = table.peers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(index) = peers.iter().position(|p| Arc::ptr_eq(p, &self.stats)) {
+            if let Some(index) = peers.iter().position(|p| Arc::ptr_eq(p, &self.0)) {
                 peers.swap_remove(index);
             }
         }
@@ -356,13 +388,24 @@ mod tests {
         first.stats().add_downloaded(100);
         first.stats().add_downloaded(50);
         first.stats().add_uploaded(7);
-        first.stats().set_max_piece(25);
-        first.stats().set_peer_interested(true);
+        first.stats().observe_received(&PeerMessage::Have(25));
+        first.stats().observe_received(&PeerMessage::Have(24));
+        first.stats().observe_received(&PeerMessage::Interested);
         first.stats().set_am_unchoked(true);
         first
             .stats()
             .set_origin(PeerDirection::Inbound, PeerSource::Incoming);
-        second.stats().set_peer_unchoked(false);
+        second.stats().observe_received(&PeerMessage::Choke);
+        second.stats().observe_received(&PeerMessage::Unknown {
+            id: 4,
+            payload: [0, 0, 0, 0, 0, 0, 0, 40].to_vec(),
+        });
+        second.stats().set_window(30, 35);
+        second.stats().observe_sent(&PeerMessage::Piece {
+            index: 0,
+            begin: 30,
+            block: vec![0; 9],
+        });
         second
             .stats()
             .set_origin(PeerDirection::Outbound, PeerSource::WarmCache);
@@ -383,6 +426,12 @@ mod tests {
         assert_eq!(row.direction, PeerDirection::Outbound);
         assert_eq!(row.source, Some(PeerSource::WarmCache));
         assert!(row.peer_choking && !row.peer_interested && row.am_choking);
+        assert_eq!(
+            (row.min_piece, row.max_piece),
+            (30, 40),
+            "a new window moves the lower bound; the upper bound never moves back"
+        );
+        assert_eq!(row.uploaded, 9);
 
         drop(first);
         let rows = table.snapshot();

@@ -42,6 +42,10 @@ pub(super) fn await_probe(mut write: WriteJob, addr: SocketAddrV4, deadline: Ins
                     None => return Err(upstream.addr),
                     Some(PeerMessage::Unchoke) => upstream.unchoked = true,
                     Some(PeerMessage::Choke) => upstream.unchoked = false,
+                    // Only interest the peer still holds is replayed on admission.
+                    Some(PeerMessage::NotInterested) => prepared
+                        .deferred
+                        .retain(|message| !matches!(message, PeerMessage::Interested)),
                     Some(
                         message @ (PeerMessage::Interested
                         | PeerMessage::Unknown { id: 12 | 36, .. }),

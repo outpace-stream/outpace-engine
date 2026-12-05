@@ -175,7 +175,8 @@ impl LiveMetrics {
     }
 }
 
-/// Percentage of the pieces in `pos..=last` that `peer` advertises.
+/// Percentage of the request range `pos..=last` (next piece to output through the request head)
+/// that `peer` advertises, held pieces included.
 fn window_share(peer: &PeerSnapshot, (pos, last): (u64, u64)) -> f64 {
     let wanted = last - pos + 1;
     let first = peer.min_piece.max(pos);
@@ -543,7 +544,7 @@ mod tests {
         );
         let table = LiveObserver::peer_table(metrics.as_ref()).unwrap();
         let addr = std::net::SocketAddrV4::new([192, 0, 2, 7].into(), 8621);
-        let peer = table.register_synthetic(addr, 15, 30);
+        let peer = table.register_synthetic(addr, 15, 30, Default::default());
         let rows = metrics.peers();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].peer.addr, Some(addr));
@@ -573,6 +574,14 @@ mod tests {
         assert_eq!((row.download_rate, row.upload_rate), (2000, 1000));
         assert_eq!((row.peer.downloaded, row.peer.uploaded), (4000, 2000));
         assert_eq!(row.has_percent, Some(50.0), "pieces 15..=19 of 10..=19");
+
+        // The peer's window moves past the range still being requested: the share drops.
+        peer.set_window(18, 40);
+        assert_eq!(metrics.peers()[0].has_percent, Some(20.0), "pieces 18..=19");
+        peer.set_window(25, 40);
+        let row = &metrics.peers()[0];
+        assert_eq!(row.has_percent, Some(0.0));
+        assert_eq!((row.peer.min_piece, row.peer.max_piece), (25, 40));
 
         drop(peer);
         metrics.sample();

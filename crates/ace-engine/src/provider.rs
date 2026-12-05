@@ -75,8 +75,9 @@ pub struct PeerStatsRow {
     pub download_rate: u64,
     /// Reciprocally served bytes per second.
     pub upload_rate: u64,
-    /// Share of the pieces still needed, up to the request head, inside the peer's advertised
-    /// window; `None` before the source has a position.
+    /// Share of the piece range being requested, from the next piece to output (`pos`) to the
+    /// request head (`last`), that the peer advertises. Pieces already held in that range
+    /// still count. `None` before the source has a position.
     pub has_percent: Option<f64>,
 }
 

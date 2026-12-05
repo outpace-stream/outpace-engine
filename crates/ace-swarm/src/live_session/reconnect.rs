@@ -37,8 +37,9 @@ struct Candidate {
     /// Like a rejection, later retry bookkeeping (a productive-output reset, say) cannot
     /// make the peer eligible before it.
     held_until: Option<Instant>,
-    /// First learned from the warm-peer cache. Reported only (#700); never ranks the peer.
-    warm: bool,
+    /// How the address was first learned. Reported only (#700): later upgrades of `kind`
+    /// and the source-announce limit never change it, and it never ranks the peer.
+    origin: super::PeerSource,
 }
 
 impl Candidate {
@@ -70,6 +71,11 @@ impl SessionCandidates {
     }
 
     pub(super) fn learn(&mut self, addr: SocketAddrV4, mut kind: CandidateKind) {
+        let origin = match kind {
+            CandidateKind::Source => super::PeerSource::SourceAnnounce,
+            CandidateKind::Pex => super::PeerSource::Pex,
+            CandidateKind::Discovered => super::PeerSource::Discovery,
+        };
         if !self.policy.permits(addr)
             || addr.port() == 0
             || addr.ip().is_unspecified()
@@ -123,7 +129,7 @@ impl SessionCandidates {
             retry_at: rejected_until.unwrap_or(now),
             rejected_until,
             held_until: None,
-            warm: false,
+            origin,
         });
     }
 
@@ -134,26 +140,17 @@ impl SessionCandidates {
         self.learn(addr, kind);
         if !known {
             if let Some(candidate) = self.entries.iter_mut().find(|c| c.addr == addr) {
-                candidate.warm = true;
+                candidate.origin = super::PeerSource::WarmCache;
             }
         }
     }
 
     /// How the session learned `addr`, for per-peer statistics (#700).
     pub(super) fn peer_source(&self, addr: SocketAddrV4) -> super::PeerSource {
-        use super::PeerSource;
-        match self.entries.iter().find(|candidate| candidate.addr == addr) {
-            Some(candidate) if candidate.warm => PeerSource::WarmCache,
-            Some(Candidate {
-                kind: CandidateKind::Source,
-                ..
-            }) => PeerSource::SourceAnnounce,
-            Some(Candidate {
-                kind: CandidateKind::Pex,
-                ..
-            }) => PeerSource::Pex,
-            _ => PeerSource::Discovery,
-        }
+        self.entries
+            .iter()
+            .find(|candidate| candidate.addr == addr)
+            .map_or(super::PeerSource::Discovery, |candidate| candidate.origin)
     }
 
     pub(super) fn eligible(&self, now: Instant) -> Vec<SocketAddrV4> {
