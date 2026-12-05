@@ -1,0 +1,223 @@
+//! `GET /engine`: a JSON summary of this engine for dashboards and monitoring.
+//!
+//! The static part (build, enabled features, read-only config summary) is built once from the
+//! resolved [`Config`] when the router is assembled. Each request adds only cheap live values:
+//! uptime, allocator counters, session counts and admission occupancy. It never awaits
+//! per-session stats, so it needs none of the scrape limits `/metrics` has.
+//!
+//! The config summary is an allowlist, never a filtered serialization of `Config`: secrets
+//! (proxy credentials, resolver and relay tokens, the SRT passphrase, AceStream identity ids)
+//! appear only as `*_set` booleans or counts, and file paths, support-source ids, broadcast
+//! source URLs and peer endpoints never appear at all.
+
+use crate::config::{CacheType, Config};
+use crate::http::host_guard::HostCheck;
+use crate::manager::StreamManager;
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Facts about the engine that do not change after startup.
+#[derive(Debug, Clone)]
+pub struct EngineSummary {
+    networks: Vec<String>,
+    features: Value,
+    config: Value,
+}
+
+impl EngineSummary {
+    /// Build the summary of `config`, deriving each feature flag the way the router and the
+    /// runtime decide whether to mount or start that feature.
+    pub fn from_config(config: &Config) -> Self {
+        let private = config.peer_policy.is_private();
+        let compat = config.experimental_ace_compat;
+        let audio = config.normalization_config();
+        let features = json!({
+            "compat": compat,
+            // The HLS-as-TS routes are mounted only inside the compat surface.
+            "hls_as_ts": compat && config.hls_as_ts,
+            "search": config.acestream_services.enabled && !private,
+            "cast": config.enable_cast,
+            "metrics": config.metrics,
+            "managed_hls": config.managed_hls,
+            "timeshift": config.hls_history.enabled(),
+            "audio_normalization": {
+                "enabled": audio.normalize,
+                "hls": config.hls_audio.normalize,
+                "live": config.live_audio_normalize,
+            },
+            // RTMP ingest and the `/broadcast` routes always run in the daemon.
+            "broadcasts": true,
+            "srt": config.srt.bind.is_some(),
+            "support_sources": !config.support_sources.is_empty(),
+            "seeding": config.enable_seeding,
+            "inbound": config.enable_inbound && !private,
+            "adopt_inbound": config.adopt_inbound && config.enable_inbound && !private,
+            "port_mapping": config.enable_port_mapping && config.enable_inbound && !private,
+            "broadcast_catalog_register": config.broadcast_catalog_register && !private,
+            "broadcast_key_names": config.broadcast_key_names,
+            "resolver_relay": config.relay.is_some(),
+        });
+        let summary = json!({
+            "listen": {
+                "http": config.bind.to_string(),
+                "rtmp": config.rtmp_bind.to_string(),
+                "srt": config.srt.bind.map(|bind| bind.to_string()),
+                "peer": config.peer_listen.to_string(),
+                "resolver_relay": config.relay.as_ref().map(|relay| relay.bind.to_string()),
+            },
+            "http": {
+                "host_check": match config.host_check {
+                    HostCheck::Default => "default",
+                    HostCheck::Strict => "strict",
+                },
+                "allowed_hosts_any": config.allowed_hosts.allows_any(),
+            },
+            "sessions": {
+                // Null means unlimited, as in `/streams` and `/server/api`.
+                "max_sessions": (config.max_sessions > 0).then_some(config.max_sessions),
+            },
+            "peers": {
+                "mode": if private { "private" } else { "public" },
+                "allowed_peer_count": config.peer_policy.endpoint_count(),
+                "max_unchoked": config.max_unchoked,
+                "max_inbound_peers": config.max_inbound_peers,
+                "max_inbound_per_stream": config.max_inbound_per_stream,
+                "port_map_backend": config.port_map_backend.to_string(),
+                "port_map_external_port": config.port_map_external_port,
+            },
+            "cache": {
+                "type": match config.cache_type {
+                    CacheType::Memory => "memory",
+                    CacheType::Disk => "disk",
+                },
+                "seed_store_bytes": config.seed_store_bytes,
+                "seed_retention_secs": config.seed_retention_secs,
+                "seed_ttl_secs": config.seed_ttl_secs,
+                "vod_disk_reserve_bytes": config.vod_disk_reserve_bytes,
+                "descriptor_fallback_entries": config.descriptor_fallback_entries,
+            },
+            "hls": {
+                "segment_duration_ms": config.hls.segment_duration_ms,
+                "window_segments": config.hls.window_segments,
+                "history_max_seconds": config.hls_history.max_seconds,
+                "history_max_bytes": config.hls_history.max_bytes,
+                "history_global_max_bytes": config.hls_history.global_max_bytes,
+            },
+            "proxy": {
+                "mode": config.proxy.mode.as_str(),
+                "endpoint_set": config.proxy.endpoint.is_some(),
+            },
+            "srt": {
+                "latency_ms": config.srt.latency_ms,
+                "max_connections": config.srt.max_connections,
+                "passphrase_set": config.srt.passphrase_file.is_some(),
+            },
+            "resolvers": {
+                "count": config.resolvers.resolvers.len(),
+                "attester_count": config.resolvers.attesters.len(),
+                "imported_bundle_count": config.resolvers.imported.len(),
+            },
+            "acestream_identity": config.acestream_identity.enabled,
+            "support_source_count": config.support_sources.iter().count(),
+            "broadcast_source_count": config.broadcast_sources.len(),
+            "broadcast_profile_count": config.broadcast_options.len(),
+            "private_descriptors_set": !config.private_descriptors.is_empty(),
+        });
+        Self {
+            networks: config.networks.clone(),
+            features,
+            config: summary,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SummaryState {
+    summary: Arc<EngineSummary>,
+    manager: Arc<StreamManager>,
+    started: Instant,
+}
+
+/// Add `GET /engine` to `app`. Mount it before `metrics::instrument` (so its requests are
+/// counted) and before the host guard layer (so it sits behind it like every other route).
+pub fn mount(app: Router, summary: EngineSummary, manager: Arc<StreamManager>) -> Router {
+    let state = SummaryState {
+        summary: Arc::new(summary),
+        manager,
+        started: Instant::now(),
+    };
+    app.route("/engine", get(engine).with_state(state))
+}
+
+async fn engine(State(state): State<SummaryState>) -> Json<Value> {
+    let (occupied, max) = state.manager.admission_status();
+    let sessions = state.manager.list().await;
+    let viewers: u64 = sessions.iter().map(|(_, _, viewers, _)| *viewers).sum();
+    let summary = &state.summary;
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": build_json(),
+        "uptime_seconds": state.started.elapsed().as_secs(),
+        "memory": memory_json(),
+        "networks": summary.networks,
+        "sessions": {
+            "active_sessions": sessions.len(),
+            "viewers": viewers,
+            "occupied_sessions": occupied,
+            "max_sessions": max,
+        },
+        "features": summary.features,
+        "config": summary.config,
+    }))
+}
+
+fn build_json() -> Value {
+    json!({
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "debug": cfg!(debug_assertions),
+        "srt_support": cfg!(feature = "srt"),
+        "allocator": allocator_name(),
+    })
+}
+
+#[cfg(all(
+    not(target_env = "msvc"),
+    not(target_os = "android"),
+    target_pointer_width = "64"
+))]
+fn allocator_name() -> &'static str {
+    "jemalloc"
+}
+
+#[cfg(not(all(
+    not(target_env = "msvc"),
+    not(target_os = "android"),
+    target_pointer_width = "64"
+)))]
+fn allocator_name() -> &'static str {
+    "system"
+}
+
+/// Allocator counters in the `/debug/memstats` shape: a failed read is `null`, not `0`.
+fn memory_json() -> Value {
+    let allocator = allocator_name();
+    let mut memory = json!({ "allocator": allocator });
+    if allocator == "jemalloc" {
+        let stats = crate::metrics::allocator_stats();
+        for kind in ["allocated", "active", "resident", "retained", "mapped"] {
+            memory[kind] = stats
+                .iter()
+                .find(|(name, _)| *name == kind)
+                .map_or(Value::Null, |(_, value)| json!(value));
+        }
+    }
+    memory
+}
+
+#[cfg(test)]
+mod tests;
