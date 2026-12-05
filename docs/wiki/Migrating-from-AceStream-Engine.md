@@ -27,8 +27,10 @@ handshake and work with compat off.
 
 ## What's different
 
-- **No premium or encrypted content**, accounts, subscriptions, web UI, remote control,
-  channel lists or EPG. These are permanent non-goals.
+- **No premium or encrypted content**, accounts, subscriptions, remote control, channel lists
+  or EPG. These are permanent non-goals.
+- **No built-in web UI.** The engine is headless. A separate web [Dashboard](Dashboard) is
+  under construction; it uses the native API, not the original engine's web UI routes.
 - **Search needs a separate opt-in.** [Service-backed stream-name search](Stream-Search)
   needs no operator API key. It uses external HTTP services.
   HTTP compatibility alone does not enable it. Older clients that need

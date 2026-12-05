@@ -40,6 +40,7 @@
 - [Routers and Small Devices](Routers-and-Small-Devices)
 - [Migrating from AceStream Engine](Migrating-from-AceStream-Engine)
 - [Support Sources and Operations](Support-Sources-and-Operations)
+- [Dashboard](Dashboard) (upcoming)
 - [Troubleshooting](Troubleshooting)
 - [Releases and Versions](Releases-and-Versions)
 
