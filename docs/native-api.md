@@ -69,6 +69,7 @@ outpace broadcast sports --public-host stream.example
 | `PUT /broadcast/<name>/source` | `202 application/json` | Attaches one managed HTTP(S) MPEG-TS source; returns `name`, `content_id`, `infohash`, `source`. Acceptance is independent of upstream health. |
 | `GET /broadcast/<name>/source` | `200 application/json` | Returns exactly `name`, `source`; never creates a broadcast. |
 | `DELETE /broadcast/<name>/source` | `204` | Cancels/joins the source only, retaining identity/store/announcements. Detached or unknown is idempotent. |
+| `GET /broadcasts` | `200 application/json` | Returns `{"broadcasts":[...]}` ordered by name; each item has `name`, `content_id`, `infohash`, `catalog_content_id`, `key_name`, `state` (`ingesting`/`idle`), `ingest` (`http_put`, `rtmp`, `srt`, `pull` or `null`), `source` (as `GET /broadcast/<name>/source`, never the URL, or `null`) and `catalog` (`off`, `pending`, `registered`, `disabled`). `404 broadcasts_disabled` when broadcasting is off. |
 | `GET /broadcast/<name>` | `200 application/octet-stream` | Returns the broadcast transport descriptor; `404` until minted. |
 | `DELETE /broadcast/<name>` | `204` | Stops ingress/announcements and deletes identity after persistence settles; unknown names are idempotent. Names must be 1–64 ASCII letters, digits, `.`, `_`, or `-`, excluding `.` and `..`. |
 | `GET /support` | `200 application/json` array | Declared [support sources](support-operation.md) and their desired/observed state; never selectors. An unconfigured daemon returns `[]`. |
