@@ -75,6 +75,8 @@ pub mod support_control;
 pub(crate) mod test_dir;
 #[cfg(test)]
 pub(crate) mod test_media;
+#[cfg(test)]
+pub(crate) mod test_url;
 pub mod testprovider;
 pub mod transport_url;
 pub mod vod_select;
