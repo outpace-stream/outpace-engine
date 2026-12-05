@@ -226,13 +226,16 @@ with or without `.ts` or `.m3u8`) and answers within about half a second with th
   quickly: `503` with `code` `capacity` when the [session cap](Configuration#limits-and-admission)
   is reached, `422` for protected or unresolvable content, `404` for an unknown network. A
   failure after the `202` shows up on the status route with `"phase": "failed"`.
+- `409` with `{"error": {"code": "origin_hls"}}` when the id turns out to be an HLS origin
+  rather than a swarm. Nothing is started: play it with `GET`, which redirects to the origin.
 
 A started stream counts against the session cap like any other and does not show up as a viewer
 (`clients` stays `0`). Outpace keeps it for **60 seconds** after it starts, or after the latest
-`POST` for it, whichever is later. If a player, HLS client or lease joins by then, the stream
-keeps running under the usual rules and stops 30 seconds after the last one leaves. If nobody
-joins, it stops when the 60 seconds are up and its status reports `"reason": "idle"`. Send the
-`POST` again to keep a stream warm for longer; repeating it never starts a second copy.
+`POST` for it, whichever is later. After that, the stream keeps running while a player, HLS
+client or lease is attached, and stops once nobody is; a stream nobody joined stops when the
+60 seconds are up and its status reports `"reason": "idle"`. Send the `POST` again to keep a
+stream warm for longer; repeating it never starts a second copy, and a `POST` after the stream
+was stopped starts it again.
 
 A request from a web page on another site (an `Origin` header that doesn't match the `Host`)
 is refused with `403` and `{"error": {"code": "cross_origin"}}`, so a page you happen to open

@@ -10,10 +10,20 @@ async fn bounded(test: impl std::future::Future<Output = ()>) {
         .expect("test timed out");
 }
 
+/// What every open of the test provider does after its gate.
+#[derive(Clone, Copy)]
+enum Outcome {
+    Play,
+    Fail,
+    /// Resolves to an HLS origin instead of a swarm.
+    Origin,
+}
+
 /// Counts opens; with `release`, every open waits for it first.
 struct GatedProvider {
     opens: Arc<AtomicUsize>,
     release: Option<Arc<tokio::sync::Notify>>,
+    outcome: Outcome,
 }
 
 #[async_trait]
@@ -26,6 +36,18 @@ impl StreamProvider for GatedProvider {
         self.opens.fetch_add(1, Ordering::SeqCst);
         if let Some(release) = &self.release {
             release.notified().await;
+        }
+        match self.outcome {
+            Outcome::Play => {}
+            Outcome::Fail => return Err(ProviderError::NoPeers("synthetic".into())),
+            Outcome::Origin => {
+                return Err(ProviderError::DirectHls(Box::new(
+                    ace_swarm::resolve::HlsOrigin {
+                        manifest_url: "https://cdn.example.test/master.m3u8".into(),
+                        metadata: StreamMetadata::default(),
+                    },
+                )))
+            }
         }
         // Replays the fixture once, then waits: no timer keeps paused time busy.
         Ok(Box::new(FixtureSource { pos: 0 }))
@@ -40,12 +62,17 @@ struct Started {
 }
 
 fn started_state(gated: bool, max_sessions: usize) -> Started {
+    started_state_with(gated, max_sessions, Outcome::Play)
+}
+
+fn started_state_with(gated: bool, max_sessions: usize, outcome: Outcome) -> Started {
     let opens = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(tokio::sync::Notify::new());
     let mut registry = ProviderRegistry::new();
     registry.register(Arc::new(GatedProvider {
         opens: opens.clone(),
         release: gated.then(|| release.clone()),
+        outcome,
     }));
     let mut state = fixture_state(0);
     state.manager = StreamManager::with_session_limit(registry, max_sessions);
@@ -303,4 +330,81 @@ async fn post_rejects_a_malformed_selector() {
     let response = post(&app, "/streams/ace/ih:nothex").await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(started.opens.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn post_right_after_delete_starts_the_stream_again() {
+    bounded(async {
+        let started = started_state(false, 0);
+        assert_eq!(
+            post(&started.app, "/streams/fix/chan").await.status(),
+            StatusCode::OK
+        );
+        let first = started.state.manager.get("fix", "chan").await.unwrap();
+        let deleted = started
+            .app
+            .clone()
+            .oneshot(
+                Request::delete("/streams/fix/chan")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+        // The old hold is still registered until its holder notices; it must not swallow this.
+        let again = post(&started.app, "/streams/fix/chan").await;
+        assert_eq!(again.status(), StatusCode::OK);
+        let body = response_json(again).await;
+        assert_ne!(body["phase"], "ended", "not the stopped session's record");
+        assert_eq!(body["reason"], serde_json::Value::Null);
+        let second = started.state.manager.get("fix", "chan").await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second), "a new session");
+        assert_eq!(second.support_pin_count(), 1);
+        assert_eq!(started.opens.load(Ordering::SeqCst), 2);
+        assert!(started.state.manager.shutdown().await);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_after_the_202_shows_on_the_status_route() {
+    bounded(async {
+        let started = started_state_with(true, 0, Outcome::Fail);
+        let response = post(&started.app, "/streams/fix/chan").await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        started.release.notify_one();
+        let mut status = serde_json::Value::Null;
+        for _ in 0..1000 {
+            status = status_json(&started.app, "chan").await;
+            if status["phase"] == "failed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(status["phase"], "failed");
+        assert_eq!(status["error"]["code"], "no_peers");
+        assert!(started.state.manager.get("fix", "chan").await.is_none());
+        assert!(started.state.manager.shutdown().await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_origin_hls_source_answers_409_without_a_redirect() {
+    bounded(async {
+        let started = started_state_with(false, 0, Outcome::Origin);
+        let response = post(&started.app, "/streams/fix/chan").await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(response.headers().get(header::LOCATION).is_none());
+        let body = response_json(response).await;
+        assert_eq!(body["error"]["code"], "origin_hls");
+        assert!(started.state.manager.get("fix", "chan").await.is_none());
+        // GET keeps its handoff.
+        let get = send_get(&started.app, "/streams/fix/chan").await;
+        assert_eq!(get.status(), StatusCode::FOUND);
+        assert!(started.state.manager.shutdown().await);
+    })
+    .await;
 }

@@ -91,11 +91,12 @@ pub(super) async fn delete_stream(
 /// their typed error; a start still resolving or connecting answers `202` with its phase.
 const START_RESPONSE_WAIT: Duration = Duration::from_millis(500);
 
-/// `POST /streams/{network}/{id}` — start (or keep warm) a stream with no viewer attached
+/// `POST /streams/{network}/{id}`: start (or keep warm) a stream with no viewer attached
 /// (issue #703). Takes the same `{id}` selectors as `GET`, including a `.ts`/`.m3u8` suffix.
 /// Answers with the status-route body: `200` when the session is running, `202` while it is
 /// still starting, or the typed start failure of a `GET` (`503` capacity with Retry-After,
-/// `422`, `404`). The stream stops [`WARM_HOLD`](crate::manager::WARM_HOLD) after it started,
+/// `422`, `404`). A source that turns out to be an HLS origin answers `409 origin_hls`: unlike
+/// `GET` it is not redirected and no managed relay lease is opened. The stream stops [`WARM_HOLD`](crate::manager::WARM_HOLD) after it started,
 /// or after the latest `POST`, unless a viewer has joined by then. A cross-site browser
 /// request (an `Origin` other than the `Host`) gets `403 cross_origin`.
 pub(super) async fn start_stream(
@@ -125,6 +126,18 @@ pub(super) async fn start_stream(
     if let crate::manager::WarmStart::Started(outcome) = s.manager.start_warm(&network, &id) {
         let settled = tokio::time::timeout(START_RESPONSE_WAIT, outcome).await;
         if let Ok(Ok(Err(error))) = settled {
+            if matches!(error, ProviderError::DirectHls(_)) {
+                // GET hands this off with a redirect, possibly through a relay lease; a POST
+                // starts nothing of the kind.
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": {
+                        "code": "origin_hls",
+                        "message": "this stream is served by an HLS origin; play it with GET",
+                    }})),
+                )
+                    .into_response();
+            }
             return stream_start_error(&s, error).await;
         }
     }

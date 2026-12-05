@@ -31,6 +31,8 @@ pub(super) struct WarmHolds {
 struct WarmHold {
     generation: u64,
     deadline: TokioInstant,
+    /// The held session, once the start succeeded.
+    session: Option<Weak<StreamSession>>,
     /// Dropping this (shutdown) ends the holder task and its pin.
     _cancel: watch::Sender<()>,
 }
@@ -43,16 +45,32 @@ pub enum WarmStart {
     Started(oneshot::Receiver<Result<(), ProviderError>>),
 }
 
+impl WarmHold {
+    /// The held session was stopped or has finished, so this hold keeps nothing running.
+    fn finished(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| {
+            session.upgrade().is_none_or(|session| {
+                session.cancellation_requested() || *session.completion_receiver().borrow()
+            })
+        })
+    }
+}
+
 impl WarmHolds {
-    /// Move `generation`'s deadline to at least `deadline`. `false` when that hold is gone.
-    fn extend(&self, key: &StreamKey, generation: u64, deadline: TokioInstant) -> bool {
+    /// Record `generation`'s started session and move its deadline to at least `deadline`.
+    fn attach(
+        &self,
+        key: &StreamKey,
+        generation: u64,
+        session: &Arc<StreamSession>,
+        deadline: TokioInstant,
+    ) {
         let mut holds = self.holds.lock().unwrap();
-        match holds.get_mut(key) {
-            Some(hold) if hold.generation == generation => {
+        if let Some(hold) = holds.get_mut(key) {
+            if hold.generation == generation {
+                hold.session = Some(Arc::downgrade(session));
                 hold.deadline = hold.deadline.max(deadline);
-                true
             }
-            _ => false,
         }
     }
 
@@ -89,19 +107,44 @@ impl WarmHolds {
     }
 }
 
+/// Removes its generation's hold when the holder task exits, however it exits. A no-op once
+/// the hold was taken, replaced or cleared.
+struct HoldGuard {
+    manager: Weak<StreamManager>,
+    key: StreamKey,
+    generation: u64,
+}
+
+impl Drop for HoldGuard {
+    fn drop(&mut self) {
+        if let Some(manager) = self.manager.upgrade() {
+            manager
+                .warm
+                .take(&self.key, self.generation, TokioInstant::now(), true);
+        }
+    }
+}
+
 impl StreamManager {
     /// Start `(network, id)` with no viewer, or refresh the hold of one already warming. The
-    /// start runs in a background task that owns the hold, so it outlives the request.
+    /// start runs in a background task that owns the hold, so it outlives the request. A hold
+    /// whose session already finished (stopped, or ended before its holder noticed) is
+    /// replaced by a new one, so a request right after a stop starts the stream again.
     pub fn start_warm(self: &Arc<Self>, network: &str, id: &str) -> WarmStart {
         let id = self.canonical_id(network, id).into_owned();
         let key: StreamKey = (network.to_owned(), id);
         let now = TokioInstant::now();
         let (cancel, cancelled) = watch::channel(());
-        let generation = {
+        let (generation, replaced) = {
             let mut holds = self.warm.holds.lock().unwrap();
+            let mut replaced = None;
             if let Some(hold) = holds.get_mut(&key) {
-                hold.deadline = hold.deadline.max(now + WARM_HOLD);
-                return WarmStart::Refreshed;
+                if !hold.finished() {
+                    hold.deadline = hold.deadline.max(now + WARM_HOLD);
+                    return WarmStart::Refreshed;
+                }
+                // Dropping the old hold's cancel sender ends its holder.
+                replaced = holds.remove(&key);
             }
             let generation = self.warm.generation.fetch_add(1, Ordering::Relaxed);
             holds.insert(
@@ -109,11 +152,13 @@ impl StreamManager {
                 WarmHold {
                     generation,
                     deadline: now + WARM_HOLD,
+                    session: None,
                     _cancel: cancel,
                 },
             );
-            generation
+            (generation, replaced)
         };
+        drop(replaced);
         let (outcome, receiver) = oneshot::channel();
         tokio::spawn(self.clone().hold_warm(key, generation, cancelled, outcome));
         WarmStart::Started(receiver)
@@ -126,16 +171,22 @@ impl StreamManager {
         mut cancelled: watch::Receiver<()>,
         outcome: oneshot::Sender<Result<(), ProviderError>>,
     ) {
+        let manager = Arc::downgrade(&self);
+        let _guard = HoldGuard {
+            manager: manager.clone(),
+            key: key.clone(),
+            generation,
+        };
         let started = tokio::select! {
             biased;
-            // Shutdown dropped the hold: an owned start still settles on its own.
+            // Shutdown or a replacement dropped the hold: an owned start still settles on its own.
             _ = cancelled.changed() => return,
             started = self.acquire_support(&key.0, &key.1) => started,
         };
         let pin = match started {
             Ok(pin) => pin,
             Err(error) => {
-                self.warm.take(&key, generation, TokioInstant::now(), true);
+                // The guard removes the hold, so the next request starts afresh.
                 let _ = outcome.send(Err(error));
                 return;
             }
@@ -143,9 +194,12 @@ impl StreamManager {
         let _ = outcome.send(Ok(()));
         crate::alog!("[manager] warm hold started: network={}", key.0);
         // The hold counts from when the stream is up, not only from the request.
-        self.warm
-            .extend(&key, generation, TokioInstant::now() + WARM_HOLD);
-        let manager = Arc::downgrade(&self);
+        self.warm.attach(
+            &key,
+            generation,
+            pin.session(),
+            TokioInstant::now() + WARM_HOLD,
+        );
         drop(self);
         let mut completion = pin.session().completion_receiver();
         loop {
@@ -153,19 +207,14 @@ impl StreamManager {
                 .upgrade()
                 .and_then(|manager| manager.warm.deadline(&key, generation))
             else {
-                // Shutdown cleared the hold; it stops the session itself.
+                // Shutdown cleared the hold, or a new one replaced it.
                 return;
             };
             tokio::select! {
                 biased;
                 _ = cancelled.changed() => return,
                 // The session ended (stopped or its source finished): nothing left to hold.
-                _ = wait_cleanup(&mut completion) => {
-                    if let Some(manager) = manager.upgrade() {
-                        manager.warm.take(&key, generation, TokioInstant::now(), true);
-                    }
-                    return;
-                }
+                _ = wait_cleanup(&mut completion) => return,
                 _ = tokio::time::sleep_until(deadline) => {}
             }
             let Some(strong) = manager.upgrade() else {
