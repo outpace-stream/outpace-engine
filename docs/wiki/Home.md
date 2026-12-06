@@ -28,6 +28,18 @@ Stream.
 
 New here? Start with the [FAQ](FAQ) or [Getting Started](Getting-Started).
 
+## Lawful use and content responsibility
+
+The Outpace project provides open-source software for fast, efficient peer-to-peer streaming.
+Users and operators are responsible for the content they access, stream, broadcast, or share
+using Outpace. Seeding is enabled by default, so playback can upload stream data to other
+peers. Follow applicable law and obtain any permissions required for your use, including
+any redistribution to peers.
+
+The Outpace project does not encourage or condone piracy or copyright infringement. To the
+extent permitted by applicable law, the maintainers disclaim responsibility for third-party
+content streamed, broadcast, or shared using Outpace.
+
 ## What Outpace does
 
 - **Plays public AceStream content.** Give it a content id, a transport-file URL, an infohash or

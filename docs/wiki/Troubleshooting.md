@@ -209,11 +209,11 @@ curl "http://127.0.0.1:6878/streams/ace/${CONTENT_ID:?set a content id}/status"
 
 ## The catalog is blocked or unreachable
 
-Some networks block the AceStream catalog hosts, for example some ISPs during football
-matches. The swarm's peers are often still reachable. Outpace keeps the last good descriptor
-of each content id it has played (see
-[Last-known-good descriptors](Configuration#last-known-good-descriptors)), so a channel that
-played before can still start:
+An AceStream catalog lookup can fail because of an outage or network filtering. The swarm's
+peers may still be reachable. Outpace keeps the last good descriptor for each content id it
+has played (see [Last-known-good descriptors](Configuration#last-known-good-descriptors)).
+When troubleshooting a stream you are authorized to use, check whether Outpace reused a
+saved descriptor:
 
 - Look for `[resolve] catalog unreachable; using the last-known-good descriptor stored <N>m
   ago` in the log. That start used the saved copy.
@@ -226,12 +226,9 @@ played before can still start:
 - A content id that never played on this daemon, or whose saved copy is older than 30
   days, can't fall back. It fails with `network`.
 - The saved copy only helps if the swarm still uses the same infohash. If the start then
-  stays in `connecting`, the channel has probably moved to a new swarm. Only a fresh catalog
-  answer can fix that: try a VPN or `OUTPACE_PROXY` for the catalog requests (see
-  [Outbound Proxy](Outbound-Proxy)), or, from v1.5.0, list catalog endpoints your network
-  can reach in [`OUTPACE_CATALOG_HOSTS`](Configuration#catalog-hosts). The list replaces the
-  built-in hosts: put your endpoint first, and add the built-in hosts after it if you want
-  them as backups.
+  stays in `connecting`, the channel may have moved to a new swarm and need a fresh
+  descriptor. See [Catalog hosts](Configuration#catalog-hosts) and [Resolvers](Resolvers)
+  for descriptor sources you can configure.
 - An error status from every catalog host (such as `403` or `503`) counts as an outage and
   falls back. A status `200` page with invalid catalog data counts as a rejection. For live
   lookups, Outpace also tries other hosts after an authenticated malformed descriptor or a
@@ -241,13 +238,13 @@ played before can still start:
 - Keep the data directory on persistent storage (the container's `/var/lib/outpace` volume),
   or the saved descriptors are lost at each restart.
 
-(from v1.5.0) To prepare a machine before a block, or to help one already behind it, share
-descriptors with a [bundle](Resolvers#bundles):
+(from v1.5.0) You can transfer descriptors for streams you are authorized to use with a
+[bundle](Resolvers#bundles):
 
 1. On a machine that played the channels recently with a working catalog, run
    `outpace descriptors export --sign-key bundle.key --out channels.resolver-bundle`.
    Note the public key it prints.
-2. Copy the file to the blocked machine and run
+2. Copy the file to the destination machine and run
    `outpace descriptors import channels.resolver-bundle --signer <that key>`, then restart
    `outpace serve`.
 3. Start the channel. `[bundle] source=N file=1 answered:` in the log and
@@ -259,6 +256,16 @@ helps while its swarms keep the same infohash, and its content ids answer for at
 days after it was made; export a fresh one when channels stop connecting. If the import says
 the bundle from this signer already imported is newer, you copied an older export: use the
 newer file, or pass `--force` if you really mean to go back.
+
+### LaLiga IP blocking in Spain
+
+Some Spanish internet providers block IP addresses under judgment 310/2024 of Barcelona's
+Commercial Court No. 6, issued on 18 December 2024. During LaLiga match windows, blocks can
+also affect unrelated services that share those IP addresses. If an authorized source becomes
+unreachable, record the affected hostname, time, ISP, and error, then contact your ISP or the
+source operator to confirm the cause.
+[Spanish government response to Congress](https://www.congreso.es/l15p/e7/e_0073172_n_000.pdf) ·
+[OONI network measurements](https://ooni.org/post/2026-laliga-collateral)
 
 ## No peers, or discovery fails
 
