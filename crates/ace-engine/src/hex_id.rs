@@ -15,6 +15,17 @@ pub(crate) fn normalize_hex40(id: &str) -> Option<String> {
     is_hex40(id).then(|| id.to_ascii_lowercase())
 }
 
+/// Public native identifiers must round-trip through the native selector, including ids
+/// originating in compat sessions whose internal infohash key has no prefix.
+pub(crate) fn native_public_stream_id<'a>(network: &str, id: &'a str) -> std::borrow::Cow<'a, str> {
+    if network == "ace" {
+        if let Some(hex) = normalize_hex40(id) {
+            return std::borrow::Cow::Owned(format!("ih:{hex}"));
+        }
+    }
+    std::borrow::Cow::Borrowed(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

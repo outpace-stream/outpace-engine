@@ -12,16 +12,26 @@ pub(super) async fn list_streams(State(s): State<AppState>) -> Json<serde_json::
         .await
         .into_iter()
         .map(|(network, id, clients, metadata)| {
-            json!({
-                "network": network,
-                "id": native_public_stream_id(&network, &id),
-                "clients": clients.count,
-                "client_list": client_list_json(&clients),
-                "metadata": stream_metadata_json(&metadata),
-            })
+            stream_list_entry(&network, &id, &clients, &metadata)
         })
         .collect();
     Json(json!({ "streams": streams }))
+}
+
+/// One `/streams` entry; the event feed's snapshot extends the same object.
+pub(super) fn stream_list_entry(
+    network: &str,
+    id: &str,
+    clients: &crate::session::ClientSnapshot,
+    metadata: &StreamMetadata,
+) -> serde_json::Value {
+    json!({
+        "network": network,
+        "id": native_public_stream_id(network, id),
+        "clients": clients.count,
+        "client_list": client_list_json(clients),
+        "metadata": stream_metadata_json(metadata),
+    })
 }
 
 /// Normalize native Ace selectors once, before any session lookup. Provider-facing bare
@@ -53,16 +63,7 @@ pub(super) fn native_stream_id<'a>(
     })
 }
 
-/// Public native identifiers must round-trip through the native selector, including ids
-/// originating in compat sessions whose internal infohash key has no prefix.
-pub(super) fn native_public_stream_id<'a>(network: &str, id: &'a str) -> Cow<'a, str> {
-    if network == "ace" {
-        if let Some(hex) = normalize_hex40(id) {
-            return Cow::Owned(format!("ih:{hex}"));
-        }
-    }
-    Cow::Borrowed(id)
-}
+pub(super) use crate::hex_id::native_public_stream_id;
 
 /// `DELETE /streams/{network}/{id}` — force-stop a running session (admin). 204 if it was
 /// running, 404 if absent, or 500 when owned cleanup cannot be confirmed. The `{id}` may carry a `.ts`/`.m3u8` suffix (mirroring the GET
@@ -178,18 +179,47 @@ pub(super) async fn stream_status(
         Ok(id) => id,
         Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
     };
+    match status_body(&s.manager, &network, &id).await {
+        Some(body) => Json(body).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// The `/status` body of `(network, id)` (a native id), or `None` for a `404`. The event feed
+/// sends the same object for each stream a subscriber asked for.
+pub(super) async fn status_body(
+    manager: &StreamManager,
+    network: &str,
+    id: &str,
+) -> Option<serde_json::Value> {
     // Read the attempt record before the session map: a successful start inserts its session
     // before it removes its record, so this order never misses both mid-handoff.
-    let attempt = s.manager.start_status(&network, &id);
-    match s.manager.get(&network, &id).await {
+    let attempt = manager.start_status(network, id);
+    let session = manager.get(network, id).await;
+    status_of(manager, network, id, attempt, session).await
+}
+
+/// [`status_body`] from an attempt record and a session already looked up, in that order.
+pub(super) async fn status_of(
+    manager: &StreamManager,
+    network: &str,
+    id: &str,
+    attempt: Option<crate::start_status::AttemptStatus>,
+    session: Option<Arc<crate::session::StreamSession>>,
+) -> Option<serde_json::Value> {
+    match session {
         Some(session) => {
             let stats = session.stats().await;
             let (phase, error) = session_phase(&session, &stats);
             let idle = session.output_idle();
             let clients = session.client_snapshot();
-            Json(json!({
+            let mut outputs = clients.outputs;
+            if manager.hls_in_use(network, id).await {
+                outputs.insert(crate::session::Output::Hls);
+            }
+            Some(json!({
                 "network": network,
-                "id": native_public_stream_id(&network, &id),
+                "id": native_public_stream_id(network, id),
                 "phase": phase.as_str(),
                 "error": error.as_ref().map(StartError::to_json),
                 "reason": (phase == StartPhase::Ended).then_some(EndReason::SourceEnded.as_str()),
@@ -197,11 +227,14 @@ pub(super) async fn stream_status(
                 "stalled": output_stalled(phase, idle),
                 "clients": clients.count,
                 "client_list": client_list_json(&clients),
-                "occupied_sessions": s.manager.admission_status().0,
-                "max_sessions": s.manager.admission_status().1,
+                "occupied_sessions": manager.admission_status().0,
+                "max_sessions": manager.admission_status().1,
                 "peers": stats.peers,
                 "network_path": ace_swarm::proxy::path(),
                 "bitrate": stats.bitrate,
+                "download_bps": stats.download_rate.saturating_mul(8),
+                "upload_bps": stats.upload_rate.saturating_mul(8),
+                "outputs": outputs_json(outputs),
                 "livepos": native_live_position_json(stats.livepos.as_ref()),
                 "lag": live_lag_json(stats.livepos.as_ref()),
                 "recovery": stats.recovery,
@@ -216,14 +249,15 @@ pub(super) async fn stream_status(
                     "saved_age_s": resolution.saved_age_secs,
                 })),
             }))
-            .into_response()
         }
         // Retirement records a session's end under the map lock, so a missed session whose
         // record was not there before the lookup has one now.
-        None => match attempt.or_else(|| s.manager.start_status(&network, &id)) {
-            Some(attempt) => Json(json!({
+        None => attempt
+            .or_else(|| manager.start_status(network, id))
+            .map(|attempt| {
+                json!({
                 "network": network,
-                "id": native_public_stream_id(&network, &id),
+                "id": native_public_stream_id(network, id),
                 "phase": attempt.phase().as_str(),
                 "error": attempt.error().map(StartError::to_json),
                 "reason": attempt.end_reason().map(EndReason::as_str),
@@ -233,11 +267,17 @@ pub(super) async fn stream_status(
                 "client_list": [],
                 "peers": 0,
                 "network_path": ace_swarm::proxy::path(),
-            }))
-            .into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
-        },
+                "download_bps": 0,
+                "upload_bps": 0,
+                "outputs": [],
+                })
+            }),
     }
+}
+
+/// The outputs in use, in a fixed order.
+pub(super) fn outputs_json(outputs: crate::session::Outputs) -> serde_json::Value {
+    outputs.iter().map(crate::session::Output::as_str).collect()
 }
 
 /// `GET /streams/{network}/{id}/peers`: one row per connected upstream peer of a running
@@ -340,7 +380,7 @@ fn piece_window_json(
     })
 }
 
-fn peer_json(row: &crate::provider::PeerStatsRow) -> serde_json::Value {
+pub(super) fn peer_json(row: &crate::provider::PeerStatsRow) -> serde_json::Value {
     use ace_swarm::live_session::{PeerDirection, PeerSource};
     let peer = &row.peer;
     json!({
@@ -382,7 +422,7 @@ fn peer_json(row: &crate::provider::PeerStatsRow) -> serde_json::Value {
 
 /// A playing session whose source is still open but has published nothing for
 /// [`OUTPUT_STALL_AFTER`] (for example when every upstream peer is gone).
-fn output_stalled(phase: StartPhase, idle: Option<Duration>) -> bool {
+pub(super) fn output_stalled(phase: StartPhase, idle: Option<Duration>) -> bool {
     phase == StartPhase::Playing && idle.is_some_and(|idle| idle >= OUTPUT_STALL_AFTER)
 }
 
@@ -391,7 +431,7 @@ fn output_stalled(phase: StartPhase, idle: Option<Duration>) -> bool {
 /// the session, `buffering` while connected peers have not produced output yet, `connecting`
 /// before any peer connects. A normalization failure after output started reports `playing`
 /// until the source ends.
-fn session_phase(
+pub(super) fn session_phase(
     session: &StreamSession,
     stats: &crate::provider::SourceStats,
 ) -> (StartPhase, Option<StartError>) {

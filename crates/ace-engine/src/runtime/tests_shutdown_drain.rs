@@ -165,3 +165,71 @@ async fn shutdown_finishes_with_open_compatibility_provider_response() {
     shutdown_with_open_stream("/ace/getstream?infohash=0123456789abcdef0123456789abcdef01234567")
         .await;
 }
+
+#[tokio::test]
+async fn shutdown_finishes_with_an_open_unread_event_feed() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = TestDirectory(
+                std::env::temp_dir()
+                    .join(format!("outpace-feed-shutdown-{}", rand::random::<u64>())),
+            );
+            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = probe.local_addr().unwrap();
+            let runtime = build_runtime(
+                Config {
+                    bind: address,
+                    rtmp_bind: "127.0.0.1:0".parse().unwrap(),
+                    data_dir: dir.0.clone(),
+                    networks: vec![],
+                    enable_inbound: false,
+                    seed_ttl_secs: 0,
+                    ..Config::default()
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+            let (stop, stopped) = oneshot::channel();
+            drop(probe);
+            let serving = tokio::task::spawn_local(async move {
+                serve_http_until(runtime, async move {
+                    let _ = stopped.await;
+                })
+                .await
+                .map_err(|error| error.to_string())
+            });
+            let mut client = timeout(Duration::from_secs(5), async {
+                loop {
+                    match TcpStream::connect(address).await {
+                        Ok(client) => break client,
+                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(error) => panic!("local HTTP connection failed: {error}"),
+                    }
+                }
+            })
+            .await
+            .expect("the runtime must start its HTTP listener");
+            client
+                .write_all(format!("GET /events HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            // Let the feed start and queue a few snapshots the client never reads.
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            stop.send(()).unwrap();
+            timeout(Duration::from_secs(5), serving)
+                .await
+                .expect("an open event feed must not hold the HTTP drain")
+                .unwrap()
+                .unwrap();
+            let mut response = Vec::new();
+            timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+                .await
+                .expect("shutdown must end the feed response")
+                .unwrap();
+            assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        })
+        .await;
+}

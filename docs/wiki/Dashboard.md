@@ -33,7 +33,7 @@ see [Configuration](Configuration).
 ## How it reaches engines
 
 The browser only ever talks to the dashboard. The dashboard's server forwards API calls, the
-live event feed and browser video to the engines listed in its config file, and only to native
+[live event feed](Event-Feed) and browser video to the engines listed in its config file, and only to native
 engine routes. So:
 
 - engine URLs can be Docker service names such as `http://outpace:6878`, and the engine can stay

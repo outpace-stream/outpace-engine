@@ -47,6 +47,7 @@ mod broadcast;
 mod broadcast_source;
 mod cast;
 mod compat;
+pub mod events;
 mod hls_as_ts;
 pub mod host_guard;
 mod origin_history;
@@ -119,7 +120,13 @@ fn client_list_json(snapshot: &crate::session::ClientSnapshot) -> serde_json::Va
     snapshot
         .clients
         .iter()
-        .map(|client| json!({ "address": client.address, "since": client.since }))
+        .map(|client| {
+            json!({
+                "address": client.address,
+                "since": client.since,
+                "output": client.output.as_str(),
+            })
+        })
         .collect()
 }
 
