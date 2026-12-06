@@ -30,7 +30,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
@@ -167,6 +167,65 @@ impl fmt::Display for PortMapError {
 
 impl std::error::Error for PortMapError {}
 
+impl PortMapError {
+    /// A stable, address-free kind for status reporting. The `Display` text can carry the
+    /// gateway's control URL or LAN address, so only this code leaves the process.
+    pub fn code(&self) -> &'static str {
+        match self {
+            PortMapError::Upnp(_) => "upnp",
+            PortMapError::NatPmp(_) => "natpmp",
+            PortMapError::NoGateway(_) => "no_gateway",
+            PortMapError::InvalidPort(_) => "invalid_port",
+        }
+    }
+}
+
+/// Where the background mapping task is in its life cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PortMapState {
+    /// Gateway discovery and the first mapping request are in progress.
+    #[default]
+    Probing,
+    /// A mapping is in place and being renewed.
+    Mapped,
+    /// Every backend failed; the daemon runs unmapped.
+    Failed,
+    /// Renewals kept failing until the granted lease ran out; the endpoint was withdrawn.
+    Expired,
+}
+
+impl PortMapState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PortMapState::Probing => "probing",
+            PortMapState::Mapped => "mapped",
+            PortMapState::Failed => "failed",
+            PortMapState::Expired => "expired",
+        }
+    }
+}
+
+/// A snapshot of the mapping task for status reporting, published on a [`watch`] channel
+/// only when it changes (spawn, map, renew, failure, expiry), so reading it costs a brief
+/// read lock and a clone of a few words, and never touches the gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortMapStatus {
+    pub state: PortMapState,
+    /// `"upnp"`, `"natpmp"` or `"pcp"` once a mapping exists.
+    pub protocol: Option<&'static str>,
+    /// Our external IP as the gateway reports it (NAT-PMP proper reports none).
+    pub external_ip: Option<IpAddr>,
+    pub external_port: Option<u16>,
+    /// The lease the gateway granted, in seconds (`0` means indefinite for UPnP).
+    pub lease_seconds: Option<u64>,
+    /// When the mapping was last created or renewed.
+    pub last_refresh: Option<SystemTime>,
+    /// When the mapping lapses unless renewed.
+    pub expires_at: Option<SystemTime>,
+    /// The most recent failure's [`PortMapError::code`], kept after later successes.
+    pub last_error: Option<&'static str>,
+}
+
 /// A handle to a backgrounded port-mapping task.
 ///
 /// The gateway discovery + mapping runs entirely in the spawned task, so obtaining a handle
@@ -180,6 +239,7 @@ pub struct PortMapHandle {
     /// `None` until the background task establishes a mapping (and after the task ends the
     /// sender is dropped, so `changed()` returns `Err`).
     endpoint_rx: watch::Receiver<Option<MappedEndpoint>>,
+    status_rx: watch::Receiver<PortMapStatus>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -195,6 +255,11 @@ impl PortMapHandle {
     /// path (#21) can clone this and await changes without holding the handle.
     pub fn endpoint_receiver(&self) -> watch::Receiver<Option<MappedEndpoint>> {
         self.endpoint_rx.clone()
+    }
+
+    /// A [`watch`] receiver for the task's [`PortMapStatus`], for status reporting.
+    pub fn status_receiver(&self) -> watch::Receiver<PortMapStatus> {
+        self.status_rx.clone()
     }
 
     /// Await the endpoint being established. Returns `Some` once the mapping succeeds, or
@@ -245,13 +310,18 @@ trait MapAttempt: Send + Sync {
 }
 
 /// Try each candidate backend in order; the first success wins. Every failure is logged and
-/// swallowed. Returns `None` if none succeed (or there are no candidates) — the daemon
-/// continues unmapped.
-async fn establish(cfg: &PortMapConfig, attempts: &[Box<dyn MapAttempt>]) -> Option<ActiveMapping> {
+/// swallowed, its [`PortMapError::code`] recorded in `status`. Returns `None` if none succeed
+/// (or there are no candidates) — the daemon continues unmapped.
+async fn establish(
+    cfg: &PortMapConfig,
+    attempts: &[Box<dyn MapAttempt>],
+    status: &watch::Sender<PortMapStatus>,
+) -> Option<ActiveMapping> {
     for attempt in attempts {
         match attempt.attempt(cfg).await {
             Ok(active) => return Some(active),
             Err(e) => {
+                status.send_modify(|s| s.last_error = Some(e.code()));
                 // Matches the reference engine's `Failed to init port forward` log line.
                 crate::alog!(
                     "[portmap] {} failed to init port forward: {e} (continuing)",
@@ -296,10 +366,18 @@ pub fn spawn_port_mapping(cfg: PortMapConfig) -> Option<PortMapHandle> {
 /// Shared by the public entry point and unit tests.
 fn spawn_with_attempts(cfg: PortMapConfig, attempts: Vec<Box<dyn MapAttempt>>) -> PortMapHandle {
     let (endpoint_tx, endpoint_rx) = watch::channel(None);
+    let (status_tx, status_rx) = watch::channel(PortMapStatus::default());
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let task = tokio::spawn(run_port_mapping(cfg, attempts, endpoint_tx, shutdown_rx));
+    let task = tokio::spawn(run_port_mapping(
+        cfg,
+        attempts,
+        endpoint_tx,
+        status_tx,
+        shutdown_rx,
+    ));
     PortMapHandle {
         endpoint_rx,
+        status_rx,
         shutdown_tx: Some(shutdown_tx),
         task: Some(task),
     }
@@ -311,6 +389,7 @@ async fn run_port_mapping(
     cfg: PortMapConfig,
     attempts: Vec<Box<dyn MapAttempt>>,
     endpoint_tx: watch::Sender<Option<MappedEndpoint>>,
+    status_tx: watch::Sender<PortMapStatus>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
     // Discovery/mapping can take tens of seconds against an unresponsive gateway; abandon it
@@ -318,9 +397,10 @@ async fn run_port_mapping(
     let active = tokio::select! {
         biased;
         _ = &mut shutdown_rx => return,
-        active = establish(&cfg, &attempts) => active,
+        active = establish(&cfg, &attempts, &status_tx) => active,
     };
     let Some(active) = active else {
+        status_tx.send_modify(|s| s.state = PortMapState::Failed);
         crate::alog!("[portmap] no backend could map the inbound port; continuing NAT-bound");
         return;
     };
@@ -339,8 +419,30 @@ async fn run_port_mapping(
     );
     // Publish for the announce path (#21). Ignored if all receivers were already dropped.
     let _ = endpoint_tx.send(Some(endpoint.clone()));
+    let protocol = active.protocol();
+    let lease = effective_lease(&endpoint);
+    status_tx.send_modify(|s| {
+        let now = SystemTime::now();
+        s.state = PortMapState::Mapped;
+        s.protocol = Some(protocol);
+        s.external_ip = endpoint.external_ip;
+        s.external_port = Some(endpoint.external_port);
+        s.lease_seconds = Some(endpoint.lease_duration.as_secs());
+        s.last_refresh = Some(now);
+        s.expires_at = Some(now + lease);
+    });
 
-    renewal_loop(active, cfg, endpoint, endpoint_tx, shutdown_rx).await;
+    renewal_loop(active, cfg, endpoint, endpoint_tx, status_tx, shutdown_rx).await;
+}
+
+/// The lease the renewal timers run on: the granted one, or 30 s when the gateway granted an
+/// indefinite (zero) lease.
+fn effective_lease(endpoint: &MappedEndpoint) -> Duration {
+    if endpoint.lease_duration.is_zero() {
+        Duration::from_secs(30)
+    } else {
+        endpoint.lease_duration
+    }
 }
 
 /// Refresh the mapping before its lease expires; delete it on shutdown signal.
@@ -349,13 +451,10 @@ async fn renewal_loop(
     cfg: PortMapConfig,
     endpoint: MappedEndpoint,
     endpoint_tx: watch::Sender<Option<MappedEndpoint>>,
+    status_tx: watch::Sender<PortMapStatus>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
-    let lease = if endpoint.lease_duration.is_zero() {
-        Duration::from_secs(30)
-    } else {
-        endpoint.lease_duration
-    };
+    let lease = effective_lease(&endpoint);
     let mut expires_at = tokio::time::Instant::now() + lease;
     loop {
         // Renew at ~half the lease so a single missed refresh does not drop the mapping.
@@ -378,18 +477,32 @@ async fn renewal_loop(
             _ = tokio::time::sleep_until(expires_at) => {
                 crate::alog!("[portmap] mapping lease for external port {} expired; withdrawing endpoint", endpoint.external_port);
                 let _ = endpoint_tx.send(None);
+                status_tx.send_modify(|s| {
+                    s.state = PortMapState::Expired;
+                    s.external_ip = None;
+                    s.external_port = None;
+                    s.expires_at = None;
+                });
                 return;
             }
             _ = tokio::time::sleep(refresh_in) => {
                 match active.renew(&cfg).await {
                     Ok(()) => {
                         expires_at = tokio::time::Instant::now() + lease;
+                        status_tx.send_modify(|s| {
+                            let now = SystemTime::now();
+                            s.last_refresh = Some(now);
+                            s.expires_at = Some(now + lease);
+                        });
                         crate::alog!("[portmap] renewed mapping for external port {}", endpoint.external_port);
                     }
-                    Err(e) => crate::alog!(
-                        "[portmap] failed to renew mapping for external port {}: {e} (continuing)",
-                        endpoint.external_port
-                    ),
+                    Err(e) => {
+                        status_tx.send_modify(|s| s.last_error = Some(e.code()));
+                        crate::alog!(
+                            "[portmap] failed to renew mapping for external port {}: {e} (continuing)",
+                            endpoint.external_port
+                        );
+                    }
                 }
             }
         }
@@ -409,6 +522,19 @@ enum ActiveMapping {
 }
 
 impl ActiveMapping {
+    /// The wire protocol in use: PCP and NAT-PMP share a backend but report separately.
+    fn protocol(&self) -> &'static str {
+        match self {
+            ActiveMapping::Upnp(_) => "upnp",
+            ActiveMapping::NatPmp(m) => match m.mapping_type() {
+                crab_nat::PortMappingType::Pcp { .. } => "pcp",
+                crab_nat::PortMappingType::NatPmp => "natpmp",
+            },
+            #[cfg(test)]
+            ActiveMapping::Fake(ep) | ActiveMapping::FakeRenewFailure(ep) => ep.backend,
+        }
+    }
+
     fn endpoint(&self) -> MappedEndpoint {
         match self {
             ActiveMapping::Upnp(a) => MappedEndpoint {
@@ -839,7 +965,7 @@ mod tests {
             calls: calls.clone(),
         })];
         // Must not panic; must return None; must have actually invoked the gateway call.
-        let result = establish(&cfg, &attempts).await;
+        let result = establish(&cfg, &attempts, &watch::channel(PortMapStatus::default()).0).await;
         assert!(result.is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -853,7 +979,7 @@ mod tests {
             Box::new(AlwaysFails { calls: a.clone() }),
             Box::new(AlwaysFails { calls: b.clone() }),
         ];
-        let result = establish(&cfg, &attempts).await;
+        let result = establish(&cfg, &attempts, &watch::channel(PortMapStatus::default()).0).await;
         assert!(result.is_none());
         // Both candidates attempted once because the first failed.
         assert_eq!(a.load(Ordering::SeqCst), 1);
@@ -864,7 +990,11 @@ mod tests {
     async fn establish_with_no_candidates_returns_none() {
         let cfg = test_cfg();
         let attempts: Vec<Box<dyn MapAttempt>> = vec![];
-        assert!(establish(&cfg, &attempts).await.is_none());
+        assert!(
+            establish(&cfg, &attempts, &watch::channel(PortMapStatus::default()).0)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -958,6 +1088,129 @@ mod tests {
         .await
         .expect("expired mapping must be withdrawn");
         assert!(handle.endpoint().is_none());
+        handle.shutdown().await;
+    }
+
+    /// Wait until the status satisfies `done`, failing after two seconds.
+    async fn status_until(
+        rx: &mut watch::Receiver<PortMapStatus>,
+        done: impl Fn(&PortMapStatus) -> bool,
+    ) -> PortMapStatus {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if done(&rx.borrow_and_update()) {
+                    return rx.borrow().clone();
+                }
+                rx.changed().await.expect("status sender alive");
+            }
+        })
+        .await
+        .expect("status transition")
+    }
+
+    #[test]
+    fn error_codes_never_carry_the_message() {
+        let cases = [
+            (
+                PortMapError::Upnp("http://192.0.2.1:5000/ctl".into()),
+                "upnp",
+            ),
+            (PortMapError::NatPmp("192.0.2.1".into()), "natpmp"),
+            (
+                PortMapError::NoGateway("no default route".into()),
+                "no_gateway",
+            ),
+            (PortMapError::InvalidPort("0".into()), "invalid_port"),
+        ];
+        for (error, code) in cases {
+            assert_eq!(error.code(), code);
+        }
+    }
+
+    #[tokio::test]
+    async fn status_moves_from_probing_to_mapped() {
+        let endpoint = MappedEndpoint {
+            external_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))),
+            ..test_endpoint(8621)
+        };
+        let handle = spawn_with_attempts(
+            test_cfg(),
+            vec![Box::new(DelayedOk {
+                delay: Duration::from_millis(50),
+                endpoint,
+            })],
+        );
+        let mut rx = handle.status_receiver();
+        assert_eq!(rx.borrow().state, PortMapState::Probing);
+        assert_eq!(rx.borrow().protocol, None);
+        let status = status_until(&mut rx, |s| s.state == PortMapState::Mapped).await;
+        assert_eq!(status.protocol, Some("fake"));
+        assert_eq!(status.external_port, Some(8621));
+        assert_eq!(
+            status.external_ip,
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)))
+        );
+        assert_eq!(status.lease_seconds, Some(u64::from(DEFAULT_LEASE_SECONDS)));
+        assert!(status.last_refresh.is_some());
+        assert!(status.expires_at > status.last_refresh);
+        assert_eq!(status.last_error, None);
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn status_reports_failed_with_the_last_error_code() {
+        let handle = spawn_with_attempts(
+            test_cfg(),
+            vec![Box::new(AlwaysFails {
+                calls: Arc::new(AtomicUsize::new(0)),
+            })],
+        );
+        let mut rx = handle.status_receiver();
+        let status = status_until(&mut rx, |s| s.state == PortMapState::Failed).await;
+        assert_eq!(status.last_error, Some("upnp"));
+        assert_eq!(status.protocol, None);
+        assert_eq!(status.external_port, None);
+    }
+
+    #[tokio::test]
+    async fn status_records_a_successful_renewal() {
+        let endpoint = MappedEndpoint {
+            lease_duration: Duration::from_millis(60),
+            ..test_endpoint(8621)
+        };
+        let handle = spawn_with_attempts(
+            test_cfg(),
+            vec![Box::new(DelayedOk {
+                delay: Duration::ZERO,
+                endpoint,
+            })],
+        );
+        let mut rx = handle.status_receiver();
+        let mapped = status_until(&mut rx, |s| s.state == PortMapState::Mapped).await;
+        let renewed = status_until(&mut rx, |s| s.last_refresh > mapped.last_refresh).await;
+        assert_eq!(renewed.state, PortMapState::Mapped);
+        assert_eq!(renewed.last_error, None);
+        handle.shutdown().await;
+    }
+
+    // Paused time: the failed renewal and the expiry are 40 ms apart, and the watch channel
+    // keeps only the latest value, so real time could skip the in-between state.
+    #[tokio::test(start_paused = true)]
+    async fn status_keeps_the_renewal_error_then_reports_expiry() {
+        let endpoint = MappedEndpoint {
+            lease_duration: Duration::from_millis(80),
+            ..test_endpoint(48621)
+        };
+        let handle = spawn_with_attempts(test_cfg(), vec![Box::new(RenewalFails { endpoint })]);
+        let mut rx = handle.status_receiver();
+        let failing = status_until(&mut rx, |s| s.last_error.is_some()).await;
+        assert_eq!(failing.state, PortMapState::Mapped);
+        assert_eq!(failing.last_error, Some("upnp"));
+        let expired = status_until(&mut rx, |s| s.state == PortMapState::Expired).await;
+        assert_eq!(expired.external_port, None);
+        assert_eq!(expired.expires_at, None);
+        assert_eq!(expired.protocol, Some("fake"));
+        assert_eq!(expired.last_error, Some("upnp"));
         handle.shutdown().await;
     }
 }

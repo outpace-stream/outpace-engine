@@ -1376,6 +1376,8 @@ async fn serve_http_inner(
     // the mapping is torn down on shutdown (handle drop). `None` unless port mapping is enabled
     // and succeeds. The `_` prefix marks it as a lifetime guard rather than a read value.
     let mut _port_map_handle: Option<ace_swarm::portmap::PortMapHandle> = None;
+    // The bound inbound listener, for the `/engine` network status.
+    let mut inbound_listener: Option<crate::engine_summary::InboundListener> = None;
 
     // Inbound seeding (S2): ON by default, matching the Acestream engine's out-of-the-box
     // behavior as a full P2P participant (bind the peer port, accept inbound peers, seed,
@@ -1394,7 +1396,14 @@ async fn serve_http_inner(
         let inbound_admission = inbound_admission_from_config(&config);
         let listener_identity = identity.clone();
         let listener_reachability = reachability.clone();
+        let accepting = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        inbound_listener = Some(crate::engine_summary::InboundListener {
+            bound: peer_listener.local_addr()?,
+            accepting: accepting.clone(),
+        });
         background.spawn_until(move |cancel| async move {
+            // Clears `accepting` however the accept loop ends, including cancellation.
+            let _accepting = AcceptingGuard(accepting);
             ace_swarm::listen::PeerListener::serve_with_policy_until(
                 peer_listener,
                 inbound_registry,
@@ -1568,7 +1577,18 @@ async fn serve_http_inner(
         let mut app = crate::http::router_with_services(state, support, cast);
         app = crate::engine_summary::mount(
             app,
-            crate::engine_summary::EngineSummary::from_config(&config, networks.clone()),
+            crate::engine_summary::EngineSummary::from_config(&config, networks.clone())
+                .with_network(|network| {
+                    let network = network.reachability(reachability.clone()).port_mapping(
+                        _port_map_handle
+                            .as_ref()
+                            .map(ace_swarm::portmap::PortMapHandle::status_receiver),
+                    );
+                    match inbound_listener {
+                        Some(listener) => network.inbound(listener),
+                        None => network,
+                    }
+                }),
             manager.clone(),
         );
         if config.metrics {
@@ -1743,6 +1763,15 @@ async fn propagate_mapped_announce_port(
             // fallback announces after the mapping task has ended.
             return std::future::pending().await;
         }
+    }
+}
+
+/// Clears the inbound listener's `accepting` flag when its serve task ends.
+struct AcceptingGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for AcceptingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

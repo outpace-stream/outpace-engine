@@ -74,7 +74,7 @@ None of these start a stream. Use them for monitoring, never a playback URL.
 | Endpoint | Shows | Avail. |
 | --- | --- | --- |
 | `GET /healthz` | `ok` while the HTTP server runs. Liveness only: it doesn't prove peers or media. | all |
-| `GET /engine` | Version, build, uptime, memory, session occupancy, enabled features and a read-only config summary as JSON. See [Engine summary](#engine-summary). Not in 1.5.1 and earlier. | all |
+| `GET /engine` | Version, build, uptime, memory, session occupancy, enabled features, a read-only config summary and live network state (inbound listener, port mapping, DHT) as JSON. See [Engine summary](#engine-summary). Not in 1.5.1 and earlier. | all |
 | `GET /networks` | Provider networks, normally `{"networks":["ace"]}`. | all |
 | `GET /streams` | Active streams with their viewer count and metadata. | all |
 | `GET /streams/ace/<id>/status` | One stream: start `phase` and `error`, peers, bitrate, server buffer, upload, recovery counters, session occupancy, where the descriptor came from (`resolution`, see [Playing Streams](Playing-Streams)), and `network_path` (`direct` or `proxy`, see [Outbound Proxy](Outbound-Proxy#checking-which-path-is-in-use)). While starting, or shortly after a failed start, only `phase`, `error`, `clients`, `client_list`, `peers` and `network_path`. `404` when neither running nor recently started. | all |
@@ -94,7 +94,8 @@ The provided Compose file health-checks `/healthz` every 10 seconds.
 `GET /engine` returns one JSON object describing the running engine, for dashboards and
 monitoring that would rather not parse Prometheus text. It is always on, needs no setting, starts
 nothing and is cheap: the build, features and config parts are computed once at startup, and each
-request only reads uptime, allocator counters and session counts. Like every route it sits behind
+request only reads uptime, allocator counters, session counts and the network state the listener,
+port-mapping and DHT tasks already keep. Like every route it sits behind
 the [host check](Configuration#allowed-host-names) and has no authentication, so keep `OUTPACE_BIND` on a trusted
 network. It always answers `200`.
 
@@ -136,6 +137,16 @@ network. It always answers `200`.
     "broadcast_source_count": 0,
     "broadcast_profile_count": 0,
     "private_descriptors_set": false
+  },
+  "network": {
+    "mode": "public",
+    "inbound": {"enabled": true, "bound": "0.0.0.0:8621", "accepting": true, "advertised": true,
+                "accepted_total": 3, "reachable": true, "observed_ip": "203.0.113.7",
+                "observed_agreeing": 5, "observed_total": 5, "cross_check": "skipped"},
+    "port_mapping": {"enabled": false, "state": "disabled"},
+    "dht": {"enabled": true, "disabled_reason": null, "cached_nodes": 12, "bootstrap": "ok",
+            "lookups_started": 40, "lookups_in_flight": 1,
+            "last_response_unix": 1764900000, "last_success_unix": 1764899990}
   }
 }
 ```
@@ -155,11 +166,17 @@ The counters above are examples; the config values are the defaults.
 | `config.http`, `config.peers`, `config.cache`, `config.hls` | Host check, peer limits, port mapping, seed store and HLS limits. See [Configuration](Configuration) and [Environment Variables](Environment-Variables). |
 | `config.proxy`, `config.srt`, `config.resolvers` | The proxy mode, SRT limits and resolver counts. |
 | `*_set`, `*_count` | Whether a secret or a list is configured, never its contents. |
+| `network.mode` | `public`, or `private` in [private peer mode](Private-Peer-Mode), where inbound serving, port mapping and the DHT all report disabled. |
+| `network.inbound` | `{"enabled": false}` when inbound serving is off. Otherwise the `bound` listener address, whether its accept loop is `accepting`, whether the port is `advertised` (`false` while an [outbound proxy](Outbound-Proxy) carries traffic), `accepted_total` inbound connections since startup, `reachable` (at least one peer has dialled in), the public IP peers report seeing us at (`observed_ip`, with how many reports agree out of `observed_total`) and `cross_check` against the mapped external IP: `match`, `mismatch` (likely double NAT or CGNAT) or `skipped`. |
+| `network.port_mapping` | `{"enabled": false, "state": "disabled"}` unless UPnP or NAT-PMP mapping runs. Otherwise the configured `backend`, the `state`, the `protocol` in use, `external_ip`, `external_port`, `lease_seconds`, `last_refresh_unix`, `expires_unix` and `last_error`. See [NAT and Port Mapping](NAT-and-Port-Mapping#checking-the-mapping-from-the-api). |
+| `network.dht` | Mainline DHT activity: `enabled`, `disabled_reason` (`private` or `proxy`), `cached_nodes`, `bootstrap`, `lookups_started`, `lookups_in_flight` and the Unix times of the last answer (`last_response_unix`) and of the last answer that carried peers or a key-name record (`last_success_unix`), `null` until one arrives. See [NAT and Port Mapping](NAT-and-Port-Mapping#dht-state). |
 
 The summary never contains a secret or a file path: no proxy URL or credentials, resolver or relay
 tokens, SRT passphrase or its file, AceStream identity ids, support-source or broadcast-source
 targets, private descriptor paths, peer allowlist entries, or data and cache directories. Those
-appear only as `*_set` booleans or counts.
+appear only as `*_set` booleans or counts. The `network` object shows this engine's own addresses
+(the listener, the mapped external address and the public IP peers report), but peer and DHT node
+addresses only as counts, and port-mapping errors only as a short code.
 
 ### Prometheus metrics
 
