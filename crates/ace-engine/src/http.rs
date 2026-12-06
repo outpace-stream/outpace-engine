@@ -411,7 +411,7 @@ pub fn router_with_services(
         .route("/streams", get(list_streams))
         .route(
             "/streams/{network}/{file}",
-            get(stream_file).delete(delete_stream),
+            get(stream_file).delete(delete_stream).post(start_stream),
         )
         .route("/streams/{network}/{id}/status", get(stream_status))
         .route("/streams/{network}/{id}/seg/{seg}", get(stream_segment))
