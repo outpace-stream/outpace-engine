@@ -119,8 +119,9 @@ curl -s http://127.0.0.1:6878/engine | jq .network
 Outpace uses the BitTorrent DHT as a lookup client: it walks toward each stream from the
 well-known bootstrap routers and keeps no routing table. `network.dht` in `GET /engine` reports:
 
-- `cached_nodes`: nodes that answered in the last 15 minutes (at most 32), kept as a fallback
-  when the routers don't lead anywhere;
+- `cached_nodes`: recently answering nodes kept as a fallback when the routers don't lead
+  anywhere (up to 8 per lookup, 32 in total, from the last 15 minutes; routers excluded). It is
+  not a count of every node that answered;
 - `bootstrap`: `pending` before the first lookup finishes, `ok` once a router answered,
   `unanswered` when the routers resolved but none replied, `unresolved` when no router name
   resolved;

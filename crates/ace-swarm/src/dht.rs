@@ -801,7 +801,8 @@ pub struct DhtStatus {
     pub last_response_unix: Option<u64>,
     /// Unix seconds of the last reply that carried peers or an accepted BEP-44 item.
     pub last_success_unix: Option<u64>,
-    /// Nodes that answered within the last 15 minutes, at most 32.
+    /// Recently answering nodes kept as a fallback: up to 8 per walk, at most 32, from the
+    /// last 15 minutes, routers excluded. Not a count of every node that answered.
     pub cached_nodes: usize,
 }
 
