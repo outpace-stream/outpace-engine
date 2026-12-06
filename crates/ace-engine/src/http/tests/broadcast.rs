@@ -806,3 +806,40 @@ async fn broadcast_routes_pin_exact_guard_status_codes_and_bodies() {
     assert_eq!(content_type, json);
     assert_eq!(&body[..], br#"{"error":{"code":"broadcast_not_found"}}"#);
 }
+
+#[tokio::test]
+async fn list702_disabled_answers_broadcasts_disabled() {
+    let app = router(state()); // broadcasts: None
+    let resp = send_get(&app, "/broadcasts").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response_json(resp).await,
+        serde_json::json!({"error":{"code":"broadcasts_disabled"}})
+    );
+}
+
+#[tokio::test]
+async fn list702_empty_registry_lists_nothing() {
+    let app = router(broadcast_state());
+    let resp = send_get(&app, "/broadcasts").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(resp).await,
+        serde_json::json!({"broadcasts": []})
+    );
+}
+
+#[tokio::test]
+async fn list702_private_mode_reports_catalog_disabled() {
+    let st = broadcast_state();
+    let bs = st.broadcasts.clone().unwrap();
+    bs.registry.set_catalog_allowed(false);
+    bs.mint("private-one").await.unwrap();
+    let app = router(st);
+    let body = response_json(send_get(&app, "/broadcasts").await).await;
+    let item = &body["broadcasts"][0];
+    assert_eq!(item["name"], "private-one");
+    assert_eq!(item["catalog"], "disabled");
+    assert_eq!(item["catalog_content_id"], serde_json::Value::Null);
+    bs.registry.shutdown().await.unwrap();
+}

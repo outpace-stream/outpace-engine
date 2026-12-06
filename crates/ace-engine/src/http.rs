@@ -308,7 +308,9 @@ impl BroadcastState {
 /// Refuse a cross-site browser request. Browsers send `Origin` on every cross-origin `POST`,
 /// including the "simple" ones a page can send without a CORS preflight; native clients such
 /// as curl and the Android app send none. State-changing `POST` routes (renderer control, catalog
-/// registration) must not be driven by whatever web page a local browser happens to open.
+/// registration, declared support sources) must not be driven by whatever web page a local
+/// browser happens to open. `PUT`/`DELETE` and JSON bodies need a preflight, which fails because
+/// the server sends no CORS headers.
 pub(super) fn cross_site(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return false;
@@ -428,6 +430,7 @@ pub fn router_with_services(
                 .get(broadcast_transport)
                 .delete(broadcast_delete),
         )
+        .route("/broadcasts", get(broadcast_list))
         .route("/broadcast/{name}/register", post(broadcast_register))
         .route("/broadcast/{name}/key-name", get(broadcast_key_name));
     if compat {

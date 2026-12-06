@@ -50,6 +50,9 @@ curl -X POST http://127.0.0.1:6878/support/relay1/start
 - POST bodies must be empty.
 - A `202` means the command was accepted. Poll `GET /support` to see it take effect.
 - Unknown names return `404`. You can't create declarations over HTTP.
+- A browser request whose `Origin` differs from the `Host` it was sent to gets
+  `403 cross_origin`, so a web page can't start or stop a source; curl and other clients that
+  send no `Origin` are unaffected.
 - `DELETE /streams/ace/<id>` on a supported stream also disables its support, so it isn't
   immediately restarted. Use `start` to re-enable it.
 - API start and stop aren't saved. A restart applies the declarations from the environment
@@ -71,6 +74,7 @@ None of these start a stream. Use them for monitoring, never a playback URL.
 | Endpoint | Shows | Avail. |
 | --- | --- | --- |
 | `GET /healthz` | `ok` while the HTTP server runs. Liveness only: it doesn't prove peers or media. | all |
+| `GET /engine` | Version, build, uptime, memory, session occupancy, enabled features and a read-only config summary as JSON. See [Engine summary](#engine-summary). Not in 1.5.1 and earlier. | all |
 | `GET /networks` | Provider networks, normally `{"networks":["ace"]}`. | all |
 | `GET /streams` | Active streams with their viewer count and metadata. | all |
 | `GET /streams/ace/<id>/status` | One stream: start `phase` and `error`, peers, bitrate, server buffer, upload, recovery counters, session occupancy, where the descriptor came from (`resolution`, see [Playing Streams](Playing-Streams)), and `network_path` (`direct` or `proxy`, see [Outbound Proxy](Outbound-Proxy#checking-which-path-is-in-use)). While starting, or shortly after a failed start, only `phase`, `error`, `clients`, `client_list`, `peers` and `network_path`. `404` when neither running nor recently started. | all |
@@ -83,6 +87,78 @@ None of these start a stream. Use them for monitoring, never a playback URL.
 | `GET /server/api?method=get_version` | Outpace version. Needs compat on. | all |
 
 The provided Compose file health-checks `/healthz` every 10 seconds.
+
+### Engine summary
+
+`GET /engine` returns one JSON object describing the running engine, for dashboards and
+monitoring that would rather not parse Prometheus text. It is always on, needs no setting, starts
+nothing and is cheap: the build, features and config parts are computed once at startup, and each
+request only reads uptime, allocator counters and session counts. Like every route it sits behind
+the [host check](Configuration#allowed-host-names) and has no authentication, so keep `OUTPACE_BIND` on a trusted
+network. It always answers `200`.
+
+```json
+{
+  "version": "1.5.2",
+  "build": {"os": "linux", "arch": "x86_64", "debug": false, "srt_support": false, "allocator": "jemalloc"},
+  "uptime_seconds": 3600,
+  "memory": {"allocator": "jemalloc", "allocated": 41943040, "active": 50331648,
+             "resident": 67108864, "retained": 16777216, "mapped": 83886080},
+  "networks": ["ace"],
+  "sessions": {"active_sessions": 1, "viewers": 2, "occupied_sessions": 1, "max_sessions": null},
+  "features": {
+    "compat": true, "hls_as_ts": false, "search": false, "cast": false, "metrics": false,
+    "managed_hls": false, "timeshift": false,
+    "audio_normalization": {"enabled": false, "hls": false, "live": false},
+    "broadcasts": true, "srt": false, "support_sources": false, "seeding": true, "inbound": true,
+    "adopt_inbound": false, "port_mapping": false, "broadcast_catalog_register": false,
+    "broadcast_key_names": false, "resolver_relay": false
+  },
+  "config": {
+    "listen": {"http": "127.0.0.1:6878", "rtmp": "127.0.0.1:1935", "srt": null,
+               "peer": "0.0.0.0:8621", "resolver_relay": null},
+    "http": {"host_check": "default", "allowed_hosts_any": false},
+    "sessions": {"max_sessions": null},
+    "peers": {"mode": "public", "allowed_peer_count": null, "max_unchoked": 8,
+              "max_inbound_peers": 64, "max_inbound_per_stream": 16,
+              "port_map_backend": "auto", "port_map_external_port": null},
+    "cache": {"type": "memory", "seed_store_bytes": 134217728, "seed_retention_secs": 45,
+              "seed_ttl_secs": 300, "vod_disk_reserve_bytes": 268435456,
+              "descriptor_fallback_entries": 64},
+    "hls": {"segment_duration_ms": 5000, "window_segments": 8, "history_max_seconds": 0,
+            "history_max_bytes": 134217728, "history_global_max_bytes": 268435456},
+    "proxy": {"mode": "off", "endpoint_set": false},
+    "srt": {"latency_ms": 120, "max_connections": 4, "passphrase_set": false},
+    "resolvers": {"count": 0, "attester_count": 0, "imported_bundle_count": 0},
+    "acestream_identity": false,
+    "support_source_count": 0,
+    "broadcast_source_count": 0,
+    "broadcast_profile_count": 0,
+    "private_descriptors_set": false
+  }
+}
+```
+
+The counters above are examples; the config values are the defaults.
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Outpace version, as in `outpace --version`. |
+| `build` | Target `os` and `arch`, whether it is a `debug` build, whether SRT support was compiled in, and the memory `allocator`. |
+| `uptime_seconds` | Seconds since the HTTP API started. |
+| `memory` | Allocator counters in bytes, as in `/debug/memstats`. Only `allocator` (`system`) on builds without jemalloc; a counter that could not be read is `null`. |
+| `networks` | Provider networks, as in `/networks`. |
+| `sessions` | `active_sessions` (running streams), `viewers` (their subscribers), `occupied_sessions` and `max_sessions` (`null` is unlimited), as in `/streams`. |
+| `features` | `true` when a feature is on and its routes or listeners are running. A dashboard can hide the section of any feature that is `false`. `hls_as_ts` needs compat on; `search`, `inbound`, `adopt_inbound`, `port_mapping` and `broadcast_catalog_register` are `false` in [private peer mode](Private-Peer-Mode). `port_mapping` is also `false` with the `none` backend. `broadcast_key_names` is `true` when key names are enabled globally or by any broadcast profile, and `false` in private peer mode. `timeshift` means HLS history is recorded; the compat timeshift routes additionally need compat on. |
+| `config.listen` | HTTP, RTMP, SRT, peer and resolver relay addresses. SRT and the resolver relay are `null` when not configured; `peer` is `null` when inbound serving is off (`OUTPACE_ENABLE_INBOUND=0` or private peer mode). |
+| `config.http`, `config.peers`, `config.cache`, `config.hls` | Host check, peer limits, port mapping, seed store and HLS limits. See [Configuration](Configuration) and [Environment Variables](Environment-Variables). |
+| `config.proxy`, `config.srt`, `config.resolvers` | The proxy mode, SRT limits and resolver counts. |
+| `*_set`, `*_count` | Whether a secret or a list is configured, never its contents. |
+
+The summary never contains a secret or a file path: no proxy URL or credentials, resolver or relay
+tokens, SRT passphrase or its file, AceStream identity ids, support-source or broadcast-source
+targets, private descriptor paths, peer allowlist entries, or data and cache directories. Those
+appear only as `*_set` booleans or counts.
 
 ### Prometheus metrics
 
