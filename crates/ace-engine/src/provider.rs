@@ -89,6 +89,12 @@ pub trait StatsReader: Send + Sync {
     fn peers(&self) -> Vec<PeerStatsRow> {
         Vec::new()
     }
+    /// Where a live swarm source publishes its piece window on demand, for
+    /// `/streams/{network}/{id}/pieces` (#705). `None` for sources without one; decorators
+    /// forward their inner reader.
+    fn piece_window(&self) -> Option<ace_swarm::live_session::PieceWindowCell> {
+        None
+    }
 }
 pub type StatsHandle = Arc<dyn StatsReader>;
 

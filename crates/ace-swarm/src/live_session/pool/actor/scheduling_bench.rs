@@ -270,3 +270,77 @@ async fn pool_scheduling_measurement() {
         }
     }
 }
+
+/// Cost of one on-demand piece window snapshot (#705) from real continuity state: a full
+/// 512-piece window with requests in flight at every upstream and some pieces held.
+fn piece_window_build(upstreams: u64) {
+    const BUILDS: u32 = 20_000;
+    let info = StreamInfo {
+        protection: None,
+        infohash: [0; 20],
+        piece_length: 4,
+        chunk_length: 4,
+        trackers: vec![],
+        metadata: Default::default(),
+        sig_len: 0,
+        source_pubkey: vec![],
+    };
+    let (mut c, _) = Continuity::fresh(&info, 1_000, 1_000, 0, LiveRecoveryConfig::default());
+    let pos = c.reasm.next_needed();
+    let last = pos + PIECE_WINDOW_MAX - 1;
+    for id in 1..=upstreams {
+        c.register_active_peer(
+            id,
+            SocketAddrV4::new([127, 0, 0, id as u8].into(), 1),
+            WireLivePosition {
+                min_piece: pos as i64 - 100,
+                max_piece: last as i64,
+                position: -1,
+                distance_from_source: 1,
+            },
+        );
+        c.set_peer_unchoked(id, true);
+    }
+    // Every third piece held; requests fill every upstream's slots past the cursor.
+    for piece in (pos + 1..=last).step_by(3) {
+        c.reasm
+            .add_live_chunk(piece, 0, 4, [0; 8], &[0x47; 4])
+            .unwrap();
+    }
+    let assigned = c.active_peers.assign(&mut c.scheduler, pos, last).len();
+    assert!(assigned > 0);
+    let window = c.piece_window_snapshot();
+    assert_eq!(window.states.len() as u64, PIECE_WINDOW_MAX);
+    // Held pieces take precedence over their stale requests.
+    assert_eq!(
+        window.counts.requested + window.counts.have,
+        assigned as u64
+    );
+    let requested = window.in_flight.len();
+    for _ in 0..1_000 {
+        std::hint::black_box(c.piece_window_snapshot());
+    }
+    ALLOCATIONS.set(Some((0, 0)));
+    let start = Instant::now();
+    for _ in 0..BUILDS {
+        std::hint::black_box(c.piece_window_snapshot());
+    }
+    let wall = start.elapsed();
+    let (allocs, bytes) = ALLOCATIONS.replace(None).unwrap_or_default();
+    println!(
+        "{{\"upstreams\":{upstreams},\"pieces\":{PIECE_WINDOW_MAX},\"requested\":{requested},\"builds\":{BUILDS},\"ns_per_build\":{:.1},\"allocations_per_build\":{:.2},\"bytes_per_build\":{:.1}}}",
+        wall.as_nanos() as f64 / f64::from(BUILDS),
+        allocs as f64 / f64::from(BUILDS),
+        bytes as f64 / f64::from(BUILDS),
+    );
+}
+
+#[test]
+#[ignore = "bounded synthetic piece window snapshot benchmark; run explicitly in release mode"]
+fn piece_window_build_measurement() {
+    for _ in 0..5 {
+        for upstreams in [4, 16] {
+            piece_window_build(upstreams);
+        }
+    }
+}

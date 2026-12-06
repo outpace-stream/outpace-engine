@@ -639,6 +639,7 @@ struct PeerListSource(Arc<PeerListStats>);
 struct PeerListStats {
     table: ace_swarm::live_session::PeerTable,
     _peer: ace_swarm::live_session::SyntheticPeer,
+    piece_window: ace_swarm::live_session::PieceWindowCell,
 }
 
 impl StatsReader for PeerListStats {
@@ -659,6 +660,9 @@ impl StatsReader for PeerListStats {
                 has_percent: Some(100.0 / 3.0),
             })
             .collect()
+    }
+    fn piece_window(&self) -> Option<ace_swarm::live_session::PieceWindowCell> {
+        Some(self.piece_window.clone())
     }
 }
 
@@ -695,6 +699,7 @@ impl StreamProvider for PeerListProvider {
         Ok(Box::new(PeerListSource(Arc::new(PeerListStats {
             table,
             _peer: peer,
+            piece_window: ace_swarm::live_session::PieceWindowCell::new(),
         }))))
     }
 }
@@ -744,5 +749,77 @@ async fn peers_route_lists_connected_peers_separately_from_status() {
     let status = json_body(send_get(&app, "/streams/peerlist/chan/status").await).await;
     assert_eq!(status["peers"], 1);
     assert!(status.get("peer_list").is_none(), "status stays unchanged");
+    state.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn pieces_route_serves_the_window_separately_from_status() {
+    use ace_swarm::live_session::{PieceCounts, PieceWindow};
+    let state = app_state(Arc::new(PeerListProvider));
+    let app = router(state.clone());
+    let response = send_get(&app, "/streams/peerlist/chan/pieces").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "no session yet");
+
+    let session = state
+        .manager
+        .get_or_start("peerlist", "chan")
+        .await
+        .unwrap();
+    // The pool has not built a snapshot yet: the route answers after its short wait.
+    let response = send_get(&app, "/streams/peerlist/chan/pieces").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["network"], "peerlist");
+    assert_eq!(body["id"], "chan");
+    assert!(body["window"].is_null(), "{body}");
+
+    session
+        .piece_window()
+        .expect("live cell")
+        .publish(PieceWindow {
+            from: 10,
+            to: 15,
+            pos: 12,
+            delivered: Some(11),
+            head: 15,
+            last: 15,
+            live_first: Some(11),
+            live_last: Some(15),
+            truncated: false,
+            states: "pphrmm".into(),
+            counts: PieceCounts {
+                played: 2,
+                have: 1,
+                requested: 1,
+                evicted: 0,
+                missing: 2,
+            },
+            in_flight: vec![(13, 2)],
+        });
+    let body = json_body(send_get(&app, "/streams/peerlist/chan/pieces").await).await;
+    let window = &body["window"];
+    assert_eq!(window["from"], 10, "{body}");
+    assert_eq!(window["to"], 15);
+    assert_eq!(window["pos"], 12);
+    assert_eq!(window["delivered"], 11);
+    assert_eq!(window["head"], 15);
+    assert_eq!(window["last"], 15);
+    assert_eq!(window["live_first"], 11);
+    assert_eq!(window["live_last"], 15);
+    assert_eq!(window["truncated"], false);
+    assert_eq!(window["states"], "pphrmm");
+    assert_eq!(
+        window["counts"],
+        json!({"played": 2, "have": 1, "requested": 1, "evicted": 0, "missing": 2})
+    );
+    assert_eq!(window["in_flight"], json!([[13, 2]]));
+    assert!(window["age_ms"].is_u64(), "{window}");
+    assert!(
+        !body.to_string().contains("192.0.2.9"),
+        "no addresses: {body}"
+    );
+
+    let status = json_body(send_get(&app, "/streams/peerlist/chan/status").await).await;
+    assert!(status.get("window").is_none(), "status stays unchanged");
     state.manager.shutdown().await;
 }

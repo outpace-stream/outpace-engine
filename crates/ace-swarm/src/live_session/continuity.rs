@@ -71,6 +71,23 @@ impl Continuity {
         }
     }
 
+    /// The bounded piece window around the live edge (#705). Snapshot path only: called
+    /// when a reader asked for it, never per piece or per chunk.
+    pub(super) fn piece_window_snapshot(&self) -> PieceWindow {
+        piece_window::build(
+            piece_window::WindowInputs {
+                pos: self.reasm.next_needed(),
+                delivered: self.delivered_cursor(),
+                head: self.trusted_head(),
+                last: self.request_head(),
+                coverage: self.active_peers.coverage_bounds(),
+            },
+            |piece| self.reasm.ready_piece(piece).is_some(),
+            |piece| self.scheduler.is_requested(piece),
+            |piece| self.active_peers.in_flight_peers(piece),
+        )
+    }
+
     /// Published delivery cursor, never ahead of the reassembler cursor.
     pub(super) fn delivered_cursor(&self) -> Option<u64> {
         self.delivered
@@ -170,6 +187,7 @@ impl Continuity {
                 publication: BTreeMap::new(),
                 observer: None,
                 peer_table: None,
+                piece_window: None,
                 has_admitted_pool: false,
                 reconnect_pool: false,
                 admitted_upstreams: 0,

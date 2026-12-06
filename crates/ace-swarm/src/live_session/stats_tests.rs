@@ -689,3 +689,95 @@ fn published_position_carries_cursor_trusted_head_and_request_head() {
         (Some(10), Some(21), Some(30))
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn stats_publication_builds_the_piece_window_only_when_a_reader_asks() {
+    let info = StreamInfo {
+        protection: None,
+        infohash: [0; 20],
+        piece_length: 4,
+        chunk_length: 4,
+        sig_len: 0,
+        source_pubkey: vec![],
+        trackers: vec![],
+        metadata: StreamMetadata::default(),
+    };
+    let (mut c, _) = Continuity::fresh(&info, 0, 0, 0, LiveRecoveryConfig::default());
+    let metrics = TestObserver::new(
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU32::new(1)),
+        Arc::new(AtomicU32::new(0)),
+    ) as Arc<dyn LiveObserver>;
+    let cell = PieceWindowCell::new();
+    c.piece_window = Some(cell.clone());
+    let quick = Duration::from_millis(1);
+    // Nobody asked: publication builds nothing.
+    publish_live_stats(&c, Some(&metrics), &info);
+    assert!(cell.read(Duration::ZERO, quick).await.is_none());
+
+    // The failed read above left a demand: the next publication answers it.
+    publish_live_stats(&c, Some(&metrics), &info);
+    let (_, window) = cell
+        .read(Duration::from_secs(1), quick)
+        .await
+        .expect("built");
+    assert_eq!(window.pos, c.reasm.next_needed());
+    assert_eq!(window.last, c.request_head());
+    assert_eq!(window.head, c.trusted_head());
+    assert_eq!(window.states.len() as u64, window.to - window.from + 1);
+    let counts = window.counts;
+    assert_eq!(
+        counts.played + counts.have + counts.requested + counts.evicted + counts.missing,
+        window.states.len() as u64
+    );
+}
+
+#[test]
+fn piece_window_snapshot_keeps_held_pieces_when_the_request_head_is_far() {
+    let info = StreamInfo {
+        protection: None,
+        infohash: [0; 20],
+        piece_length: 4,
+        chunk_length: 4,
+        sig_len: 0,
+        source_pubkey: vec![],
+        trackers: vec![],
+        metadata: StreamMetadata::default(),
+    };
+    let (mut c, _) = Continuity::fresh(&info, 1_000, 1_000, 0, LiveRecoveryConfig::default());
+    let pos = c.reasm.next_needed();
+    let ahead = c.live_recovery.max_reasm_pieces_ahead;
+    assert_eq!(
+        ahead, PIECE_WINDOW_MAX,
+        "the window spans the reassembly limit"
+    );
+    // An admitted peer claims an edge far past what the reassembler may hold.
+    c.register_active_peer(
+        1,
+        SocketAddrV4::new([127, 0, 0, 1].into(), 1),
+        WireLivePosition {
+            min_piece: pos as i64,
+            max_piece: (pos + 4_000) as i64,
+            position: -1,
+            distance_from_source: 1,
+        },
+    );
+    // The furthest piece the reassembler accepts is held.
+    let furthest = pos + ahead - 1;
+    c.reasm
+        .add_live_chunk(furthest, 0, 4, [0; 8], &[0x47; 4])
+        .unwrap();
+    assert!(c.reasm.ready_piece(furthest).is_some());
+
+    let window = c.piece_window_snapshot();
+    assert_eq!(window.last, pos + 4_000);
+    assert!(window.truncated);
+    assert_eq!((window.from, window.to), (pos, furthest));
+    assert_eq!(
+        window.states.as_bytes()[(furthest - window.from) as usize],
+        b'h'
+    );
+    assert_eq!(window.counts.have, 1);
+}
