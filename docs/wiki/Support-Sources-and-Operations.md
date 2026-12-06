@@ -120,7 +120,7 @@ network. It always answers `200`.
   "config": {
     "listen": {"http": "127.0.0.1:6878", "rtmp": "127.0.0.1:1935", "srt": null,
                "peer": "0.0.0.0:8621", "resolver_relay": null},
-    "http": {"host_check": "default", "allowed_hosts_any": false},
+    "http": {"host_check": "default", "allowed_hosts_any": false, "media_cors_origin_count": 0},
     "sessions": {"max_sessions": null},
     "peers": {"mode": "public", "allowed_peer_count": null, "max_unchoked": 8,
               "max_inbound_peers": 64, "max_inbound_per_stream": 16,

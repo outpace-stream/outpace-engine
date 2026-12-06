@@ -76,6 +76,14 @@ Other environment variables parsed by the daemon include:
   search domain or answer for those suffixes and rebind them. `strict` stops trusting them,
   leaving IP literals, `localhost`, `*.localhost` and `OUTPACE_ALLOWED_HOSTS` entries. Any other
   value stops startup.
+- `OUTPACE_MEDIA_CORS_ORIGINS` - exact browser origins (`http(s)://host[:port]`, comma-separated,
+  at most 16) allowed to read the native media routes cross-origin, default unset (no CORS
+  headers anywhere). Applies only to `GET`/`HEAD` (and the matching `OPTIONS` preflight) of
+  `/streams/<network>/<file>`, `/streams/<network>/<id>/seg/...`, `/vod/...` and
+  `/origin-hls/<token>/...` resources; never to JSON, state-changing, `/origin-hls/<token>/cmd`
+  or compatibility routes. Wildcards and paths stop startup. Unlisted origins get today's
+  response unchanged. The Host guard is separate: public names still need
+  `OUTPACE_ALLOWED_HOSTS` (#707).
 - `OUTPACE_RTMP_BIND` - RTMP ingest bind address, default `127.0.0.1:1935`.
 - `OUTPACE_BROADCAST_OPTIONS` - strict named startup profile JSON, default `{}`; at most
   64 names and 262144 UTF-8 bytes. Optional title, bitrate in bytes/second, piece length,

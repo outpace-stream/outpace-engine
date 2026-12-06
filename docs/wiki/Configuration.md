@@ -42,6 +42,7 @@ These settings decide what the daemon exposes to the network. Change them delibe
 | `OUTPACE_ENABLE_PORT_MAPPING` | `false` | Ask your router (UPnP/NAT-PMP) to open the peer port. |
 | `OUTPACE_ENABLE_CAST` | `false` | Add `/cast/*` routes on `OUTPACE_BIND` that discover LAN renderers on request and start or stop playback on them. |
 | `OUTPACE_ALLOWED_HOSTS` | unset | Extra `Host` names the HTTP API answers. Other public DNS names get `403`. See [Allowed host names](#allowed-host-names). |
+| `OUTPACE_MEDIA_CORS_ORIGINS` | unset (off) | Lets pages from the listed origins read media (HLS, TS, VOD) cross-origin. Never JSON or control routes. See [Media CORS for direct video](#media-cors-for-direct-video). |
 | `OUTPACE_DATA_DIR` | platform data dir + `outpace` | Node identity, broadcast signing keys and the key-name seed. |
 | `OUTPACE_CACHE_DIR` | `<data dir>/cache` | Disk cache and recent peer hints. **Wiped at startup** when disk caching is on. |
 
@@ -70,6 +71,7 @@ The **Avail.** column shows where each setting is available:
 | `OUTPACE_PEER_LISTEN` | `0.0.0.0:8621` | socket address | all | TCP peer listener. Its port is also the port Outpace announces, so the router's external port must match. See [NAT and Port Mapping](NAT-and-Port-Mapping). |
 | `OUTPACE_ALLOWED_HOSTS` | unset | comma-separated host names, `*.suffix`, or `*` | 1.5.0 | Extra `Host` names the HTTP API answers, such as a reverse proxy's public name. See [Allowed host names](#allowed-host-names). |
 | `OUTPACE_HOST_CHECK` | `default` | `default` or `strict` | 1.5.0 | `strict` stops answering single-label and local-suffix names that aren't in `OUTPACE_ALLOWED_HOSTS`. See [Allowed host names](#allowed-host-names). |
+| `OUTPACE_MEDIA_CORS_ORIGINS` | unset (off) | comma-separated exact origins, `scheme://host[:port]` | edge | Browser origins allowed to read the media routes cross-origin. See [Media CORS for direct video](#media-cors-for-direct-video). |
 
 SRT listener settings are under [Broadcasting and ingest](#broadcasting-and-ingest).
 
@@ -130,6 +132,47 @@ Then only IP addresses, `localhost`, `*.localhost` and the `OUTPACE_ALLOWED_HOST
 answered. List any LAN or Docker names you still use, for example
 `OUTPACE_ALLOWED_HOSTS=outpace,nas.local`. The default value is `default`; any other value
 stops startup.
+
+### Media CORS for direct video
+
+By default the HTTP API sends no CORS headers, so a web page from another origin can't read
+Outpace's responses. A [dashboard](Dashboard#direct-video) that plays video straight from the
+engine in the browser (hls.js) needs to read the HLS playlists and segments, so you can allow
+its origin for the media routes only:
+
+```dotenv
+OUTPACE_MEDIA_CORS_ORIGINS=https://dash.example.com,http://192.168.1.10:8080
+```
+
+- Each entry is an exact origin: `http://` or `https://`, a host and an optional port, exactly
+  as the browser shows it in the address bar, without a path or trailing `/`. Case and a
+  default port (`:80` for http, `:443` for https) don't matter. There can be at most 16 entries.
+- Wildcards aren't accepted: `*`, `null`, `*.example.com` and entries with a path stop startup,
+  like any other invalid entry. A wildcard would let every web page you open read media from an
+  engine on your LAN or `localhost`, which the [allowed host names](#allowed-host-names) check
+  doesn't stop because those pages use the engine's IP address.
+- Only `GET` and `HEAD` of the media routes get CORS headers: `/streams/<network>/<id>`,
+  `.ts` and `.m3u8`, `/streams/<network>/<id>/seg/...`, the `/vod/...` stream, manifest and
+  segments, and the [managed HLS](Managed-HLS-Origins) `/origin-hls/<token>/...` playlists and
+  segments. Error responses and redirects on those routes get them too, so the player can see
+  the status. A preflight (`OPTIONS`) from a listed origin asking for `GET` or `HEAD` is
+  answered with `204`, allowing only the `Range` request header.
+- JSON routes (`/streams`, `/engine`, `.../status`, `.../peers`, ...), every route that changes
+  state, `/origin-hls/<token>/cmd` and the [compatibility routes](Playing-Streams#acestream-compatible-api)
+  (`/ace/*`, `/server/api`) never get CORS headers, even for a listed origin.
+- For a listed origin the response carries `Access-Control-Allow-Origin` with that origin,
+  `Vary: Origin` and `Access-Control-Expose-Headers: Content-Length, Content-Range,
+  Accept-Ranges`. Credentials are never allowed. Requests from other origins, and requests
+  without an `Origin` header (VLC, Kodi, curl), get exactly the same response as with the
+  setting unset.
+
+This changes nothing else. A dashboard that reaches the engine by a public name still needs
+that name in `OUTPACE_ALLOWED_HOSTS`, and `OUTPACE_BIND` must be reachable from the viewer's
+browser, not just from the dashboard's server. A dashboard served over `https://` can't load
+video from an `http://` engine (browsers block mixed content), so put the engine behind an
+HTTPS reverse proxy in that case. Streams whose source is an external HLS origin redirect the
+player to that origin unless [managed HLS](Managed-HLS-Origins) is on, and Outpace can't add
+CORS headers to another server's responses.
 
 ## Playback and startup buffering
 
@@ -540,7 +583,8 @@ Compose only passes a fixed list of daemon settings from `.env` into the contain
 `OUTPACE_BROADCAST_SOURCES`, `OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE`,
 `OUTPACE_ENABLE_INBOUND`, `OUTPACE_ENABLE_SEEDING`, `OUTPACE_ENABLE_PORT_MAPPING`,
 `OUTPACE_CACHE_TYPE`, `OUTPACE_CACHE_DIR`, `OUTPACE_SEED_STORE_BYTES`, `OUTPACE_ACE_COMPAT`,
-`OUTPACE_COMPAT_ACESTREAM_SERVICES`, `OUTPACE_ALLOWED_HOSTS` and `OUTPACE_HOST_CHECK`.
+`OUTPACE_COMPAT_ACESTREAM_SERVICES`, `OUTPACE_ALLOWED_HOSTS`, `OUTPACE_HOST_CHECK` and
+`OUTPACE_MEDIA_CORS_ORIGINS`.
 The bind addresses and data directory are fixed in the file. **Any other setting you put in
 `.env` is ignored.** Add those to a `compose.override.yml`; see
 [Deployment](Deployment#passing-other-settings).

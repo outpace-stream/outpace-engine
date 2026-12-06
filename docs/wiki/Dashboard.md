@@ -38,7 +38,8 @@ engine routes. So:
 
 - engine URLs can be Docker service names such as `http://outpace:6878`, and the engine can stay
   on a private network without publishing its HTTP port;
-- the engine needs no CORS or other new exposure. No engine default changes:
+- the engine needs no CORS or other new exposure for this default path. No engine default
+  changes:
   `OUTPACE_BIND` stays on loopback, and the [allowed host names](Configuration#allowed-host-names)
   check and cross-site refusal are unchanged. Single-label names like `outpace` already pass
   the host check unless `OUTPACE_HOST_CHECK=strict`, in which case add the name to
@@ -47,6 +48,29 @@ engine routes. So:
   dashboard container as the viewer's address.
 
 VLC, Kodi, Dispatcharr and casting keep using the engine directly.
+
+### Direct video
+
+When an engine is far from the dashboard host, for example on another site, relaying every
+viewer's video through the dashboard costs a round trip and the dashboard host's bandwidth. A
+planned per-engine "direct video" option will let the browser fetch HLS straight from the
+engine's `public_url` instead, while API calls still go through the dashboard.
+
+For this the engine has to allow the dashboard's origin to read its media routes. List the
+exact address you open the dashboard at:
+
+```dotenv
+OUTPACE_MEDIA_CORS_ORIGINS=https://dash.example.com
+```
+
+- It is off by default and only covers reading video: playlists, segments and streams. JSON
+  routes, control routes and the compatibility routes never get CORS headers. See
+  [Media CORS for direct video](Configuration#media-cors-for-direct-video).
+- The viewer's browser must reach the engine's `public_url` itself, so the engine can't stay
+  on a private Docker network for these viewers.
+- A public engine name still needs `OUTPACE_ALLOWED_HOSTS`, and a dashboard on `https://`
+  needs the engine on `https://` too, usually through a reverse proxy.
+- The engine then sees each viewer's own address instead of the dashboard's.
 
 ## Running it next to the engine
 

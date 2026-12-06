@@ -49,6 +49,7 @@ mod cast;
 mod compat;
 mod hls_as_ts;
 pub mod host_guard;
+pub mod media_cors;
 mod origin_history;
 mod origin_hls;
 mod search;

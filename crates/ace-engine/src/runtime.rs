@@ -175,6 +175,10 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
         config.allowed_hosts = crate::http::host_guard::AllowedHosts::parse(&raw)
             .map_err(|error| format!("OUTPACE_ALLOWED_HOSTS {error}"))?;
     }
+    if let Some(raw) = strict_env("OUTPACE_MEDIA_CORS_ORIGINS")? {
+        config.media_cors_origins = crate::http::media_cors::MediaCorsOrigins::parse(&raw)
+            .map_err(|error| format!("OUTPACE_MEDIA_CORS_ORIGINS {error}"))?;
+    }
     if let Some(raw) = strict_env("OUTPACE_HOST_CHECK")? {
         config.host_check = crate::http::host_guard::HostCheck::parse(&raw)
             .ok_or("OUTPACE_HOST_CHECK must be default or strict")?;
@@ -1594,6 +1598,8 @@ async fn serve_http_inner(
         if config.metrics {
             app = crate::metrics::instrument(app, manager, &networks);
         }
+        // Inside the host guard, so a refused Host never gets CORS headers.
+        app = crate::http::media_cors::layer(app, &config.media_cors_origins);
         app = crate::http::host_guard::layer(app, config.allowed_hosts.clone(), config.host_check);
         if let Some(ready) = ready {
             ready();

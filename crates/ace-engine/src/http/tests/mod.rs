@@ -21,6 +21,7 @@ mod compat_audio;
 mod compat_catalog;
 mod compat_hls;
 mod compat_warm;
+mod media_cors;
 mod native;
 mod origin_history;
 mod origin_hls;
