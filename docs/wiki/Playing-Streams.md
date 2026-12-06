@@ -346,8 +346,8 @@ freed; at most 16 stopped streams keep a log, the oldest is freed first. A start
 reports its error. The log's retention is kept apart from the start record behind `/status`, so
 for a moment around a stop or a restart the two can disagree: `/status` may already report a new
 start while `/log` still serves the previous session's log, or the other way round. A stopped
-stream's log stays readable for its whole 60 seconds even when `/status` has already forgotten the
-stream; `/log` answers `404` only when there is no log, no session and no recent start.
+stream's log stays readable for up to 60 seconds (within the 16-log cap) even when `/status` has
+already forgotten the stream; `/log` answers `404` only when there is no log, no session and no recent start.
 
 Every event is logged whether or not anyone is subscribed to the [event feed](Event-Feed).
 Starts and stops are logged as they happen, and a stop first takes one last sample of the
