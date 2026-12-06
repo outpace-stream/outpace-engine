@@ -423,6 +423,7 @@ pub fn router_with_services(
         .route("/streams/{network}/{id}/status", get(stream_status))
         .route("/streams/{network}/{id}/peers", get(stream_peers))
         .route("/streams/{network}/{id}/pieces", get(stream_pieces))
+        .route("/streams/{network}/{id}/log", get(stream_log))
         .route("/streams/{network}/{id}/seg/{seg}", get(stream_segment))
         .route("/vod/{network}/{id}", get(vod_stream))
         .route("/vod/{network}/{id}/manifest.m3u8", get(vod_manifest))

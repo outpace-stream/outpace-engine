@@ -158,6 +158,10 @@ peer list.
  "address": "192.0.2.9:8621"}
 ```
 
+Each stream and peer event is also kept in that stream's [log](Playing-Streams#stream-log)
+(`peer_joined` there carries only the peer's `address`), so a client that connects later can
+read what happened recently.
+
 ## Timing and limits
 
 `stream_started` and `stream_stopped` are sent the moment the session starts or ends. The other

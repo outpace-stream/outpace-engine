@@ -228,6 +228,8 @@ pub struct StreamManager {
     warm: warm::WarmHolds,
     /// Live event feed (`GET /events`): session starts and stops are published here.
     events: crate::events::EventBus,
+    /// Bounded per-stream event logs (`GET /streams/{network}/{id}/log`).
+    logs: crate::stream_log::StreamLogs,
 }
 
 impl StreamManager {
@@ -501,6 +503,7 @@ impl StreamManager {
             start_attempts: Arc::default(),
             warm: Default::default(),
             events: crate::events::EventBus::new(),
+            logs: Default::default(),
         })
     }
 
@@ -1183,8 +1186,27 @@ impl StreamManager {
             .collect()
     }
 
-    /// Feed event for a session just inserted into the map (called under the map lock).
-    fn publish_started(&self, (network, id): &StreamKey) {
+    /// The per-stream event logs.
+    pub(crate) fn stream_logs(&self) -> &crate::stream_log::StreamLogs {
+        &self.logs
+    }
+
+    /// The log of `(network, id)` (any accepted spelling of the id) after `since`.
+    pub(crate) fn stream_log(
+        &self,
+        network: &str,
+        id: &str,
+        since: u64,
+    ) -> Option<crate::stream_log::LogRead> {
+        let id = self.canonical_id(network, id);
+        self.logs
+            .read(&(network.to_owned(), id.into_owned()), since)
+    }
+
+    /// Log and feed event for a session just inserted into the map (called under the map lock).
+    fn publish_started(&self, key: &StreamKey) {
+        self.logs.started(key);
+        let (network, id) = key;
         self.events
             .publish("stream_started", crate::events::Scope::All, || {
                 serde_json::json!({
@@ -1213,16 +1235,18 @@ impl StreamManager {
             }
             None => AttemptStatus::Ended(fallback),
         };
+        let reason = match &status {
+            AttemptStatus::Failed(_) => "failed",
+            other => other.end_reason().map_or("stopped", EndReason::as_str),
+        };
+        self.logs.stopped(key, reason, status.error().cloned());
         self.events
             .publish("stream_stopped", crate::events::Scope::All, || {
                 let (network, id) = key;
                 serde_json::json!({
                     "network": network,
                     "id": crate::hex_id::native_public_stream_id(network, id),
-                    "reason": match &status {
-                        AttemptStatus::Failed(_) => "failed",
-                        other => other.end_reason().map_or("stopped", EndReason::as_str),
-                    },
+                    "reason": reason,
                     "error": status.error().map(StartError::to_json),
                 })
             });

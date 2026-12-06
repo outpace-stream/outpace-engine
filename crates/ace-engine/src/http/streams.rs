@@ -311,6 +311,52 @@ pub(super) async fn stream_peers(
     .into_response()
 }
 
+/// `GET /streams/{network}/{id}/log`: the stream's bounded event log (#706), oldest first,
+/// with `?since=<seq>` for the entries after one already read. A running session serves its
+/// log; a stopped one serves the log it left for as long as `/status` reports its end; a start
+/// with no session yet serves an empty log. 404 when neither a session nor a start exists.
+pub(super) async fn stream_log(
+    State(s): State<AppState>,
+    Path((network, id)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let id = match native_stream_id(&network, &id) {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
+    };
+    let since = match query.get("since").map(|since| since.parse::<u64>()) {
+        None => 0,
+        Some(Ok(since)) => since,
+        Some(Err(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "since takes a log seq (an integer)",
+            )
+                .into_response()
+        }
+    };
+    // Same lookup order as the status and peers routes.
+    let attempt = s.manager.start_status(&network, &id);
+    let known = s.manager.get(&network, &id).await.is_some()
+        || attempt
+            .or_else(|| s.manager.start_status(&network, &id))
+            .is_some();
+    if !known {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let log = s.manager.stream_log(&network, &id, since);
+    Json(json!({
+        "network": network,
+        "id": native_public_stream_id(&network, &id),
+        "capacity": crate::stream_log::LOG_CAPACITY,
+        "running": log.as_ref().is_some_and(|log| log.running),
+        "last_seq": log.as_ref().map_or(0, |log| log.last_seq),
+        "truncated": log.as_ref().is_some_and(|log| log.truncated),
+        "entries": log.as_ref().map_or_else(Vec::new, |log| log.entries_json()),
+    }))
+    .into_response()
+}
+
 /// A piece-window snapshot younger than this is served without asking the pool again.
 const PIECE_WINDOW_FRESH: Duration = Duration::from_millis(250);
 /// How long a request waits for the pool actor to build a new snapshot.

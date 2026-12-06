@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::http::events::test_support::{
-    diff_across_restart, diff_kinds, mount_for_test, FeedProbe,
+    diff_across_restart, diff_kinds, diff_redacted_peers, mount_for_test, FeedProbe,
 };
 use crate::http::events::{
     LAG_DEADLINE, MAX_STREAMS, MAX_STREAM_ID_BYTES, MAX_SUBSCRIBERS, PEER_EVENT_LIMIT,
@@ -528,6 +528,18 @@ async fn a_restarted_stream_is_not_compared_with_its_previous_session() {
             json!({"network": "feed", "id": "chan", "address": "192.0.2.9:8621"})
         )]
     );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn logged_peer_events_follow_private_mode_redaction() {
+    use crate::stream_log::LogEvent;
+    let (_, manager, _app, _probe) = setup();
+    let session = manager.get_or_start("feed", "chan").await.unwrap();
+    let ticks = diff_redacted_peers(&session);
+    assert!(ticks[0].is_empty(), "the first tick is the baseline");
+    assert_eq!(ticks[1], [LogEvent::PeerJoined { address: None }]);
+    assert_eq!(ticks[2], [LogEvent::PeerDropped { address: None }]);
     manager.shutdown().await;
 }
 

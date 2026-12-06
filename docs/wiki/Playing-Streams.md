@@ -302,6 +302,57 @@ looking for peers or reconnecting, the request waits the full 250 ms and then re
 previous snapshot with a larger `age_ms`, or `"window": null` when there was none yet. A source
 that has no piece window at all returns `"window": null` at once.
 
+### Stream log
+
+`GET /streams/<network>/<id>/log` lists a stream's recent events: when it started and stopped
+(and why), phase changes, stalls and recoveries, upstream reconnects, and peers joining and
+dropping. It's available in `edge`, not yet in a numbered release. Like `/peers`, it's a
+separate route, it never starts a stream, and it returns `404` when the stream isn't running and
+has no recent start attempt. Entries are listed oldest first. Pass `?since=<seq>` with the
+`last_seq` of your previous read to get only newer entries.
+
+```sh
+curl 'http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/log?since=41'
+```
+
+```json
+{"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567",
+ "capacity": 200, "running": true, "last_seq": 44, "truncated": false,
+ "entries": [
+   {"seq": 42, "at_ms": 1796515200000, "type": "stream_stalled", "idle_ms": 6000},
+   {"seq": 43, "at_ms": 1796515203000, "type": "stream_recovered"},
+   {"seq": 44, "at_ms": 1796515204000, "type": "peer_joined", "address": "192.0.2.7:8621"}]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `capacity` | How many entries one stream's log keeps (200). Older entries are dropped first. |
+| `running` | `true` while the stream's session runs; `false` for the log a stopped stream left. |
+| `last_seq` | The newest entry's `seq` (`0` when there is none): pass it as `since` next time. |
+| `truncated` | `true` when entries newer than `since` were already dropped by the cap, so the list has a gap. |
+| `entries` | One object per event: `seq` (increasing across the whole engine, so it stays valid when a stream restarts), `at_ms` (Unix time in milliseconds), `type`, and that type's fields. |
+
+The types and their fields are the [event feed](Event-Feed)'s: `stream_started`;
+`stream_stopped` with `reason` (`stopped`, `idle`, `source_ended` or `failed`) and `error`;
+`stream_phase` with `phase` and `previous`; `stream_stalled` with `idle_ms`;
+`stream_recovered`; `upstream_reconnect` with `count` and `total`; `peer_joined` and
+`peer_dropped` with `address` (`null` in [private peer mode](Private-Peer-Mode), as on
+`/peers`); and `peers_changed` with the `joined` and `dropped` counts when more peers change at
+once than the feed lists one by one.
+
+A log is created when a stream's session starts and replaces the log of any earlier session of
+the same stream. When the session stops, its log stays readable for 60 seconds, as long as
+`/status` reports how the stream ended, and is then freed; at most 16 stopped streams keep a log,
+the oldest is freed first. A start that fails before its session runs has no log; `/status`
+reports its error.
+
+Starts and stops are always logged. The other events are found by the event feed, which
+compares the engine's state once a second only while someone is subscribed to
+[`/events`](Event-Feed): phase, stall, recovery and reconnect events are logged while any
+subscriber is connected, and peer events while a subscriber names the stream in `?streams=`. A
+change made while nobody subscribes is not logged, so the engine does no extra work for the log
+when nobody watches. A dashboard that shows the log keeps its own `/events` subscription open.
+
 ### Starting a stream without a viewer
 
 To start a stream before anyone plays it, for example to warm it up before you cast it or hand
