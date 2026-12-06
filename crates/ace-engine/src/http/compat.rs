@@ -200,6 +200,7 @@ pub(super) async fn ace_manifest(
     // recorded once here and removed with the pin when the lease ends. Playlist and
     // segment fetches do no client bookkeeping.
     client.record(&pin);
+    pin.set_output(crate::session::Output::Hls);
     // A preference resolves once, against the shared session's tables, to a bounded variant.
     let variant = match preferred_audio_language(&params) {
         Some(language) => {

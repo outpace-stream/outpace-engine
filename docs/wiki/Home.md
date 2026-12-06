@@ -95,6 +95,7 @@ content streamed, broadcast, or shared using Outpace.
 | Run it on a router, NAS or Raspberry Pi | [Routers and Small Devices](Routers-and-Small-Devices) |
 | Replace an existing AceStream engine | [Migrating from AceStream Engine](Migrating-from-AceStream-Engine) |
 | Keep sources warm and monitor the daemon | [Support Sources and Operations](Support-Sources-and-Operations) |
+| Follow streams and peers live from your own tool | [Event Feed](Event-Feed) |
 | Monitor and manage engines from a browser (upcoming) | [Dashboard](Dashboard) |
 | Fix a problem or read the logs | [Troubleshooting](Troubleshooting) |
 | Check what version has which feature | [Releases and Versions](Releases-and-Versions) |

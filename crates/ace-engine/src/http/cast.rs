@@ -186,6 +186,7 @@ async fn play(
     // The warm viewer counts as a client while `play` runs, so it is listed as the
     // controller that asked for the cast.
     client.record(&warm.1);
+    warm.1.set_output(crate::session::Output::Cast);
     let result = cast.play(target, network, &id, "Outpace live stream").await;
     drop(warm);
     match result {
@@ -264,6 +265,7 @@ async fn cast_stream(
     };
     // Each renderer fetch is one client, listed under the renderer's address.
     client.record(&session.1);
+    session.1.set_output(crate::session::Output::Cast);
     let response = stream_session_response(session, s.manager.hls_startup_timeout()).await;
     if !response.status().is_success() {
         return response;

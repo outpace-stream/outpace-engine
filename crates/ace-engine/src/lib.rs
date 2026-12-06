@@ -38,6 +38,7 @@ mod dir_sync;
 pub mod disk_space;
 mod engine_identity;
 pub mod engine_summary;
+mod events;
 pub mod healthcheck;
 mod hex_id;
 pub mod history;
