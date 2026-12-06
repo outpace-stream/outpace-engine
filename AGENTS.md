@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-Crates live under `crates/`: `ace-wire` for peer-wire codecs, `ace-tracker` for tracker access, `ace-peer` for peer sessions, `ace-swarm` for discovery/download/seeding, `ace-media` for media helpers, and `ace-engine` for the daemon, HTTP API, CLI, HLS, RTMP, and broadcasts. Integration tests live in crate `tests/`; smaller tests sit beside modules. Fixtures are under `tests/vectors/`. User documentation is in `docs/wiki/` (published as the GitHub wiki); protocol and design docs are in `docs/protocol/` and `docs/superpowers/`; reverse-engineering helpers are under `tools/ghidra/`.
+Crates live under `crates/`: `ace-wire` for peer-wire codecs, `ace-tracker` for tracker access, `ace-peer` for peer sessions, `ace-swarm` for discovery/download/seeding, `ace-media` for media helpers, `ace-resolve` for name resolution (names, records, sources, and the chain policy), `ace-log` for the `alog!` logging macro, `ace-fuzz` for parser invariants and committed fuzz seeds, and `ace-engine` for the daemon, HTTP API, CLI, HLS, RTMP, and broadcasts. The libFuzzer targets live in the separate nightly workspace under `fuzz/`. Integration tests live in crate `tests/`; smaller tests sit beside modules. Fixtures are under `tests/vectors/`. User documentation is in `docs/wiki/` (published as the GitHub wiki); protocol and design docs are in `docs/protocol/` and `docs/superpowers/`; reverse-engineering helpers are under `tools/ghidra/`.
 
 ## Build, Test, and Development Commands
 
@@ -16,8 +16,8 @@ Crates live under `crates/`: `ace-wire` for peer-wire codecs, `ace-tracker` for 
 
 Local disk space is a limited resource. Do not leave a full Rust build cache in every worktree: repeated Outpace builds have accumulated hundreds of GiB and caused `No space left on device` failures.
 
-- Before a substantial local build, check available space on the build filesystem (`df -h`) and the size of the build cache you will use: for ordinary work, the shared cache selected below (`du -sh "${XDG_CACHE_HOME:-$HOME/.cache}/outpace/cargo-target"` when it exists), or the separate target directory you have chosen. If less than 30 GiB is available, recover disposable build space before starting; check again before a large cross-compilation or release matrix. Treat a cache above 40 GiB as a cleanup trigger, not a reason to create another cache.
-- For ordinary local development, reuse one cache across Outpace worktrees. Set this in the shell running Cargo (including validation commands), rather than committing an absolute machine-specific path:
+- Before a substantial build, check free space on the build filesystem (`df -h`) and the size of the cache you will use: the shared cache below (`du -sh "${XDG_CACHE_HOME:-$HOME/.cache}/outpace/cargo-target"` when it exists) or the separate target directory you chose. Below 30 GiB free, recover disposable build space first; check again before a cross-compilation or release matrix. Treat a cache above 40 GiB as a cleanup trigger, not a reason to create another cache.
+- By default, share one cache across Outpace worktrees. Set it in the shell running Cargo, including validation commands; do not commit a machine-specific path:
 
   ```sh
   export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/outpace/cargo-target"
@@ -25,12 +25,12 @@ Local disk space is a limited resource. Do not leave a full Rust build cache in 
   mkdir -p "$CARGO_TARGET_DIR"
   ```
 
-  Disabling incremental compilation saves space at the cost of slower rebuilds. Do not change release optimization, debug information, or benchmark settings solely to save disk space without considering the validation being performed.
-- Cargo commands sharing this directory may wait for its build lock; do not bypass the lock by creating a new cache for each agent. Build outputs now live under `$CARGO_TARGET_DIR`, so check scripts that assume `./target/` and pass the actual binary path where supported. Run the intended build through Cargo before using a cached executable; do not assume a binary left by another worktree matches your source.
-- Use separate, explicitly named target directories only when required, such as simultaneous before/after comparisons, validating a specific worktree's binary while another agent may build a different worktree, or tooling that requires `./target/`. Keep each comparison or validation binary separate so another build cannot overwrite it between your build and your run; the Cargo lock serializes builds but does not protect a finished binary. Record temporary cache paths and remove their generated outputs when validation finishes and no build or running task needs them. Never clean a shared cache while another agent is using it.
-- Prefer focused crate/test commands while iterating; run the required workspace gates before submission. Avoid repeating full builds across profiles, toolchains, feature sets, or target architectures without a validation need.
-- Before creating another worktree, inspect `git worktree list` and reuse a suitable existing task worktree when safe. At task completion, report remaining temporary caches and worktrees. Remove a task worktree only after checking tracked changes, untracked/ignored files, and whether its branch or detached commits must be preserved. Never use forced removal or delete branches merely to reclaim space.
-- Cleanup is limited to confirmed generated, untracked build outputs. A directory named `target` can contain source code; verify its role and Git tracking before deleting it. Preserve source files, fixtures, captures, and unfinished work.
+  Do not change release optimization, debug information, or benchmark settings just to save space.
+- The shared cache is safe for one worktree's builds at a time. Cargo's lock serializes builds but does not keep two worktrees apart: workspace crates have the same names and versions in every worktree, so concurrent builds from different source trees can link each other's artifacts (seen as an `unresolved import` of an item that exists in your source). Use a separate, explicitly named target directory when you build in parallel with another worktree, compare before/after binaries, validate a binary that another build could overwrite before you run it, or use tooling that requires `./target/`. Record each such directory and remove its outputs once nothing needs them. Never clean the shared cache while another agent is using it.
+- Build outputs live under `$CARGO_TARGET_DIR`, so pass the actual binary path to scripts that assume `./target/`. Build through Cargo before running a cached executable; never assume a binary left by another worktree matches your source.
+- Iterate with focused crate/test commands and run the workspace gates before submission. Do not repeat full builds across profiles, toolchains, features, or targets without a validation need.
+- Before creating a worktree, inspect `git worktree list` and reuse a suitable task worktree when safe. At task completion, report remaining temporary caches and worktrees. Remove a worktree only after checking tracked changes, untracked and ignored files, and whether its branch or detached commits must be preserved; never force-remove or delete branches to reclaim space.
+- Clean up only confirmed, untracked build outputs. A directory named `target` can contain source; check its Git tracking first. Preserve source, fixtures, captures, and unfinished work.
 
 ## Coding Style & Naming Conventions
 
@@ -38,7 +38,7 @@ Use the pinned Rust toolchain in `rust-toolchain.toml` and `rustfmt`. Follow Rus
 
 ### Logging
 
-`ace-log`'s `alog!` is the only logging macro in the workspace (dependency-free by choice: no `log`, no `tracing`). Use it for **operational events** — anything read after the fact out of a log file — as `alog!("[tag] message")`, where `[tag]` names the module (`[dht]`, `[portmap]`, `[hls]`). Use plain `eprintln!` only for **user-facing output** a human reads live: the `outpace: listening on …` startup banner, `outpace play: …` CLI progress, and test-skip notices. `tools/swarmtest` is an operator-driven harness and is exempt entirely, and so is `tools/bouncecast`, a standalone test-signal generator that deliberately shares no code with Outpace. The library crates (`ace-media`, `ace-peer`, `ace-tracker`, `ace-wire`) return errors instead of logging; keep them silent.
+`ace-log`'s `alog!` is the only logging macro in the workspace (dependency-free by choice: no `log`, no `tracing`). Use it for **operational events** — anything read after the fact out of a log file — as `alog!("[tag] message")`, where `[tag]` names the module (`[dht]`, `[portmap]`, `[hls]`). Use plain `eprintln!` only for **user-facing output** a human reads live: the `outpace: listening on …` startup banner, `outpace play: …` CLI progress, and test-skip notices. `tools/swarmtest` is an operator-driven harness and is exempt entirely, and so is `tools/bouncecast`, a standalone test-signal generator that deliberately shares no code with Outpace. The library crates (`ace-media`, `ace-peer`, `ace-resolve`, `ace-tracker`, `ace-wire`) return errors instead of logging; keep them silent.
 
 ## Performance & Efficiency
 
@@ -53,7 +53,7 @@ Performance and resource efficiency are core goals of outpace, on equal footing 
 
 ## Testing Guidelines
 
-Use `#[tokio::test]` for async behavior and regular unit tests for pure parsing or scheduling logic. Keep live-network tests marked `#[ignore]` and document required environment variables, as existing tests do for `ACE_INFOHASH`, `ACE_PEER`, and `ACE_TRANSPORT_FILE`. For live validation, keep Cloudflare WARP off and pass a current public content id from the gitignored `acestream-ids.txt` registry via the environment; live infohashes rotate, so resolve them at runtime rather than recording them. Never hardcode a content id, infohash, or stream name into a test — see AceStream Identifier Hygiene below. Update `tests/vectors/` when fixing wire-format, identity, transport, or media parsing.
+Use `#[tokio::test]` for async behavior and regular unit tests for pure parsing or scheduling logic. Keep live-network tests marked `#[ignore]` and document required environment variables, as existing tests do for `ACE_INFOHASH`, `ACE_PEER`, and `ACE_TRANSPORT_FILE`. For live validation, keep Cloudflare WARP off and pass a current public content id from the gitignored `acestream-ids.txt` registry via the environment; live infohashes rotate, so resolve them at runtime rather than recording them. Never hardcode a content id, infohash, or stream name into a test — see AceStream Identifier Hygiene below. Update `tests/vectors/` when fixing wire-format, identity, transport, or media parsing. When a change touches a parser of untrusted bytes (metadata, peer-wire frames and handshakes, peer extensions, MPEG-TS), keep its `ace-fuzz` invariants and seeds current; `cargo test --workspace` replays the committed seeds, and `docs/testing/fuzzing.md` covers running a libFuzzer campaign.
 
 ### Live comparison workflow
 
@@ -88,12 +88,13 @@ Repository branch naming overrides any tool, skill, plugin, or assistant default
 
 ### Merge Readiness
 
-Merge a PR only when it is ready. A PR is ready when both of the following hold, and not before:
+Merge a PR only when it is ready. A PR is ready when all of the following hold, and not before:
 
-- **CI succeeded.** Every check on the latest head commit has completed and passed. No check may be failing, and none may still be pending or running. Do not merge over a red or unfinished check, even if it looks unrelated or flaky: fix it, or rerun it and confirm it passes.
+- **CI succeeded.** Every check on the latest head commit has completed and passed. No check may be failing, and none may still be pending or running. A check that a workflow's own path or event filters skipped counts as passing; a cancelled one does not. Do not merge over a red or unfinished check, even if it looks unrelated or flaky: fix it, or rerun it and confirm it passes. If a rerun is what turned it green, say so in the PR and open an issue for the flake.
 - **No review comment is outstanding.** Every review comment, including those from automated reviewers such as CodeRabbit, has been addressed, either by a fix pushed to the branch or by a reply explaining why no change is needed, and its thread is resolved. Wait for automated reviews to finish on the latest push before deciding; a new push can trigger new review comments that must also be handled.
+- **The rest of this file is met.** The branch merges into `main` without conflicts, and the PR has its wiki pages updated, before/after numbers for any hot-path change, and a description covering everything listed under Commit & Pull Request Guidelines.
 
-If either condition is not met, do not merge. Keep working on the PR, or report what is blocking it.
+If any of this is not met, do not merge. Keep working on the PR, or report what is blocking it. Readiness does not by itself authorize a merge: merge only when the maintainer or your task asks for it.
 
 ## Security & Configuration Tips
 
