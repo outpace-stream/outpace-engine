@@ -138,7 +138,7 @@ impl StreamProvider for MemVodProvider {
     }
 }
 
-fn memvod_router(data: Vec<u8>) -> Router {
+pub(super) fn memvod_router(data: Vec<u8>) -> Router {
     let mut r = ProviderRegistry::new();
     r.register(std::sync::Arc::new(MemVodProvider { data }));
     router(AppState {
@@ -225,7 +225,7 @@ async fn vod_unsatisfiable_range_returns_416_with_content_range() {
 
 // A memvod router whose HLS segments are `seg_packets` TS packets (188 bytes each), so small
 // fixtures still span several segments.
-fn memvod_hls_router(data: Vec<u8>, seg_packets: usize) -> Router {
+pub(super) fn memvod_hls_router(data: Vec<u8>, seg_packets: usize) -> Router {
     let mut r = ProviderRegistry::new();
     r.register(std::sync::Arc::new(MemVodProvider { data }));
     let hls = crate::config::HlsConfig {

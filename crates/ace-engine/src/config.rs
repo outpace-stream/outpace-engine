@@ -422,6 +422,10 @@ config_with_root_redaction! {
     pub allowed_hosts: crate::http::host_guard::AllowedHosts,
     /// `OUTPACE_HOST_CHECK`: `strict` stops trusting single-label and local-suffix names.
     pub host_check: crate::http::host_guard::HostCheck,
+    /// Browser origins allowed to read the native media routes cross-origin
+    /// (`OUTPACE_MEDIA_CORS_ORIGINS`). Empty (the default) sends no CORS headers anywhere.
+    /// See [`crate::http::media_cors`].
+    pub media_cors_origins: crate::http::media_cors::MediaCorsOrigins,
     /// Provider resources; zero is unlimited.
     pub max_sessions: usize,
     /// Address the RTMP ingest listener binds to.
@@ -614,6 +618,7 @@ impl Default for Config {
             bind: "127.0.0.1:6878".parse().unwrap(),
             allowed_hosts: Default::default(),
             host_check: Default::default(),
+            media_cors_origins: Default::default(),
             rtmp_bind: "127.0.0.1:1935".parse().unwrap(),
             srt: Default::default(),
             data_dir,

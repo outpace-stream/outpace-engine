@@ -86,6 +86,22 @@ outpace broadcast sports --public-host stream.example
 | `GET /cast/targets/<target>/status` | `200 application/json` | Renderer transport state and whether it is still fetching the stream. |
 | `GET`/`HEAD /cast/s/<token>.ts` | `200 video/mp2t` streaming body | The per-cast stream URL handed to the renderer; `404` once retired. |
 
+The API sends no CORS headers by default. `OUTPACE_MEDIA_CORS_ORIGINS` (see
+[configuration](configuration.md)) adds them for an exact list of browser origins on `GET`/`HEAD`
+of the media routes only: `/streams/<network>/<file>` (TS and `.m3u8`),
+`/streams/<network>/<id>/seg/<n>.ts`, `/vod/<network>/<id>` and its `manifest.m3u8` and
+`seg/<n>.ts`, and `/origin-hls/<token>/<resource>` and its `replay/...` resources. A listed
+origin gets `Access-Control-Allow-Origin: <origin>`, `Vary: Origin` and
+`Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges` on every status
+the routes return, and a preflight `OPTIONS` asking for `GET` or `HEAD` gets `204` with
+`Access-Control-Allow-Methods: GET, HEAD`, `Access-Control-Allow-Headers: Range` and
+`Access-Control-Max-Age: 600`. While the setting is on, every media `GET`/`HEAD` response
+carries `Vary: Origin`, also for other origins and requests without `Origin`; that one header is
+their only change. JSON and state-changing routes, `/origin-hls/<token>/cmd` and compatibility
+routes are unchanged. The host-name check runs before this layer, so a `403` it returns for an
+unlisted `Host` carries no CORS headers and the browser can't read it; list the engine's public
+name in `OUTPACE_ALLOWED_HOSTS`.
+
 A broadcast accepts one producer at a time across raw PUT, RTMP and managed HTTP sources. A competing publisher
 receives `409` / `producer_conflict`; separate names can ingest concurrently. Sequential
 producers retain the signing identity and continue piece numbering. RTMP keys use the exact

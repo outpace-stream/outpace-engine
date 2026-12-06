@@ -68,6 +68,7 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_HOST_CHECK`](Configuration#allowed-host-names) | `default` | 1.5.0 | `strict`: stop trusting single-label and `.local`/`.lan`/`.internal`/`.home.arpa`/`.localdomain` names without an `OUTPACE_ALLOWED_HOSTS` entry. |
 | [`OUTPACE_LIVE_AUDIO_NORMALIZE`](Configuration#audio-normalisation) | `false` | all | Convert audio once per source, for TS and HLS. |
 | [`OUTPACE_MANAGED_HLS`](Configuration#managed-hls-origins) | `false` | all | Relay HLS-origin descriptors locally instead of redirecting players. |
+| [`OUTPACE_MEDIA_CORS_ORIGINS`](Configuration#media-cors-for-direct-video) | unset | edge | Exact browser origins (`scheme://host[:port]`, comma-separated) allowed to read live HLS, TS, VOD and managed-HLS media cross-origin, for the [dashboard's](Dashboard#direct-video) direct video. JSON, control and `/ace/*` routes never get CORS. |
 | [`OUTPACE_MAX_ACTIVE_UPSTREAMS`](Configuration#live-recovery-advanced) | `4` | all | Peers one stream downloads from at once. |
 | [`OUTPACE_MAX_INBOUND`](Configuration#seeding-and-inbound-peers) | `64` | all | Total inbound peer connections. |
 | [`OUTPACE_MAX_INBOUND_PER_STREAM`](Configuration#seeding-and-inbound-peers) | `16` | all | Inbound connections per stream. `0` means no per-stream cap. |
