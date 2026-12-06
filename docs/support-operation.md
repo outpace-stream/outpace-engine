@@ -41,7 +41,9 @@ management network; these routes add no authentication layer or exposure default
 POST bodies must be empty. Accepted commands return HTTP 202 with `running` (desired intent)
 and `epoch`. This acknowledges the command; it does **not** claim source cleanup has finished.
 Poll status for the observed transition. Unknown declarations return 404 and cannot be created
-through HTTP. Invalid/nonempty bodies are rejected without changing intent; body validation
+through HTTP. A browser request whose `Origin` differs from the `Host` is refused with 403
+`cross_origin` before name and body validation; clients that send no `Origin` are unaffected.
+Invalid/nonempty bodies are rejected without changing intent; body validation
 has finite time and frame limits. Repeating an unchanged desired command is idempotent.
 
 A declaration stop releases only its pin. A real viewer, HLS consumer or another declaration

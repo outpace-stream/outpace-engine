@@ -50,6 +50,9 @@ curl -X POST http://127.0.0.1:6878/support/relay1/start
 - POST bodies must be empty.
 - A `202` means the command was accepted. Poll `GET /support` to see it take effect.
 - Unknown names return `404`. You can't create declarations over HTTP.
+- A browser request whose `Origin` differs from the `Host` it was sent to gets
+  `403 cross_origin`, so a web page can't start or stop a source; curl and other clients that
+  send no `Origin` are unaffected.
 - `DELETE /streams/ace/<id>` on a supported stream also disables its support, so it isn't
   immediately restarted. Use `start` to re-enable it.
 - API start and stop aren't saved. A restart applies the declarations from the environment

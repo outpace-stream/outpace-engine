@@ -50,6 +50,59 @@ pub enum ProducerKind {
     Pull,
 }
 
+impl ProducerKind {
+    /// The `ingest` value `GET /broadcasts` reports for an active producer.
+    pub fn code(self) -> &'static str {
+        match self {
+            #[cfg(feature = "srt")]
+            Self::Srt => "srt",
+            Self::RawPut => "http_put",
+            Self::Rtmp => "rtmp",
+            Self::Pull => "pull",
+        }
+    }
+}
+
+/// Catalog registration as `GET /broadcasts` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogStatus {
+    /// Not registering: the broadcast has no saved registration choice.
+    Off,
+    /// Registration chosen (per broadcast or engine-wide); it starts once the broadcast
+    /// announces, or is in progress.
+    Pending,
+    /// Registered; `catalog_content_id` is known.
+    Registered,
+    /// Private peer mode: the catalog is never used.
+    Disabled,
+}
+
+impl CatalogStatus {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Pending => "pending",
+            Self::Registered => "registered",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+/// One broadcast as `GET /broadcasts` lists it. Carries no source URL or credential.
+#[derive(Clone, Debug)]
+pub struct BroadcastSummary {
+    pub name: String,
+    pub content_id: [u8; 20],
+    pub infohash: [u8; 20],
+    /// The active producer, if any.
+    pub ingest: Option<ProducerKind>,
+    /// The pull source's status, exactly as `GET /broadcast/{name}/source` reports it.
+    pub source: Option<crate::broadcast_pull::SourceStatus>,
+    pub catalog: CatalogStatus,
+    pub catalog_content_id: Option<[u8; 20]>,
+    pub key_name: Option<String>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BroadcastError {
     InvalidName,
@@ -754,6 +807,60 @@ impl BroadcastRegistry {
             .filter_map(|(name, entry)| {
                 let data = entry.state.data.lock().unwrap();
                 (data.broadcast.is_some() && !data.stopping && !data.closed).then(|| name.clone())
+            })
+            .collect()
+    }
+
+    /// A name-ordered snapshot of every listed broadcast, for `GET /broadcasts`. Lists the
+    /// same broadcasts `get`/`names` do. Takes only short synchronous locks (map, then each
+    /// entry's data, then the catalog/key maps one at a time), never an ingest/io lock.
+    pub fn list(&self) -> Vec<BroadcastSummary> {
+        let entries: Vec<_> = self
+            .by_name
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect();
+        entries
+            .into_iter()
+            .filter_map(|(name, entry)| {
+                let (broadcast, ingest, source) = {
+                    let data = entry.state.data.lock().unwrap();
+                    if data.stopping || data.closed {
+                        return None;
+                    }
+                    let broadcast = data.broadcast.clone()?;
+                    let ingest = data
+                        .producer
+                        .as_ref()
+                        .filter(|p| p.owner_alive.load(Ordering::SeqCst))
+                        .map(|p| p.kind);
+                    let source = data.source.as_ref().map(|s| s.status.snapshot());
+                    (broadcast, ingest, source)
+                };
+                let catalog_content_id = self.catalog_content_id(&broadcast.content_id);
+                let catalog = if catalog_content_id.is_some() {
+                    CatalogStatus::Registered
+                } else if !self.catalog_allowed.load(Ordering::SeqCst) {
+                    CatalogStatus::Disabled
+                } else if self.catalog_registration.load(Ordering::SeqCst)
+                    || broadcast.cursor.register_intent()
+                {
+                    CatalogStatus::Pending
+                } else {
+                    CatalogStatus::Off
+                };
+                Some(BroadcastSummary {
+                    key_name: self.key_name(&name),
+                    name,
+                    content_id: broadcast.content_id,
+                    infohash: broadcast.infohash,
+                    ingest,
+                    source,
+                    catalog,
+                    catalog_content_id,
+                })
             })
             .collect()
     }

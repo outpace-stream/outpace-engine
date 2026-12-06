@@ -864,3 +864,130 @@ async fn pull206_canceled_attach_keeps_owned_worker() {
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn list702_lists_each_broadcast_with_its_ingest_and_redacted_source() {
+    let app_state = source_state();
+    let bs = app_state.broadcasts.clone().unwrap();
+    let registry = bs.registry.clone();
+    registry.set_source_policy(FetchPolicy {
+        allow_non_global: true,
+    });
+    let (opened_sender, mut opened_rx) = tokio::sync::oneshot::channel::<()>();
+    let opened_sender = Arc::new(std::sync::Mutex::new(Some(opened_sender)));
+    let open: TestSourceOpen = Arc::new(move |_, _, _, _| {
+        let opened_sender = opened_sender.clone();
+        Box::pin(async move {
+            if let Some(sender) = opened_sender.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+            std::future::pending::<()>().await;
+            Err(FetchError::Cancelled)
+        })
+    });
+    registry.set_source_test_hooks(SourceTestHooks {
+        open: Some(open),
+        ..SourceTestHooks::default()
+    });
+    let app = router(app_state);
+
+    // A pull source whose URL carries a query secret (userinfo is refused at validation).
+    let response = app
+        .clone()
+        .oneshot(request(
+            axum::http::Method::PUT,
+            "/broadcast/d-pull/source",
+            r#"{"url":"http://127.0.0.1:1/listpath?token=querysecret"}"#,
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(2), &mut opened_rx)
+        .await
+        .expect("the source worker should reach its fake opener")
+        .unwrap();
+    let (_put, _put_session) = bs
+        .acquire_producer("b-put", crate::broadcast::ProducerKind::RawPut)
+        .await
+        .unwrap();
+    let (_rtmp, _rtmp_session) = bs
+        .acquire_producer("c-rtmp", crate::broadcast::ProducerKind::Rtmp)
+        .await
+        .unwrap();
+    let idle = bs.mint("a-idle").await.unwrap();
+    // A producer that has ended leaves the broadcast idle.
+    drop(
+        bs.acquire_producer("e-ended", crate::broadcast::ProducerKind::RawPut)
+            .await,
+    );
+
+    let response = app
+        .clone()
+        .oneshot(get_request("/broadcasts", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response_bytes(response).await;
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    for secret in [
+        "listuser",
+        "listsecret",
+        "querysecret",
+        "127.0.0.1",
+        "http://",
+    ] {
+        assert!(!text.contains(secret), "listing leaked {secret}: {text}");
+    }
+    let body: Value = serde_json::from_str(&text).unwrap();
+    let items = body["broadcasts"].as_array().unwrap();
+    let names: Vec<_> = items.iter().map(|b| b["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["a-idle", "b-put", "c-rtmp", "d-pull", "e-ended"]);
+    let summary = |name: &str| items.iter().find(|b| b["name"] == name).unwrap().clone();
+    assert_eq!(
+        summary("a-idle"),
+        json!({
+            "name": "a-idle",
+            "content_id": infohash_hex(&idle.content_id),
+            "infohash": infohash_hex(&idle.infohash),
+            "catalog_content_id": null,
+            "key_name": null,
+            "state": "idle",
+            "ingest": null,
+            "source": null,
+            "catalog": "off",
+        })
+    );
+    assert_eq!(summary("b-put")["state"], "ingesting");
+    assert_eq!(summary("b-put")["ingest"], "http_put");
+    assert_eq!(summary("c-rtmp")["ingest"], "rtmp");
+    assert_eq!(summary("e-ended")["state"], "idle");
+    assert_eq!(summary("e-ended")["ingest"], Value::Null);
+    let pull = summary("d-pull");
+    assert_eq!(pull["state"], "ingesting");
+    assert_eq!(pull["ingest"], "pull");
+    // The source object is exactly what `GET /broadcast/{name}/source` reports.
+    let source = response_json(
+        app.clone()
+            .oneshot(get_request("/broadcast/d-pull/source", None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(pull["source"]["state"], source["source"]["state"]);
+    assert_eq!(
+        pull["source"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        source["source"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>()
+    );
+
+    drop((_put_session, _rtmp_session));
+    registry.shutdown().await.unwrap();
+}
