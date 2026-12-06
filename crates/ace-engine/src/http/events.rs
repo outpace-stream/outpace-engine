@@ -4,29 +4,36 @@
 //! (engine totals and the stream list) every [`SNAPSHOT_INTERVAL`], a `stream` message (its
 //! `/status` and `/peers` bodies) per tick for each stream it named in `?streams=`, and the
 //! discrete events in between. Every message has an `id:` from one engine-wide counter, so ids
-//! increase but are not contiguous for any one subscriber. There is no replay: a reconnect
-//! starts again from a fresh `hello` and `snapshot`.
+//! increase but are not contiguous for any one subscriber: the forwarder skips any message
+//! whose id is not above the last one it queued. There is no replay: a reconnect starts again
+//! from a fresh `hello` and `snapshot`.
 //!
 //! Cost model:
-//! - With no subscriber there is no ticker task and every emit site returns after one atomic
-//!   load ([`EventBus::publish`](crate::events::EventBus::publish)).
+//! - With no subscriber there is no ticker task, and the manager's emit sites (session start
+//!   and stop only) return after checking for a receiver, without building anything
+//!   ([`EventBus::publish`](crate::events::EventBus::publish)).
 //! - With subscribers, one ticker builds each tick once, for every subscriber: the snapshot,
-//!   plus the detail of the union of the streams they asked for, each serialized once.
+//!   plus the detail of the union of the streams they asked for, each serialized once, and
+//!   publishes it as one ring entry.
 //! - Phase, stall, recovery and upstream-reconnect events are found by comparing each tick
 //!   with the previous one, and peer joins and drops by comparing the peer lists of the
 //!   streams subscribers asked for, so nothing on the media or peer-wire path changes. A
 //!   change that is undone within one tick (a peer that connects and drops within a second)
-//!   is not reported.
+//!   is not reported. More than [`PEER_EVENT_LIMIT`] peer changes on one stream in one tick
+//!   become a single `peers_changed` summary.
 //! - Each subscriber has a forwarder task that copies its messages from the shared ring into a
-//!   bounded queue of [`SUBSCRIBER_QUEUE`] frames. When the queue is full the forwarder queues a
-//!   final `lagged` frame, releases the subscriber's slot and stops, so a client that stops
-//!   reading holds at most that queue and never the engine.
+//!   bounded queue of [`SUBSCRIBER_QUEUE`] frames, waiting for room when the queue is full, so
+//!   a burst larger than the queue reaches a client that keeps reading. A client that frees no
+//!   room for [`LAG_DEADLINE`], or that the ring moves past, gets a final `lagged` frame after
+//!   its queue, and its forwarder releases its streams and stops. A client that stops reading
+//!   holds at most that queue and never the engine. Its connection still counts towards
+//!   [`MAX_SUBSCRIBERS`] until it closes.
 
 use super::streams::{
     native_stream_id, output_stalled, outputs_json, peer_json, session_phase, status_body,
     stream_list_entry,
 };
-use crate::events::{FeedMessage, Scope, StreamKey};
+use crate::events::{Batch, Scope, StreamKey};
 use crate::hex_id::native_public_stream_id;
 use crate::manager::StreamManager;
 use crate::start_status::StartPhase;
@@ -43,7 +50,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 /// How often subscribers get a `snapshot` (and a `stream` message per stream they named).
 pub const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
@@ -55,8 +62,13 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(3);
 pub const MAX_SUBSCRIBERS: usize = 32;
 /// Streams one subscriber may name in `?streams=`; more get `400`.
 pub const MAX_STREAMS: usize = 8;
-/// Frames queued for one subscriber that has not read them yet; a fuller queue drops it.
+/// Frames queued for one subscriber that has not read them yet.
 pub const SUBSCRIBER_QUEUE: usize = 64;
+/// How long a forwarder waits for room in a full queue before it drops the subscriber.
+pub const LAG_DEADLINE: Duration = Duration::from_secs(3);
+/// Peer joins and drops of one stream in one tick sent as separate events; more become one
+/// `peers_changed` summary (the `stream` message carries the full list).
+pub const PEER_EVENT_LIMIT: usize = 16;
 
 type Streams = Arc<[Arc<StreamKey>]>;
 
@@ -72,7 +84,20 @@ struct Feed {
 #[derive(Default)]
 struct Registry {
     next_id: u64,
+    /// Subscribers whose forwarder runs, and the streams they named.
     entries: Vec<(u64, Streams)>,
+    /// Open responses, including dropped subscribers whose client has not closed yet.
+    connections: usize,
+}
+
+/// One open response, released when its body is dropped (the connection closed).
+struct Connection(Arc<Feed>);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let mut registry = self.0.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        registry.connections -= 1;
+    }
 }
 
 /// One subscriber's place in the registry, released when its forwarder stops.
@@ -93,18 +118,22 @@ impl Drop for Slot {
 }
 
 impl Feed {
-    fn register(self: &Arc<Self>, streams: Streams) -> Option<Slot> {
+    fn register(self: &Arc<Self>, streams: Streams) -> Option<(Slot, Connection)> {
         let mut registry = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-        if registry.entries.len() >= MAX_SUBSCRIBERS {
+        if registry.connections >= MAX_SUBSCRIBERS {
             return None;
         }
         let id = registry.next_id;
         registry.next_id += 1;
+        registry.connections += 1;
         registry.entries.push((id, streams));
-        Some(Slot {
-            feed: self.clone(),
-            id,
-        })
+        Some((
+            Slot {
+                feed: self.clone(),
+                id,
+            },
+            Connection(self.clone()),
+        ))
     }
 
     /// The union of the streams current subscribers named.
@@ -118,6 +147,14 @@ impl Feed {
             .filter(|key| seen.insert(Arc::clone(key)))
             .cloned()
             .collect()
+    }
+
+    #[cfg(test)]
+    fn connection_count(&self) -> usize {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connections
     }
 
     #[cfg(test)]
@@ -212,7 +249,7 @@ async fn events(
         Ok(streams) => streams,
         Err(response) => return *response,
     };
-    let Some(slot) = feed.register(streams.clone()) else {
+    let Some((slot, connection)) = feed.register(streams.clone()) else {
         let mut response = error(
             StatusCode::SERVICE_UNAVAILABLE,
             "capacity",
@@ -233,17 +270,37 @@ async fn events(
         "streams": streams.iter().map(|key| stream_ref(key)).collect::<Vec<_>>(),
     });
     // The queue is empty: the greeting and one snapshot (at most 2 + MAX_STREAMS frames) fit.
-    let _ = tx.try_send(frame(bus.next_seq(), "hello", &hello.to_string()));
+    // A tick published meanwhile has lower ids than this snapshot: the forwarder skips it.
+    let mut last = bus.next_seq();
+    let _ = tx.try_send(frame(last, "hello", &hello.to_string()));
     let tick = build_tick(&feed.manager, &streams).await;
     for (kind, _, data) in tick.snapshot_messages() {
-        let _ = tx.try_send(frame(bus.next_seq(), kind, &data.to_string()));
+        last = bus.next_seq();
+        let _ = tx.try_send(frame(last, kind, &data.to_string()));
     }
     feed.ensure_ticker();
-    tokio::spawn(forward(rx, tx, streams, slot, bus.closed()));
-    let body = futures::stream::unfold(out, |mut out| async move {
-        out.recv()
-            .await
-            .map(|event| (Ok::<_, Infallible>(event), out))
+    let (lag_tx, lag) = oneshot::channel();
+    tokio::spawn(forward(Forwarder {
+        rx,
+        tx,
+        streams,
+        slot,
+        closed: bus.closed(),
+        last,
+        lag: lag_tx,
+    }));
+    let body = Body {
+        out,
+        lag,
+        _connection: connection,
+    };
+    let body = futures::stream::unfold(body, |mut body| async move {
+        let event = match body.out.recv().await {
+            Some(event) => event,
+            // The forwarder stopped: end with its `lagged` notice if it left one.
+            None => body.lag.try_recv().ok()?,
+        };
+        Some((Ok::<_, Infallible>(event), body))
     });
     let mut response = Sse::new(body)
         .keep_alive(
@@ -268,57 +325,83 @@ fn frame(seq: u64, kind: &str, data: &str) -> Event {
         .retry(RETRY_AFTER)
 }
 
-/// Copy this subscriber's messages from the ring into its queue until the client leaves, the
-/// engine shuts down, or the client falls behind. Never waits on the client.
-async fn forward(
-    mut rx: broadcast::Receiver<FeedMessage>,
+/// What an open response's body holds: its queue, the forwarder's final `lagged` notice, and
+/// its place in the connection count.
+struct Body {
+    out: mpsc::Receiver<Event>,
+    lag: oneshot::Receiver<Event>,
+    _connection: Connection,
+}
+
+struct Forwarder {
+    rx: broadcast::Receiver<Batch>,
     tx: mpsc::Sender<Event>,
     streams: Streams,
     slot: Slot,
-    mut closed: watch::Receiver<bool>,
-) {
-    let lagged = |tx: &mpsc::Sender<Event>, slot: &Slot| {
-        let data = json!({ "reason": "slow_consumer" }).to_string();
-        let seq = slot.feed.manager.events().next_seq();
-        let _ = tx.try_send(frame(seq, "lagged", &data));
-    };
-    loop {
-        let message = tokio::select! {
+    closed: watch::Receiver<bool>,
+    /// The id of the last frame queued: anything not above it is skipped.
+    last: u64,
+    lag: oneshot::Sender<Event>,
+}
+
+/// Copy this subscriber's messages from the ring into its queue until the client leaves, the
+/// engine shuts down, or the client stays behind: no room in its queue for [`LAG_DEADLINE`],
+/// or the ring moved past it. Then leave a `lagged` notice for after the queued frames.
+async fn forward(forwarder: Forwarder) {
+    let Forwarder {
+        mut rx,
+        tx,
+        streams,
+        slot,
+        mut closed,
+        mut last,
+        lag,
+    } = forwarder;
+    'ring: loop {
+        let batch = tokio::select! {
             biased;
             _ = closed.wait_for(|closed| *closed) => return,
             () = tx.closed() => return,
-            message = rx.recv() => message,
+            batch = rx.recv() => batch,
         };
-        match message {
-            Ok(message) => {
-                if let Scope::Stream(key) = &message.scope {
-                    if !streams.contains(key) {
-                        continue;
-                    }
-                }
-                // Keep the last free frame for the `lagged` notice.
-                if tx.capacity() <= 1 {
-                    lagged(&tx, &slot);
-                    return;
-                }
-                if tx
-                    .try_send(frame(message.seq, message.kind, &message.data))
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Err(RecvError::Lagged(_)) => {
-                lagged(&tx, &slot);
-                return;
-            }
+        let batch = match batch {
+            Ok(batch) => batch,
+            Err(RecvError::Lagged(_)) => break 'ring,
             Err(RecvError::Closed) => return,
+        };
+        for message in batch.iter() {
+            if message.seq <= last {
+                continue;
+            }
+            if let Scope::Stream(key) = &message.scope {
+                if !streams.contains(key) {
+                    continue;
+                }
+            }
+            let permit = tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => return,
+                permit = tokio::time::timeout(LAG_DEADLINE, tx.reserve()) => permit,
+            };
+            match permit {
+                Ok(Ok(permit)) => permit.send(frame(message.seq, message.kind, &message.data)),
+                // The client left.
+                Ok(Err(_)) => return,
+                Err(_) => break 'ring,
+            }
+            last = message.seq;
         }
     }
+    // Stop asking the ticker for this subscriber's streams before the client drains its queue.
+    let feed = slot.feed.clone();
+    drop(slot);
+    let data = json!({ "reason": "slow_consumer" }).to_string();
+    let _ = lag.send(frame(feed.manager.events().next_seq(), "lagged", &data));
 }
 
 /// Publish one tick per [`SNAPSHOT_INTERVAL`] while anyone subscribes; exit when nobody does.
 async fn run_ticker(feed: Arc<Feed>) {
+    let mut guard = TickerGuard(Some(feed.clone()));
     let bus = feed.manager.events();
     let mut closed = bus.closed();
     let mut interval = tokio::time::interval_at(
@@ -338,6 +421,8 @@ async fn run_ticker(feed: Arc<Feed>) {
             // A subscriber that arrived meanwhile either found the flag set (and relies on
             // this ticker) or cleared (and started its own): continue only in the first case.
             if !bus.has_subscribers() || feed.ticker_running.swap(true, Ordering::SeqCst) {
+                // The flag now belongs to whichever ticker runs next: leave it alone.
+                guard.0 = None;
                 return;
             }
         }
@@ -345,14 +430,26 @@ async fn run_ticker(feed: Arc<Feed>) {
         let tick = build_tick(&feed.manager, &wanted).await;
         #[cfg(test)]
         feed.ticks.fetch_add(1, Ordering::Relaxed);
-        for (kind, scope, data) in diff.update(&tick) {
-            bus.publish(kind, scope, || data);
-        }
-        for (kind, scope, data) in tick.snapshot_messages() {
-            bus.publish(kind, scope, || data);
+        let messages = diff
+            .update(&tick)
+            .into_iter()
+            .chain(tick.snapshot_messages())
+            .map(|(kind, scope, data)| (kind, scope, Arc::from(data.to_string())))
+            .collect();
+        bus.publish_batch(messages);
+    }
+}
+
+/// Clears `ticker_running` when the ticker ends, however it ends (a panic included), so the
+/// next subscriber starts a new one.
+struct TickerGuard(Option<Arc<Feed>>);
+
+impl Drop for TickerGuard {
+    fn drop(&mut self) {
+        if let Some(feed) = &self.0 {
+            feed.ticker_running.store(false, Ordering::SeqCst);
         }
     }
-    feed.ticker_running.store(false, Ordering::SeqCst);
 }
 
 /// `{"network", "id"}` of a native key, with the id as the public routes spell it.
@@ -546,19 +643,40 @@ impl Diff {
                 .map(|row| (row.key, row.address.clone()))
                 .collect();
             if let Some(before) = self.peers.get(&detail.key) {
-                for row in rows.iter().filter(|row| !before.contains_key(&row.key)) {
+                let scope = || Scope::Stream(detail.key.clone());
+                let joined: Vec<&PeerRow> = rows
+                    .iter()
+                    .filter(|row| !before.contains_key(&row.key))
+                    .collect();
+                let dropped: Vec<&Option<String>> = before
+                    .iter()
+                    .filter(|(key, _)| !now.contains_key(key))
+                    .map(|(_, address)| address)
+                    .collect();
+                if joined.len() + dropped.len() > PEER_EVENT_LIMIT {
                     events.push((
-                        "peer_joined",
-                        Scope::Stream(detail.key.clone()),
-                        stream_event(&detail.key, json!({ "peer": row.json })),
+                        "peers_changed",
+                        scope(),
+                        stream_event(
+                            &detail.key,
+                            json!({ "joined": joined.len(), "dropped": dropped.len() }),
+                        ),
                     ));
-                }
-                for (_, address) in before.iter().filter(|(key, _)| !now.contains_key(key)) {
-                    events.push((
-                        "peer_dropped",
-                        Scope::Stream(detail.key.clone()),
-                        stream_event(&detail.key, json!({ "address": address })),
-                    ));
+                } else {
+                    for row in joined {
+                        events.push((
+                            "peer_joined",
+                            scope(),
+                            stream_event(&detail.key, json!({ "peer": row.json })),
+                        ));
+                    }
+                    for address in dropped {
+                        events.push((
+                            "peer_dropped",
+                            scope(),
+                            stream_event(&detail.key, json!({ "address": address })),
+                        ));
+                    }
                 }
             }
             peers.insert(detail.key.clone(), now);
@@ -631,6 +749,18 @@ pub(super) mod test_support {
         }
         pub(in crate::http) fn subscribers(&self) -> usize {
             self.0.subscriber_count()
+        }
+        pub(in crate::http) fn connections(&self) -> usize {
+            self.0.connection_count()
+        }
+        /// A ticker body that panics: its guard must still clear `ticker_running`.
+        pub(in crate::http) fn spawn_panicking_ticker(&self) -> tokio::task::JoinHandle<()> {
+            self.0.ticker_running.store(true, Ordering::SeqCst);
+            let feed = self.0.clone();
+            tokio::spawn(async move {
+                let _guard = TickerGuard(Some(feed));
+                panic!("ticker panicked");
+            })
         }
     }
 

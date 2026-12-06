@@ -25,7 +25,7 @@ curl -N 'http://127.0.0.1:6878/events?streams=ace:0123456789abcdef0123456789abcd
 | `200 text/event-stream` | Subscribed. |
 | `400` with `{"error": {"code": "invalid_stream"}}` | An entry isn't `<network>:<id>`, or its id is malformed. |
 | `400` with `{"error": {"code": "too_many_streams"}}` | More than 8 streams. |
-| `503` with `{"error": {"code": "capacity"}}` and `Retry-After: 5` | 32 subscribers are already connected. |
+| `503` with `{"error": {"code": "capacity"}}` and `Retry-After: 5` | 32 feed connections are already open. |
 | `503` with `{"error": {"code": "shutting_down"}}` | The engine is stopping. |
 
 Like every route, `/events` sits behind the [allowed host names](Configuration#allowed-host-names)
@@ -44,17 +44,19 @@ retry: 3000
 
 ```
 
-- **Ids** come from one engine-wide counter. They increase, but one subscriber does not see every
-  number. There is no replay: a client that reconnects (with or without `Last-Event-ID`) starts
+- **Ids** come from one engine-wide counter. They always increase within one connection, but one
+  subscriber does not see every number. There is no replay: a client that reconnects (with or without `Last-Event-ID`) starts
   again from a fresh `hello` and `snapshot`.
 - **Retry.** Every message carries `retry: 3000`, so browsers wait 3 seconds before
   reconnecting.
 - **Heartbeat.** After 15 seconds without any message the engine sends a `: keep-alive` comment.
   With snapshots every second it rarely needs to.
-- **Slow clients.** Each subscriber has a queue of 64 messages. A client that falls that far
-  behind gets a final `event: lagged` (data `{"reason": "slow_consumer"}`) and the engine stops
-  sending to it, so a stalled client never holds engine memory beyond that queue. Reconnect to
-  continue.
+- **Slow clients.** Each subscriber has a queue of 64 messages. A burst larger than that (for
+  example many peer events in one second) reaches a client that keeps reading: the engine waits
+  for room. A client that frees no room for 3 seconds gets a final `event: lagged` (data
+  `{"reason": "slow_consumer"}`) after the messages already queued, and the engine stops sending
+  to it, so a stalled client never holds engine memory beyond that queue. Reconnect to continue.
+  Until the client closes the connection it still counts towards the limit of 32.
 - When the engine shuts down, every feed ends.
 
 ## Messages
@@ -134,6 +136,11 @@ Sent only to subscribers that named the stream.
 | --- | --- |
 | `peer_joined` | `peer`: one row of the `/peers` route |
 | `peer_dropped` | `address`: the peer's address, `null` in private peer mode |
+| `peers_changed` | `joined`, `dropped`: how many peers joined and dropped |
+
+When more than **16** peers join or drop on one stream within one second, the feed sends a single
+`peers_changed` summary instead of one event per peer. The next `stream` message carries the full
+peer list.
 
 ```json
 {"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567",
@@ -153,9 +160,11 @@ there shows up in the snapshot, not as an event.
 | --- | --- |
 | Snapshot interval | 1 second |
 | Heartbeat | 15 seconds of silence |
-| Subscribers | 32 |
+| Open feed connections | 32 (a dropped subscriber counts until it closes) |
 | Streams per subscriber | 8 |
 | Queued messages per subscriber | 64 |
+| Wait for a full queue before `lagged` | 3 seconds |
+| Peer events per stream per second | 16, then one `peers_changed` |
 
 These are fixed; there is no setting for them.
 

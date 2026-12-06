@@ -1,23 +1,29 @@
 //! The engine's live event bus behind `GET /events` (#701).
 //!
-//! One bounded broadcast ring carries every feed message: the periodic snapshots the feed's
-//! ticker builds and the discrete events the stream manager emits when a session starts or
-//! stops. Each message is serialized once, when it is published, and shared by every
-//! subscriber as an `Arc<str>`.
+//! One bounded broadcast ring carries every feed message: the periodic ticks the feed's ticker
+//! builds and the discrete events the stream manager emits when a session starts or stops. Each
+//! ring entry is a [`Batch`]: one whole tick, or one discrete event, so the ring's capacity
+//! counts ticks and events rather than the messages inside a tick, and no tick can overflow it
+//! however many streams subscribers named. Each message is serialized once, when it is
+//! published, and shared by every subscriber as an `Arc<str>`; tokio frees an entry as soon as
+//! every receiver has read it.
 //!
-//! Publishing never blocks and does nothing at all while nobody subscribes: [`EventBus::publish`]
-//! checks for a receiver before it builds or serializes anything, so the manager's emit sites
-//! cost one atomic load when the feed is unused. Subscribers never read the ring directly:
-//! each has a forwarder that copies into a small per-subscriber queue and drops the subscriber
-//! as soon as that queue fills, so a client that stops reading cannot hold ring entries.
+//! Publishing never blocks and builds nothing while nobody subscribes: [`EventBus::publish`]
+//! checks for a receiver before it builds or serializes anything. That check takes the
+//! broadcast channel's tail mutex and the closed flag's read lock, both uncontended, and the
+//! manager only reaches it when a session starts or stops, never per chunk. Subscribers never
+//! read the ring directly: each has a forwarder that copies into a small per-subscriber queue
+//! and drops the subscriber when it stays behind, so a stalled client cannot hold ring entries
+//! for long.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch};
 
-/// Messages the ring holds for subscribers that have not read them yet. Forwarders drain it
-/// without waiting on their clients, so it only absorbs scheduling delays.
-pub(crate) const RING_CAPACITY: usize = 256;
+/// Batches (ticks or discrete events) the ring holds for subscribers that have not read them
+/// yet. A forwarder waits at most `LAG_DEADLINE` (a few ticks) for its client before it drops
+/// it, so the ring only has to absorb those few ticks plus the session starts and stops in
+/// between.
+pub(crate) const RING_CAPACITY: usize = 64;
 
 /// `(network, id)` with the manager's internal id, as the session map keys it.
 pub(crate) type StreamKey = (String, String);
@@ -41,10 +47,15 @@ pub(crate) struct FeedMessage {
     pub(crate) data: Arc<str>,
 }
 
+/// One ring entry: a whole tick, or one discrete event. Ids increase within and across batches.
+pub(crate) type Batch = Arc<[FeedMessage]>;
+
 /// The bus. Owned by the [`StreamManager`](crate::manager::StreamManager).
 pub(crate) struct EventBus {
-    tx: broadcast::Sender<FeedMessage>,
-    seq: AtomicU64,
+    tx: broadcast::Sender<Batch>,
+    /// The last id handed out. Ids are taken and the batch sent under this lock, so the ring
+    /// order always matches the id order.
+    seq: Mutex<u64>,
     closed: watch::Sender<bool>,
 }
 
@@ -58,7 +69,7 @@ impl EventBus {
     pub(crate) fn new() -> Self {
         Self {
             tx: broadcast::channel(RING_CAPACITY).0,
-            seq: AtomicU64::new(0),
+            seq: Mutex::new(0),
             closed: watch::Sender::new(false),
         }
     }
@@ -68,35 +79,55 @@ impl EventBus {
         self.tx.receiver_count() > 0
     }
 
-    /// A fresh sequence number for a message sent to one subscriber only (its greeting and
-    /// first snapshot), so `id:` keeps increasing across both kinds of message.
+    /// A fresh sequence number for a message sent to one subscriber only (its greeting, first
+    /// snapshot and `lagged` notice), so `id:` keeps increasing across both kinds of message.
     pub(crate) fn next_seq(&self) -> u64 {
-        self.seq.fetch_add(1, Ordering::Relaxed) + 1
+        let mut seq = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        *seq += 1;
+        *seq
     }
 
-    /// Publish a message to current subscribers. `data` runs only when someone is
-    /// subscribed. Never blocks: a full ring overwrites its oldest entry.
+    /// Publish one message to current subscribers. `data` runs only when someone is
+    /// subscribed. Never waits on a subscriber: a full ring overwrites its oldest entry.
     pub(crate) fn publish(
         &self,
         kind: &'static str,
         scope: Scope,
         data: impl FnOnce() -> serde_json::Value,
     ) {
-        if !self.has_subscribers() || *self.closed.borrow() {
+        if !self.has_subscribers() || self.is_closed() {
             return;
         }
-        let data: Arc<str> = data().to_string().into();
-        let message = FeedMessage {
-            seq: self.next_seq(),
-            kind,
-            scope,
-            data,
-        };
-        // An error only means the last subscriber left meanwhile.
-        let _ = self.tx.send(message);
+        self.send(vec![(kind, scope, data().to_string().into())]);
     }
 
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<FeedMessage> {
+    /// Publish several messages as one ring entry (one tick), with consecutive ids.
+    pub(crate) fn publish_batch(&self, messages: Vec<(&'static str, Scope, Arc<str>)>) {
+        if messages.is_empty() || !self.has_subscribers() || self.is_closed() {
+            return;
+        }
+        self.send(messages);
+    }
+
+    fn send(&self, messages: Vec<(&'static str, Scope, Arc<str>)>) {
+        let mut seq = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        let batch: Batch = messages
+            .into_iter()
+            .map(|(kind, scope, data)| {
+                *seq += 1;
+                FeedMessage {
+                    seq: *seq,
+                    kind,
+                    scope,
+                    data,
+                }
+            })
+            .collect();
+        // An error only means the last subscriber left meanwhile.
+        let _ = self.tx.send(batch);
+    }
+
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Batch> {
         self.tx.subscribe()
     }
 
@@ -145,6 +176,23 @@ mod tests {
             rx.try_recv(),
             Err(broadcast::error::TryRecvError::Lagged(_))
         ));
+    }
+
+    #[test]
+    fn a_batch_is_one_ring_entry_with_consecutive_ids() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let before = bus.next_seq();
+        let messages = (0..1000)
+            .map(|n| ("stream", Scope::All, Arc::from(n.to_string())))
+            .collect();
+        bus.publish_batch(messages);
+        assert_eq!(bus.retained(), 1);
+        let batch = rx.try_recv().unwrap();
+        assert_eq!(batch.len(), 1000);
+        let ids: Vec<u64> = batch.iter().map(|message| message.seq).collect();
+        assert_eq!(ids, (before + 1..=before + 1000).collect::<Vec<_>>());
+        assert_eq!(bus.next_seq(), before + 1001);
     }
 
     #[test]

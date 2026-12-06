@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::http::events::test_support::{diff_kinds, mount_for_test, FeedProbe};
-use crate::http::events::{MAX_STREAMS, MAX_SUBSCRIBERS, SNAPSHOT_INTERVAL, SUBSCRIBER_QUEUE};
+use crate::http::events::{
+    LAG_DEADLINE, MAX_STREAMS, MAX_SUBSCRIBERS, PEER_EVENT_LIMIT, SNAPSHOT_INTERVAL,
+    SUBSCRIBER_QUEUE,
+};
 use crate::provider::{LiveRecoveryStats, PeerStatsRow, StatsReader};
 use crate::start_status::StartPhase;
 use ace_swarm::live_session::{PeerClient, PeerTable, SyntheticPeer};
@@ -516,19 +519,179 @@ async fn a_stalled_subscriber_is_dropped_and_cannot_grow_engine_memory() {
         assert!(bus.retained() <= crate::events::RING_CAPACITY);
         tokio::task::yield_now().await;
     }
-    // The forwarder dropped the subscriber as soon as its queue filled.
+    // The forwarder waits for room at most LAG_DEADLINE, then drops the subscriber.
+    tokio::time::sleep(LAG_DEADLINE * 2).await;
     assert_eq!(probe.subscribers(), 0);
     assert!(!bus.has_subscribers());
-    // Nothing more is queued for it: draining it yields at most one queue, ending in `lagged`.
+    assert_eq!(bus.retained(), 0);
+    // The open connection still counts towards the cap until the client closes it.
+    assert_eq!(probe.connections(), 1);
+    // Nothing more is queued for it: draining it yields one queue, then `lagged`.
     let mut feed = Reader::new(stalled);
     let mut frames = Vec::new();
     while let Some(message) = feed.next().await {
         frames.push(message);
     }
-    assert!(frames.len() <= SUBSCRIBER_QUEUE, "{}", frames.len());
+    assert!(frames.len() <= SUBSCRIBER_QUEUE + 1, "{}", frames.len());
     let last = frames.last().unwrap();
     assert_eq!(last.event, "lagged");
     assert_eq!(last.data, json!({"reason": "slow_consumer"}));
+    let ids: Vec<u64> = frames.iter().map(|frame| frame.id.unwrap()).collect();
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+    drop(feed);
+    assert_eq!(probe.connections(), 0);
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_subscriber_that_stays_open_still_counts_towards_the_cap() {
+    let (_, manager, app, probe) = setup();
+    let stalled = send_get(&app, "/events").await;
+    let mut feeds = Vec::new();
+    for _ in 1..MAX_SUBSCRIBERS {
+        feeds.push(subscribe(&app, "").await);
+    }
+    // The first subscriber never reads: once a snapshot per tick fills its queue, it is
+    // dropped, while the others keep reading.
+    let deadline = tokio::time::Instant::now()
+        + SNAPSHOT_INTERVAL * SUBSCRIBER_QUEUE as u32
+        + LAG_DEADLINE * 2;
+    while tokio::time::Instant::now() < deadline {
+        for feed in &mut feeds {
+            let message = feed.next().await.unwrap();
+            assert_ne!(message.event, "lagged");
+        }
+    }
+    assert_eq!(probe.subscribers(), MAX_SUBSCRIBERS - 1);
+    assert_eq!(probe.connections(), MAX_SUBSCRIBERS);
+    let refused = send_get(&app, "/events").await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(stalled);
+    let mut again = subscribe(&app, "").await;
+    again.until("snapshot").await;
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reading_subscriber_survives_a_burst_larger_than_its_queue() {
+    let (provider, manager, app, _probe) = setup();
+    let names: Vec<String> = (0..MAX_STREAMS).map(|n| format!("s{n}")).collect();
+    for name in &names {
+        manager.get_or_start("feed", name).await.unwrap();
+    }
+    let query: Vec<String> = names.iter().map(|name| format!("feed:{name}")).collect();
+    let mut feed = subscribe(&app, &format!("?streams={}", query.join(","))).await;
+    // The second snapshot is the ticker's first tick: the baseline the diff compares with.
+    feed.until("snapshot").await;
+    feed.until("snapshot").await;
+    // One tick: 70 peers join the first stream, the limit joins each other one.
+    let burst = 70;
+    for (n, name) in names.iter().enumerate() {
+        let control = provider.control(name);
+        let count = if n == 0 { burst } else { PEER_EVENT_LIMIT };
+        for last in 1..=count {
+            control.add_peer(last as u8);
+        }
+    }
+    let expected_joins = PEER_EVENT_LIMIT * (MAX_STREAMS - 1);
+    assert!(1 + MAX_STREAMS + 1 + expected_joins > SUBSCRIBER_QUEUE);
+    let (mut joins, mut summaries) = (0, Vec::new());
+    let mut last = 0;
+    while joins < expected_joins || summaries.is_empty() {
+        let message = tokio::time::timeout(Duration::from_secs(30), feed.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(message.event, "lagged");
+        assert!(message.id.unwrap() > last);
+        last = message.id.unwrap();
+        match message.event.as_str() {
+            "peer_joined" => joins += 1,
+            "peers_changed" => summaries.push(message.data),
+            _ => {}
+        }
+    }
+    assert_eq!(joins, expected_joins);
+    assert_eq!(
+        summaries,
+        vec![json!({"network": "feed", "id": "s0", "joined": burst, "dropped": 0})]
+    );
+    // It keeps receiving afterwards.
+    feed.until("snapshot").await;
+    feed.until("snapshot").await;
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_subscribers_naming_distinct_streams_do_not_lag() {
+    let (_, manager, app, probe) = setup();
+    let mut feeds = Vec::new();
+    for sub in 0..MAX_SUBSCRIBERS {
+        let query: Vec<String> = (0..MAX_STREAMS)
+            .map(|n| format!("feed:s{sub}x{n}"))
+            .collect();
+        feeds.push(subscribe(&app, &format!("?streams={}", query.join(","))).await);
+    }
+    for _ in 0..4 {
+        for feed in &mut feeds {
+            let mut streams = 0;
+            loop {
+                let message = feed.next().await.unwrap();
+                assert_ne!(message.event, "lagged");
+                match message.event.as_str() {
+                    "stream" => streams += 1,
+                    "snapshot" if streams > 0 => panic!("a stream message is missing"),
+                    _ => {}
+                }
+                if streams == MAX_STREAMS {
+                    break;
+                }
+            }
+        }
+        assert!(manager.events().retained() <= crate::events::RING_CAPACITY);
+    }
+    assert_eq!(probe.subscribers(), MAX_SUBSCRIBERS);
+    manager.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ids_increase_for_subscribers_joining_while_events_are_published() {
+    let (_, manager, app, _probe) = setup();
+    let mut keeper = subscribe(&app, "").await;
+    keeper.until("snapshot").await;
+    let bus_manager = manager.clone();
+    let publisher = tokio::spawn(async move {
+        for n in 0u64..1_000_000 {
+            bus_manager
+                .events()
+                .publish("probe", crate::events::Scope::All, || json!({ "n": n }));
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+    });
+    for _ in 0..100 {
+        let mut feed = subscribe(&app, "").await;
+        let mut last = 0;
+        for _ in 0..10 {
+            let message = tokio::time::timeout(Duration::from_secs(10), feed.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(message.event, "lagged");
+            let id = message.id.unwrap();
+            assert!(id > last, "id {id} after {last}");
+            last = id;
+        }
+    }
+    publisher.abort();
+    drop(keeper);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_panicking_ticker_clears_its_running_flag() {
+    let (_, manager, _app, probe) = setup();
+    assert!(probe.spawn_panicking_ticker().await.is_err());
+    assert!(!probe.ticker_running());
     manager.shutdown().await;
 }
 
