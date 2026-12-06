@@ -22,6 +22,7 @@ mod compat_catalog;
 mod compat_hls;
 mod compat_warm;
 mod events;
+mod media_cors;
 mod native;
 mod origin_history;
 mod origin_hls;
@@ -297,8 +298,17 @@ impl StreamProvider for PacedPacketProvider {
 }
 
 fn ace_hls_state(ttl: Duration, capacity: usize) -> AppState {
+    hls_state_with_provider(Arc::new(PacedPacketProvider), ttl, capacity)
+}
+
+/// [`ace_hls_state`] with another `hlsfix` provider, for fixtures that shape the packet flow.
+fn hls_state_with_provider(
+    provider: Arc<dyn StreamProvider>,
+    ttl: Duration,
+    capacity: usize,
+) -> AppState {
     let mut registry = ProviderRegistry::new();
-    registry.register(Arc::new(PacedPacketProvider));
+    registry.register(provider);
     AppState {
         peer_policy: Default::default(),
         manager: StreamManager::with_config(

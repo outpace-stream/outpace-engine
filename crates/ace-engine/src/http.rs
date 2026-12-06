@@ -50,6 +50,7 @@ mod compat;
 pub mod events;
 mod hls_as_ts;
 pub mod host_guard;
+pub mod media_cors;
 mod origin_history;
 mod origin_hls;
 mod search;

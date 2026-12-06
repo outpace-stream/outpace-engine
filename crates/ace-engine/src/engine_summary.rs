@@ -131,6 +131,8 @@ impl EngineSummary {
                     HostCheck::Strict => "strict",
                 },
                 "allowed_hosts_any": config.allowed_hosts.allows_any(),
+                // A count only: the origins themselves stay private.
+                "media_cors_origin_count": config.media_cors_origins.len(),
             },
             "sessions": {
                 // Null means unlimited, as in `/streams` and `/server/api`.
