@@ -112,6 +112,10 @@ impl StatsReader for FeedStats {
             })
             .collect()
     }
+
+    fn drain_peer_changes(&self, out: &mut ace_swarm::live_session::PeerChanges) {
+        self.0.table.drain_changes(out);
+    }
 }
 
 struct FeedSource {
@@ -1018,4 +1022,162 @@ async fn native_hls_playback_is_listed_as_an_hls_output() {
     let status = response_json(send_get(&app, "/streams/fix/chan/status").await).await;
     assert_eq!(status["outputs"], json!(["hls"]), "{status}");
     st.manager.shutdown().await;
+}
+
+/// The stream log's kinds and entries for `feed:chan`, read the way the log route reads them.
+fn log_entries(manager: &StreamManager) -> Vec<serde_json::Value> {
+    manager
+        .stream_log("feed", "chan", 0)
+        .expect("a log")
+        .entries_json()
+}
+
+fn log_kinds(manager: &StreamManager) -> Vec<String> {
+    log_entries(manager)
+        .iter()
+        .map(|entry| entry["type"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Let the log's sampler take one more sample.
+async fn next_sample(manager: &StreamManager) {
+    let (_, before) = manager.stream_logs().sampler_probe();
+    tokio::time::sleep(crate::stream_log::SAMPLE_INTERVAL).await;
+    for _ in 0..100 {
+        if manager.stream_logs().sampler_probe().1 > before {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the sampler took no sample");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_stream_log_records_events_without_any_feed_subscriber() {
+    let (provider, manager, _app, probe) = setup();
+    let control = provider.control("chan");
+    let session = manager.get_or_start("feed", "chan").await.unwrap();
+    next_sample(&manager).await;
+    assert_eq!(
+        log_kinds(&manager),
+        ["stream_started"],
+        "connecting, as at start"
+    );
+
+    control.add_peer(7);
+    next_sample(&manager).await;
+    control.send_media();
+    for _ in 0..100 {
+        if session.output_started() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(session.output_started());
+    next_sample(&manager).await;
+    control.reconnects.store(2, Ordering::Relaxed);
+    next_sample(&manager).await;
+    control.drop_peers();
+    next_sample(&manager).await;
+    // A peer that joins and drops between two samples is still logged.
+    control.add_peer(8);
+    control.drop_peers();
+    next_sample(&manager).await;
+
+    assert_eq!(probe.subscribers(), 0);
+    assert!(!probe.ticker_running(), "the event feed never ran");
+    let entries = log_entries(&manager);
+    let kinds = log_kinds(&manager);
+    assert_eq!(
+        kinds,
+        [
+            "stream_started",
+            "stream_phase",
+            "peer_joined",
+            "stream_phase",
+            "upstream_reconnect",
+            "peer_dropped",
+            "peer_joined",
+            "peer_dropped"
+        ],
+        "{entries:?}"
+    );
+    assert_eq!(entries[1]["phase"], "buffering");
+    assert_eq!(entries[1]["previous"], "connecting");
+    assert_eq!(entries[2]["address"], "192.0.2.7:8621");
+    assert_eq!(entries[3]["phase"], "playing");
+    assert_eq!(entries[4]["count"], 2);
+    assert_eq!(entries[4]["total"], 2);
+    assert_eq!(entries[7]["address"], "192.0.2.8:8621");
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_stream_log_and_the_feed_record_each_event_once() {
+    let (provider, manager, app, _probe) = setup();
+    let control = provider.control("chan");
+    let mut feed = subscribe(&app, "?streams=feed:chan").await;
+    feed.until("snapshot").await;
+    manager.get_or_start("feed", "chan").await.unwrap();
+    // Let one tick record the session before changing it.
+    feed.until("stream").await;
+    feed.until("stream").await;
+    control.reconnects.store(1, Ordering::Relaxed);
+    feed.until("upstream_reconnect").await;
+    next_sample(&manager).await;
+    next_sample(&manager).await;
+    let kinds = log_kinds(&manager);
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| *kind == "upstream_reconnect")
+            .count(),
+        1,
+        "{kinds:?}"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_log_sampler_runs_only_while_a_stream_runs() {
+    let (_provider, manager, _app, _probe) = setup();
+    let logs = manager.stream_logs();
+    assert_eq!(logs.sampler_probe(), (false, 0), "idle engine, no sampler");
+
+    manager.get_or_start("feed", "chan").await.unwrap();
+    assert!(logs.sampler_probe().0);
+    next_sample(&manager).await;
+
+    assert!(manager.stop("feed", "chan").await);
+    for _ in 0..100 {
+        if !logs.sampler_probe().0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(!logs.sampler_probe().0, "the last stop ends the sampler");
+    let (_, samples) = logs.sampler_probe();
+    tokio::time::sleep(crate::stream_log::SAMPLE_INTERVAL * 3).await;
+    assert_eq!(
+        logs.sampler_probe(),
+        (false, samples),
+        "nothing runs while idle"
+    );
+
+    // The next stream starts a new sampler, and a stop and start in quick succession keep one.
+    manager.get_or_start("feed", "other").await.unwrap();
+    assert!(manager.stop("feed", "other").await);
+    manager.get_or_start("feed", "third").await.unwrap();
+    assert!(logs.sampler_probe().0);
+    next_sample(&manager).await;
+    assert!(logs.sampler_probe().0);
+
+    manager.shutdown().await;
+    for _ in 0..100 {
+        if !logs.sampler_probe().0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(!logs.sampler_probe().0, "shutdown ends the sampler");
 }

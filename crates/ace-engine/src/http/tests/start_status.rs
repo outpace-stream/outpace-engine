@@ -823,3 +823,65 @@ async fn pieces_route_serves_the_window_separately_from_status() {
     assert!(status.get("window").is_none(), "status stays unchanged");
     state.manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn log_route_serves_the_stream_log_with_since_and_keeps_it_after_stop() {
+    let state = app_state(Arc::new(PeerListProvider));
+    let app = router(state.clone());
+    let response = send_get(&app, "/streams/peerlist/chan/log").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "no session yet");
+
+    state
+        .manager
+        .get_or_start("peerlist", "chan")
+        .await
+        .unwrap();
+    let body = json_body(send_get(&app, "/streams/peerlist/chan/log").await).await;
+    assert_eq!(body["network"], "peerlist");
+    assert_eq!(body["id"], "chan");
+    assert_eq!(body["running"], true);
+    assert_eq!(body["capacity"], crate::stream_log::LOG_CAPACITY);
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{body}");
+    assert_eq!(entries[0]["type"], "stream_started");
+    let first = body["last_seq"].as_u64().unwrap();
+    assert_eq!(entries[0]["seq"], first);
+
+    // Reading records nothing.
+    let again = json_body(send_get(&app, "/streams/peerlist/chan/log").await).await;
+    assert_eq!(again["last_seq"], first);
+
+    state.manager.stream_logs().record(
+        &("peerlist".into(), "chan".into()),
+        crate::stream_log::LogEvent::Stalled {
+            idle_ms: Some(12000),
+        },
+    );
+    let body =
+        json_body(send_get(&app, &format!("/streams/peerlist/chan/log?since={first}")).await).await;
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{body}");
+    assert_eq!(entries[0]["type"], "stream_stalled");
+    assert_eq!(entries[0]["idle_ms"], 12000);
+    assert_eq!(body["truncated"], false);
+
+    let response = send_get(&app, "/streams/peerlist/chan/log?since=x").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    assert!(state.manager.stop("peerlist", "chan").await);
+    let body = json_body(send_get(&app, "/streams/peerlist/chan/log").await).await;
+    assert_eq!(body["running"], false, "{body}");
+    let kinds: Vec<&str> = body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["stream_started", "stream_stalled", "stream_stopped"]
+    );
+    let stopped = body["entries"].as_array().unwrap().last().unwrap();
+    assert!(stopped["reason"].is_string(), "{stopped}");
+    state.manager.shutdown().await;
+}
