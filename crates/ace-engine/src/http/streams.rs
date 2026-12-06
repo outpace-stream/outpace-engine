@@ -195,7 +195,19 @@ pub(super) async fn status_body(
     // Read the attempt record before the session map: a successful start inserts its session
     // before it removes its record, so this order never misses both mid-handoff.
     let attempt = manager.start_status(network, id);
-    match manager.get(network, id).await {
+    let session = manager.get(network, id).await;
+    status_of(manager, network, id, attempt, session).await
+}
+
+/// [`status_body`] from an attempt record and a session already looked up, in that order.
+pub(super) async fn status_of(
+    manager: &StreamManager,
+    network: &str,
+    id: &str,
+    attempt: Option<crate::start_status::AttemptStatus>,
+    session: Option<Arc<crate::session::StreamSession>>,
+) -> Option<serde_json::Value> {
+    match session {
         Some(session) => {
             let stats = session.stats().await;
             let (phase, error) = session_phase(&session, &stats);

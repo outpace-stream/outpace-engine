@@ -1398,9 +1398,8 @@ impl StreamManager {
                 session
             }
         };
-        let transition_pin = session.subscribe();
-        // Report it as HLS while it pins the start, not as a TS viewer.
-        transition_pin.set_output(crate::session::Output::Hls);
+        // Report it as HLS while it pins the start, never as a TS viewer.
+        let transition_pin = session.subscribe_as(crate::session::Output::Hls);
         let pkg = {
             let mut packagers = self.packagers.lock().await;
             packagers

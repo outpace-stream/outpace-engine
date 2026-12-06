@@ -23,7 +23,7 @@ curl -N 'http://127.0.0.1:6878/events?streams=ace:0123456789abcdef0123456789abcd
 | Response | When |
 | --- | --- |
 | `200 text/event-stream` | Subscribed. |
-| `400` with `{"error": {"code": "invalid_stream"}}` | An entry isn't `<network>:<id>`, a `cid:`, `ih:` or `key:` id is malformed, or an id is longer than 512 bytes. Other ids (a bare id on `ace`, any id on another network) aren't checked: a wrong one is accepted and its `stream` message shows `status: null`. |
+| `400` with `{"error": {"code": "invalid_stream"}}` | An entry isn't `<network>:<id>`, a `cid:`, `ih:` or `key:` id is malformed, or an id is longer than 8,192 bytes (enough for the `turl-` id of a long transport URL). Other ids (a bare id on `ace`, any id on another network) aren't checked: a wrong one is accepted and its `stream` message shows `status: null`. |
 | `400` with `{"error": {"code": "too_many_streams"}}` | More than 8 streams. |
 | `503` with `{"error": {"code": "capacity"}}` and `Retry-After: 5` | 32 feed connections are already open. |
 | `503` with `{"error": {"code": "shutting_down"}}` | The engine is stopping. |
@@ -122,7 +122,7 @@ Sent to every subscriber, whichever streams it named. All carry `network` and `i
 | Event | Extra fields | When |
 | --- | --- | --- |
 | `stream_started` | none | A stream's session started (a player, `POST`, cast, support source or the CLI started it). |
-| `stream_stopped` | `reason`: `stopped`, `idle`, `source_ended` or `failed`; `error`: `{"code", "message"}` when `failed`, else `null` | The session ended. The reasons match the status route's [end record](Playing-Streams#after-a-stream-ends). |
+| `stream_stopped` | `reason`: `stopped`, `idle`, `source_ended` or `failed`; `error`: `{"code", "message"}` when `failed`, else `null` | The session was removed. The reasons match the status route's [end record](Playing-Streams#after-a-stream-ends). |
 | `stream_phase` | `phase`, `previous` | The stream's [phase](Playing-Streams#start-phase) changed, for example `connecting` to `buffering` to `playing`. |
 | `stream_stalled` | `idle_ms` | A playing stream sent no media for 10 seconds (`stalled` became `true`). |
 | `stream_recovered` | none | Media flows again after a stall (the stream is `playing` again; a stalled stream that ends gets only `stream_phase`). |
@@ -132,6 +132,12 @@ Sent to every subscriber, whichever streams it named. All carry `network` and `i
 {"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567",
  "reason": "idle", "error": null}
 ```
+
+A source that reaches its end and a removed session are two events. When the source ends, the feed
+sends `stream_phase` with `phase: ended` within about a second while the session remains.
+`stream_stopped` (with `reason: source_ended`) follows only when the session is removed, which can
+be much later while a viewer or a [support](Support-Sources-and-Operations) source still holds it.
+Watch for `stream_phase` to detect the end of a source without waiting for the removal.
 
 ### Peer events
 
@@ -162,6 +168,9 @@ first snapshot is your starting point: a stream or peer that is already there sh
 as an event, and every change after it is reported. A stream that stops and starts again within
 one second starts over too: `stream_stopped` and `stream_started` announce it, and the new
 session's phase and peers are a new starting point, compared with nothing from the old one.
+When a stream starts or stops while a snapshot is being built, that one-second tick has no
+`snapshot` (its stream list would contradict the `stream_started` or `stream_stopped` just sent);
+the next tick has one.
 
 | Limit | Value |
 | --- | --- |
@@ -169,6 +178,7 @@ session's phase and peers are a new starting point, compared with nothing from t
 | Heartbeat | 15 seconds of silence |
 | Open feed connections | 32 (a dropped subscriber counts until it closes) |
 | Streams per subscriber | 8 |
+| Length of one stream id | 8,192 bytes |
 | Queued messages per subscriber | 64 |
 | Age of a message when written, or wait for a full queue, before `lagged` | 3 seconds |
 | Peer events per stream per second | 16, then one `peers_changed` |

@@ -38,7 +38,7 @@
 //!   that died (a panic) is replaced without waiting for a new subscriber.
 
 use super::streams::{
-    native_stream_id, output_stalled, outputs_json, peer_json, session_phase, status_body,
+    native_stream_id, output_stalled, outputs_json, peer_json, session_phase, status_of,
     stream_list_entry,
 };
 use crate::events::{Batch, Scope, StreamKey};
@@ -71,6 +71,9 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(3);
 pub const MAX_SUBSCRIBERS: usize = 32;
 /// Streams one subscriber may name in `?streams=`; more get `400`.
 pub const MAX_STREAMS: usize = 8;
+/// The longest id one `?streams=` entry may carry; longer gets `400`. Generous enough for a
+/// `turl-` playback id of a long transport URL (the bound support registration uses too).
+pub const MAX_STREAM_ID_BYTES: usize = 8192;
 /// Frames queued for one subscriber that has not read them yet.
 pub const SUBSCRIBER_QUEUE: usize = 64;
 /// The oldest a message may be when the response writes it, and how long after a batch's
@@ -137,7 +140,9 @@ impl Drop for Slot {
 impl Feed {
     fn register(self: &Arc<Self>, streams: Streams) -> Option<(Slot, Connection)> {
         let mut registry = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-        if registry.connections >= MAX_SUBSCRIBERS {
+        // Both counts: a closed response releases its connection before its forwarder removes
+        // its entry, so a quick reconnect could otherwise add an entry over the cap.
+        if registry.connections >= MAX_SUBSCRIBERS || registry.entries.len() >= MAX_SUBSCRIBERS {
             return None;
         }
         let id = registry.next_id;
@@ -246,7 +251,7 @@ fn parse_streams(raw: Option<&str>) -> Result<Streams, Box<Response>> {
         let Some((network, id)) = item.split_once(':') else {
             return Err(Box::new(invalid()));
         };
-        if network.is_empty() || id.is_empty() || id.len() > 512 {
+        if network.is_empty() || id.is_empty() || id.len() > MAX_STREAM_ID_BYTES {
             return Err(Box::new(invalid()));
         }
         let id = native_stream_id(network, id).map_err(|_| Box::new(invalid()))?;
@@ -547,6 +552,8 @@ async fn run_ticker(feed: Arc<Feed>) {
                 return;
             }
         }
+        // Before the session map is captured, so a start or stop during the build is noticed.
+        let lifecycle = bus.lifecycle();
         let wanted = feed.wanted();
         let tick = build_tick(&feed.manager, &wanted).await;
         #[cfg(test)]
@@ -561,7 +568,7 @@ async fn run_ticker(feed: Arc<Feed>) {
             .chain(tick.snapshot_messages())
             .map(|(kind, scope, data)| (kind, scope, Arc::from(data.to_string())))
             .collect();
-        bus.publish_batch(messages);
+        bus.publish_tick(messages, lifecycle);
     }
 }
 
@@ -730,8 +737,11 @@ async fn build_tick(manager: &StreamManager, wanted: &[Arc<StreamKey>]) -> Tick 
     let mut details = Vec::with_capacity(wanted.len());
     for key in wanted {
         let (network, id) = &**key;
-        let status = status_body(manager, network, id).await;
-        let running = manager.get(network, id).await.map(|session| {
+        // One session lookup for both, so a restart between them cannot mix two sessions.
+        let attempt = manager.start_status(network, id);
+        let session = manager.get(network, id).await;
+        let status = status_of(manager, network, id, attempt, session.clone()).await;
+        let running = session.map(|session| {
             let rows = session
                 .peers()
                 .iter()
@@ -935,6 +945,18 @@ pub(super) mod test_support {
         }
         pub(in crate::http) fn ensure_ticker(&self) {
             self.0.ensure_ticker();
+        }
+        /// Fill the cap with subscribers whose responses closed but whose forwarders have not
+        /// removed their entries yet (a client that reconnects quickly), then report whether
+        /// one more subscriber is admitted.
+        pub(in crate::http) fn admits_over_lingering_entries(&self) -> bool {
+            let slots: Vec<Slot> = (0..MAX_SUBSCRIBERS)
+                .map(|_| self.0.register(Streams::from(Vec::new())).unwrap().0)
+                .collect();
+            assert_eq!(self.0.connection_count(), 0);
+            let admitted = self.0.register(Streams::from(Vec::new())).is_some();
+            drop(slots);
+            admitted
         }
         /// Kill the running ticker the way a panic would: its guard clears `ticker_running`.
         pub(in crate::http) fn abort_ticker(&self) {

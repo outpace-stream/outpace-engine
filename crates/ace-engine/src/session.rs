@@ -437,6 +437,12 @@ impl StreamSession {
     }
 
     pub fn subscribe(&self) -> Subscription {
+        self.subscribe_as(Output::Ts)
+    }
+
+    /// [`Self::subscribe`] recorded as `output` from the start, so no client snapshot ever
+    /// shows it as a TS viewer.
+    pub fn subscribe_as(&self, output: Output) -> Subscription {
         let rx = self.raw_receiver();
         let since = unix_now();
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
@@ -447,7 +453,7 @@ impl StreamSession {
             ClientInfo {
                 address: None,
                 since,
-                output: Output::Ts,
+                output,
             },
         ));
         drop(clients);

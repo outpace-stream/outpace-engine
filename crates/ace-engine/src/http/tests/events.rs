@@ -5,8 +5,8 @@ use crate::http::events::test_support::{
     diff_across_restart, diff_kinds, mount_for_test, FeedProbe,
 };
 use crate::http::events::{
-    LAG_DEADLINE, MAX_STREAMS, MAX_SUBSCRIBERS, PEER_EVENT_LIMIT, SNAPSHOT_INTERVAL,
-    SUBSCRIBER_QUEUE,
+    LAG_DEADLINE, MAX_STREAMS, MAX_STREAM_ID_BYTES, MAX_SUBSCRIBERS, PEER_EVENT_LIMIT,
+    SNAPSHOT_INTERVAL, SUBSCRIBER_QUEUE,
 };
 use crate::provider::{LiveRecoveryStats, PeerStatsRow, StatsReader};
 use crate::start_status::StartPhase;
@@ -793,20 +793,22 @@ async fn a_reading_subscriber_survives_a_burst_larger_than_its_queue() {
     assert!(1 + MAX_STREAMS + 1 + expected_joins > SUBSCRIBER_QUEUE);
     let (mut joins, mut summaries) = (0, Vec::new());
     let mut last = 0;
-    while joins < expected_joins || summaries.is_empty() {
-        let message = tokio::time::timeout(Duration::from_secs(30), feed.next())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_ne!(message.event, "lagged");
-        assert!(message.id.unwrap() > last);
-        last = message.id.unwrap();
-        match message.event.as_str() {
-            "peer_joined" => joins += 1,
-            "peers_changed" => summaries.push(message.data),
-            _ => {}
+    // One deadline for the whole expectation: snapshots alone must not keep it waiting.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while joins < expected_joins || summaries.is_empty() {
+            let message = feed.next().await.unwrap();
+            assert_ne!(message.event, "lagged");
+            assert!(message.id.unwrap() > last);
+            last = message.id.unwrap();
+            match message.event.as_str() {
+                "peer_joined" => joins += 1,
+                "peers_changed" => summaries.push(message.data),
+                _ => {}
+            }
         }
-    }
+    })
+    .await
+    .expect("the burst's peer events never arrived");
     assert_eq!(joins, expected_joins);
     assert_eq!(
         summaries,
@@ -828,24 +830,28 @@ async fn many_subscribers_naming_distinct_streams_do_not_lag() {
             .collect();
         feeds.push(subscribe(&app, &format!("?streams={}", query.join(","))).await);
     }
-    for _ in 0..4 {
-        for feed in &mut feeds {
-            let mut streams = 0;
-            loop {
-                let message = feed.next().await.unwrap();
-                assert_ne!(message.event, "lagged");
-                match message.event.as_str() {
-                    "stream" => streams += 1,
-                    "snapshot" if streams > 0 => panic!("a stream message is missing"),
-                    _ => {}
-                }
-                if streams == MAX_STREAMS {
-                    break;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for _ in 0..4 {
+            for feed in &mut feeds {
+                let mut streams = 0;
+                loop {
+                    let message = feed.next().await.unwrap();
+                    assert_ne!(message.event, "lagged");
+                    match message.event.as_str() {
+                        "stream" => streams += 1,
+                        "snapshot" if streams > 0 => panic!("a stream message is missing"),
+                        _ => {}
+                    }
+                    if streams == MAX_STREAMS {
+                        break;
+                    }
                 }
             }
+            assert!(manager.events().retained() <= crate::events::RING_CAPACITY);
         }
-        assert!(manager.events().retained() <= crate::events::RING_CAPACITY);
-    }
+    })
+    .await
+    .expect("stream messages never arrived");
     assert_eq!(probe.subscribers(), MAX_SUBSCRIBERS);
     manager.shutdown().await;
 }
@@ -921,6 +927,12 @@ async fn bad_stream_lists_are_refused() {
             "invalid_stream"
         );
     }
+    let too_long = format!(
+        "/events?streams=feed:{}",
+        "x".repeat(MAX_STREAM_ID_BYTES + 1)
+    );
+    let response = send_get(&app, too_long).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let many: Vec<String> = (0..=MAX_STREAMS).map(|n| format!("feed:s{n}")).collect();
     let response = send_get(&app, format!("/events?streams={}", many.join(","))).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -939,6 +951,26 @@ async fn bad_stream_lists_are_refused() {
         hello.data["streams"],
         json!([{"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567"}])
     );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_long_transport_url_playback_id_can_be_named() {
+    let (_, manager, app, _probe) = setup();
+    let url = format!("https://example.com/live.acelive?token={}", "a".repeat(400));
+    let id = crate::transport_url::encode_transport_url(&url).unwrap();
+    assert!(id.len() > 512);
+    let mut feed = subscribe(&app, &format!("?streams=ace:{id}")).await;
+    let hello = feed.until("hello").await;
+    assert_eq!(hello.data["streams"], json!([{"network": "ace", "id": id}]));
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn closed_responses_whose_entries_linger_still_count_towards_the_cap() {
+    let (_, manager, _app, probe) = setup();
+    assert!(!probe.admits_over_lingering_entries());
+    assert_eq!(probe.subscribers(), 0);
     manager.shutdown().await;
 }
 
