@@ -260,12 +260,15 @@ newer file, or pass `--force` if you really mean to go back.
 ### LaLiga IP blocking in Spain
 
 Some Spanish internet providers block IP addresses under judgment 310/2024 of Barcelona's
-Commercial Court No. 6, issued on 18 December 2024. During LaLiga match windows, blocks can
-also affect unrelated services that share those IP addresses. If an authorized source becomes
-unreachable, record the affected hostname, time, ISP, and error, then contact your ISP or the
-source operator to confirm the cause.
+Commercial Court No. 6, issued on 18 December 2024. OONI measured how these blocks affected
+access to unrelated websites sharing those IP addresses during LaLiga matches.
 [Spanish government response to Congress](https://www.congreso.es/l15p/e7/e_0073172_n_000.pdf) ·
 [OONI network measurements](https://ooni.org/post/2026-laliga-collateral)
+
+Outpace can look up a stream descriptor in the catalog, then it discovers and connects to
+peers that deliver the media. Catalog timeouts and peer connection failures have several
+possible causes. If you report a playback failure, include the time, ISP, which step failed
+if known, and the error message with stream identifiers removed.
 
 ## No peers, or discovery fails
 
