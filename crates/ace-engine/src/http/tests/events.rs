@@ -1,7 +1,9 @@
 //! `GET /events`, the live event feed (#701), and the `/status` fields it carries.
 
 use super::*;
-use crate::http::events::test_support::{diff_kinds, mount_for_test, FeedProbe};
+use crate::http::events::test_support::{
+    diff_across_restart, diff_kinds, mount_for_test, FeedProbe,
+};
 use crate::http::events::{
     LAG_DEADLINE, MAX_STREAMS, MAX_SUBSCRIBERS, PEER_EVENT_LIMIT, SNAPSHOT_INTERVAL,
     SUBSCRIBER_QUEUE,
@@ -482,6 +484,67 @@ fn the_diff_reports_phase_stall_recovery_and_reconnects_after_a_baseline() {
         ticks[5][1].1,
         json!({"network": "ace", "id": "chan", "count": 1, "total": 4})
     );
+}
+
+#[test]
+fn a_stalled_stream_that_ends_does_not_recover() {
+    let ticks = diff_kinds(&[
+        (StartPhase::Playing, true, 0),
+        (StartPhase::Ended, false, 0),
+    ]);
+    let kinds: Vec<&str> = ticks[1].iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(kinds, vec!["stream_phase"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn changes_right_after_the_first_snapshot_are_reported() {
+    let (provider, manager, app, _probe) = setup();
+    let control = provider.control("chan");
+    manager.get_or_start("feed", "chan").await.unwrap();
+    let mut feed = subscribe(&app, "?streams=feed:chan").await;
+    let stream = feed.until("stream").await;
+    assert_eq!(stream.data["peers"], json!([]));
+    // Before the ticker's first tick: the subscriber's own snapshot is the starting point.
+    control.add_peer(7);
+    let joined = feed.until("peer_joined").await;
+    assert_eq!(joined.data["peer"]["address"], "192.0.2.7:8621");
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restarted_stream_is_not_compared_with_its_previous_session() {
+    let (_, manager, _app, _probe) = setup();
+    // Two distinct sessions stand in for one stream before and after a restart.
+    let first = manager.get_or_start("feed", "before").await.unwrap();
+    let second = manager.get_or_start("feed", "after").await.unwrap();
+    let ticks = diff_across_restart(&first, &second);
+    // The new session is a new starting point: no recovery from the old stall, and its peer
+    // (same key, new address) is not the old one.
+    assert!(ticks[1].is_empty(), "{:?}", ticks[1]);
+    assert_eq!(
+        ticks[2],
+        vec![(
+            "peer_dropped",
+            json!({"network": "feed", "id": "chan", "address": "192.0.2.9:8621"})
+        )]
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_ends_a_stalled_feed_without_draining_its_queue() {
+    let (_, manager, app, probe) = setup();
+    // Never read until after shutdown, with a full queue.
+    let stalled = send_get(&app, "/events").await;
+    tokio::time::sleep(SNAPSHOT_INTERVAL * (SUBSCRIBER_QUEUE as u32 / 2)).await;
+    assert!(manager.shutdown().await);
+    let mut feed = Reader::new(stalled);
+    let next = tokio::time::timeout(Duration::from_secs(5), feed.next())
+        .await
+        .expect("the feed ended");
+    assert!(next.is_none(), "{next:?}");
+    drop(feed);
+    assert_eq!(probe.connections(), 0);
 }
 
 #[tokio::test(start_paused = true)]

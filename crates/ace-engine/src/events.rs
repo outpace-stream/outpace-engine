@@ -21,9 +21,9 @@ use tokio::sync::{broadcast, watch};
 
 /// Batches (ticks or discrete events) the ring holds for subscribers that have not read them
 /// yet. A forwarder waits at most `LAG_DEADLINE` (a few ticks) for its client before it drops
-/// it, so the ring only has to absorb those few ticks plus the session starts and stops in
-/// between.
-pub(crate) const RING_CAPACITY: usize = 64;
+/// it, so at most those few ticks are retained; the rest of the capacity absorbs bursts of
+/// session starts and stops, which are small. A slot costs a pointer while empty.
+pub(crate) const RING_CAPACITY: usize = 256;
 
 /// `(network, id)` with the manager's internal id, as the session map keys it.
 pub(crate) type StreamKey = (String, String);
@@ -82,9 +82,15 @@ impl EventBus {
     /// A fresh sequence number for a message sent to one subscriber only (its greeting, first
     /// snapshot and `lagged` notice), so `id:` keeps increasing across both kinds of message.
     pub(crate) fn next_seq(&self) -> u64 {
+        self.reserve_seq(1)
+    }
+
+    /// Reserve `count` consecutive ids and return the first.
+    pub(crate) fn reserve_seq(&self, count: u64) -> u64 {
         let mut seq = self.seq.lock().unwrap_or_else(|e| e.into_inner());
-        *seq += 1;
-        *seq
+        let first = *seq + 1;
+        *seq += count;
+        first
     }
 
     /// Publish one message to current subscribers. `data` runs only when someone is

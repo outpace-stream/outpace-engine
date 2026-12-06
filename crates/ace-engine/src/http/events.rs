@@ -76,6 +76,9 @@ struct Feed {
     manager: Arc<StreamManager>,
     subscribers: Mutex<Registry>,
     ticker_running: AtomicBool,
+    /// The state the next tick is compared with: the ticker's previous tick, plus the first
+    /// snapshot of each subscriber for what that tick did not cover.
+    diff: Mutex<Diff>,
     /// Ticks built by the ticker, for the zero-subscriber test.
     #[cfg(test)]
     ticks: std::sync::atomic::AtomicU64,
@@ -184,6 +187,7 @@ fn new_feed(manager: Arc<StreamManager>) -> Arc<Feed> {
         manager,
         subscribers: Mutex::default(),
         ticker_running: AtomicBool::new(false),
+        diff: Mutex::default(),
         #[cfg(test)]
         ticks: Default::default(),
     })
@@ -260,8 +264,13 @@ async fn events(
             .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
         return response;
     };
-    // Subscribe before building the first snapshot, so no event falls between the two.
+    // Subscribe, then reserve the ids of the greeting and the first snapshot before building
+    // it: anything published while it is built gets higher ids and follows it, and anything
+    // published before is already in it.
     let rx = bus.subscribe();
+    let count = 2 + streams.len() as u64;
+    let first = bus.reserve_seq(count);
+    let last = first + count - 1;
     let (tx, out) = mpsc::channel(SUBSCRIBER_QUEUE);
     let hello = json!({
         "interval_ms": SNAPSHOT_INTERVAL.as_millis() as u64,
@@ -270,14 +279,18 @@ async fn events(
         "streams": streams.iter().map(|key| stream_ref(key)).collect::<Vec<_>>(),
     });
     // The queue is empty: the greeting and one snapshot (at most 2 + MAX_STREAMS frames) fit.
-    // A tick published meanwhile has lower ids than this snapshot: the forwarder skips it.
-    let mut last = bus.next_seq();
-    let _ = tx.try_send(frame(last, "hello", &hello.to_string()));
+    let _ = tx.try_send(frame(first, "hello", &hello.to_string()));
     let tick = build_tick(&feed.manager, &streams).await;
-    for (kind, _, data) in tick.snapshot_messages() {
-        last = bus.next_seq();
-        let _ = tx.try_send(frame(last, kind, &data.to_string()));
+    let messages = tick.snapshot_messages();
+    debug_assert_eq!(messages.len() as u64, count - 1);
+    for (seq, (kind, _, data)) in (first + 1..).zip(messages) {
+        let _ = tx.try_send(frame(seq, kind, &data.to_string()));
     }
+    // Events report changes after this snapshot.
+    feed.diff
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .seed(&tick);
     feed.ensure_ticker();
     let (lag_tx, lag) = oneshot::channel();
     tokio::spawn(forward(Forwarder {
@@ -292,13 +305,20 @@ async fn events(
     let body = Body {
         out,
         lag,
+        closed: bus.closed(),
         _connection: connection,
     };
     let body = futures::stream::unfold(body, |mut body| async move {
-        let event = match body.out.recv().await {
-            Some(event) => event,
-            // The forwarder stopped: end with its `lagged` notice if it left one.
-            None => body.lag.try_recv().ok()?,
+        let event = tokio::select! {
+            biased;
+            // Shutdown ends the response at once, without waiting for the client to read
+            // what is queued, so an open feed never holds the HTTP drain.
+            _ = body.closed.wait_for(|closed| *closed) => return None,
+            event = body.out.recv() => match event {
+                Some(event) => event,
+                // The forwarder stopped: end with its `lagged` notice if it left one.
+                None => body.lag.try_recv().ok()?,
+            },
         };
         Some((Ok::<_, Infallible>(event), body))
     });
@@ -330,6 +350,7 @@ fn frame(seq: u64, kind: &str, data: &str) -> Event {
 struct Body {
     out: mpsc::Receiver<Event>,
     lag: oneshot::Receiver<Event>,
+    closed: watch::Receiver<bool>,
     _connection: Connection,
 }
 
@@ -409,7 +430,6 @@ async fn run_ticker(feed: Arc<Feed>) {
         SNAPSHOT_INTERVAL,
     );
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut diff = Diff::default();
     loop {
         tokio::select! {
             biased;
@@ -418,6 +438,8 @@ async fn run_ticker(feed: Arc<Feed>) {
         }
         if !bus.has_subscribers() {
             feed.ticker_running.store(false, Ordering::SeqCst);
+            // The next ticker starts from its first subscriber's snapshot.
+            *feed.diff.lock().unwrap_or_else(|e| e.into_inner()) = Diff::default();
             // A subscriber that arrived meanwhile either found the flag set (and relies on
             // this ticker) or cleared (and started its own): continue only in the first case.
             if !bus.has_subscribers() || feed.ticker_running.swap(true, Ordering::SeqCst) {
@@ -430,8 +452,12 @@ async fn run_ticker(feed: Arc<Feed>) {
         let tick = build_tick(&feed.manager, &wanted).await;
         #[cfg(test)]
         feed.ticks.fetch_add(1, Ordering::Relaxed);
-        let messages = diff
-            .update(&tick)
+        let events = feed
+            .diff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update(&tick);
+        let messages = events
             .into_iter()
             .chain(tick.snapshot_messages())
             .map(|(kind, scope, data)| (kind, scope, Arc::from(data.to_string())))
@@ -482,18 +508,37 @@ struct PeerRow {
     json: Value,
 }
 
+/// Which session a tick saw for a stream, so a stream that stopped and started again between
+/// two ticks is compared with nothing rather than with its previous session. The weak
+/// reference keeps the session's allocation (not the session) alive, so its address cannot be
+/// reused while it is compared.
+#[derive(Clone, Default)]
+struct SessionRef(std::sync::Weak<crate::session::StreamSession>);
+
+impl SessionRef {
+    fn of(session: &Arc<crate::session::StreamSession>) -> Self {
+        Self(Arc::downgrade(session))
+    }
+}
+
+impl PartialEq for SessionRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
 struct Detail {
     key: Arc<StreamKey>,
     status: Option<Value>,
-    /// `None` when no session is running.
-    peers: Option<Vec<PeerRow>>,
+    /// The running session and its connected peers; `None` when no session is running.
+    running: Option<(SessionRef, Vec<PeerRow>)>,
 }
 
 /// Everything one tick publishes, built once for every subscriber.
 struct Tick {
     engine: Value,
     streams: Vec<Value>,
-    states: Vec<(StreamKey, StreamState)>,
+    states: Vec<(StreamKey, SessionRef, StreamState)>,
     details: Vec<Detail>,
 }
 
@@ -508,9 +553,9 @@ impl Tick {
         ));
         for detail in &self.details {
             let peers: Vec<&Value> = detail
-                .peers
+                .running
                 .iter()
-                .flatten()
+                .flat_map(|(_, rows)| rows)
                 .map(|peer| &peer.json)
                 .collect();
             messages.push((
@@ -561,6 +606,7 @@ async fn build_tick(manager: &StreamManager, wanted: &[Arc<StreamKey>]) -> Tick 
         streams.push(entry);
         states.push((
             (network.clone(), id.clone()),
+            SessionRef::of(session),
             StreamState {
                 phase,
                 stalled,
@@ -586,8 +632,8 @@ async fn build_tick(manager: &StreamManager, wanted: &[Arc<StreamKey>]) -> Tick 
     for key in wanted {
         let (network, id) = &**key;
         let status = status_body(manager, network, id).await;
-        let peers = manager.get(network, id).await.map(|session| {
-            session
+        let running = manager.get(network, id).await.map(|session| {
+            let rows = session
                 .peers()
                 .iter()
                 .map(|row| PeerRow {
@@ -595,12 +641,13 @@ async fn build_tick(manager: &StreamManager, wanted: &[Arc<StreamKey>]) -> Tick 
                     address: row.peer.addr.map(|addr| addr.to_string()),
                     json: peer_json(row),
                 })
-                .collect()
+                .collect();
+            (SessionRef::of(&session), rows)
         });
         details.push(Detail {
             key: key.clone(),
             status,
-            peers,
+            running,
         });
     }
     Tick {
@@ -615,34 +662,65 @@ async fn build_tick(manager: &StreamManager, wanted: &[Arc<StreamKey>]) -> Tick 
 #[derive(Default)]
 struct Diff {
     primed: bool,
-    streams: HashMap<StreamKey, StreamState>,
+    streams: HashMap<StreamKey, (SessionRef, StreamState)>,
     /// Connected peers (key to address) of each named stream with a running session.
-    peers: HashMap<Arc<StreamKey>, HashMap<u64, Option<String>>>,
+    peers: HashMap<Arc<StreamKey>, (SessionRef, PeerMap)>,
+}
+
+type PeerMap = HashMap<u64, Option<String>>;
+
+fn peer_map(rows: &[PeerRow]) -> PeerMap {
+    rows.iter()
+        .map(|row| (row.key, row.address.clone()))
+        .collect()
 }
 
 impl Diff {
-    /// Events for what changed since the previous tick. The first tick only records state:
-    /// a stream or peer seen for the first time is part of the snapshot, not an event.
+    /// Record a subscriber's first snapshot as the starting point for whatever the ticker has
+    /// no previous state of yet, so changes after that snapshot are reported.
+    fn seed(&mut self, tick: &Tick) {
+        for (key, session, state) in &tick.states {
+            self.streams
+                .entry(key.clone())
+                .or_insert_with(|| (session.clone(), *state));
+        }
+        for detail in &tick.details {
+            if let Some((session, rows)) = &detail.running {
+                self.peers
+                    .entry(detail.key.clone())
+                    .or_insert_with(|| (session.clone(), peer_map(rows)));
+            }
+        }
+        self.primed = true;
+    }
+
+    /// Events for what changed since the previous tick. A stream or peer seen for the first
+    /// time, or a stream whose session was replaced, is part of the snapshot, not an event.
     fn update(&mut self, tick: &Tick) -> Vec<(&'static str, Scope, Value)> {
         let mut events = Vec::new();
         let mut streams = HashMap::with_capacity(tick.states.len());
-        for (key, now) in &tick.states {
-            if let Some(before) = self.streams.get(key).filter(|_| self.primed) {
+        for (key, session, now) in &tick.states {
+            if let Some((_, before)) = self
+                .streams
+                .get(key)
+                .filter(|(before, _)| self.primed && before == session)
+            {
                 stream_changes(key, before, now, &mut events);
             }
-            streams.insert(key.clone(), *now);
+            streams.insert(key.clone(), (session.clone(), *now));
         }
         self.streams = streams;
         let mut peers = HashMap::with_capacity(tick.details.len());
         for detail in &tick.details {
-            let Some(rows) = &detail.peers else {
+            let Some((session, rows)) = &detail.running else {
                 continue;
             };
-            let now: HashMap<u64, Option<String>> = rows
-                .iter()
-                .map(|row| (row.key, row.address.clone()))
-                .collect();
-            if let Some(before) = self.peers.get(&detail.key) {
+            let now = peer_map(rows);
+            if let Some((_, before)) = self
+                .peers
+                .get(&detail.key)
+                .filter(|(before, _)| before == session)
+            {
                 let scope = || Scope::Stream(detail.key.clone());
                 let joined: Vec<&PeerRow> = rows
                     .iter()
@@ -679,7 +757,7 @@ impl Diff {
                     }
                 }
             }
-            peers.insert(detail.key.clone(), now);
+            peers.insert(detail.key.clone(), (session.clone(), now));
         }
         self.peers = peers;
         self.primed = true;
@@ -709,7 +787,10 @@ fn stream_changes(
             Scope::All,
             stream_event(key, json!({ "idle_ms": now.idle_ms })),
         )),
-        (true, false) => events.push(("stream_recovered", Scope::All, stream_ref(key))),
+        // Only media flowing again is a recovery: a stalled stream that ends is not.
+        (true, false) if now.phase == StartPhase::Playing => {
+            events.push(("stream_recovered", Scope::All, stream_ref(key)))
+        }
         _ => {}
     }
     if now.upstream_reconnects > before.upstream_reconnects {
@@ -773,6 +854,49 @@ pub(super) mod test_support {
         }
     }
 
+    /// Run the diff over three ticks of one named stream: session `a` stalled with one peer,
+    /// then session `b` (a restart) playing with one peer under the same key, then `b` with
+    /// no peer. Returns each tick's events.
+    pub(in crate::http) fn diff_across_restart(
+        a: &Arc<crate::session::StreamSession>,
+        b: &Arc<crate::session::StreamSession>,
+    ) -> Vec<Vec<(&'static str, Value)>> {
+        let key: Arc<StreamKey> = Arc::new(("feed".into(), "chan".into()));
+        let peer = |address: &str| PeerRow {
+            key: 0,
+            address: Some(address.into()),
+            json: json!({ "address": address }),
+        };
+        let tick = |session: &Arc<crate::session::StreamSession>, stalled, peers| Tick {
+            engine: Value::Null,
+            streams: Vec::new(),
+            states: vec![(
+                (*key).clone(),
+                SessionRef::of(session),
+                state(StartPhase::Playing, stalled, 0),
+            )],
+            details: vec![Detail {
+                key: key.clone(),
+                status: None,
+                running: Some((SessionRef::of(session), peers)),
+            }],
+        };
+        let mut diff = Diff::default();
+        [
+            tick(a, true, vec![peer("192.0.2.7:8621")]),
+            tick(b, false, vec![peer("192.0.2.9:8621")]),
+            tick(b, false, Vec::new()),
+        ]
+        .iter()
+        .map(|tick| {
+            diff.update(tick)
+                .into_iter()
+                .map(|(kind, _, data)| (kind, data))
+                .collect()
+        })
+        .collect()
+    }
+
     /// Run the diff over a sequence of per-tick states of one stream; returns each tick's
     /// event kinds and payloads.
     pub(in crate::http) fn diff_kinds(
@@ -786,7 +910,11 @@ pub(super) mod test_support {
                 let tick = Tick {
                     engine: Value::Null,
                     streams: Vec::new(),
-                    states: vec![(key.clone(), state(phase, stalled, reconnects))],
+                    states: vec![(
+                        key.clone(),
+                        SessionRef::default(),
+                        state(phase, stalled, reconnects),
+                    )],
                     details: Vec::new(),
                 };
                 diff.update(&tick)

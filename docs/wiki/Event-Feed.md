@@ -23,7 +23,7 @@ curl -N 'http://127.0.0.1:6878/events?streams=ace:0123456789abcdef0123456789abcd
 | Response | When |
 | --- | --- |
 | `200 text/event-stream` | Subscribed. |
-| `400` with `{"error": {"code": "invalid_stream"}}` | An entry isn't `<network>:<id>`, or its id is malformed. |
+| `400` with `{"error": {"code": "invalid_stream"}}` | An entry isn't `<network>:<id>`, a `cid:`, `ih:` or `key:` id is malformed, or an id is longer than 512 bytes. Other ids (a bare id on `ace`, any id on another network) aren't checked: a wrong one is accepted and its `stream` message shows `status: null`. |
 | `400` with `{"error": {"code": "too_many_streams"}}` | More than 8 streams. |
 | `503` with `{"error": {"code": "capacity"}}` and `Retry-After: 5` | 32 feed connections are already open. |
 | `503` with `{"error": {"code": "shutting_down"}}` | The engine is stopping. |
@@ -57,7 +57,7 @@ retry: 3000
   `{"reason": "slow_consumer"}`) after the messages already queued, and the engine stops sending
   to it, so a stalled client never holds engine memory beyond that queue. Reconnect to continue.
   Until the client closes the connection it still counts towards the limit of 32.
-- When the engine shuts down, every feed ends.
+- When the engine shuts down, every feed ends at once, even with messages still queued.
 
 ## Messages
 
@@ -120,7 +120,7 @@ Sent to every subscriber, whichever streams it named. All carry `network` and `i
 | `stream_stopped` | `reason`: `stopped`, `idle`, `source_ended` or `failed`; `error`: `{"code", "message"}` when `failed`, else `null` | The session ended. The reasons match the status route's [end record](Playing-Streams#after-a-stream-ends). |
 | `stream_phase` | `phase`, `previous` | The stream's [phase](Playing-Streams#start-phase) changed, for example `connecting` to `buffering` to `playing`. |
 | `stream_stalled` | `idle_ms` | A playing stream sent no media for 10 seconds (`stalled` became `true`). |
-| `stream_recovered` | none | Media flows again after a stall. |
+| `stream_recovered` | none | Media flows again after a stall (the stream is `playing` again; a stalled stream that ends gets only `stream_phase`). |
 | `upstream_reconnect` | `count` (new reconnects), `total` | The stream rebuilt its upstream connections (the `recovery.upstream_reconnects` counter rose). |
 
 ```json
@@ -152,9 +152,11 @@ peer list.
 `stream_started` and `stream_stopped` are sent the moment the session starts or ends. The other
 events are found by comparing each one-second snapshot with the previous one, so they arrive
 within about a second, and a change that is undone within one second (a peer that connects and
-drops right away) isn't reported. Nothing is compared before the first subscriber connects, and
-the first snapshot after that only sets the starting point: a stream or peer that is already
-there shows up in the snapshot, not as an event.
+drops right away) isn't reported. Nothing is compared before the first subscriber connects. Your
+first snapshot is your starting point: a stream or peer that is already there shows up in it, not
+as an event, and every change after it is reported. A stream that stops and starts again within
+one second starts over too: `stream_stopped` and `stream_started` announce it, and the new
+session's phase and peers are a new starting point, compared with nothing from the old one.
 
 | Limit | Value |
 | --- | --- |
@@ -178,5 +180,7 @@ These are fixed; there is no setting for them.
 const feed = new EventSource("/events?streams=ace:0123456789abcdef0123456789abcdef01234567");
 feed.addEventListener("snapshot", (e) => render(JSON.parse(e.data)));
 feed.addEventListener("stream_stopped", (e) => log(JSON.parse(e.data)));
-feed.addEventListener("lagged", () => feed.close());
+// After `lagged` the engine ends the response and EventSource reconnects by itself after the
+// `retry` delay, starting again from a fresh `hello` and `snapshot`.
+feed.addEventListener("lagged", () => console.warn("event feed fell behind; reconnecting"));
 ```
