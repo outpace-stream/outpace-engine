@@ -275,21 +275,24 @@ curl http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/
 
 | Field | Meaning |
 | --- | --- |
-| `from`, `to` | The first and last piece described by `states` (inclusive). `to` is the request head, or the playback cursor when that is further ahead. At most 512 pieces are described. |
-| `pos` | The next piece Outpace outputs, as `livepos.pos` on `/status`. Up to 16 pieces behind it are included for context. |
+| `from`, `to` | The first and last piece described by `states` (inclusive). `to` is the request head, or the playback cursor when that is further ahead, but at most 511 pieces past `pos`. At most 512 pieces are described. |
+| `pos` | The next piece Outpace outputs, as `livepos.pos` on `/status`. Up to 16 pieces behind it are included for context, when the pieces ahead leave room. |
 | `delivered` | The last piece handed to viewers, never ahead of `pos`, or `null` before the first output. |
 | `head`, `last` | The corroborated live head, and the request head: the highest piece Outpace may request. |
 | `live_first`, `live_last` | The range the unchoked peers advertise together, or `null` when none does. |
-| `truncated` | `true` when the span from `pos` to the request head is longer than 512 pieces: `from` then moves up to keep the live edge, and the pieces between `pos` and `from` are not described. |
+| `truncated` | `true` when the span from `pos` to the request head is longer than 512 pieces. The window stays anchored on `pos` and `to` stops 511 pieces past it, so the pieces between `to` and the request head are not described. With the default `OUTPACE_MAX_REASM_PIECES_AHEAD` of 512, Outpace holds no piece that far ahead, so a truncated window still shows every held and requested piece. |
 | `states` | One character per piece from `from` to `to`: `p` played (behind `pos`), `h` held and waiting for output, `r` requested and not yet complete, `e` evicted (not held, not requested, and older than every unchoked peer's window, so no connected peer can serve it), `m` missing (not held and not requested yet). |
 | `counts` | How many pieces of `states` are in each state. |
-| `in_flight` | `[piece, peers]` for each requested piece: how many connected peers hold a request for it. `0` means it is queued for re-request after a timeout; above `1`, it was re-requested from another peer. |
+| `in_flight` | `[piece, peers]` for each requested piece: how many connected peers hold a request for it. `0` means the piece is selected but no connected peer holds it, a transient state. When a request times out, the stalled peer keeps counting until the piece arrives, so a piece re-requested from another peer shows `2`. |
 | `age_ms` | How old the snapshot is. |
 
 The snapshot is built by the stream's download loop only when someone asks for it, and is
-reused for 250 ms, so polling this route costs nothing while nobody reads it. When the download
-loop doesn't answer within 250 ms, for example while it reconnects, the previous snapshot is
-returned with a larger `age_ms`, or `"window": null` when there was none yet.
+reused for 250 ms, so the stream does no extra work while nobody polls this route. The loop
+answers when it next publishes its statistics. When it doesn't answer within 250 ms, for example
+while the session is quiet or stalled, or its peer pool isn't running because it is still
+looking for peers or reconnecting, the request waits the full 250 ms and then returns the
+previous snapshot with a larger `age_ms`, or `"window": null` when there was none yet. A source
+that has no piece window at all returns `"window": null` at once.
 
 ### Starting a stream without a viewer
 
