@@ -226,6 +226,8 @@ pub struct StreamManager {
     start_attempts: Arc<crate::start_status::StartAttempts>,
     /// Viewer-less starts held until their warm deadline (see [`warm`]).
     warm: warm::WarmHolds,
+    /// Live event feed (`GET /events`): session starts and stops are published here.
+    events: crate::events::EventBus,
 }
 
 impl StreamManager {
@@ -498,6 +500,7 @@ impl StreamManager {
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             start_attempts: Arc::default(),
             warm: Default::default(),
+            events: crate::events::EventBus::new(),
         })
     }
 
@@ -1141,7 +1144,51 @@ impl StreamManager {
         let source = self.normalize_live_source(source);
         let session = StreamSession::start_with_cleanup(source, self.buffer, &self.cleanup);
         let mut map = self.sessions.lock().await;
-        Ok(acquire(map.entry(key).or_insert(session).clone()))
+        let session = match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.publish_started(entry.key());
+                entry.insert(session).clone()
+            }
+        };
+        Ok(acquire(session))
+    }
+
+    /// Whether native HLS (the shared packager) served `(network, id)` within the idle grace,
+    /// the same test the reaper uses to keep a session for its HLS clients.
+    pub(crate) async fn hls_in_use(&self, network: &str, id: &str) -> bool {
+        let key = (network.to_owned(), self.canonical_id(network, id).into_owned());
+        self.packagers
+            .lock()
+            .await
+            .get(&key)
+            .is_some_and(|entry| entry.media.was_accessed_within(Instant::now(), self.grace))
+    }
+
+    /// The live event feed's bus.
+    pub(crate) fn events(&self) -> &crate::events::EventBus {
+        &self.events
+    }
+
+    /// Every running session, copied out of the map for the event feed's snapshots.
+    pub(crate) async fn sessions(&self) -> Vec<(StreamKey, Arc<StreamSession>)> {
+        self.sessions
+            .lock()
+            .await
+            .iter()
+            .map(|(key, session)| (key.clone(), session.clone()))
+            .collect()
+    }
+
+    /// Feed event for a session just inserted into the map (called under the map lock).
+    fn publish_started(&self, (network, id): &StreamKey) {
+        self.events
+            .publish("stream_started", crate::events::Scope::All, || {
+                serde_json::json!({
+                    "network": network,
+                    "id": crate::hex_id::native_public_stream_id(network, id),
+                })
+            });
     }
 
     /// Remember why `session` left the map, so the status route can report it for a while
@@ -1163,6 +1210,19 @@ impl StreamManager {
             }
             None => AttemptStatus::Ended(fallback),
         };
+        self.events
+            .publish("stream_stopped", crate::events::Scope::All, || {
+                let (network, id) = key;
+                serde_json::json!({
+                    "network": network,
+                    "id": crate::hex_id::native_public_stream_id(network, id),
+                    "reason": match &status {
+                        AttemptStatus::Failed(_) => "failed",
+                        other => other.end_reason().map_or("stopped", EndReason::as_str),
+                    },
+                    "error": status.error().map(StartError::to_json),
+                })
+            });
         self.start_attempts.record_end(key.clone(), status);
     }
 
@@ -1330,6 +1390,7 @@ impl StreamManager {
                     self.buffer,
                     &self.cleanup,
                 );
+                self.publish_started(&key);
                 sessions.insert(key.clone(), session.clone());
                 session
             }
@@ -1665,6 +1726,8 @@ impl StreamManager {
             let _finalizing = self.hls_finalization.lock().await;
             self.shutting_down
                 .store(true, std::sync::atomic::Ordering::Release);
+            // End every open event feed: HTTP drain waits on response bodies.
+            self.events.close();
             self.disable_support_controls(None);
             self.warm.clear();
             if let Some(reaper) = self.reaper.lock().unwrap().take() {

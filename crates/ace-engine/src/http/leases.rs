@@ -833,13 +833,19 @@ impl AceSessionStore {
     ) -> Option<AceHlsView> {
         self.purge_expired(Instant::now());
         let mut leases = self.leases.lock().unwrap();
-        let state = leases
+        let lease = leases
             .get_mut(token)
-            .filter(|lease| lease.playback_id == playback_id)?
-            .hls_view
-            .as_mut()?;
+            .filter(|lease| lease.playback_id == playback_id)?;
+        let state = lease.hls_view.as_mut()?;
         if state.view.generation != expected_generation {
             return None;
+        }
+        if let Some(pin) = &lease._hls_pin {
+            pin.set_output(if history.is_some() {
+                crate::session::Output::Timeshift
+            } else {
+                crate::session::Output::Hls
+            });
         }
         state.view = AceHlsView {
             generation: expected_generation.checked_add(1)?,

@@ -65,6 +65,58 @@ pub struct ClientInfo {
     pub address: Option<IpAddr>,
     /// Unix seconds when the subscription was opened.
     pub since: u64,
+    /// How the subscription's viewer consumes the stream.
+    pub output: Output,
+}
+
+/// The kind of playback a subscription serves, recorded once when the HTTP layer opens it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Output {
+    /// A continuous MPEG-TS response (native, compatibility or lease playback).
+    #[default]
+    Ts,
+    /// A compatibility HLS lease on the live edge.
+    Hls,
+    /// A compatibility HLS lease replaying retained history.
+    Timeshift,
+    /// A renderer fetching a cast stream, or the cast request that started it.
+    Cast,
+}
+
+impl Output {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ts => "ts",
+            Self::Hls => "hls",
+            Self::Timeshift => "timeshift",
+            Self::Cast => "cast",
+        }
+    }
+
+    fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
+/// A set of [`Output`]s.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Outputs(u8);
+
+impl Outputs {
+    pub fn insert(&mut self, output: Output) {
+        self.0 |= output.bit();
+    }
+
+    pub fn contains(self, output: Output) -> bool {
+        self.0 & output.bit() != 0
+    }
+
+    /// Members in a fixed order.
+    pub fn iter(self) -> impl Iterator<Item = Output> {
+        [Output::Ts, Output::Hls, Output::Timeshift, Output::Cast]
+            .into_iter()
+            .filter(move |output| self.contains(*output))
+    }
 }
 
 /// A consistent `(count, list)` view of a session's subscriptions, taken under one lock.
@@ -73,6 +125,8 @@ pub struct ClientSnapshot {
     pub count: u64,
     /// The `count` oldest subscriptions, at most [`CLIENT_LIST_CAP`] of them.
     pub clients: Vec<ClientInfo>,
+    /// The outputs of every subscription, including those past the list cap.
+    pub outputs: Outputs,
 }
 
 /// Entries are appended in subscription order. There is one entry per live
@@ -171,6 +225,15 @@ impl Subscription {
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, info)) = clients.entries.iter_mut().find(|(id, _)| *id == self.id) {
             info.address = Some(address.to_canonical());
+        }
+    }
+
+    /// Record what kind of playback this subscription serves (default [`Output::Ts`]).
+    /// Called when the HTTP layer opens it or switches its view, never per chunk.
+    pub fn set_output(&self, output: Output) {
+        let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, info)) = clients.entries.iter_mut().find(|(id, _)| *id == self.id) {
+            info.output = output;
         }
     }
 }
@@ -384,6 +447,7 @@ impl StreamSession {
             ClientInfo {
                 address: None,
                 since,
+                output: Output::Ts,
             },
         ));
         drop(clients);
@@ -428,6 +492,13 @@ impl StreamSession {
                 .take(CLIENT_LIST_CAP)
                 .map(|(_, info)| *info)
                 .collect(),
+            outputs: clients
+                .entries
+                .iter()
+                .fold(Outputs::default(), |mut outputs, (_, info)| {
+                    outputs.insert(info.output);
+                    outputs
+                }),
         }
     }
 
