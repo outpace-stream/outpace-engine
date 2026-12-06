@@ -66,8 +66,8 @@ OUTPACE_MEDIA_CORS_ORIGINS=https://dash.example.com
 - It is off by default and only covers reading video: playlists, segments and streams. JSON
   routes, control routes and the compatibility routes never get CORS headers. See
   [Media CORS for direct video](Configuration#media-cors-for-direct-video).
-- The viewer's browser must reach the engine's `public_url` itself, so the engine can't stay
-  on a private Docker network for these viewers.
+- The viewer's browser must reach the engine's `public_url`. That URL can be a published
+  reverse proxy in front of an engine that stays on a private Docker network.
 - A public engine name still needs `OUTPACE_ALLOWED_HOSTS`, and a dashboard on `https://`
   needs the engine on `https://` too, usually through a reverse proxy.
 - The engine then sees each viewer's own address instead of the dashboard's.

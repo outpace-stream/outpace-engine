@@ -147,8 +147,13 @@ OUTPACE_MEDIA_CORS_ORIGINS=https://dash.example.com,http://192.168.1.10:8080
 - Each entry is an exact origin: `http://` or `https://`, a host and an optional port, exactly
   as the browser shows it in the address bar, without a path or trailing `/`. Case and a
   default port (`:80` for http, `:443` for https) don't matter. There can be at most 16 entries.
-  IPv6 hosts go in brackets (`http://[2001:db8::1]:8080`); IPv4-mapped addresses such as
-  `[::ffff:192.0.2.10]` are refused, so list the IPv4 origin instead.
+  A host with non-ASCII letters must be written in its ASCII `xn--` form (the form the browser
+  sends), not the Unicode name the address bar may show. A final DNS root dot
+  (`https://dash.example.com.`) is kept and is a different origin from the name without it.
+  IPv6 hosts go in brackets (`http://[2001:db8::1]:8080`). IPv4-mapped addresses such as
+  `[::ffff:192.0.2.10]` are refused: a dashboard opened through one still has an IPv6 origin,
+  so open the dashboard through the plain IPv4 address and list that origin
+  (`http://192.0.2.10:8080`).
 - Wildcards aren't accepted: `*`, `null`, `*.example.com` and entries with a path stop startup,
   like any other invalid entry. A wildcard would let every web page you open read media from an
   engine on your LAN or `localhost`, which the [allowed host names](#allowed-host-names) check
@@ -157,7 +162,9 @@ OUTPACE_MEDIA_CORS_ORIGINS=https://dash.example.com,http://192.168.1.10:8080
   `.ts` and `.m3u8`, `/streams/<network>/<id>/seg/...`, the `/vod/...` stream, manifest and
   segments, and the [managed HLS](Managed-HLS-Origins) `/origin-hls/<token>/...` playlists and
   segments. Error responses and redirects on those routes get them too, so the player can see
-  the status. A preflight (`OPTIONS`) from a listed origin asking for `GET` or `HEAD` is
+  the status. The exception is a `403` from the [allowed host names](#allowed-host-names) check,
+  which runs first and carries no CORS headers, so the browser only sees a failed request; list
+  the engine's public name in `OUTPACE_ALLOWED_HOSTS`. A preflight (`OPTIONS`) from a listed origin asking for `GET` or `HEAD` is
   answered with `204`, allowing only the `Range` request header.
 - JSON routes (`/streams`, `/engine`, `.../status`, `.../peers`, ...), every route that changes
   state, `/origin-hls/<token>/cmd` and the [compatibility routes](Playing-Streams#acestream-compatible-api)

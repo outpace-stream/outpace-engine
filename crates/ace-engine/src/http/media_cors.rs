@@ -143,12 +143,16 @@ fn normalize_origin(entry: &str) -> Option<String> {
             Some((host, port)) => (host, Some(port)),
             None => (rest, None),
         };
-        let valid = !host.is_empty()
-            && host.len() <= 253
-            && host
+        // One final DNS root dot (`dash.example.com.`) is allowed and kept: browsers keep it
+        // in `Origin`, and the dotted and undotted origins are distinct. Interior empty labels
+        // (`dash..example.com`) are not.
+        let labels = host.strip_suffix('.').unwrap_or(host);
+        let valid = !labels.is_empty()
+            && labels.len() <= 253
+            && labels
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-            && !host.split('.').any(str::is_empty);
+            && !labels.split('.').any(str::is_empty);
         if !valid {
             return None;
         }
@@ -400,6 +404,19 @@ mod tests {
                 "http://outpace:6878",
             ]
         );
+        // A final DNS root dot is preserved: it is a distinct origin from the undotted one.
+        let dotted =
+            MediaCorsOrigins::parse("https://Dash.Example.com.,https://dash.example.com.:8443")
+                .unwrap();
+        assert!(dotted.allows(b"https://dash.example.com."));
+        assert!(!dotted.allows(b"https://dash.example.com"));
+        assert_eq!(
+            Vec::<String>::from(dotted),
+            [
+                "https://dash.example.com.",
+                "https://dash.example.com.:8443"
+            ]
+        );
         assert!(MediaCorsOrigins::parse("").unwrap().is_empty());
         assert!(MediaCorsOrigins::parse(" , ").unwrap().is_empty());
     }
@@ -420,6 +437,9 @@ mod tests {
             "file://",
             "https://",
             "https://dash..example.com",
+            "https://dash.example.com..",
+            "https://.",
+            "https://.dash.example.com",
             "https://dash.example.com:",
             "https://dash.example.com:0",
             "https://dash.example.com:65536",

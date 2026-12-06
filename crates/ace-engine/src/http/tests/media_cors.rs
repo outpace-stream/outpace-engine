@@ -72,10 +72,55 @@ fn assert_no_cors(response: &Response, what: &str) {
     assert!(!response.headers().contains_key(header::VARY), "{what}");
 }
 
+/// [`PacedPacketSource`] that stops after a fixed number of packets and then stays open with
+/// nothing more to send, so the packager's segment window stops rolling and a segment picked
+/// from the playlist stays servable for the rest of the test.
+struct FinitePacketProvider;
+struct FinitePacketSource {
+    inner: PacedPacketSource,
+    left: u32,
+}
+
+#[async_trait]
+impl TsSource for FinitePacketSource {
+    async fn next(&mut self) -> Option<Bytes> {
+        if self.left == 0 {
+            return std::future::pending().await;
+        }
+        self.left -= 1;
+        self.inner.next().await
+    }
+    fn stats(&self) -> SourceStats {
+        self.inner.stats()
+    }
+    fn metadata(&self) -> StreamMetadata {
+        self.inner.metadata()
+    }
+}
+
+#[async_trait]
+impl StreamProvider for FinitePacketProvider {
+    fn network(&self) -> &'static str {
+        "hlsfix"
+    }
+    async fn open(&self, _id: &str) -> Result<Box<dyn TsSource>, ProviderError> {
+        Ok(Box::new(FinitePacketSource {
+            inner: PacedPacketSource { packet_index: 0 },
+            // PAT, PMT and enough video for a few completed segments, fewer than would roll
+            // the first one out of the three-segment window.
+            left: 2 + 10,
+        }))
+    }
+}
+
 #[tokio::test]
 async fn listed_origin_gets_cors_on_live_hls_manifest_segment_and_ts() {
     let app = layer(
-        router(ace_hls_state(Duration::from_secs(60), 8)),
+        router(hls_state_with_provider(
+            Arc::new(FinitePacketProvider),
+            Duration::from_secs(60),
+            8,
+        )),
         &origins(),
     );
     let manifest = format!("/streams/hlsfix/{ID}.m3u8");
@@ -287,5 +332,65 @@ async fn unset_config_leaves_every_response_header_unchanged() {
         assert_eq!(response.status(), expected.status(), "{method} {path}");
         assert_eq!(response.headers(), expected.headers(), "{method} {path}");
         assert_no_cors(&response, path);
+    }
+}
+
+/// Per-request cost of the media CORS layer on VOD HLS manifest and segment GETs: the unset
+/// control (no layer installed, the same stack as without this feature) and the layer with
+/// 1 and 16 configured origins, for a listed `Origin` (the last entry, the slowest match), an
+/// unlisted one and none. Run in release:
+///
+/// `cargo test --release --locked -p ace-engine media_cors_request_measurement -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "release-mode measurement"]
+async fn media_cors_request_measurement() {
+    const REQUESTS: u32 = 20_000;
+    const SAMPLES: usize = 5;
+    const PATHS: [&str; 2] = ["/vod/memvod/x/manifest.m3u8", "/vod/memvod/x/seg/1.ts"];
+    let data = vec![0u8; 188 * 64];
+    let one = MediaCorsOrigins::parse(DASH).unwrap();
+    let sixteen = MediaCorsOrigins::parse(
+        &(0..15)
+            .map(|i| format!("https://d{i}.example.test"))
+            .chain([DASH.to_string()])
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+    .unwrap();
+    assert_eq!(sixteen.len(), 16);
+    let unset = MediaCorsOrigins::default();
+
+    for (label, origins, origin) in [
+        ("unset, no Origin", &unset, None),
+        ("unset, Origin", &unset, Some(DASH)),
+        ("1 origin, listed", &one, Some(DASH)),
+        ("1 origin, unlisted", &one, Some(OTHER)),
+        ("1 origin, no Origin", &one, None),
+        ("16 origins, listed (last)", &sixteen, Some(DASH)),
+        ("16 origins, unlisted", &sixteen, Some(OTHER)),
+    ] {
+        let app = layer(super::vod::memvod_hls_router(data.clone(), 8), origins);
+        for path in PATHS {
+            let response = send(&app, request("GET", path, origin)).await;
+            assert_eq!(response.status(), StatusCode::OK, "{label} {path}");
+        }
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let began = Instant::now();
+            for n in 0..REQUESTS {
+                let path = PATHS[n as usize % PATHS.len()];
+                let response = send(&app, request("GET", path, origin)).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+            }
+            samples.push(began.elapsed().as_nanos() / u128::from(REQUESTS));
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "media_cors_request_measurement: {label}: median {} ns/request (samples {samples:?})",
+            samples[SAMPLES / 2]
+        );
     }
 }
