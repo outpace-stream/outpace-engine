@@ -366,6 +366,16 @@ impl StartAttempts {
         }
     }
 
+    /// Drop every record of `key`, as capacity eviction would.
+    #[cfg(test)]
+    pub(crate) fn forget(&self, key: &StreamKey) {
+        self.log
+            .lock()
+            .unwrap()
+            .entries
+            .retain(|attempt| attempt.key != *key);
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.log.lock().unwrap().entries.len()

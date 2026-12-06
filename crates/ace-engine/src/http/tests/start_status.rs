@@ -824,7 +824,9 @@ async fn pieces_route_serves_the_window_separately_from_status() {
     state.manager.shutdown().await;
 }
 
-#[tokio::test]
+// Paused, so no sampler tick lands between the exact-entry assertions below: the stop's own
+// last sample is the only one taken.
+#[tokio::test(start_paused = true)]
 async fn log_route_serves_the_stream_log_with_since_and_keeps_it_after_stop() {
     let state = app_state(Arc::new(PeerListProvider));
     let app = router(state.clone());
@@ -889,5 +891,19 @@ async fn log_route_serves_the_stream_log_with_since_and_keeps_it_after_stop() {
     );
     let stopped = body["entries"].as_array().unwrap().last().unwrap();
     assert!(stopped["reason"].is_string(), "{stopped}");
+    assert_eq!(
+        state.manager.stream_logs().sampler_probe().1,
+        0,
+        "no sampler tick ran"
+    );
+
+    // The start record behind `/status` can be evicted before the log's retention ends; the
+    // retained log is still served.
+    state.manager.forget_start_status("peerlist", "chan");
+    let response = send_get(&app, "/streams/peerlist/chan/status").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = json_body(send_get(&app, "/streams/peerlist/chan/log").await).await;
+    assert_eq!(body["running"], false, "{body}");
+    assert_eq!(body["entries"].as_array().unwrap().len(), 4, "{body}");
     state.manager.shutdown().await;
 }

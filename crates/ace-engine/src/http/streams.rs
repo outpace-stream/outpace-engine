@@ -313,8 +313,9 @@ pub(super) async fn stream_peers(
 
 /// `GET /streams/{network}/{id}/log`: the stream's bounded event log (#706), oldest first,
 /// with `?since=<seq>` for the entries after one already read. A running session serves its
-/// log; a stopped one serves the log it left for as long as `/status` reports its end; a start
-/// with no session yet serves an empty log. 404 when neither a session nor a start exists.
+/// log; a stopped one serves the log it left for as long as that log is retained, whether or
+/// not `/status` still reports its end; a start with no session yet serves an empty log. 404
+/// when there is neither a log, a session nor a start.
 pub(super) async fn stream_log(
     State(s): State<AppState>,
     Path((network, id)): Path<(String, String)>,
@@ -335,16 +336,20 @@ pub(super) async fn stream_log(
                 .into_response()
         }
     };
-    // Same lookup order as the status and peers routes.
-    let attempt = s.manager.start_status(&network, &id);
-    let known = s.manager.get(&network, &id).await.is_some()
-        || attempt
-            .or_else(|| s.manager.start_status(&network, &id))
-            .is_some();
-    if !known {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+    // A retained log is served on its own: the start record behind `/status` can be evicted
+    // before the log's retention ends. Otherwise the same lookup order as the status and
+    // peers routes.
     let log = s.manager.stream_log(&network, &id, since);
+    if log.is_none() {
+        let attempt = s.manager.start_status(&network, &id);
+        let known = s.manager.get(&network, &id).await.is_some()
+            || attempt
+                .or_else(|| s.manager.start_status(&network, &id))
+                .is_some();
+        if !known {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    }
     Json(json!({
         "network": network,
         "id": native_public_stream_id(&network, &id),

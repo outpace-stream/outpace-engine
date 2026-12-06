@@ -1186,6 +1186,13 @@ impl StreamManager {
             .collect()
     }
 
+    /// Drop the start record of `(network, id)`, as `/status` capacity eviction would.
+    #[cfg(test)]
+    pub(crate) fn forget_start_status(&self, network: &str, id: &str) {
+        self.start_attempts
+            .forget(&(network.to_owned(), id.to_owned()));
+    }
+
     /// The per-stream event logs.
     #[cfg(test)]
     pub(crate) fn stream_logs(&self) -> &crate::stream_log::StreamLogs {

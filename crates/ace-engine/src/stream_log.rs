@@ -12,7 +12,7 @@
 //!   since the sampler's previous sample are logged before `stream_stopped`.
 //! - Everything else is found by one sampler task, owned by [`StreamLogs`], which runs only
 //!   while at least one stream is running: it starts with the first running log and exits when
-//!   the last one stops. Once per [`SAMPLE_INTERVAL`] it reads, for each running session, the
+//!   the last one stops, or when its owner is dropped. Once per [`SAMPLE_INTERVAL`] it reads, for each running session, the
 //!   inputs of its phase (output started, output idle time, source ended, peer count), its
 //!   upstream reconnect counter, and the peer table's membership journal, and compares them
 //!   with the previous sample. That is a few atomic loads and one short, uncontended lock per
@@ -436,6 +436,12 @@ impl Probe {
 
 struct Shared {
     logs: Mutex<Logs>,
+    /// Held by the sampler from collecting its probes until it has written them, and by a stop
+    /// from its last sample until `stream_stopped` is written. A stop therefore never lands
+    /// between the sampler's drain of a peer journal and its write of what it drained (which
+    /// would lose those changes), and its last sample is always newer than every sample the
+    /// sampler wrote (so an older sample never overwrites a newer one). Taken before `logs`.
+    sampling: Mutex<()>,
     /// Woken when the last running log stops, so the sampler exits without waiting a tick.
     idle: tokio::sync::Notify,
     #[cfg(test)]
@@ -466,6 +472,10 @@ impl Default for StreamLogs {
 impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, Logs> {
         self.logs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sampling(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.sampling.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Spawn a sampler task and mark it running, under the logs lock. Without a runtime (unit
@@ -561,6 +571,7 @@ async fn run_sampler(shared: Arc<Shared>) {
         {
             panic!("stream log sampler: injected panic");
         }
+        let sampling = shared.sampling();
         if !shared.collect(&mut probes, &mut sessions) {
             break;
         }
@@ -568,6 +579,7 @@ async fn run_sampler(shared: Arc<Shared>) {
             probe.read(session);
         }
         shared.apply(&probes);
+        drop(sampling);
         probes.clear();
         // Drop the sessions outside every lock: a session dropped here may be the last owner.
         sessions.clear();
@@ -601,7 +613,8 @@ impl Drop for SamplerGuard {
         let mut logs = self.shared.lock();
         logs.sampler = false;
         if std::thread::panicking() && !logs.running.is_empty() {
-            crate::alog!("[stream-log] sampler panicked; restarting it");
+            // Not `alog!`: a failed stderr write must not panic while this one unwinds.
+            let _ = ace_log::try_log(format_args!("[stream-log] sampler panicked; restarting it"));
             self.shared.spawn_sampler(&mut logs);
         }
     }
@@ -616,6 +629,7 @@ impl StreamLogs {
                     seq: base,
                     ..Logs::default()
                 }),
+                sampling: Mutex::new(()),
                 idle: tokio::sync::Notify::new(),
                 #[cfg(test)]
                 samples: Default::default(),
@@ -664,11 +678,12 @@ impl StreamLogs {
     /// dropped and a phase reached since the sampler's previous sample are logged too, then
     /// append `stream_stopped` and retain the log for [`STOPPED_LOG_TTL`].
     ///
-    /// The last sample is read before the logs lock, as the sampler reads its own. If the
-    /// sampler drained the session's peer journal and this stop lands before it writes that
-    /// sample, the changes it drained are discarded with its sample: a stopped log takes no more
-    /// sampled events. A source whose statistics panic only loses that last sample: the stop
-    /// itself, which runs on the manager's cleanup path, carries on.
+    /// The last sample is read before the logs lock, as the sampler reads its own, but never
+    /// while the sampler is between reading its sample and writing it (see [`Shared::sampling`]):
+    /// peer changes the sampler drained are written before `stream_stopped`, and the last sample
+    /// is never older than one the sampler wrote. Like every sample, it compares no phase when
+    /// the session's statistics are busy. A source whose statistics panic only loses that last
+    /// sample: the stop itself, which runs on the manager's cleanup path, carries on.
     pub(crate) fn stopped(
         &self,
         key: &StreamKey,
@@ -676,8 +691,20 @@ impl StreamLogs {
         reason: &'static str,
         error: Option<StartError>,
     ) {
-        let last =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Probe::of(session))).ok();
+        self.stopped_sampling(key, session, || Probe::of(session), reason, error);
+    }
+
+    /// [`Self::stopped`] with the last sample of `session` taken by `sample`.
+    fn stopped_sampling(
+        &self,
+        key: &StreamKey,
+        session: *const StreamSession,
+        sample: impl FnOnce() -> Probe,
+        reason: &'static str,
+        error: Option<StartError>,
+    ) {
+        let _sampling = self.shared.sampling();
+        let last = std::panic::catch_unwind(std::panic::AssertUnwindSafe(sample)).ok();
         let last = last.as_ref().map(|probe| (session, probe));
         self.stopped_at(key, last, reason, error, Instant::now());
     }
@@ -685,7 +712,7 @@ impl StreamLogs {
     fn stopped_at(
         &self,
         key: &StreamKey,
-        last: Option<(&StreamSession, &Probe)>,
+        last: Option<(*const StreamSession, &Probe)>,
         reason: &'static str,
         error: Option<StartError>,
         now: Instant,
@@ -775,7 +802,22 @@ impl StreamLogs {
             running,
         })
     }
+}
 
+impl Drop for StreamLogs {
+    /// Free every log and end the sampler with its owner, even while the runtime runs on: the
+    /// sampler holds the shared state, so without this it would keep sampling the running logs.
+    fn drop(&mut self) {
+        let mut logs = self.lock();
+        logs.running.clear();
+        logs.stopped.clear();
+        if logs.sampler {
+            self.shared.idle.notify_one();
+        }
+    }
+}
+
+impl StreamLogs {
     /// Running and retained stopped logs currently held.
     #[cfg(test)]
     pub(crate) fn held(&self) -> (usize, usize) {
@@ -915,6 +957,42 @@ mod tests {
         assert_eq!(
             read.entries[5].event,
             LogEvent::UpstreamReconnect { count: 2, total: 2 }
+        );
+    }
+
+    #[test]
+    fn a_stop_waits_for_the_sample_being_written() {
+        let logs = Arc::new(StreamLogs::default());
+        start(&logs, "a");
+        let id = logs.lock().running[&key("a")].id;
+        // The sampler has drained a peer drop and not written it yet.
+        let sampling = logs.shared.sampling();
+        let stopper = {
+            let logs = logs.clone();
+            std::thread::spawn(move || {
+                let empty = || Probe {
+                    log: 0,
+                    state: None,
+                    peers: PeerChanges::default(),
+                };
+                logs.stopped_sampling(&key("a"), std::ptr::null(), empty, "stopped", None);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(logs.held(), (1, 0), "the stop waits for the sampler");
+        let drained = Probe {
+            log: id,
+            state: None,
+            peers: changes(&[(false, 1)]),
+        };
+        logs.shared.apply(std::slice::from_ref(&drained));
+        drop(sampling);
+        stopper.join().unwrap();
+        let read = logs.read(&key("a"), 0).unwrap();
+        assert!(!read.running);
+        assert_eq!(
+            kinds(&read),
+            ["stream_started", "peer_dropped", "stream_stopped"]
         );
     }
 
@@ -1197,6 +1275,32 @@ mod tests {
         }
         assert_eq!(logs.live_samplers(), (0, 1));
         assert!(!logs.sampler_probe().0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_logs_ends_the_sampler_and_frees_them() {
+        let logs = StreamLogs::default();
+        start(&logs, "a");
+        start(&logs, "b");
+        logs.stopped_at(&key("b"), None, "stopped", None, Instant::now());
+        let shared = logs.shared.clone();
+        assert_eq!(logs.live_samplers(), (1, 1));
+        drop(logs);
+        for _ in 0..100 {
+            if shared.live.0.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            shared.live.0.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the sampler ended without waiting a tick"
+        );
+        let held = shared.lock();
+        assert!(held.running.is_empty() && held.stopped.is_empty());
+        assert!(!held.sampler);
+        assert_eq!(Arc::strong_count(&shared), 1, "nothing else holds the logs");
     }
 
     #[tokio::test(start_paused = true)]

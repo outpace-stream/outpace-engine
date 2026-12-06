@@ -345,11 +345,15 @@ the same stream. When the session stops, its log stays readable for 60 seconds a
 freed; at most 16 stopped streams keep a log, the oldest is freed first. A start that fails before its session runs has no log; `/status`
 reports its error. The log's retention is kept apart from the start record behind `/status`, so
 for a moment around a stop or a restart the two can disagree: `/status` may already report a new
-start while `/log` still serves the previous session's log, or the other way round.
+start while `/log` still serves the previous session's log, or the other way round. A stopped
+stream's log stays readable for its whole 60 seconds even when `/status` has already forgotten the
+stream; `/log` answers `404` only when there is no log, no session and no recent start.
 
 Every event is logged whether or not anyone is subscribed to the [event feed](Event-Feed).
 Starts and stops are logged as they happen, and a stop first takes one last sample of the
-session, so a phase change or a peer drop just before the stop is not lost. The rest is found by
+session, so a peer drop just before the stop is not lost. A phase change just before the stop is
+logged too, unless that last sample finds the session's statistics busy: it then compares no
+phase, and the log keeps the phase it last recorded. The rest is found by
 one engine task that, once a second, compares each running session with its previous sample: phase changes, a stall
 (`stream_stalled` once a playing stream has produced no media for 10 seconds, so `idle_ms` is
 at least 10000), a recovery, new upstream reconnects, and the peers that joined or dropped since,
