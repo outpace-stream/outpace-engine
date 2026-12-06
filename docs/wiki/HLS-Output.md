@@ -213,8 +213,27 @@ http://127.0.0.1:6878/ace/manifest.m3u8?id=0123456789abcdef0123456789abcdef01234
 The full rules are in the
 [compatibility contract](https://github.com/outpace-stream/outpace-engine/blob/main/docs/protocol/compat-matrix.md#preferred-audio-language).
 
+## Browser players on another origin
+
+Browser players such as hls.js fetch playlists and segments with JavaScript, so the page they
+run on must be allowed to read Outpace's responses. A page served by Outpace's own address
+needs nothing. A page from another origin, such as a [dashboard](Dashboard#direct-video) on
+another host or port, needs that origin listed in `OUTPACE_MEDIA_CORS_ORIGINS`:
+
+```dotenv
+OUTPACE_MEDIA_CORS_ORIGINS=https://dash.example.com
+```
+
+Then `GET` and `HEAD` of native live playlists and segments (`/streams/<network>/<id>.m3u8`,
+`/streams/<network>/<id>/seg/...`), the TS stream, `/vod/...` and the managed HLS
+`/origin-hls/<token>/...` resources answer that origin with `Access-Control-Allow-Origin`.
+Native playlists use relative segment URLs, so segments load from the same engine address as
+the playlist. The compatibility `/ace/manifest.m3u8` route never sends CORS headers. The full
+rules are under [Media CORS for direct video](Configuration#media-cors-for-direct-video).
+
 ## Related pages
 
 - [Timeshift](Timeshift): rewind HLS viewers.
 - [Managed HLS Origins](Managed-HLS-Origins): descriptors that already point at HLS.
 - [Configuration](Configuration#hls): all HLS settings.
+- [Dashboard](Dashboard#direct-video): playing HLS in the browser straight from the engine.

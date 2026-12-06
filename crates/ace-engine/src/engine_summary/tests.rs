@@ -143,6 +143,10 @@ async fn never_exposes_secrets_or_paths() {
         broadcast_sources,
         allowed_hosts: crate::http::host_guard::AllowedHosts::parse("sentinel-host.example")
             .unwrap(),
+        media_cors_origins: crate::http::media_cors::MediaCorsOrigins::parse(
+            "https://sentinel-dash.example",
+        )
+        .unwrap(),
         data_dir: "/sentinel/data-dir".into(),
         cache_dir: "/sentinel/cache-dir".into(),
         ..Config::default()
@@ -173,6 +177,7 @@ async fn never_exposes_secrets_or_paths() {
         "sentinel-broadcast",
         "sentinel-source",
         "sentinel-host",
+        "sentinel-dash",
         "sentinel-device",
         "sentinel-hardware",
         "sentinel-user-agent",
@@ -184,6 +189,7 @@ async fn never_exposes_secrets_or_paths() {
     // Secrets are reported only as set or counted.
     let summary = &body["config"];
     assert_eq!(summary["proxy"]["endpoint_set"], true);
+    assert_eq!(summary["http"]["media_cors_origin_count"], 1);
     assert_eq!(summary["proxy"]["mode"], "on");
     assert_eq!(summary["srt"]["passphrase_set"], true);
     assert_eq!(summary["resolvers"]["count"], 1);

@@ -18,6 +18,8 @@ services:
       # Extra Host names the API answers, such as a reverse proxy's public name (DNS-rebinding guard).
       OUTPACE_ALLOWED_HOSTS: ${OUTPACE_ALLOWED_HOSTS-}
       OUTPACE_HOST_CHECK: ${OUTPACE_HOST_CHECK-}
+      # Exact browser origins allowed to read HLS/TS media cross-origin (dashboard direct video).
+      OUTPACE_MEDIA_CORS_ORIGINS: ${OUTPACE_MEDIA_CORS_ORIGINS-}
       # Unset-only map default preserves empty/malformed values for runtime rejection.
       OUTPACE_BROADCAST_SOURCES: '${OUTPACE_BROADCAST_SOURCES-{}}'
       OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE: ${OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE-0}

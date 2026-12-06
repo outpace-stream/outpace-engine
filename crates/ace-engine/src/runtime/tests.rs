@@ -455,6 +455,25 @@ fn allowed_hosts_env_parses_lists_and_rejects_malformed_entries() {
 }
 
 #[test]
+fn media_cors_origins_env_is_off_by_default_and_rejects_wildcards() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let name = "OUTPACE_MEDIA_CORS_ORIGINS";
+    let _restore = EnvRestore::clear(&[name, "OUTPACE_PRIVATE_PEERS"]);
+    assert!(config_from_env().unwrap().media_cors_origins.is_empty());
+    std::env::set_var(name, " https://Dash.Example.com , http://192.0.2.10:8080 ");
+    assert_eq!(
+        Vec::<String>::from(config_from_env().unwrap().media_cors_origins),
+        ["https://dash.example.com", "http://192.0.2.10:8080"]
+    );
+    for invalid in ["*", "https://secret.example/path", "secret.example"] {
+        std::env::set_var(name, invalid);
+        let error = config_from_env().unwrap_err().to_string();
+        assert!(error.starts_with(name), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+    }
+}
+
+#[test]
 fn resolvers_env_is_empty_by_default_and_conflicts_with_private_mode() {
     let _guard = ENV_LOCK.lock().unwrap();
     let names = [

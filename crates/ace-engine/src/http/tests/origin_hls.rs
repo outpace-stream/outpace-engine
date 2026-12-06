@@ -46,7 +46,7 @@ impl StreamProvider for OriginProvider {
     }
 }
 
-fn origin_state(resolve_early: bool) -> (AppState, Arc<AtomicUsize>) {
+pub(super) fn origin_state(resolve_early: bool) -> (AppState, Arc<AtomicUsize>) {
     origin_state_for(URL, resolve_early)
 }
 
