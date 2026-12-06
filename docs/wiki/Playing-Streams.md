@@ -170,7 +170,7 @@ the same short response, `"phase": "ended"` and a `reason`, before it returns `4
 | `reason` | Meaning |
 | --- | --- |
 | `stopped` | Stopped with `DELETE /streams/<network>/<id>`. |
-| `idle` | Torn down after its last viewer, HLS client and lease left. |
+| `idle` | Torn down after its last viewer, HLS client and lease left, or a stream [started without a viewer](#starting-a-stream-without-a-viewer) that nobody joined. |
 | `source_ended` | The source stopped producing media: the upstream ended, or Outpace gave up on it. Viewers that are still connected see the end of the stream. A running stream reports `ended` with this reason from the moment its source ends until it is torn down. |
 
 If [audio normalisation](HLS-Output#audio-normalisation) had failed, the stream reports
@@ -204,6 +204,43 @@ next to the `clients` count:
 
 Anyone who can reach the HTTP API can see these addresses. Keep `OUTPACE_BIND` on loopback or a
 trusted network, as [Deployment](Deployment) recommends.
+
+### Starting a stream without a viewer
+
+To start a stream before anyone plays it, for example to warm it up before you cast it or hand
+its URL to a player, send a `POST` to its playback URL:
+
+```bash
+curl -X POST http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567
+```
+
+The route takes the same ids as playing the stream (a bare content id, `cid:`, `ih:`, `key:`,
+with or without `.ts` or `.m3u8`) and answers within about half a second with the
+[status](#watching-a-streams-status) body:
+
+- `200` when the stream's session exists (it was already running, or it started that quickly);
+  `phase` may still be `connecting` or `buffering` until media flows.
+- `202` while the start is still resolving or connecting, before the session exists. Poll
+  `/streams/<network>/<id>/status` to follow it.
+- The same [error response](#native-error-responses) a player would get when the start fails
+  quickly: `503` with `code` `capacity` when the [session cap](Configuration#limits-and-admission)
+  is reached, `422` for protected or unresolvable content, `404` for an unknown network. A
+  failure after the `202` shows up on the status route with `"phase": "failed"`.
+- `409` with `{"error": {"code": "origin_hls"}}` when the id turns out to be an HLS origin
+  rather than a swarm. Nothing is started: play it with `GET`, which redirects to the origin.
+
+A started stream counts against the session cap like any other and does not show up as a viewer
+(`clients` stays `0`). Outpace keeps it for **60 seconds** after it starts, or after the latest
+`POST` for it, whichever is later. After that, the stream keeps running while a player, HLS
+client or lease is attached, and stops once nobody is; a stream nobody joined stops when the
+60 seconds are up and its status reports `"reason": "idle"`. Send the `POST` again to keep a
+stream warm for longer; repeating it never starts a second copy, and a `POST` after the stream
+was stopped starts it again.
+
+A request from a web page on another site (an `Origin` header that doesn't match the `Host`)
+is refused with `403` and `{"error": {"code": "cross_origin"}}`, so a page you happen to open
+can't start streams on your engine. Clients such as curl, apps and the dashboard's proxy send no
+`Origin` and are unaffected.
 
 ### Stopping a stream
 

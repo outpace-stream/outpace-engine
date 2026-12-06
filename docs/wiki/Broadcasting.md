@@ -381,6 +381,7 @@ receiver has nothing to serve under that key.
 
 | Request | Effect |
 | --- | --- |
+| `GET /broadcasts` | Lists every broadcast, ordered by name, as `{"broadcasts":[...]}`. See [Listing broadcasts](#listing-broadcasts). |
 | `GET /broadcast/<name>` | The transport descriptor, or `404` before the identity exists. |
 | `DELETE /broadcast/<name>` | Stops all producers and announcements, and **permanently deletes the identity**, including its saved catalog choice and id. Returns `204` when finished. |
 | `POST /broadcast/<name>/register` | Saves the broadcast's [catalog registration](#registering-with-the-acestream-catalog) choice, and starts registering it if the broadcast is announcing (otherwise once it starts announcing). `200` with `catalog_content_id` when known, `202` otherwise. Publishes the descriptor and can't be undone. A browser request whose `Origin` differs from the `Host` it was sent to gets `403 cross_origin`, so a web page can't trigger it; curl and other clients that send no `Origin` are unaffected. |
@@ -401,6 +402,40 @@ Errors use `{"error":{"code":"..."}}`:
 
 **None of these routes require authentication.** Keep the HTTP API on loopback or behind an
 authenticating proxy.
+
+### Listing broadcasts
+
+`GET /broadcasts` answers `404 broadcasts_disabled` when broadcasting is off, like the other
+broadcast routes. Otherwise each item has the same identity fields `PUT /broadcast/<name>`
+returns, plus its state:
+
+```json
+{
+  "broadcasts": [
+    {
+      "name": "my-channel",
+      "content_id": "0123456789abcdef0123456789abcdef01234567",
+      "infohash": "0123456789abcdef0123456789abcdef01234567",
+      "catalog_content_id": null,
+      "key_name": null,
+      "state": "ingesting",
+      "ingest": "pull",
+      "source": {"state": "streaming", "attempts": 1, "last_error": null, "retry_in_ms": null},
+      "catalog": "pending"
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `ingesting` while a producer is attached, `idle` otherwise (the identity exists but nothing feeds it). A pull source keeps its producer while it waits to retry, so check `source.state` to tell whether data is actually arriving. |
+| `ingest` | The active producer: `http_put`, `rtmp`, `srt` or `pull`, or `null` when idle. |
+| `source` | The pull source's status, exactly as `GET /broadcast/<name>/source` reports it, or `null` without one. The source URL, its host and any credentials are never shown. |
+| `catalog` | `off` (not registering), `pending` (registration chosen, waiting to announce or in progress), `registered` (`catalog_content_id` is set) or `disabled` ([private peer mode](Private-Peer-Mode)). |
+| `catalog_content_id`, `key_name` | As in the `PUT /broadcast/<name>` answer: `null` until registered, or without a `key:` name. |
+
+Broadcasts that are being deleted are not listed.
 
 ## Backups, restarts and rollback
 
