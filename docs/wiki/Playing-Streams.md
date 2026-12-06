@@ -201,7 +201,8 @@ next to the `clients` count:
   `X-Forwarded-For`: behind a reverse proxy, every viewer shows the proxy's address.
 - `since` is when that viewer started, in Unix seconds.
 - `output` is how that viewer watches: `ts`, `hls`, `timeshift` or `cast`, as in `outputs`
-  above. Available in `edge`.
+  above. A short-lived `hls` entry also appears while a native HLS stream starts. RTMP, SRT and
+  broadcasts are not viewers of a stream and never appear here. Available in `edge`.
 - A direct MPEG-TS player is one entry for as long as it stays connected. An
   `/ace/manifest.m3u8` HLS viewer is one entry for its playback lease, recorded from the
   request that opened it, and leaves when the lease is stopped, expires or

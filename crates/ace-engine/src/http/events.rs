@@ -474,7 +474,11 @@ async fn forward(forwarder: Forwarder) {
             Err(RecvError::Lagged(_)) => break 'ring,
             Err(RecvError::Closed) => return,
         };
-        if batch.messages.iter().any(|message| message.kind == "snapshot") {
+        if batch
+            .messages
+            .iter()
+            .any(|message| message.kind == "snapshot")
+        {
             tick_overdue
                 .as_mut()
                 .reset(batch.at + SNAPSHOT_INTERVAL * 2);

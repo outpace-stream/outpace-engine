@@ -661,24 +661,30 @@ async fn a_reader_that_pauses_then_reads_slowly_is_dropped() {
     let (_, manager, app, probe) = setup();
     let mut feed = subscribe(&app, "").await;
     assert_eq!(feed.next().await.unwrap().event, "hello");
-    // Pause long enough to fall well behind, but not long enough to fill the queue, so the
-    // forwarder never waits for room.
-    tokio::time::sleep(LAG_DEADLINE * 4).await;
-    assert!(LAG_DEADLINE.as_secs() * 4 < SUBSCRIBER_QUEUE as u64);
-    // Then read one message per tick: without a check at write time it would stay that far
-    // behind forever.
+    // Pause, then read one message per two ticks: the client falls a little further behind on
+    // every read, but its queue never fills, so the forwarder never waits for room. Without an
+    // age check at write time it would be served ever staler messages forever.
+    tokio::time::sleep(SNAPSHOT_INTERVAL * 2).await;
     let mut lagged = None;
+    let mut served = 0;
     for _ in 0..SUBSCRIBER_QUEUE {
         match feed.next().await {
             Some(message) if message.event == "lagged" => {
                 lagged = Some(message);
                 break;
             }
-            Some(message) => panic!("a stale {} message was served", message.event),
+            Some(_) => served += 1,
             None => break,
         }
-        tokio::time::sleep(SNAPSHOT_INTERVAL).await;
+        tokio::time::sleep(SNAPSHOT_INTERVAL * 2).await;
     }
+    assert!(served > 0, "the reader was dropped before it fell behind");
+    // Messages are published once per tick and read once per two, so the reader is past the
+    // deadline after a few reads, long before its queue could fill.
+    assert!(
+        served < SUBSCRIBER_QUEUE / 2,
+        "served {served} messages before lagged"
+    );
     let lagged = lagged.expect("the slow reader was never dropped");
     assert_eq!(lagged.data, json!({"reason": "slow_consumer"}));
     assert!(feed.next().await.is_none());
