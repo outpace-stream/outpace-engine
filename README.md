@@ -51,6 +51,18 @@ the engine is built around pluggable provider networks, so it can grow beyond th
 Outpace is an independent project. It isn't affiliated with or endorsed by Ace Stream, and it
 uses Ace Stream names only to describe protocol compatibility.
 
+## Lawful use and content responsibility
+
+The Outpace project provides open-source software for fast, efficient peer-to-peer streaming.
+Users and operators are responsible for the content they access, stream, broadcast, or share
+using Outpace. Seeding is enabled by default, so playback can upload stream data to other
+peers. Follow applicable law and obtain any permissions required for your use, including
+any redistribution to peers.
+
+The Outpace project does not encourage or condone piracy or copyright infringement. To the
+extent permitted by applicable law, the maintainers disclaim responsibility for third-party
+content streamed, broadcast, or shared using Outpace.
+
 ## Why Outpace?
 
 - **Fully open source.** AGPL-3.0-or-later, written from scratch in Rust, with the protocol work
