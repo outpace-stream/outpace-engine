@@ -251,6 +251,46 @@ serving only, as before.
 **Peer addresses are visible to anyone who can reach the API.** Keep `OUTPACE_BIND` on a
 trusted interface (the default is loopback) if that matters to you.
 
+### Piece window
+
+`GET /streams/<network>/<id>/pieces` shows which pieces near the live edge a running live
+stream holds, has requested, or still misses, as one character per piece. It's available in
+`edge`, not yet in a numbered release. Like `/peers`, it's a separate route, it never starts a
+stream, it returns `404` when the stream isn't running and has no recent start attempt, and it
+returns `"window": null` while the stream is still starting. It contains no peer addresses.
+
+```sh
+curl http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/pieces
+```
+
+```json
+{"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567",
+ "window": {"from": 1184, "to": 1215, "pos": 1200, "delivered": 1199, "head": 1214,
+            "last": 1215, "live_first": 1100, "live_last": 1214, "truncated": false,
+            "states": "pppppppppppppppphhhhhhrrhrrmrmmm",
+            "counts": {"played": 16, "have": 7, "requested": 5, "evicted": 0, "missing": 4},
+            "in_flight": [[1206, 1], [1207, 1], [1209, 2], [1210, 1], [1212, 1]],
+            "age_ms": 40}}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `from`, `to` | The first and last piece described by `states` (inclusive). `to` is the request head, or the playback cursor when that is further ahead. At most 512 pieces are described. |
+| `pos` | The next piece Outpace outputs, as `livepos.pos` on `/status`. Up to 16 pieces behind it are included for context. |
+| `delivered` | The last piece handed to viewers, never ahead of `pos`, or `null` before the first output. |
+| `head`, `last` | The corroborated live head, and the request head: the highest piece Outpace may request. |
+| `live_first`, `live_last` | The range the unchoked peers advertise together, or `null` when none does. |
+| `truncated` | `true` when the span from `pos` to the request head is longer than 512 pieces: `from` then moves up to keep the live edge, and the pieces between `pos` and `from` are not described. |
+| `states` | One character per piece from `from` to `to`: `p` played (behind `pos`), `h` held and waiting for output, `r` requested and not yet complete, `e` evicted (not held, not requested, and older than every unchoked peer's window, so no connected peer can serve it), `m` missing (not held and not requested yet). |
+| `counts` | How many pieces of `states` are in each state. |
+| `in_flight` | `[piece, peers]` for each requested piece: how many connected peers hold a request for it. `0` means it is queued for re-request after a timeout; above `1`, it was re-requested from another peer. |
+| `age_ms` | How old the snapshot is. |
+
+The snapshot is built by the stream's download loop only when someone asks for it, and is
+reused for 250 ms, so polling this route costs nothing while nobody reads it. When the download
+loop doesn't answer within 250 ms, for example while it reconnects, the previous snapshot is
+returned with a larger `age_ms`, or `"window": null` when there was none yet.
+
 ### Starting a stream without a viewer
 
 To start a stream before anyone plays it, for example to warm it up before you cast it or hand
