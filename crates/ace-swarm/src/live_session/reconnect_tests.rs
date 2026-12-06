@@ -118,6 +118,7 @@ async fn stale_gossip_harvests_each_peer_with_one_total_deadline() {
             window: live_pos(1, 1),
             unchoked: false,
             yourip: None,
+            client: Default::default(),
         });
         servers.push(tokio::spawn(async move {
             let mut session = PeerSession::new(server);
@@ -726,6 +727,7 @@ async fn idle_pool_turn_replenishes_request_credit_without_inbound_peer_frames()
                 window: live_pos(1, 256),
                 unchoked: true,
                 yourip: None,
+                client: Default::default(),
             }])
             .await
     });
@@ -856,6 +858,7 @@ async fn retired_same_address_worker_events_cannot_target_fresh_source_runtime()
                 window: live_pos(7, 10),
                 unchoked: false,
                 yourip: None,
+                client: Default::default(),
             },
             start: 9,
             identity: &identity,
@@ -1149,6 +1152,7 @@ async fn active_source_loss_enters_cooldown_before_another_announcement() {
                     window: live_pos(7, 8),
                     unchoked: false,
                     yourip: None,
+                    client: Default::default(),
                 },
                 ConnectedUpstream {
                     session: PeerSession::new(source_client),
@@ -1156,6 +1160,7 @@ async fn active_source_loss_enters_cooldown_before_another_announcement() {
                     window: live_pos(7, 8),
                     unchoked: false,
                     yourip: None,
+                    client: Default::default(),
                 },
             ])
             .await;
@@ -1571,6 +1576,7 @@ async fn retained_producer_window_control(
             window: live_pos(7, 8),
             unchoked: false,
             yourip: None,
+            client: Default::default(),
         });
         let (command, mut control) = mpsc::channel::<()>(1);
         let (request_tx, request_rx) = tokio::sync::oneshot::channel();
@@ -2737,6 +2743,7 @@ async fn owned_gossip_limits_messages_and_retained_pex() {
             window: live_pos(1, 1),
             unchoked: false,
             yourip: None,
+            client: Default::default(),
         },
         &Identity::generate(),
         tokio::time::Instant::now() + STALE_GOSSIP_BUDGET,
@@ -2769,6 +2776,7 @@ async fn owned_gossip_drop_before_poll_closes_socket() {
             window: live_pos(1, 1),
             unchoked: false,
             yourip: None,
+            client: Default::default(),
         },
         &Identity::generate(),
         tokio::time::Instant::now() + STALE_GOSSIP_BUDGET,
@@ -2811,6 +2819,7 @@ async fn owned_gossip_chatter_does_not_renew_absolute_deadline() {
             window: live_pos(1, 1),
             unchoked: false,
             yourip: None,
+            client: Default::default(),
         },
         &Identity::generate(),
         deadline,
@@ -2840,6 +2849,7 @@ async fn owned_gossip_deadline_starts_at_admission_not_first_poll() {
             window: live_pos(1, 1),
             unchoked: false,
             yourip: None,
+            client: Default::default(),
         },
         &Identity::generate(),
         deadline,

@@ -40,6 +40,10 @@ pub trait LiveObserver: Send + Sync {
     fn publish_position(&self, position: Option<LivePosition>, buffer_ms: u64);
     /// Clear active coverage while preserving historical position fields.
     fn clear_active_coverage(&self);
+    /// Table the pool lists its connected upstream peers in, read by the observer (#700).
+    fn peer_table(&self) -> Option<super::PeerTable> {
+        None
+    }
 }
 
 /// Shared counters; received wire bytes are reported separately through the observer.

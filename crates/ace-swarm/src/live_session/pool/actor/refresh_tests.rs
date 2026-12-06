@@ -621,6 +621,7 @@ impl Fixture {
                     unchoked_peer: false,
                     produced_output: !self.unproductive.contains(&id),
                     seen_ids: HashSet::new(),
+                    stats: Default::default(),
                     commands,
                     worker: tokio::spawn(async move {
                         let _receiver = receiver;
@@ -681,6 +682,7 @@ async fn refill_window(
         window,
         unchoked: false,
         yourip: None,
+        client: Default::default(),
     };
     assert!(matches!(
         actor

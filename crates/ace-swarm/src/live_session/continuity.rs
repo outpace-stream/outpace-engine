@@ -169,6 +169,7 @@ impl Continuity {
                 stats_scan: pool_support::BufferScan::new(),
                 publication: BTreeMap::new(),
                 observer: None,
+                peer_table: None,
                 has_admitted_pool: false,
                 reconnect_pool: false,
                 admitted_upstreams: 0,

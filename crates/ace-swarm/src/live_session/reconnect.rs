@@ -37,6 +37,9 @@ struct Candidate {
     /// Like a rejection, later retry bookkeeping (a productive-output reset, say) cannot
     /// make the peer eligible before it.
     held_until: Option<Instant>,
+    /// How the address was first learned. Reported only (#700): later upgrades of `kind`
+    /// and the source-announce limit never change it, and it never ranks the peer.
+    origin: super::PeerSource,
 }
 
 impl Candidate {
@@ -68,6 +71,11 @@ impl SessionCandidates {
     }
 
     pub(super) fn learn(&mut self, addr: SocketAddrV4, mut kind: CandidateKind) {
+        let origin = match kind {
+            CandidateKind::Source => super::PeerSource::SourceAnnounce,
+            CandidateKind::Pex => super::PeerSource::Pex,
+            CandidateKind::Discovered => super::PeerSource::Discovery,
+        };
         if !self.policy.permits(addr)
             || addr.port() == 0
             || addr.ip().is_unspecified()
@@ -121,7 +129,28 @@ impl SessionCandidates {
             retry_at: rejected_until.unwrap_or(now),
             rejected_until,
             held_until: None,
+            origin,
         });
+    }
+
+    /// [`learn`](Self::learn) a warm-peer cache hint, remembering that origin when the
+    /// address is new to the session.
+    pub(super) fn learn_warm(&mut self, addr: SocketAddrV4, kind: CandidateKind) {
+        let known = self.entries.iter().any(|c| c.addr == addr);
+        self.learn(addr, kind);
+        if !known {
+            if let Some(candidate) = self.entries.iter_mut().find(|c| c.addr == addr) {
+                candidate.origin = super::PeerSource::WarmCache;
+            }
+        }
+    }
+
+    /// How the session learned `addr`, for per-peer statistics (#700).
+    pub(super) fn peer_source(&self, addr: SocketAddrV4) -> super::PeerSource {
+        self.entries
+            .iter()
+            .find(|candidate| candidate.addr == addr)
+            .map_or(super::PeerSource::Discovery, |candidate| candidate.origin)
     }
 
     pub(super) fn eligible(&self, now: Instant) -> Vec<SocketAddrV4> {

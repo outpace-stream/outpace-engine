@@ -866,6 +866,15 @@ impl PoolActor<'_> {
                 if inbound {
                     self.inbound.adopted = Some((peer_id, addr));
                     self.inbound.last_addr = Some(addr);
+                    runtime
+                        .stats
+                        .stats()
+                        .set_origin(PeerDirection::Inbound, PeerSource::Incoming);
+                } else {
+                    runtime
+                        .stats
+                        .stats()
+                        .set_origin(PeerDirection::Outbound, self.candidates.peer_source(addr));
                 }
                 self.peers.insert(peer_id, runtime);
                 self.refresh
@@ -920,6 +929,7 @@ impl PoolActor<'_> {
                 .map(|peer| {
                     let first = !peer.unchoked_peer;
                     peer.unchoked_peer = true;
+                    peer.stats.stats().set_am_unchoked(true);
                     first
                 })
                 .unwrap_or(false)
@@ -940,7 +950,15 @@ impl PoolActor<'_> {
         {
             if let Some(peer) = self.peers.get_mut(&peer_id) {
                 peer.unchoked_peer = false;
+                peer.stats.stats().set_am_unchoked(false);
             }
+        }
+    }
+
+    /// Update one pool peer's statistics (#700), if it is still in the pool.
+    pub(super) fn peer_stat(&self, peer_id: u64, update: impl FnOnce(&PeerStats)) {
+        if let Some(peer) = self.peers.get(&peer_id) {
+            update(peer.stats.stats());
         }
     }
 
@@ -977,7 +995,10 @@ impl PoolActor<'_> {
         let mut made_activity = false;
         let mut made_output = false;
         if let PeerMessage::Extended { payload, .. } | PeerMessage::Unknown { payload, .. } = &msg {
-            observe_live_window(self.continuity, peer_id, payload);
+            if let Some((min, max)) = observe_live_window(self.continuity, peer_id, payload) {
+                // A full advertised window (#700); HAVE-only advances are counted by the worker.
+                self.peer_stat(peer_id, |stats| stats.set_window(min, max));
+            }
         }
         match msg {
             PeerMessage::Unchoke => {

@@ -242,6 +242,7 @@ pub(crate) struct InboundOffer {
     addr: SocketAddrV4,
     window: WireLivePosition,
     unchoked: bool,
+    client: PeerClient,
     _queued: Queued,
 }
 
@@ -260,6 +261,7 @@ impl InboundOffer {
                 // Only peers we dialled count as evidence of our public address: a peer that
                 // dialled us chose what to echo, so its `yourip` is not used.
                 yourip: None,
+                client: self.client,
             },
             InboundReturn(self.verdict),
         ))
@@ -328,7 +330,7 @@ async fn offer(
     let Ok(Ok(Some(peeked))) = peeked else {
         return Some(session);
     };
-    let Some((window, _yourip)) = parse_peer_window(&peeked.payload) else {
+    let Some((window, _yourip, client)) = parse_peer_window(&peeked.payload) else {
         return Some(session);
     };
     let floor = port.floor.load(Ordering::Relaxed);
@@ -354,6 +356,7 @@ async fn offer(
         addr,
         window,
         unchoked: peeked.unchoked,
+        client,
         _queued: Queued(port.clone()),
     };
     // A full refill channel (or an ended pool) returns the offer, dropping its queued flag.
@@ -422,6 +425,7 @@ pub(super) fn test_offer(
             addr,
             window,
             unchoked: true,
+            client: PeerClient::default(),
             _queued: Queued(port),
         },
         rx,

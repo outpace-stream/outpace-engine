@@ -7,13 +7,38 @@ pub(super) fn prefer_window(candidate: &WireLivePosition, current: &WireLivePosi
     score(candidate) > score(current)
 }
 
+#[cfg(test)]
 pub(super) async fn peer_worker<S>(
+    peer_id: u64,
+    addr: SocketAddrV4,
+    session: PeerSession<S>,
+    commands: mpsc::Receiver<PeerCommand>,
+    events: mpsc::Sender<PeerEvent>,
+    request_floor: Arc<AtomicU64>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let stats = PeerStatsEntry::default().stats().clone();
+    peer_worker_with_stats(
+        peer_id,
+        addr,
+        session,
+        commands,
+        events,
+        request_floor,
+        stats,
+    )
+    .await;
+}
+
+pub(super) async fn peer_worker_with_stats<S>(
     peer_id: u64,
     addr: SocketAddrV4,
     mut session: PeerSession<S>,
     mut commands: mpsc::Receiver<PeerCommand>,
     events: mpsc::Sender<PeerEvent>,
     request_floor: Arc<AtomicU64>,
+    stats: Arc<PeerStats>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -37,6 +62,7 @@ pub(super) async fn peer_worker<S>(
                             let _ = events.send(PeerEvent::Lost { peer_id, addr }).await;
                             return;
                         }
+                        stats.observe_sent(&msg);
                     }
                     Some(PeerCommand::LiveHave(piece)) => {
                         let frame = ace_wire::live_codec::live_have_frame(piece);
@@ -51,6 +77,9 @@ pub(super) async fn peer_worker<S>(
             message = session.read_message() => {
                 match message {
                     Ok(msg) => {
+                        // Relaxed atomics on this peer's own entry: no lookup, lock or
+                        // allocation, and no work for the single pool actor.
+                        stats.observe_received(&msg);
                         if events.send(PeerEvent::Message { peer_id, addr, msg }).await.is_err() {
                             return;
                         }
@@ -150,7 +179,7 @@ async fn connect_upstream_inner(
     }
     progress.advance(ConnectPhase::Window);
     crate::alog!("[ace] discovery stage=bt-handshake");
-    let Some((window, yourip, unchoked)) = read_peer_window(&mut session).await else {
+    let Some((window, yourip, unchoked, client)) = read_peer_window(&mut session).await else {
         return Err(PeerConnectStage::Window);
     };
     // Connection history for `OUTPACE_PROXY_MODE=fallback`; a no-op otherwise.
@@ -161,6 +190,7 @@ async fn connect_upstream_inner(
         window,
         unchoked,
         yourip,
+        client,
     })
 }
 

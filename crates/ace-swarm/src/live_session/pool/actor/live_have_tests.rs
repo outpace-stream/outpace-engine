@@ -13,6 +13,7 @@ fn runtime(id: u16, capacity: usize) -> (PeerRuntime, mpsc::Receiver<PeerCommand
             unchoked_peer: false,
             produced_output: false,
             seen_ids: HashSet::new(),
+            stats: Default::default(),
             commands,
             worker,
         },

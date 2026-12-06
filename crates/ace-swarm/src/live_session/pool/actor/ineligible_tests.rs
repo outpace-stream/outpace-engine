@@ -65,6 +65,7 @@ async fn with_actor<R>(
         unchoked_peer: false,
         produced_output: false,
         seen_ids: HashSet::new(),
+        stats: Default::default(),
         commands,
         worker: tokio::spawn(std::future::pending::<()>()),
     };

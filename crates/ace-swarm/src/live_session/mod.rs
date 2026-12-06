@@ -6,6 +6,11 @@ mod output_clock;
 use output_clock::{EffectiveInstant, FirstOutput, OutputBudget, OutputBudgetClock};
 mod observation;
 mod options;
+mod peer_stats;
+#[cfg(any(test, feature = "test-support"))]
+pub use peer_stats::SyntheticPeer;
+pub use peer_stats::{PeerClient, PeerDirection, PeerSnapshot, PeerSource, PeerTable};
+use peer_stats::{PeerFacts, PeerStats, PeerStatsEntry};
 
 pub use observation::{LiveCounters, LiveObserver, LivePosition, RecoveryEvent};
 pub use options::{
@@ -147,10 +152,10 @@ mod peer;
 use peer::prefer_window;
 use peer::{
     background_discovery_options, connect_pool_with_cancel, connect_upstream_with_policy,
-    peer_worker, pool_refill_candidates,
+    peer_worker_with_stats, pool_refill_candidates,
 };
 #[cfg(test)]
-use peer::{connect_pool, connect_upstream};
+use peer::{connect_pool, connect_upstream, peer_worker};
 mod continuity;
 #[cfg(test)]
 use continuity::prefetch_start;
@@ -195,6 +200,8 @@ pub(super) struct ConnectedUpstream {
     /// The public IP this peer echoed to us in `yourip`, if any — harvested for reachability
     /// observability (issue #22) when this upstream is activated.
     pub(super) yourip: Option<IpAddr>,
+    /// Client fields of the peer's extended handshake, for per-peer statistics (#700).
+    pub(super) client: PeerClient,
 }
 
 pub(super) enum PeerConnectAttempt {
@@ -260,6 +267,8 @@ pub(super) struct PeerRuntime {
     pub(super) unchoked_peer: bool,
     pub(super) produced_output: bool,
     pub(super) seen_ids: HashSet<u8>,
+    /// Per-peer statistics; dropping the runtime removes the peer from its table (#700).
+    pub(super) stats: PeerStatsEntry,
     pub(super) commands: mpsc::Sender<PeerCommand>,
     pub(super) worker: tokio::task::JoinHandle<()>,
 }
@@ -402,7 +411,7 @@ async fn follow_live_session_inner(
         candidates.learn(addr, CandidateKind::Discovered);
     }
     for (addr, kind) in seed.warm_peers.hints(&info.infohash) {
-        candidates.learn(addr, kind);
+        candidates.learn_warm(addr, kind);
     }
     let mut continuity: Option<Continuity> = None;
     let mut last_sparse_rediscovery_output = 0;
@@ -674,6 +683,8 @@ pub(super) struct Continuity {
     stats_scan: pool_support::BufferScan,
     publication: BTreeMap<u64, PublicationStatus>,
     observer: Option<Arc<dyn LiveObserver>>,
+    /// Where admitted pool peers list their statistics (#700); `None` when nobody reads them.
+    peer_table: Option<PeerTable>,
     has_admitted_pool: bool,
     reconnect_pool: bool,
     admitted_upstreams: u32,

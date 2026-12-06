@@ -205,6 +205,52 @@ next to the `clients` count:
 Anyone who can reach the HTTP API can see these addresses. Keep `OUTPACE_BIND` on loopback or a
 trusted network, as [Deployment](Deployment) recommends.
 
+### Connected peers
+
+`GET /streams/<network>/<id>/peers` lists the swarm peers a running live stream is connected
+to, one row per peer. It's available in `edge`, not yet in a numbered release. It's a separate
+route so that pollers of `/status` don't pay for it.
+Like `/status`, it never starts a stream: it returns `404` when the stream isn't running and
+has no recent start attempt, and an empty `peers` list while the stream is still starting.
+
+```sh
+curl http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/peers
+```
+
+```json
+{"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567",
+ "peers": [{"address": "192.0.2.9:8621", "direction": "out", "source": "pex",
+            "client": {"version": "3017100", "platform": "2"}, "distance_from_source": 2,
+            "seeder": false, "am_choking": true, "am_interested": true,
+            "peer_choking": false, "peer_interested": true,
+            "window": {"min_piece": 1200, "max_piece": 1299}, "has_percent": 100.0,
+            "download_rate": 81920, "upload_rate": 0, "downloaded": 4194304,
+            "uploaded": 0, "connected_ms": 52000}]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `address` | The peer's IP and port. `null` in [private peer mode](Private-Peer-Mode), which never exposes peer endpoints. |
+| `direction` | `out` when Outpace dialled the peer, `in` when the peer dialled Outpace and was adopted as a source (`OUTPACE_ADOPT_INBOUND`). |
+| `source` | How the address was first learned: `discovery` (DHT, trackers or catalog; Outpace doesn't record which), `pex` (peer exchange), `source_announce` (announced as a source node by another peer), `warm_cache` (a peer that served this stream before), or `incoming`. `null` when Outpace has no record of it, for instance in the moment between a peer joining and its origin being recorded. |
+| `client` | The AceStream `version` and `platform` codes from the peer's handshake, as decimal strings (a peer can send integers too large for a JavaScript number), or `null` when it sent none. |
+| `distance_from_source` | Hops from the broadcaster in the peer's handshake (`0` is the broadcaster itself), or `null`. |
+| `seeder` | `true` when the peer is the broadcaster (`distance_from_source` is `0`). A live stream has no complete copies, so this is the closest meaning. |
+| `am_choking`, `am_interested` | Outpace's side: whether it still chokes the peer (it unchokes peers it serves back while seeding), and whether it asked for data (always `true` for a connected source). |
+| `peer_choking`, `peer_interested` | The peer's side: whether it chokes Outpace, and whether it asked Outpace for data. |
+| `window` | The range of pieces the peer advertises, kept current as the peer updates it: a full window update moves both ends, a live HAVE raises `max_piece`, and a trailing-edge frame raises `min_piece` as the peer drops old pieces. `max_piece` never moves back. |
+| `has_percent` | Share of the piece range Outpace is requesting, from the next piece it outputs (`livepos.pos`) to its request head (`livepos.last`), that the peer advertises. Pieces Outpace already holds in that range still count. `null` until the stream has a position, and while the request head is behind the next piece to output. |
+| `download_rate`, `upload_rate` | Bytes per second over the last few seconds, sampled once a second. A peer that just connected shows `0` until its second sample. |
+| `downloaded`, `uploaded` | Piece-message payload bytes received from the peer, and written to it while seeding. |
+| `connected_ms` | How long the connection has been open. |
+
+The list covers the peers the stream downloads from. Peers that only download from Outpace
+through the seeding listener are not listed; `peers_served` on `/status` counts reciprocal
+serving only, as before.
+
+**Peer addresses are visible to anyone who can reach the API.** Keep `OUTPACE_BIND` on a
+trusted interface (the default is loopback) if that matters to you.
+
 ### Starting a stream without a viewer
 
 To start a stream before anyone plays it, for example to warm it up before you cast it or hand

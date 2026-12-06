@@ -1,6 +1,7 @@
 //! Small, independently readable live metrics. No source lock is held by readers.
-use crate::provider::{LivePositionStats, SourceStats, StatsReader};
-use std::collections::VecDeque;
+use crate::provider::{LivePositionStats, PeerStatsRow, SourceStats, StatsReader};
+use ace_swarm::live_session::{PeerSnapshot, PeerTable};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -65,6 +66,8 @@ struct Measurement {
     position: Option<LivePositionStats>,
     buffer_ms: u64,
     recovery: crate::provider::LiveRecoveryStats,
+    /// Down and up meters per connected peer key, pruned when the peer leaves.
+    peer_rates: HashMap<u64, (RateMeter, RateMeter)>,
 }
 
 pub(crate) struct LiveMetrics {
@@ -73,6 +76,8 @@ pub(crate) struct LiveMetrics {
     uploaded: Arc<AtomicU64>,
     peers: Arc<AtomicU32>,
     peers_served: Arc<AtomicU32>,
+    /// The pool's connected upstreams; its lock is never held while `measured` is taken.
+    peer_table: PeerTable,
     measured: Mutex<Measurement>,
 }
 impl LiveMetrics {
@@ -90,6 +95,7 @@ impl LiveMetrics {
             position: None,
             buffer_ms: 0,
             recovery: Default::default(),
+            peer_rates: HashMap::new(),
         });
         Arc::new(Self {
             downloaded,
@@ -97,6 +103,7 @@ impl LiveMetrics {
             uploaded,
             peers,
             peers_served,
+            peer_table: PeerTable::new(),
             measured,
         })
     }
@@ -107,6 +114,8 @@ impl LiveMetrics {
     }
     fn sample(&self) {
         let now = Instant::now();
+        // Copy the (pool-sized) peer list before taking `measured`: one fixed lock order.
+        let peers = self.peer_table.snapshot();
         let mut measured = self.measured.lock().unwrap();
         measured
             .down
@@ -114,7 +123,66 @@ impl LiveMetrics {
         measured
             .up
             .observe(now, self.uploaded.load(Ordering::Relaxed));
+        measured
+            .peer_rates
+            .retain(|key, _| peers.iter().any(|peer| peer.key == *key));
+        for peer in &peers {
+            match measured.peer_rates.get_mut(&peer.key) {
+                Some((down, up)) => {
+                    down.observe(now, peer.downloaded);
+                    up.observe(now, peer.uploaded);
+                }
+                None => {
+                    measured.peer_rates.insert(
+                        peer.key,
+                        (
+                            RateMeter::new(now, peer.downloaded),
+                            RateMeter::new(now, peer.uploaded),
+                        ),
+                    );
+                }
+            }
+        }
     }
+
+    fn peer_rows(&self) -> Vec<PeerStatsRow> {
+        let now = Instant::now();
+        let peers = self.peer_table.snapshot();
+        let measured = self.measured.lock().unwrap();
+        let wanted = measured
+            .position
+            .as_ref()
+            .and_then(|position| Some((position.pos?, position.last?)))
+            .filter(|(pos, last)| last >= pos);
+        peers
+            .into_iter()
+            .map(|peer| {
+                let (download_rate, upload_rate) = measured
+                    .peer_rates
+                    .get(&peer.key)
+                    .map_or((0, 0), |(down, up)| {
+                        (down.rate(now, peer.downloaded), up.rate(now, peer.uploaded))
+                    });
+                let has_percent = wanted.map(|range| window_share(&peer, range));
+                PeerStatsRow {
+                    peer,
+                    download_rate,
+                    upload_rate,
+                    has_percent,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Percentage of the request range `pos..=last` (next piece to output through the request head)
+/// that `peer` advertises, held pieces included.
+fn window_share(peer: &PeerSnapshot, (pos, last): (u64, u64)) -> f64 {
+    let wanted = last - pos + 1;
+    let first = peer.min_piece.max(pos);
+    let end = peer.max_piece.min(last);
+    let covered = if end >= first { end - first + 1 } else { 0 };
+    covered as f64 * 100.0 / wanted as f64
 }
 impl ace_swarm::live_session::LiveObserver for LiveMetrics {
     fn recovery_event(&self, event: ace_swarm::live_session::RecoveryEvent) {
@@ -158,6 +226,10 @@ impl ace_swarm::live_session::LiveObserver for LiveMetrics {
         );
     }
 
+    fn peer_table(&self) -> Option<PeerTable> {
+        Some(self.peer_table.clone())
+    }
+
     fn clear_active_coverage(&self) {
         let mut measured = self.measured.lock().unwrap();
         if let Some(position) = &mut measured.position {
@@ -191,6 +263,10 @@ impl StatsReader for LiveMetrics {
             livepos: measured.position.clone(),
             recovery: Some(measured.recovery.clone()),
         }
+    }
+
+    fn peers(&self) -> Vec<PeerStatsRow> {
+        self.peer_rows()
     }
 }
 
@@ -454,5 +530,68 @@ mod tests {
         drop(sampler);
         tokio::time::advance(Duration::from_secs(5)).await;
         assert_eq!(metrics.snapshot().upload_rate, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_rows_carry_sampled_rates_and_window_share_until_the_peer_leaves() {
+        use ace_swarm::live_session::{LiveObserver, LivePosition};
+        let metrics = LiveMetrics::new(
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU32::new(0)),
+        );
+        let table = LiveObserver::peer_table(metrics.as_ref()).unwrap();
+        let addr = std::net::SocketAddrV4::new([192, 0, 2, 7].into(), 8621);
+        let peer = table.register_synthetic(addr, 15, 30, Default::default());
+        let rows = metrics.peers();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].peer.addr, Some(addr));
+        assert_eq!((rows[0].download_rate, rows[0].upload_rate), (0, 0));
+        assert_eq!(rows[0].has_percent, None, "no position yet");
+
+        LiveObserver::publish_position(
+            metrics.as_ref(),
+            Some(LivePosition {
+                pos: Some(10),
+                delivered: Some(10),
+                last: Some(19),
+                head: Some(19),
+                live_first: Some(10),
+                live_last: Some(19),
+                buffer_pieces: 0,
+                buffer_complete: false,
+            }),
+            0,
+        );
+        metrics.sample();
+        peer.add_downloaded(4000);
+        peer.add_uploaded(2000);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        metrics.sample();
+        let row = &metrics.peers()[0];
+        assert_eq!((row.download_rate, row.upload_rate), (2000, 1000));
+        assert_eq!((row.peer.downloaded, row.peer.uploaded), (4000, 2000));
+        assert_eq!(row.has_percent, Some(50.0), "pieces 15..=19 of 10..=19");
+
+        // The peer's window moves past the range still being requested: the share drops.
+        // A trailing-edge frame (id=10) carries `min_piece + 1`.
+        peer.observe_received(&ace_wire::message::PeerMessage::Unknown {
+            id: 10,
+            payload: [[0; 4], 19_u32.to_be_bytes()].concat(),
+        });
+        let row = &metrics.peers()[0];
+        assert_eq!(row.has_percent, Some(20.0), "pieces 18..=19");
+        assert_eq!((row.peer.min_piece, row.peer.max_piece), (18, 30));
+        peer.set_window(25, 40);
+        let row = &metrics.peers()[0];
+        assert_eq!(row.has_percent, Some(0.0));
+        assert_eq!((row.peer.min_piece, row.peer.max_piece), (25, 40));
+
+        drop(peer);
+        metrics.sample();
+        assert!(metrics.peers().is_empty());
+        assert!(metrics.measured.lock().unwrap().peer_rates.is_empty());
     }
 }

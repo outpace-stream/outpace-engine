@@ -68,11 +68,17 @@ pub(super) fn schedule_piece_assignments(
     active_peers.assign(scheduler, next_needed, head)
 }
 
-/// Parse an extended-handshake payload into its live `mi` window and echoed `yourip`.
-/// `None` without a usable window (negative, inverted, or past the 32-bit piece space).
-pub(super) fn parse_peer_window(payload: &[u8]) -> Option<(WireLivePosition, Option<IpAddr>)> {
+/// Parse an extended-handshake payload into its live `mi` window, echoed `yourip` and client
+/// fields. `None` without a usable window (negative, inverted, or past the 32-bit piece space).
+pub(super) fn parse_peer_window(
+    payload: &[u8],
+) -> Option<(WireLivePosition, Option<IpAddr>, PeerClient)> {
     let eh = ExtendedHandshake::parse(payload).ok()?;
     let yourip = eh.yourip();
+    let client = PeerClient {
+        version: eh.raw.get(b"v").and_then(|v| v.as_int()),
+        platform: eh.raw.get(b"platform").and_then(|v| v.as_int()),
+    };
     let mi = eh.raw.get(b"mi")?;
     let get = |k: &[u8]| mi.get(k).and_then(|v| v.as_int()).unwrap_or(-1);
     let min_piece = get(b"min_piece");
@@ -88,6 +94,7 @@ pub(super) fn parse_peer_window(payload: &[u8]) -> Option<(WireLivePosition, Opt
             distance_from_source: get(b"distance_from_source"),
         },
         yourip,
+        client,
     ))
 }
 
@@ -97,7 +104,7 @@ pub(super) fn parse_peer_window(payload: &[u8]) -> Option<(WireLivePosition, Opt
 /// Also return the latest Choke/Unchoke state, defaulting to choked on this connection.
 pub(super) async fn read_peer_window(
     session: &mut PeerSession<TcpStream>,
-) -> Option<(WireLivePosition, Option<IpAddr>, bool)> {
+) -> Option<(WireLivePosition, Option<IpAddr>, bool, PeerClient)> {
     let mut unchoked = false;
     for _ in 0..32 {
         let msg = session.read_message().await.ok()?;
@@ -105,8 +112,8 @@ pub(super) async fn read_peer_window(
             PeerMessage::Choke => unchoked = false,
             PeerMessage::Unchoke => unchoked = true,
             PeerMessage::Extended { ext_id: 0, payload } => {
-                let (window, yourip) = parse_peer_window(&payload)?;
-                return Some((window, yourip, unchoked));
+                let (window, yourip, client) = parse_peer_window(&payload)?;
+                return Some((window, yourip, unchoked, client));
             }
             _ => {}
         }

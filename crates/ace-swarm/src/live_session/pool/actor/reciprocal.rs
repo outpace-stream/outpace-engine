@@ -359,6 +359,7 @@ mod tests {
                 unchoked_peer: false,
                 produced_output: false,
                 seen_ids: HashSet::new(),
+                stats: Default::default(),
                 commands,
                 worker: runtime_worker,
             },

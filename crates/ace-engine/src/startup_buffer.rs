@@ -353,6 +353,11 @@ impl StatsReader for StartupStatsReader {
         }
         stats
     }
+    fn peers(&self) -> Vec<crate::provider::PeerStatsRow> {
+        self.inner
+            .as_ref()
+            .map_or_else(Vec::new, |inner| inner.peers())
+    }
 }
 
 pub struct StartupBufferedSource {
@@ -700,6 +705,33 @@ mod tests {
         fn snapshot(&self) -> SourceStats {
             self.0.lock().unwrap().clone()
         }
+        /// One synthetic row per counted peer, to prove the decorator forwards them.
+        fn peers(&self) -> Vec<crate::provider::PeerStatsRow> {
+            let table = ace_swarm::live_session::PeerTable::new();
+            let peers = self.0.lock().unwrap().peers;
+            let entries: Vec<_> = (0..peers)
+                .map(|port| {
+                    table.register_synthetic(
+                        std::net::SocketAddrV4::new([192, 0, 2, 1].into(), port as u16 + 1),
+                        0,
+                        1,
+                        Default::default(),
+                    )
+                })
+                .collect();
+            let rows = table
+                .snapshot()
+                .into_iter()
+                .map(|peer| crate::provider::PeerStatsRow {
+                    peer,
+                    download_rate: 0,
+                    upload_rate: 0,
+                    has_percent: None,
+                })
+                .collect();
+            drop(entries);
+            rows
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -730,6 +762,11 @@ mod tests {
         ));
         stats.lock().unwrap().peers = 4;
         assert_eq!(session.stats().await.peers, 4);
+        assert_eq!(
+            session.peers().len(),
+            4,
+            "the startup decorator forwards the live source's peer rows"
+        );
         drop(session);
         tokio::task::yield_now().await;
         assert!(dropped.load(Ordering::SeqCst));

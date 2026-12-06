@@ -123,16 +123,28 @@ fn commit_upstream_peer(
         continuity.admitted_upstreams += 1;
     }
     continuity.publish_upstreams();
+    let stats = match &continuity.peer_table {
+        Some(table) => table.register(PeerFacts {
+            addr: upstream.addr,
+            client: upstream.client,
+            distance_from_source: upstream.window.distance_from_source,
+            min_piece: peer_min,
+            max_piece: peer_max,
+            peer_unchoked: upstream.unchoked,
+        }),
+        None => PeerStatsEntry::default(),
+    };
     let (command_tx, command_rx) = mpsc::channel(64);
     #[cfg(test)]
     let lifetime = worker_ownership::lifetime_probe::capture();
-    let worker_future = peer_worker(
+    let worker_future = peer_worker_with_stats(
         peer_id,
         upstream.addr,
         upstream.session,
         command_rx,
         event_tx.clone(),
         continuity.request_floor.clone(),
+        stats.stats().clone(),
     );
     #[cfg(test)]
     let worker = tokio::spawn(async move {
@@ -150,6 +162,7 @@ fn commit_upstream_peer(
             unchoked_peer: false,
             produced_output: false,
             seen_ids: HashSet::new(),
+            stats,
             commands: command_tx,
             worker,
         },
@@ -388,6 +401,10 @@ pub(super) async fn follow_peer_pool_with_discovery(
             );
             let mut c = c;
             c.observer = seed.metrics.clone();
+            c.peer_table = seed.metrics.as_ref().and_then(|m| m.peer_table());
+            if let Some(table) = &c.peer_table {
+                table.set_redacted(seed.peer_policy.is_private());
+            }
             *continuity = Some(c);
             crate::alog!(
                 "[ace] {primary_addr}: window min={min_piece} max={max_piece} -> start={start} head={max_piece}", primary_addr = seed.peer_policy.log_endpoint(primary_addr));
@@ -482,6 +499,10 @@ pub(super) async fn follow_peer_pool_with_discovery(
         };
         match activated {
             Ok((runtime, _)) => {
+                runtime.stats.stats().set_origin(
+                    PeerDirection::Outbound,
+                    candidates.peer_source(runtime.addr),
+                );
                 candidates.admitted(runtime.addr);
                 peers.insert(peer_id, runtime);
             }

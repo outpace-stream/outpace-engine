@@ -122,6 +122,7 @@ async fn start() -> Harness {
                     window: live_pos(7, 7),
                     unchoked: true,
                     yourip: None,
+                    client: Default::default(),
                 }])
                 .await
         }

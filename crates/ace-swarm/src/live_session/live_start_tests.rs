@@ -154,6 +154,7 @@ async fn stale_then_source(max_active: usize, matching_window: bool) {
                 window: window(7, 8),
                 unchoked: false,
                 yourip: None,
+                client: Default::default(),
             }])
             .await
     });
@@ -229,6 +230,7 @@ async fn known_live_floor_prunes_buffered_and_inflight_stale_pieces_before_reque
             unchoked_peer: false,
             produced_output: false,
             seen_ids: HashSet::new(),
+            stats: Default::default(),
             commands,
             worker,
         },
@@ -395,6 +397,7 @@ async fn single_peer_with_hint_or_head(
                 window: window(7, 8),
                 unchoked: false,
                 yourip: None,
+                client: Default::default(),
             }])
             .await
     });
@@ -574,6 +577,7 @@ async fn startup_progress_resumed_output_uses_existing_post_output_stale() {
                 window: window(7, 8),
                 unchoked: false,
                 yourip: None,
+                client: Default::default(),
             }])
             .await;
         (end, continuity)
@@ -684,6 +688,7 @@ async fn startup_progress_resumed_output_uses_existing_post_output_stale() {
                 window: window(7, 8),
                 unchoked: false,
                 yourip: None,
+                client: Default::default(),
             }])
             .await;
         (end, resumed)
@@ -832,6 +837,7 @@ async fn failed_candidate_writes_preserve_the_only_provisional_peer() {
             window: window(7, 8),
             unchoked: false,
             yourip: None,
+            client: Default::default(),
         },
         start: 7,
         identity: &identity,
@@ -866,6 +872,7 @@ async fn failed_candidate_writes_preserve_the_only_provisional_peer() {
             window: window(7, 8),
             unchoked: true,
             yourip: None,
+            client: Default::default(),
         },
         start: 7,
         identity: &identity,
@@ -1107,6 +1114,7 @@ async fn stale_refill_actor_contract(complete: bool) {
                 window: window(1000, 1001),
                 unchoked: false,
                 yourip: None,
+                client: Default::default(),
             }])
             .await
     });
@@ -1180,4 +1188,107 @@ async fn stale_refill_actor_contract(complete: bool) {
     assert!(!output.bytes.is_empty());
     assert_eq!(output.bytes.len() % 188, 0);
     assert_eq!(output.bytes, media[..output.bytes.len()]);
+}
+
+#[tokio::test]
+async fn admitted_upstream_lists_its_statistics_until_dropped() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = v4(listener.local_addr().unwrap());
+    let client = TcpStream::connect(addr).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let (info, seed) = fixture(1);
+    let (mut c, _) = Continuity::fresh(&info, 7, 8, 1, seed.live_recovery);
+    let table = PeerTable::new();
+    c.peer_table = Some(table.clone());
+    let identity = Identity::generate();
+    let (events, mut event_rx) = mpsc::channel(16);
+    let (runtime, _) = activate_upstream_peer(ActivationInputs {
+        peer_id: 1,
+        upstream: ConnectedUpstream {
+            session: PeerSession::new(client),
+            addr,
+            window: window(7, 8),
+            unchoked: true,
+            yourip: None,
+            client: PeerClient {
+                version: Some(3),
+                platform: Some(2),
+            },
+        },
+        start: 7,
+        identity: &identity,
+        continuity: &mut c,
+        event_tx: &events,
+        reachability: None,
+        replacing: None,
+    })
+    .await
+    .unwrap();
+    runtime
+        .stats
+        .stats()
+        .set_origin(PeerDirection::Outbound, PeerSource::Pex);
+    let mut server = PeerSession::new(server);
+    assert!(matches!(
+        server.read_message().await.unwrap(),
+        PeerMessage::Extended { .. }
+    ));
+    assert!(matches!(
+        server.read_message().await.unwrap(),
+        PeerMessage::Interested
+    ));
+    server
+        .send(&PeerMessage::Piece {
+            index: 0,
+            begin: 7,
+            block: vec![0; 100],
+        })
+        .await
+        .unwrap();
+    let forwarded = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        forwarded,
+        Some(PeerEvent::Message {
+            msg: PeerMessage::Piece { .. },
+            ..
+        })
+    ));
+
+    let rows = table.snapshot();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.addr, Some(addr));
+    assert_eq!(row.direction, PeerDirection::Outbound);
+    assert_eq!(row.source, Some(PeerSource::Pex));
+    assert_eq!(row.client.version, Some(3));
+    assert_eq!(row.client.platform, Some(2));
+    assert_eq!((row.min_piece, row.max_piece), (7, 8));
+    assert_eq!(row.downloaded, 100);
+    assert!(!row.peer_choking && row.am_choking);
+
+    // HAVE, trailing-edge, choke and interest frames are counted by the worker, before the actor sees them.
+    for msg in [
+        PeerMessage::Have(20),
+        PeerMessage::Choke,
+        PeerMessage::Interested,
+        // Trailing edge, `min_piece + 1`: the peer evicted pieces 7..=11.
+        PeerMessage::Unknown {
+            id: 10,
+            payload: [[0; 4], 13_u32.to_be_bytes()].concat(),
+        },
+    ] {
+        server.send(&msg).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let row = &table.snapshot()[0];
+    assert_eq!((row.min_piece, row.max_piece), (12, 20));
+    assert!(row.peer_choking && row.peer_interested);
+
+    drop(runtime);
+    assert!(table.snapshot().is_empty());
 }

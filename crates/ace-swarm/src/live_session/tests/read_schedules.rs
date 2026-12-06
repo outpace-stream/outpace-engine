@@ -102,6 +102,7 @@ async fn diagnostic(close: bool) {
                     window: live_pos(7, 7),
                     unchoked: false,
                     yourip: None,
+                    client: Default::default(),
                 },
                 ConnectedUpstream {
                     session: PeerSession::new(healthy_client),
@@ -109,6 +110,7 @@ async fn diagnostic(close: bool) {
                     window: live_pos(7, 7),
                     unchoked: false,
                     yourip: None,
+                    client: Default::default(),
                 },
             ])
             .await;
@@ -271,6 +273,7 @@ fn generation(
                     window: live_pos(7, 7),
                     unchoked: false,
                     yourip: None,
+                    client: Default::default(),
                 },
                 ConnectedUpstream {
                     session: PeerSession::new(healthy_client),
@@ -278,6 +281,7 @@ fn generation(
                     window: live_pos(7, 7),
                     unchoked: false,
                     yourip: None,
+                    client: Default::default(),
                 },
             ])
             .await;

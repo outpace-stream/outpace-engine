@@ -129,6 +129,7 @@ async fn run(upstreams: usize, backpressure: bool, measure_allocations: bool) {
                 unchoked_peer: false,
                 produced_output: false,
                 seen_ids: HashSet::new(),
+                stats: Default::default(),
                 commands,
                 worker: tokio::spawn(std::future::pending::<()>()),
             },
