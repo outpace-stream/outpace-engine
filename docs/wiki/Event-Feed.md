@@ -33,20 +33,21 @@ check. It's read-only, so no cross-site check applies.
 
 ## Message format
 
-Every message has an `event:` line naming its type, a `data:` line with a JSON object, and an
-`id:` line:
+Every message has an `event:` line naming its type, a `data:` line with a JSON object, an `id:`
+line and a `retry:` line:
 
 ```text
 id: 42
 event: stream_started
 data: {"network":"ace","id":"cid:0123456789abcdef0123456789abcdef01234567"}
+retry: 3000
 
 ```
 
 - **Ids** come from one engine-wide counter. They increase, but one subscriber does not see every
   number. There is no replay: a client that reconnects (with or without `Last-Event-ID`) starts
   again from a fresh `hello` and `snapshot`.
-- **Retry.** The first message carries `retry: 3000`, so browsers wait 3 seconds before
+- **Retry.** Every message carries `retry: 3000`, so browsers wait 3 seconds before
   reconnecting.
 - **Heartbeat.** After 15 seconds without any message the engine sends a `: keep-alive` comment.
   With snapshots every second it rarely needs to.

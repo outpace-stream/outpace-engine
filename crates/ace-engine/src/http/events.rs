@@ -49,7 +49,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 pub const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 /// An SSE comment is sent after this long without any other message.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
-/// The reconnect delay suggested to clients (`retry:` on the `hello` message).
+/// The reconnect delay suggested to clients (`retry:` on every message).
 pub const RETRY_AFTER: Duration = Duration::from_secs(3);
 /// Concurrent subscribers; more get `503`.
 pub const MAX_SUBSCRIBERS: usize = 32;
@@ -233,7 +233,7 @@ async fn events(
         "streams": streams.iter().map(|key| stream_ref(key)).collect::<Vec<_>>(),
     });
     // The queue is empty: the greeting and one snapshot (at most 2 + MAX_STREAMS frames) fit.
-    let _ = tx.try_send(frame(bus.next_seq(), "hello", &hello.to_string()).retry(RETRY_AFTER));
+    let _ = tx.try_send(frame(bus.next_seq(), "hello", &hello.to_string()));
     let tick = build_tick(&feed.manager, &streams).await;
     for (kind, _, data) in tick.snapshot_messages() {
         let _ = tx.try_send(frame(bus.next_seq(), kind, &data.to_string()));
@@ -259,8 +259,13 @@ async fn events(
     response
 }
 
+/// One SSE frame: `id:`, `event:`, `data:` and the `retry:` reconnect hint.
 fn frame(seq: u64, kind: &str, data: &str) -> Event {
-    Event::default().id(seq.to_string()).event(kind).data(data)
+    Event::default()
+        .id(seq.to_string())
+        .event(kind)
+        .data(data)
+        .retry(RETRY_AFTER)
 }
 
 /// Copy this subscriber's messages from the ring into its queue until the client leaves, the

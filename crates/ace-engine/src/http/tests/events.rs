@@ -241,6 +241,7 @@ async fn greets_with_hello_and_an_immediate_snapshot() {
     );
     let snapshot = feed.next().await.unwrap();
     assert_eq!(snapshot.event, "snapshot");
+    assert!(snapshot.raw.contains("retry: 3000"), "{}", snapshot.raw);
     assert!(snapshot.id.unwrap() > hello.id.unwrap());
     assert_eq!(
         snapshot.data,
