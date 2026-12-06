@@ -128,6 +128,11 @@ fn normalize_origin(entry: &str) -> Option<String> {
         let (addr, after) = v6.split_once(']')?;
         // Browsers serialize the address in its canonical compressed form.
         let addr = addr.parse::<std::net::Ipv6Addr>().ok()?;
+        // Browsers write an IPv4-mapped address in hex (`[::ffff:c000:20a]`), Rust in dotted
+        // form, so such an entry could never match. Refuse it; list the IPv4 origin instead.
+        if addr.to_ipv4_mapped().is_some() {
+            return None;
+        }
         let port = match after {
             "" => None,
             _ => Some(after.strip_prefix(':')?),
@@ -199,8 +204,9 @@ fn is_media_path(path: &str) -> bool {
 enum Decision {
     /// Not ours: hand the request on untouched.
     Pass,
-    /// A media request from a listed origin: add the CORS headers to the response.
-    Annotate(HeaderValue),
+    /// A media `GET`/`HEAD`. Its response always gets `Vary: Origin`, so a shared cache keeps
+    /// the CORS and CORS-less copies apart; a listed origin also gets the CORS headers.
+    Media(Option<HeaderValue>),
     /// A preflight for a media `GET`/`HEAD` from a listed origin: answer it here.
     Preflight(HeaderValue),
 }
@@ -213,18 +219,21 @@ impl MediaCors {
     fn decide<B>(&self, request: &Request<B>) -> Decision {
         let method = request.method();
         let preflight = method == Method::OPTIONS;
-        if !(preflight || method == Method::GET || method == Method::HEAD) {
+        if !(preflight || method == Method::GET || method == Method::HEAD)
+            || !is_media_path(request.uri().path())
+        {
             return Decision::Pass;
         }
-        let Some(origin) = request.headers().get(header::ORIGIN) else {
+        let origin = request
+            .headers()
+            .get(header::ORIGIN)
+            .filter(|origin| self.origins.allows(origin.as_bytes()));
+        if !preflight {
+            return Decision::Media(origin.cloned());
+        }
+        let Some(origin) = origin else {
             return Decision::Pass;
         };
-        if !self.origins.allows(origin.as_bytes()) || !is_media_path(request.uri().path()) {
-            return Decision::Pass;
-        }
-        if !preflight {
-            return Decision::Annotate(origin.clone());
-        }
         let requested = request
             .headers()
             .get(header::ACCESS_CONTROL_REQUEST_METHOD)
@@ -236,15 +245,16 @@ impl MediaCors {
     }
 }
 
-fn annotate(mut response: Response, origin: HeaderValue) -> Response {
+fn annotate(response: &mut Response, origin: Option<HeaderValue>) {
     let headers = response.headers_mut();
-    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
-    headers.insert(
-        header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static(EXPOSE_HEADERS),
-    );
+    if let Some(origin) = origin {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static(EXPOSE_HEADERS),
+        );
+    }
     headers.append(header::VARY, HeaderValue::from_static("Origin"));
-    response
 }
 
 fn preflight(origin: HeaderValue) -> Response {
@@ -273,8 +283,8 @@ fn preflight(origin: HeaderValue) -> Response {
     response
 }
 
-/// Tower layer for [`MediaCors`]. Hand-written like the host guard's: a request that is not a
-/// listed-origin media request goes straight to the inner future, with no boxing.
+/// Tower layer for [`MediaCors`]. Hand-written like the host guard's: no boxing, and a
+/// request that is not a media read goes straight through [`CorsFuture`] untouched.
 #[derive(Clone)]
 struct CorsLayer(Arc<MediaCors>);
 
@@ -294,22 +304,43 @@ struct CorsService<S> {
     cors: Arc<MediaCors>,
 }
 
-type Annotated<E> = futures::future::BoxFuture<'static, Result<Response, E>>;
+/// The inner response future, plus the headers to add once it resolves (`None`: none).
+/// Requiring an `Unpin` inner future (axum's route future is) keeps this a plain struct with
+/// no pin projection, no boxing and no extra dependency.
+struct CorsFuture<F> {
+    inner: F,
+    annotation: Option<Option<HeaderValue>>,
+}
+
+impl<F, E> std::future::Future for CorsFuture<F>
+where
+    F: std::future::Future<Output = Result<Response, E>> + Unpin,
+{
+    type Output = Result<Response, E>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut result = std::task::ready!(std::pin::Pin::new(&mut this.inner).poll(cx));
+        if let (Ok(response), Some(origin)) = (&mut result, this.annotation.take()) {
+            annotate(response, origin);
+        }
+        std::task::Poll::Ready(result)
+    }
+}
 
 impl<S, B> tower_service::Service<Request<B>> for CorsService<S>
 where
     S: tower_service::Service<Request<B>, Response = Response>,
-    S::Future: Send + 'static,
-    S::Error: 'static,
+    S::Future: Unpin,
 {
     type Response = Response;
     type Error = S::Error;
     type Future = futures::future::Either<
-        S::Future,
-        futures::future::Either<
-            std::future::Ready<Result<Response, S::Error>>,
-            Annotated<S::Error>,
-        >,
+        std::future::Ready<Result<Response, S::Error>>,
+        CorsFuture<S::Future>,
     >;
 
     fn poll_ready(
@@ -323,21 +354,18 @@ where
 
     fn call(&mut self, request: Request<B>) -> Self::Future {
         use futures::future::Either;
-        use futures::FutureExt;
-        match self.cors.decide(&request) {
-            Decision::Pass => Either::Left(self.inner.call(request)),
+        let annotation = match self.cors.decide(&request) {
+            Decision::Pass => None,
+            Decision::Media(origin) => Some(origin),
+            // Answered here, so `metrics::instrument` (an inner layer) never counts preflights.
             Decision::Preflight(origin) => {
-                Either::Right(Either::Left(std::future::ready(Ok(preflight(origin)))))
+                return Either::Left(std::future::ready(Ok(preflight(origin))))
             }
-            Decision::Annotate(origin) => {
-                let future = self.inner.call(request);
-                Either::Right(Either::Right(
-                    future
-                        .map(move |result| result.map(|response| annotate(response, origin)))
-                        .boxed(),
-                ))
-            }
-        }
+        };
+        Either::Right(CorsFuture {
+            inner: self.inner.call(request),
+            annotation,
+        })
     }
 }
 
@@ -399,6 +427,8 @@ mod tests {
             "http://[::1",
             "http://[not-v6]",
             "http://[::1]x",
+            "http://[::ffff:192.0.2.10]:8080",
+            "http://[::ffff:c000:20a]",
             "https://dásh.example.com",
             "https://dash_example.com",
         ] {

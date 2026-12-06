@@ -81,8 +81,9 @@ Other environment variables parsed by the daemon include:
   headers anywhere). Applies only to `GET`/`HEAD` (and the matching `OPTIONS` preflight) of
   `/streams/<network>/<file>`, `/streams/<network>/<id>/seg/...`, `/vod/...` and
   `/origin-hls/<token>/...` resources; never to JSON, state-changing, `/origin-hls/<token>/cmd`
-  or compatibility routes. Wildcards and paths stop startup. Unlisted origins get today's
-  response unchanged. The Host guard is separate: public names still need
+  or compatibility routes. Wildcards, paths and IPv4-mapped IPv6 hosts stop startup. Unlisted
+  and no-`Origin` requests get today's response plus `Vary: Origin` on media `GET`/`HEAD`, so
+  shared caches keep CORS and CORS-less copies apart. The Host guard is separate: public names still need
   `OUTPACE_ALLOWED_HOSTS` (#707).
 - `OUTPACE_RTMP_BIND` - RTMP ingest bind address, default `127.0.0.1:1935`.
 - `OUTPACE_BROADCAST_OPTIONS` - strict named startup profile JSON, default `{}`; at most

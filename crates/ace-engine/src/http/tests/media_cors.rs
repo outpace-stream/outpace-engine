@@ -55,6 +55,16 @@ fn assert_cors(response: &Response, origin: &str, what: &str) {
     );
 }
 
+/// No CORS headers, but `Vary: Origin` exactly once: with the setting on, every media read
+/// carries it so a shared cache never hands the CORS-less copy to a listed origin.
+fn assert_vary_only(response: &Response, what: &str) {
+    for name in CORS_HEADERS {
+        assert!(!response.headers().contains_key(&name), "{what}: {name}");
+    }
+    let vary: Vec<_> = response.headers().get_all(header::VARY).iter().collect();
+    assert_eq!(vary, ["Origin"], "{what}");
+}
+
 fn assert_no_cors(response: &Response, what: &str) {
     for name in CORS_HEADERS {
         assert!(!response.headers().contains_key(&name), "{what}: {name}");
@@ -84,9 +94,10 @@ async fn listed_origin_gets_cors_on_live_hls_manifest_segment_and_ts() {
         assert_cors(&response, DASH, path);
         let unlisted = send(&app, request(method, path, Some(OTHER))).await;
         assert_eq!(unlisted.status(), StatusCode::OK, "{method} {path}");
-        assert_no_cors(&unlisted, path);
+        assert_vary_only(&unlisted, path);
         let native = send(&app, request(method, path, None)).await;
-        assert_no_cors(&native, path);
+        assert_eq!(native.status(), StatusCode::OK, "{method} {path}");
+        assert_vary_only(&native, path);
     }
 
     let ts = send(
@@ -133,7 +144,10 @@ async fn listed_origin_gets_cors_on_vod_routes_including_ranges() {
     assert_cors(&response, "http://192.0.2.10:8080", "vod range");
     assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 2-5/20");
     let unlisted = send(&app, request("GET", "/vod/memvod/x", Some(OTHER))).await;
-    assert_no_cors(&unlisted, "vod unlisted");
+    assert_vary_only(&unlisted, "vod unlisted");
+    let native = send(&app, request("GET", "/vod/memvod/x", None)).await;
+    assert_eq!(native.status(), StatusCode::OK);
+    assert_vary_only(&native, "vod without Origin");
 }
 
 #[tokio::test]

@@ -94,8 +94,10 @@ origin gets `Access-Control-Allow-Origin: <origin>`, `Vary: Origin` and
 `Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges` on every status,
 and a preflight `OPTIONS` asking for `GET` or `HEAD` gets `204` with
 `Access-Control-Allow-Methods: GET, HEAD`, `Access-Control-Allow-Headers: Range` and
-`Access-Control-Max-Age: 600`. Other origins, JSON and state-changing routes,
-`/origin-hls/<token>/cmd` and compatibility routes are unchanged.
+`Access-Control-Max-Age: 600`. While the setting is on, every media `GET`/`HEAD` response
+carries `Vary: Origin`, also for other origins and requests without `Origin`; that one header is
+their only change. JSON and state-changing routes, `/origin-hls/<token>/cmd` and compatibility
+routes are unchanged.
 
 A broadcast accepts one producer at a time across raw PUT, RTMP and managed HTTP sources. A competing publisher
 receives `409` / `producer_conflict`; separate names can ingest concurrently. Sequential

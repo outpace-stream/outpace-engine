@@ -147,6 +147,8 @@ OUTPACE_MEDIA_CORS_ORIGINS=https://dash.example.com,http://192.168.1.10:8080
 - Each entry is an exact origin: `http://` or `https://`, a host and an optional port, exactly
   as the browser shows it in the address bar, without a path or trailing `/`. Case and a
   default port (`:80` for http, `:443` for https) don't matter. There can be at most 16 entries.
+  IPv6 hosts go in brackets (`http://[2001:db8::1]:8080`); IPv4-mapped addresses such as
+  `[::ffff:192.0.2.10]` are refused, so list the IPv4 origin instead.
 - Wildcards aren't accepted: `*`, `null`, `*.example.com` and entries with a path stop startup,
   like any other invalid entry. A wildcard would let every web page you open read media from an
   engine on your LAN or `localhost`, which the [allowed host names](#allowed-host-names) check
@@ -163,12 +165,15 @@ OUTPACE_MEDIA_CORS_ORIGINS=https://dash.example.com,http://192.168.1.10:8080
 - For a listed origin the response carries `Access-Control-Allow-Origin` with that origin,
   `Vary: Origin` and `Access-Control-Expose-Headers: Content-Length, Content-Range,
   Accept-Ranges`. Credentials are never allowed. Requests from other origins, and requests
-  without an `Origin` header (VLC, Kodi, curl), get exactly the same response as with the
-  setting unset.
+  without an `Origin` header (VLC, Kodi, curl), get the same response as with the setting
+  unset, except that media `GET` and `HEAD` responses also carry `Vary: Origin` while the
+  setting is on. That tells a caching reverse proxy to keep the copies with and without CORS
+  headers apart, so it never serves the dashboard a copy without them.
 
 This changes nothing else. A dashboard that reaches the engine by a public name still needs
-that name in `OUTPACE_ALLOWED_HOSTS`, and `OUTPACE_BIND` must be reachable from the viewer's
-browser, not just from the dashboard's server. A dashboard served over `https://` can't load
+that name in `OUTPACE_ALLOWED_HOSTS`, and the engine's HTTP listener (`OUTPACE_BIND`, or the
+reverse proxy in front of it) must be reachable from the viewer's browser, not just from the
+dashboard's server. A dashboard served over `https://` can't load
 video from an `http://` engine (browsers block mixed content), so put the engine behind an
 HTTPS reverse proxy in that case. Streams whose source is an external HLS origin redirect the
 player to that origin unless [managed HLS](Managed-HLS-Origins) is on, and Outpace can't add
