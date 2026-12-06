@@ -476,6 +476,15 @@ impl ActivePeers {
         self.reissued.drain(..passed);
     }
 
+    /// How many peers hold an in-flight request for `piece`. O(peers); for read-time
+    /// snapshots only (#705), never the request path.
+    pub fn in_flight_peers(&self, piece: u64) -> u32 {
+        self.peers
+            .values()
+            .filter(|peer| peer.in_flight.contains(&piece))
+            .count() as u32
+    }
+
     /// Whether any unchoked peer's advertised window currently covers `piece` (can serve it).
     pub fn any_unchoked_covers(&self, piece: u64) -> bool {
         self.peers
@@ -666,6 +675,11 @@ impl Scheduler {
     /// another peer can be assigned from the same playback cursor.
     pub fn clear_in_flight(&mut self) {
         self.requested.clear();
+    }
+
+    /// Whether `piece` is outstanding (for read-time snapshots).
+    pub fn is_requested(&self, piece: u64) -> bool {
+        self.requested.contains(&piece)
     }
 
     /// Pieces currently outstanding (for tests / metrics).

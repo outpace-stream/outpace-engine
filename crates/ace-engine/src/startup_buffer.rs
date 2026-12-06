@@ -358,6 +358,9 @@ impl StatsReader for StartupStatsReader {
             .as_ref()
             .map_or_else(Vec::new, |inner| inner.peers())
     }
+    fn piece_window(&self) -> Option<ace_swarm::live_session::PieceWindowCell> {
+        self.inner.as_ref().and_then(|inner| inner.piece_window())
+    }
 }
 
 pub struct StartupBufferedSource {

@@ -456,6 +456,13 @@ impl StreamSession {
             .map_or_else(Vec::new, |reader| reader.peers())
     }
 
+    /// The live source's piece-window cell, when it has one (#705).
+    pub fn piece_window(&self) -> Option<ace_swarm::live_session::PieceWindowCell> {
+        self.live_stats
+            .as_ref()
+            .and_then(|reader| reader.piece_window())
+    }
+
     pub async fn stats(&self) -> SourceStats {
         if let Some(reader) = &self.live_stats {
             return reader.snapshot();

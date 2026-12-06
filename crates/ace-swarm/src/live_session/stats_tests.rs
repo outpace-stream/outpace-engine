@@ -689,3 +689,47 @@ fn published_position_carries_cursor_trusted_head_and_request_head() {
         (Some(10), Some(21), Some(30))
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn stats_publication_builds_the_piece_window_only_when_a_reader_asks() {
+    let info = StreamInfo {
+        protection: None,
+        infohash: [0; 20],
+        piece_length: 4,
+        chunk_length: 4,
+        sig_len: 0,
+        source_pubkey: vec![],
+        trackers: vec![],
+        metadata: StreamMetadata::default(),
+    };
+    let (mut c, _) = Continuity::fresh(&info, 0, 0, 0, LiveRecoveryConfig::default());
+    let metrics = TestObserver::new(
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU32::new(1)),
+        Arc::new(AtomicU32::new(0)),
+    ) as Arc<dyn LiveObserver>;
+    let cell = PieceWindowCell::new();
+    c.piece_window = Some(cell.clone());
+    let quick = Duration::from_millis(1);
+    // Nobody asked: publication builds nothing.
+    publish_live_stats(&c, Some(&metrics), &info);
+    assert!(cell.read(Duration::ZERO, quick).await.is_none());
+
+    // The failed read above left a demand: the next publication answers it.
+    publish_live_stats(&c, Some(&metrics), &info);
+    let (_, window) = cell
+        .read(Duration::from_secs(1), quick)
+        .await
+        .expect("built");
+    assert_eq!(window.pos, c.reasm.next_needed());
+    assert_eq!(window.last, c.request_head());
+    assert_eq!(window.head, c.trusted_head());
+    assert_eq!(window.states.len() as u64, window.to - window.from + 1);
+    let counts = window.counts;
+    assert_eq!(
+        counts.played + counts.have + counts.requested + counts.evicted + counts.missing,
+        window.states.len() as u64
+    );
+}

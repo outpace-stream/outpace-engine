@@ -7,10 +7,14 @@ use output_clock::{EffectiveInstant, FirstOutput, OutputBudget, OutputBudgetCloc
 mod observation;
 mod options;
 mod peer_stats;
+mod piece_window;
 #[cfg(any(test, feature = "test-support"))]
 pub use peer_stats::SyntheticPeer;
 pub use peer_stats::{PeerClient, PeerDirection, PeerSnapshot, PeerSource, PeerTable};
 use peer_stats::{PeerFacts, PeerStats, PeerStatsEntry};
+pub use piece_window::{
+    PieceCounts, PieceState, PieceWindow, PieceWindowCell, PIECE_WINDOW_MAX, PIECE_WINDOW_TRAIL,
+};
 
 pub use observation::{LiveCounters, LiveObserver, LivePosition, RecoveryEvent};
 pub use options::{
@@ -685,6 +689,8 @@ pub(super) struct Continuity {
     observer: Option<Arc<dyn LiveObserver>>,
     /// Where admitted pool peers list their statistics (#700); `None` when nobody reads them.
     peer_table: Option<PeerTable>,
+    /// Where the piece window is published when a reader asks for it (#705).
+    piece_window: Option<PieceWindowCell>,
     has_admitted_pool: bool,
     reconnect_pool: bool,
     admitted_upstreams: u32,

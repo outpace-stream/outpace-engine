@@ -1,6 +1,6 @@
 //! Small, independently readable live metrics. No source lock is held by readers.
 use crate::provider::{LivePositionStats, PeerStatsRow, SourceStats, StatsReader};
-use ace_swarm::live_session::{PeerSnapshot, PeerTable};
+use ace_swarm::live_session::{PeerSnapshot, PeerTable, PieceWindowCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -78,6 +78,8 @@ pub(crate) struct LiveMetrics {
     peers_served: Arc<AtomicU32>,
     /// The pool's connected upstreams; its lock is never held while `measured` is taken.
     peer_table: PeerTable,
+    /// The pool's piece window, built by the pool actor only when a reader asks (#705).
+    piece_window: PieceWindowCell,
     measured: Mutex<Measurement>,
 }
 impl LiveMetrics {
@@ -104,6 +106,7 @@ impl LiveMetrics {
             peers,
             peers_served,
             peer_table: PeerTable::new(),
+            piece_window: PieceWindowCell::new(),
             measured,
         })
     }
@@ -230,6 +233,10 @@ impl ace_swarm::live_session::LiveObserver for LiveMetrics {
         Some(self.peer_table.clone())
     }
 
+    fn piece_window(&self) -> Option<PieceWindowCell> {
+        Some(self.piece_window.clone())
+    }
+
     fn clear_active_coverage(&self) {
         let mut measured = self.measured.lock().unwrap();
         if let Some(position) = &mut measured.position {
@@ -267,6 +274,10 @@ impl StatsReader for LiveMetrics {
 
     fn peers(&self) -> Vec<PeerStatsRow> {
         self.peer_rows()
+    }
+
+    fn piece_window(&self) -> Option<PieceWindowCell> {
+        Some(self.piece_window.clone())
     }
 }
 

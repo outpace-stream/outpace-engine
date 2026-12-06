@@ -521,6 +521,9 @@ pub(super) fn publish_live_stats(
         }),
         buffer_ms,
     );
+    if let Some(cell) = &c.piece_window {
+        cell.publish_if_wanted(|| c.piece_window_snapshot());
+    }
 }
 
 #[cfg(test)]

@@ -271,6 +271,75 @@ pub(super) async fn stream_peers(
     .into_response()
 }
 
+/// A piece-window snapshot younger than this is served without asking the pool again.
+const PIECE_WINDOW_FRESH: Duration = Duration::from_millis(250);
+/// How long a request waits for the pool actor to build a new snapshot.
+const PIECE_WINDOW_WAIT: Duration = Duration::from_millis(250);
+
+/// `GET /streams/{network}/{id}/pieces`: the bounded live piece window near the edge (#705).
+/// The pool actor builds it only on demand; `window` is `null` while the session starts, for
+/// sources without one, and until the pool has built a first snapshot. 404 when neither a
+/// session nor a start exists.
+pub(super) async fn stream_pieces(
+    State(s): State<AppState>,
+    Path((network, id)): Path<(String, String)>,
+) -> Response {
+    let id = match native_stream_id(&network, &id) {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
+    };
+    // Same lookup order as the status and peers routes.
+    let attempt = s.manager.start_status(&network, &id);
+    let cell = match s.manager.get(&network, &id).await {
+        Some(session) => session.piece_window(),
+        None if attempt
+            .or_else(|| s.manager.start_status(&network, &id))
+            .is_some() =>
+        {
+            None
+        }
+        None => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let window = match cell {
+        Some(cell) => cell.read(PIECE_WINDOW_FRESH, PIECE_WINDOW_WAIT).await,
+        None => None,
+    };
+    Json(json!({
+        "network": network,
+        "id": native_public_stream_id(&network, &id),
+        "window": window.map(|(age, window)| piece_window_json(&window, age)),
+    }))
+    .into_response()
+}
+
+fn piece_window_json(
+    window: &ace_swarm::live_session::PieceWindow,
+    age: Duration,
+) -> serde_json::Value {
+    let counts = &window.counts;
+    json!({
+        "from": window.from,
+        "to": window.to,
+        "pos": window.pos,
+        "delivered": window.delivered,
+        "head": window.head,
+        "last": window.last,
+        "live_first": window.live_first,
+        "live_last": window.live_last,
+        "truncated": window.truncated,
+        "states": window.states,
+        "counts": {
+            "played": counts.played,
+            "have": counts.have,
+            "requested": counts.requested,
+            "evicted": counts.evicted,
+            "missing": counts.missing,
+        },
+        "in_flight": window.in_flight,
+        "age_ms": u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
 fn peer_json(row: &crate::provider::PeerStatsRow) -> serde_json::Value {
     use ace_swarm::live_session::{PeerDirection, PeerSource};
     let peer = &row.peer;

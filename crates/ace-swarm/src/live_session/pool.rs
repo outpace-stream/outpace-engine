@@ -402,6 +402,7 @@ pub(super) async fn follow_peer_pool_with_discovery(
             let mut c = c;
             c.observer = seed.metrics.clone();
             c.peer_table = seed.metrics.as_ref().and_then(|m| m.peer_table());
+            c.piece_window = seed.metrics.as_ref().and_then(|m| m.piece_window());
             if let Some(table) = &c.peer_table {
                 table.set_redacted(seed.peer_policy.is_private());
             }

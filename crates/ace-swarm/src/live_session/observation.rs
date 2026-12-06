@@ -44,6 +44,10 @@ pub trait LiveObserver: Send + Sync {
     fn peer_table(&self) -> Option<super::PeerTable> {
         None
     }
+    /// Cell the pool publishes its piece window in when a reader asks for it (#705).
+    fn piece_window(&self) -> Option<super::PieceWindowCell> {
+        None
+    }
 }
 
 /// Shared counters; received wire bytes are reported separately through the observer.
