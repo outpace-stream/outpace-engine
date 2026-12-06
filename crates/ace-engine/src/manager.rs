@@ -1240,7 +1240,8 @@ impl StreamManager {
             AttemptStatus::Failed(_) => "failed",
             other => other.end_reason().map_or("stopped", EndReason::as_str),
         };
-        self.logs.stopped(key, reason, status.error().cloned());
+        self.logs
+            .stopped(key, session, reason, status.error().cloned());
         self.events
             .publish("stream_stopped", crate::events::Scope::All, || {
                 let (network, id) = key;

@@ -312,23 +312,23 @@ has no recent start attempt. Entries are listed oldest first. Pass `?since=<seq>
 `last_seq` of your previous read to get only newer entries.
 
 ```sh
-curl 'http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/log?since=41'
+curl 'http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/log?since=1796515100000041'
 ```
 
 ```json
 {"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567",
- "capacity": 200, "running": true, "last_seq": 44, "truncated": false,
+ "capacity": 200, "running": true, "last_seq": 1796515100000044, "truncated": false,
  "entries": [
-   {"seq": 42, "at_ms": 1796515200000, "type": "stream_stalled", "idle_ms": 10400},
-   {"seq": 43, "at_ms": 1796515203000, "type": "stream_recovered"},
-   {"seq": 44, "at_ms": 1796515204000, "type": "peer_joined", "address": "192.0.2.7:8621"}]}
+   {"seq": 1796515100000042, "at_ms": 1796515200000, "type": "stream_stalled", "idle_ms": 10400},
+   {"seq": 1796515100000043, "at_ms": 1796515203000, "type": "stream_recovered"},
+   {"seq": 1796515100000044, "at_ms": 1796515204000, "type": "peer_joined", "address": "192.0.2.7:8621"}]}
 ```
 
 | Field | Meaning |
 | --- | --- |
 | `capacity` | How many entries one stream's log keeps (200): up to 150 stream events and, separately, up to 50 peer events, so a burst of peer churn never pushes out a stall or a phase change. The oldest entry of each kind is dropped first. |
 | `running` | `true` while the stream's session runs; `false` for the log a stopped stream left. |
-| `last_seq` | The newest entry's `seq` (`0` when there is none): pass it as `since` next time. A `since` above every `seq` the engine has handed out, which happens after the engine restarts, is read as `0`: you get the whole log again. |
+| `last_seq` | The newest entry's `seq` (`0` when there is none): pass it as `since` next time. Seqs count up from the time the engine started, in Unix microseconds, so after an engine restart every new `seq` is above every `seq` the previous run handed out, as long as the system clock was not set back in between (and that run logged fewer events than microseconds it ran, which it always does). A `since` kept from before a restart is therefore below the whole new log, and you get all of it. A `since` above every `seq` the engine has handed out, as after a clock was set back, is read as `0`, with the same result. Seqs stay below 2^53, so JavaScript reads them exactly. |
 | `truncated` | `true` when entries newer than `since` were already dropped by the cap, so the list has a gap. |
 | `entries` | One object per event: `seq` (increasing across the whole engine, so it stays valid when a stream restarts), `at_ms` (Unix time in milliseconds), `type`, and that type's fields. |
 
@@ -341,16 +341,16 @@ The types and their fields are the [event feed](Event-Feed)'s: `stream_started`;
 once (more than 16 in one second).
 
 A log is created when a stream's session starts and replaces the log of any earlier session of
-the same stream. When the session stops, its log stays readable for 60 seconds, as long as
-`/status` reports how the stream ended, and is then freed; at most 16 stopped streams keep a log,
-the oldest is freed first. A start that fails before its session runs has no log; `/status`
+the same stream. When the session stops, its log stays readable for 60 seconds and is then
+freed; at most 16 stopped streams keep a log, the oldest is freed first. A start that fails before its session runs has no log; `/status`
 reports its error. The log's retention is kept apart from the start record behind `/status`, so
 for a moment around a stop or a restart the two can disagree: `/status` may already report a new
 start while `/log` still serves the previous session's log, or the other way round.
 
 Every event is logged whether or not anyone is subscribed to the [event feed](Event-Feed).
-Starts and stops are logged as they happen. The rest is found by one engine task that, once a
-second, compares each running session with its previous sample: phase changes, a stall
+Starts and stops are logged as they happen, and a stop first takes one last sample of the
+session, so a phase change or a peer drop just before the stop is not lost. The rest is found by
+one engine task that, once a second, compares each running session with its previous sample: phase changes, a stall
 (`stream_stalled` once a playing stream has produced no media for 10 seconds, so `idle_ms` is
 at least 10000), a recovery, new upstream reconnects, and the peers that joined or dropped since,
 including a peer that came and went within the second. The task runs only while at least one

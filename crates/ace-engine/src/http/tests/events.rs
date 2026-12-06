@@ -1171,6 +1171,11 @@ async fn the_log_sampler_runs_only_while_a_stream_runs() {
     assert!(logs.sampler_probe().0);
     next_sample(&manager).await;
     assert!(logs.sampler_probe().0);
+    assert_eq!(
+        logs.live_samplers(),
+        (1, 1),
+        "one sampler alive, and never two at once"
+    );
 
     manager.shutdown().await;
     for _ in 0..100 {
@@ -1180,4 +1185,44 @@ async fn the_log_sampler_runs_only_while_a_stream_runs() {
         tokio::task::yield_now().await;
     }
     assert!(!logs.sampler_probe().0, "shutdown ends the sampler");
+    for _ in 0..100 {
+        if logs.live_samplers().0 == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(logs.live_samplers(), (0, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_logs_what_changed_since_the_last_sample() {
+    let (provider, manager, _app, _probe) = setup();
+    let control = provider.control("chan");
+    manager.get_or_start("feed", "chan").await.unwrap();
+    control.add_peer(7);
+    next_sample(&manager).await;
+    assert_eq!(
+        log_kinds(&manager),
+        ["stream_started", "stream_phase", "peer_joined"]
+    );
+    // The last peer drops, and the stream stops before the sampler's next sample.
+    control.drop_peers();
+    assert!(manager.stop("feed", "chan").await);
+    let entries = log_entries(&manager);
+    assert_eq!(
+        log_kinds(&manager),
+        [
+            "stream_started",
+            "stream_phase",
+            "peer_joined",
+            "stream_phase",
+            "peer_dropped",
+            "stream_stopped"
+        ],
+        "{entries:?}"
+    );
+    assert_eq!(entries[3]["phase"], "connecting");
+    assert_eq!(entries[3]["previous"], "buffering");
+    assert_eq!(entries[4]["address"], "192.0.2.7:8621");
+    manager.shutdown().await;
 }

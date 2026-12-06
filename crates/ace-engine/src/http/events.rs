@@ -81,8 +81,9 @@ pub const SUBSCRIBER_QUEUE: usize = 64;
 /// gets `lagged` and is dropped.
 pub const LAG_DEADLINE: Duration = Duration::from_secs(3);
 /// Peer joins and drops of one stream in one tick sent as separate events; more become one
-/// `peers_changed` summary (the `stream` message carries the full list).
-pub const PEER_EVENT_LIMIT: usize = 16;
+/// `peers_changed` summary (the `stream` message carries the full list). The stream log's
+/// limit, so the log and the feed summarize the same bursts.
+pub const PEER_EVENT_LIMIT: usize = crate::stream_log::PEER_EVENT_LIMIT;
 
 type Streams = Arc<[Arc<StreamKey>]>;
 

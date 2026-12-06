@@ -8,7 +8,8 @@
 //! Where the events come from:
 //!
 //! - `stream_started` and `stream_stopped` are recorded by the stream manager when a session
-//!   enters or leaves its map.
+//!   enters or leaves its map. A stop first takes one last sample of the session, so changes
+//!   since the sampler's previous sample are logged before `stream_stopped`.
 //! - Everything else is found by one sampler task, owned by [`StreamLogs`], which runs only
 //!   while at least one stream is running: it starts with the first running log and exits when
 //!   the last one stops. Once per [`SAMPLE_INTERVAL`] it reads, for each running session, the
@@ -45,12 +46,12 @@ pub const PEER_EVENT_CAPACITY: usize = 50;
 pub const LOG_CAPACITY: usize = STREAM_EVENT_CAPACITY + PEER_EVENT_CAPACITY;
 /// Stopped streams whose log is kept after their session left; the oldest goes first.
 pub const STOPPED_LOG_CAPACITY: usize = 16;
-/// How long a stopped stream's log stays readable: as long as `/status` reports its end.
+/// How long a stopped stream's log stays readable.
 pub const STOPPED_LOG_TTL: Duration = START_ATTEMPT_TTL;
 /// How often the sampler compares each running session with its previous sample.
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 /// Peer joins and drops of one stream in one sample logged as separate events; more become one
-/// `peers_changed` summary. The same limit as the live event feed's.
+/// `peers_changed` summary. The live event feed uses this same constant.
 pub const PEER_EVENT_LIMIT: usize = ace_swarm::live_session::PEER_JOURNAL_CAPACITY;
 
 /// One logged event, without its stream.
@@ -346,7 +347,11 @@ impl StreamLog {
 
 #[derive(Default)]
 struct Logs {
-    /// The last seq handed out, engine-wide, so `since` stays valid across a restart.
+    /// The last seq handed out, engine-wide. Starts at the engine's start time in Unix
+    /// microseconds, so every seq of this run is above every seq a previous run handed out (as
+    /// long as the clock was not set back and that run logged fewer events than microseconds
+    /// it ran) and a `since` kept across a restart never skips an entry. Unix microseconds stay
+    /// below 2^53 for centuries, so JSON clients read every seq exactly.
     seq: u64,
     /// The last log id handed out.
     next_id: u64,
@@ -370,6 +375,14 @@ fn unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn unix_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
         })
 }
 
@@ -402,6 +415,16 @@ struct Probe {
 }
 
 impl Probe {
+    fn of(session: &StreamSession) -> Self {
+        let mut probe = Self {
+            log: 0,
+            state: None,
+            peers: PeerChanges::default(),
+        };
+        probe.read(session);
+        probe
+    }
+
     fn read(&mut self, session: &StreamSession) {
         self.state = session.log_counters().map(|(peers, reconnects)| {
             let (phase, _) = session_phase(session, peers);
@@ -417,6 +440,15 @@ struct Shared {
     idle: tokio::sync::Notify,
     #[cfg(test)]
     samples: std::sync::atomic::AtomicU64,
+    /// Sampler tasks spawned and not yet ended, and the most ever alive at once.
+    #[cfg(test)]
+    live: (
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    ),
+    /// Makes the sampler panic on its next tick.
+    #[cfg(test)]
+    panic_next: std::sync::atomic::AtomicBool,
 }
 
 /// Every stream's log, and the sampler that feeds them. Owned by the
@@ -427,20 +459,28 @@ pub(crate) struct StreamLogs {
 
 impl Default for StreamLogs {
     fn default() -> Self {
-        Self {
-            shared: Arc::new(Shared {
-                logs: Mutex::default(),
-                idle: tokio::sync::Notify::new(),
-                #[cfg(test)]
-                samples: Default::default(),
-            }),
-        }
+        Self::with_seq_base(unix_us())
     }
 }
 
 impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, Logs> {
         self.logs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Spawn a sampler task and mark it running, under the logs lock. Without a runtime (unit
+    /// tests of the log itself) nothing is spawned and nothing is sampled.
+    fn spawn_sampler(self: &Arc<Self>, logs: &mut Logs) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            logs.sampler = true;
+            #[cfg(test)]
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                let alive = self.live.0.fetch_add(1, Relaxed) + 1;
+                self.live.1.fetch_max(alive, Relaxed);
+            }
+            runtime.spawn(run_sampler(self.clone()));
+        }
     }
 
     /// Exit the sampler when no log is running; under the lock, so a start sees the outcome.
@@ -492,7 +532,10 @@ impl Shared {
 
 /// Sample every running session once per [`SAMPLE_INTERVAL`]; exit when none is running.
 async fn run_sampler(shared: Arc<Shared>) {
-    let mut guard = SamplerGuard(Some(shared.clone()));
+    let mut guard = SamplerGuard {
+        shared: shared.clone(),
+        exited: false,
+    };
     let mut interval = tokio::time::interval_at(
         tokio::time::Instant::now() + SAMPLE_INTERVAL,
         SAMPLE_INTERVAL,
@@ -511,6 +554,13 @@ async fn run_sampler(shared: Arc<Shared>) {
                 continue;
             }
         }
+        #[cfg(test)]
+        if shared
+            .panic_next
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            panic!("stream log sampler: injected panic");
+        }
         if !shared.collect(&mut probes, &mut sessions) {
             break;
         }
@@ -523,22 +573,60 @@ async fn run_sampler(shared: Arc<Shared>) {
         sessions.clear();
     }
     // `sampler` was cleared under the lock by whichever check ended the loop.
-    guard.0 = None;
+    guard.exited = true;
 }
 
-/// Clears `sampler` when the task ends without doing so itself (a panic), so the next start
-/// spawns a new one.
-struct SamplerGuard(Option<Arc<Shared>>);
+/// Ends a sampler task that did not exit by itself. After a panic, while logs are still
+/// running, it spawns a new sampler at once, so the running streams keep being logged rather
+/// than waiting for the next start. A panic that repeats is then retried once per
+/// [`SAMPLE_INTERVAL`] (a new sampler waits one interval before its first sample), never in a
+/// busy loop. Cancelled (the runtime shutting down) or with nothing running, it only clears
+/// `sampler`, so the next start spawns one.
+struct SamplerGuard {
+    shared: Arc<Shared>,
+    /// Set when the loop ended normally, having cleared `sampler` itself.
+    exited: bool,
+}
 
 impl Drop for SamplerGuard {
     fn drop(&mut self) {
-        if let Some(shared) = &self.0 {
-            shared.lock().sampler = false;
+        #[cfg(test)]
+        self.shared
+            .live
+            .0
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if self.exited {
+            return;
+        }
+        let mut logs = self.shared.lock();
+        logs.sampler = false;
+        if std::thread::panicking() && !logs.running.is_empty() {
+            crate::alog!("[stream-log] sampler panicked; restarting it");
+            self.shared.spawn_sampler(&mut logs);
         }
     }
 }
 
 impl StreamLogs {
+    /// Logs whose first seq follows `base` (the engine's start time in Unix microseconds).
+    fn with_seq_base(base: u64) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                logs: Mutex::new(Logs {
+                    seq: base,
+                    ..Logs::default()
+                }),
+                idle: tokio::sync::Notify::new(),
+                #[cfg(test)]
+                samples: Default::default(),
+                #[cfg(test)]
+                live: Default::default(),
+                #[cfg(test)]
+                panic_next: Default::default(),
+            }),
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Logs> {
         self.shared.lock()
     }
@@ -558,11 +646,7 @@ impl StreamLogs {
         log.push(&mut logs.seq, unix_ms(), LogEvent::Started);
         logs.running.insert(key.clone(), log);
         if !logs.sampler {
-            // Without a runtime (unit tests of the log itself) nothing is sampled.
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                logs.sampler = true;
-                runtime.spawn(run_sampler(self.shared.clone()));
-            }
+            self.shared.spawn_sampler(&mut logs);
         }
     }
 
@@ -576,19 +660,37 @@ impl StreamLogs {
         }
     }
 
-    /// `key`'s session left the manager's map: append `stream_stopped` and retain the log for
-    /// [`STOPPED_LOG_TTL`].
-    pub(crate) fn stopped(&self, key: &StreamKey, reason: &'static str, error: Option<StartError>) {
-        self.stopped_at(key, reason, error, Instant::now());
+    /// `session` left the manager's map under `key`: take a last sample of it, so peers that
+    /// dropped and a phase reached since the sampler's previous sample are logged too, then
+    /// append `stream_stopped` and retain the log for [`STOPPED_LOG_TTL`].
+    ///
+    /// The last sample is read before the logs lock, as the sampler reads its own. If the
+    /// sampler drained the session's peer journal and this stop lands before it writes that
+    /// sample, the changes it drained are discarded with its sample: a stopped log takes no more
+    /// sampled events. A source whose statistics panic only loses that last sample: the stop
+    /// itself, which runs on the manager's cleanup path, carries on.
+    pub(crate) fn stopped(
+        &self,
+        key: &StreamKey,
+        session: &StreamSession,
+        reason: &'static str,
+        error: Option<StartError>,
+    ) {
+        let last =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Probe::of(session))).ok();
+        let last = last.as_ref().map(|probe| (session, probe));
+        self.stopped_at(key, last, reason, error, Instant::now());
     }
 
     fn stopped_at(
         &self,
         key: &StreamKey,
+        last: Option<(&StreamSession, &Probe)>,
         reason: &'static str,
         error: Option<StartError>,
         now: Instant,
     ) {
+        let at_ms = unix_ms();
         let mut logs = self.lock();
         logs.prune(now);
         logs.next_id += 1;
@@ -596,11 +698,13 @@ impl StreamLogs {
             .running
             .remove(key)
             .unwrap_or_else(|| StreamLog::new(logs.next_id, Weak::new()));
-        log.push(
-            &mut logs.seq,
-            unix_ms(),
-            LogEvent::Stopped { reason, error },
-        );
+        // Only into the log of this very session, never a successor's.
+        if let Some((session, probe)) = last {
+            if std::ptr::eq(log.session.as_ptr(), session) {
+                log.apply(&mut logs.seq, at_ms, probe);
+            }
+        }
+        log.push(&mut logs.seq, at_ms, LogEvent::Stopped { reason, error });
         logs.stopped.retain(|(stopped, _, _)| stopped != key);
         if logs.stopped.len() >= STOPPED_LOG_CAPACITY {
             logs.stopped.pop_front();
@@ -612,8 +716,10 @@ impl StreamLogs {
     }
 
     /// Entries of `key` with a seq above `since`, from its running log or its retained stopped
-    /// one; `None` when it has neither. A `since` above every seq this engine handed out (one
-    /// read from an engine that has restarted since) reads the whole log.
+    /// one; `None` when it has neither. A `since` kept from before an engine restart is below
+    /// every seq of this run (see [`Logs::seq`]), so it reads the whole log; one above every seq
+    /// this engine handed out (the clock was set back meanwhile) is read as `0`, with the same
+    /// result.
     pub(crate) fn read(&self, key: &StreamKey, since: u64) -> Option<LogRead> {
         self.read_at(key, since, Instant::now())
     }
@@ -677,6 +783,16 @@ impl StreamLogs {
         (logs.running.len(), logs.stopped.len())
     }
 
+    /// Sampler tasks alive now, and the most ever alive at once.
+    #[cfg(test)]
+    pub(crate) fn live_samplers(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.shared.live.0.load(Relaxed),
+            self.shared.live.1.load(Relaxed),
+        )
+    }
+
     /// Whether a sampler task is running, and how many samples it has applied.
     #[cfg(test)]
     pub(crate) fn sampler_probe(&self) -> (bool, u64) {
@@ -733,10 +849,12 @@ mod tests {
     #[test]
     fn nothing_is_held_until_a_stream_starts() {
         let logs = StreamLogs::default();
+        let base = logs.lock().seq;
+        assert!(base > 0, "seeded from the start time");
         logs.record(&key("a"), LogEvent::Recovered);
         assert_eq!(logs.held(), (0, 0));
         assert!(logs.read(&key("a"), 0).is_none());
-        assert_eq!(logs.lock().seq, 0, "an unrecorded event takes no seq");
+        assert_eq!(logs.lock().seq, base, "an unrecorded event takes no seq");
     }
 
     #[test]
@@ -924,12 +1042,30 @@ mod tests {
 
     #[test]
     fn a_since_from_before_an_engine_restart_reads_the_whole_log() {
-        let logs = StreamLogs::default();
+        // The previous run started at `old_base` and handed out a few seqs; this run started
+        // later, so its base is above every one of them.
+        let old_base = 1_700_000_000_000_000;
+        let old = StreamLogs::with_seq_base(old_base);
+        start(&old, "a");
+        old.record(&key("a"), LogEvent::Recovered);
+        let kept = old.read(&key("a"), 0).unwrap().last_seq;
+        assert_eq!(kept, old_base + 2);
+
+        let logs = StreamLogs::with_seq_base(old_base + 5_000_000);
         start(&logs, "a");
         logs.record(&key("a"), LogEvent::Recovered);
-        let read = logs.read(&key("a"), 1_000_000).unwrap();
+        let read = logs.read(&key("a"), kept).unwrap();
         assert_eq!(kinds(&read), ["stream_started", "stream_recovered"]);
         assert!(!read.truncated);
+        assert!(read.entries[0].seq > kept);
+
+        // Were the clock set back, the kept `since` would be above every seq: read as 0.
+        let behind = StreamLogs::with_seq_base(old_base - 5_000_000);
+        start(&behind, "a");
+        let read = behind.read(&key("a"), kept).unwrap();
+        assert_eq!(kinds(&read), ["stream_started"]);
+        let read = logs.read(&key("a"), u64::MAX).unwrap();
+        assert_eq!(kinds(&read), ["stream_started", "stream_recovered"]);
         // The newest seq itself is still a valid `since`.
         assert!(logs
             .read(&key("a"), read.last_seq)
@@ -943,7 +1079,7 @@ mod tests {
         let logs = StreamLogs::default();
         let start_at = Instant::now();
         start(&logs, "a");
-        logs.stopped_at(&key("a"), "idle", None, start_at);
+        logs.stopped_at(&key("a"), None, "idle", None, start_at);
         assert_eq!(logs.held(), (0, 1));
         let read = logs.read_at(&key("a"), 0, start_at).unwrap();
         assert_eq!(kinds(&read), ["stream_started", "stream_stopped"]);
@@ -974,7 +1110,7 @@ mod tests {
         for n in 0..(STOPPED_LOG_CAPACITY + 5) {
             let id = n.to_string();
             start(&logs, &id);
-            logs.stopped_at(&key(&id), "stopped", None, now);
+            logs.stopped_at(&key(&id), None, "stopped", None, now);
         }
         assert_eq!(logs.held(), (0, STOPPED_LOG_CAPACITY));
         assert!(logs.read_at(&key("0"), 0, now).is_none());
@@ -986,7 +1122,7 @@ mod tests {
     fn a_restart_replaces_the_retained_log_and_keeps_seq_increasing() {
         let logs = StreamLogs::default();
         start(&logs, "a");
-        logs.stopped(&key("a"), "source_ended", None);
+        logs.stopped_at(&key("a"), None, "source_ended", None, Instant::now());
         let before = logs.read(&key("a"), 0).unwrap().last_seq;
         start(&logs, "a");
         assert_eq!(logs.held(), (1, 0));
@@ -1017,12 +1153,63 @@ mod tests {
                 previous: StartPhase::Buffering,
             },
         );
-        let json = logs.read(&key("a"), 1).unwrap().entries_json();
+        let started = logs.read(&key("a"), 0).unwrap().entries[0].seq;
+        let json = logs.read(&key("a"), started).unwrap().entries_json();
         assert_eq!(json[0]["type"], "peer_joined");
         assert_eq!(json[0]["address"], "192.0.2.7:8621");
         assert!(json[0]["at_ms"].as_u64().unwrap() > 0);
         assert_eq!(json[1]["address"], Value::Null);
         assert_eq!(json[2]["phase"], "playing");
         assert_eq!(json[2]["previous"], "buffering");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panicked_sampler_is_restarted_while_streams_run() {
+        let logs = StreamLogs::default();
+        start(&logs, "a");
+        assert_eq!(logs.live_samplers(), (1, 1));
+        logs.shared
+            .panic_next
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..10 {
+            tokio::time::sleep(SAMPLE_INTERVAL).await;
+            if logs.sampler_probe().1 > 0 {
+                break;
+            }
+        }
+        assert!(
+            !logs
+                .shared
+                .panic_next
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "the sampler panicked"
+        );
+        assert!(logs.sampler_probe().0, "a new sampler runs");
+        assert!(logs.sampler_probe().1 > 0, "and samples");
+        assert_eq!(logs.live_samplers(), (1, 1), "one sampler at a time");
+
+        logs.stopped_at(&key("a"), None, "stopped", None, Instant::now());
+        for _ in 0..100 {
+            if logs.live_samplers().0 == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(logs.live_samplers(), (0, 1));
+        assert!(!logs.sampler_probe().0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sampler_that_panics_with_nothing_running_is_not_restarted() {
+        let logs = StreamLogs::default();
+        start(&logs, "a");
+        logs.shared
+            .panic_next
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Stop without waking the sampler: it still panics on its next tick.
+        logs.lock().running.clear();
+        tokio::time::sleep(SAMPLE_INTERVAL * 3).await;
+        assert_eq!(logs.live_samplers(), (0, 1));
+        assert!(!logs.sampler_probe().0);
     }
 }

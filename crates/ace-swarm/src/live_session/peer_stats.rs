@@ -699,22 +699,34 @@ mod tests {
     }
 
     /// Bounded admission benchmark: register and drop one peer against a table already holding
-    /// a full pool, the membership work the pool does per admitted peer. Run with
+    /// a full pool, the membership work the pool does per admitted peer. The journal is drained
+    /// every `DRAIN_EVERY` rounds (two changes each), as the stream log's sampler drains it, so
+    /// every change takes the journal's normal write path and never only its overflow count. Run
+    /// with
     /// `cargo test --release --locked -p ace-swarm peer_admission_measurement -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn peer_admission_measurement() {
         const POOL: u16 = 40;
         const ROUNDS: u32 = 200_000;
+        /// A register and a drop are two changes, so 8 rounds fill the journal exactly.
+        const DRAIN_EVERY: u32 = (PEER_JOURNAL_CAPACITY / 2) as u32;
         let table = PeerTable::new();
         let _pool: Vec<PeerStatsEntry> =
             (0..POOL).map(|port| table.register(facts(port))).collect();
+        let mut changes = PeerChanges::default();
         for trial in 1..=3 {
+            table.drain_changes(&mut changes);
             let start = Instant::now();
             for round in 0..ROUNDS {
                 let entry = table.register(facts(POOL + (round % 1000) as u16));
                 std::hint::black_box(&entry);
                 drop(entry);
+                if (round + 1) % DRAIN_EVERY == 0 {
+                    table.drain_changes(&mut changes);
+                    debug_assert!(!changes.overflowed());
+                    std::hint::black_box(&changes);
+                }
             }
             let seconds = start.elapsed().as_secs_f64();
             println!(

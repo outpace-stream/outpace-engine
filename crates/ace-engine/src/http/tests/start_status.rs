@@ -877,9 +877,15 @@ async fn log_route_serves_the_stream_log_with_since_and_keeps_it_after_stop() {
         .iter()
         .map(|entry| entry["type"].as_str().unwrap())
         .collect();
+    // The stop's last sample logs the phase the sampler had not seen yet.
     assert_eq!(
         kinds,
-        ["stream_started", "stream_stalled", "stream_stopped"]
+        [
+            "stream_started",
+            "stream_stalled",
+            "stream_phase",
+            "stream_stopped"
+        ]
     );
     let stopped = body["entries"].as_array().unwrap().last().unwrap();
     assert!(stopped["reason"].is_string(), "{stopped}");
