@@ -649,9 +649,88 @@ async fn a_subscriber_that_reads_too_slowly_is_dropped_by_batch_age() {
         }
     }
     assert!(lagged, "the slow reader was never dropped");
+    // Ending the response drops its queue, which stops its forwarder.
+    tokio::time::sleep(SNAPSHOT_INTERVAL).await;
     assert_eq!(probe.subscribers(), 1);
     manager.shutdown().await;
     assert!(keeper.await.unwrap(), "the reading neighbour lagged");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_that_pauses_then_reads_slowly_is_dropped() {
+    let (_, manager, app, probe) = setup();
+    let mut feed = subscribe(&app, "").await;
+    assert_eq!(feed.next().await.unwrap().event, "hello");
+    // Pause long enough to fall well behind, but not long enough to fill the queue, so the
+    // forwarder never waits for room.
+    tokio::time::sleep(LAG_DEADLINE * 4).await;
+    assert!(LAG_DEADLINE.as_secs() * 4 < SUBSCRIBER_QUEUE as u64);
+    // Then read one message per tick: without a check at write time it would stay that far
+    // behind forever.
+    let mut lagged = None;
+    for _ in 0..SUBSCRIBER_QUEUE {
+        match feed.next().await {
+            Some(message) if message.event == "lagged" => {
+                lagged = Some(message);
+                break;
+            }
+            Some(message) => panic!("a stale {} message was served", message.event),
+            None => break,
+        }
+        tokio::time::sleep(SNAPSHOT_INTERVAL).await;
+    }
+    let lagged = lagged.expect("the slow reader was never dropped");
+    assert_eq!(lagged.data, json!({"reason": "slow_consumer"}));
+    assert!(feed.next().await.is_none());
+    // Its forwarder stopped and released its place.
+    tokio::time::sleep(SNAPSHOT_INTERVAL).await;
+    assert_eq!(probe.subscribers(), 0);
+    drop(feed);
+    assert_eq!(probe.connections(), 0);
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ticker_that_exits_leaves_a_new_seed_alone() {
+    let (_, manager, _app, probe) = setup();
+    probe.ensure_ticker();
+    assert!(probe.ticker_running());
+    // A subscriber seeds the diff while the ticker is about to find nobody and exit.
+    probe.mark_diff();
+    tokio::time::sleep(SNAPSHOT_INTERVAL * 2).await;
+    assert!(!probe.ticker_running());
+    assert!(probe.diff_marked(), "the exiting ticker wiped the seed");
+    // Only starting a new ticker resets the diff; finding one running does not.
+    probe.ensure_ticker();
+    assert!(!probe.diff_marked());
+    probe.mark_diff();
+    probe.ensure_ticker();
+    assert!(probe.diff_marked());
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_ticker_is_replaced_for_existing_subscribers() {
+    let (_, manager, app, probe) = setup();
+    let mut feed = subscribe(&app, "").await;
+    feed.until("snapshot").await;
+    feed.until("snapshot").await;
+    // Kill the ticker the way a panic would (its guard clears the running flag).
+    probe.abort_ticker();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(!probe.ticker_running());
+    let dead = probe.ticks();
+    let at = tokio::time::Instant::now();
+    // No new subscriber: the forwarder notices the missing ticks and starts a ticker.
+    loop {
+        feed.until("snapshot").await;
+        if probe.ticks() > dead {
+            break;
+        }
+    }
+    assert!(tokio::time::Instant::now() - at <= SNAPSHOT_INTERVAL * 4);
+    assert!(probe.ticker_running());
+    manager.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]

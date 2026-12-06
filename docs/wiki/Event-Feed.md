@@ -53,11 +53,15 @@ retry: 3000
   With snapshots every second it rarely needs to.
 - **Slow clients.** Each subscriber has a queue of 64 messages. A burst larger than that (for
   example many peer events in one second) reaches a client that keeps reading: the engine waits
-  for room. A client that frees no room for 3 seconds, or reads so slowly that it falls more than
-  3 seconds behind, gets a final `event: lagged` (data
-  `{"reason": "slow_consumer"}`) after the messages already queued, and the engine stops sending
-  to it, so a stalled client never holds engine memory beyond that queue. Reconnect to continue.
-  Until the client closes the connection it still counts towards the limit of 32.
+  for room. The engine never writes a message to a client more than 3 seconds after publishing
+  it: when the next message it would write is older than that, the client gets `event: lagged`
+  (data `{"reason": "slow_consumer"}`) instead, and the response ends. A client that frees no room
+  in its queue for 3 seconds gets the same `lagged` message after the messages already queued
+  (those are still checked for age as they are written). Either way the engine stops sending to
+  it, so a stalled client never holds engine memory beyond that queue. Reconnect to continue.
+  Until the client closes the connection it still counts towards the limit of 32. The age is
+  measured when the engine writes the message to the connection: bytes waiting in the network
+  between the engine and the client are not counted.
 - When the engine shuts down, every feed ends at once, even with messages still queued.
 
 ## Messages
@@ -166,7 +170,7 @@ session's phase and peers are a new starting point, compared with nothing from t
 | Open feed connections | 32 (a dropped subscriber counts until it closes) |
 | Streams per subscriber | 8 |
 | Queued messages per subscriber | 64 |
-| Wait for a full queue, or delay behind the feed, before `lagged` | 3 seconds |
+| Age of a message when written, or wait for a full queue, before `lagged` | 3 seconds |
 | Peer events per stream per second | 16, then one `peers_changed` |
 
 These are fixed; there is no setting for them.

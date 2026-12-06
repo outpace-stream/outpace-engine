@@ -21,14 +21,21 @@
 //!   change that is undone within one tick (a peer that connects and drops within a second)
 //!   is not reported. More than [`PEER_EVENT_LIMIT`] peer changes on one stream in one tick
 //!   become a single `peers_changed` summary.
-//! - Each subscriber has a forwarder task that copies its messages from the shared ring into a
-//!   bounded queue of [`SUBSCRIBER_QUEUE`] frames, waiting for room when the queue is full, so
-//!   a burst larger than the queue reaches a client that keeps reading. A client that frees no
-//!   room for [`LAG_DEADLINE`], that reads too slowly to take a batch within [`LAG_DEADLINE`]
-//!   of its publication, or that the ring moves past, gets a final `lagged` frame after
-//!   its queue, and its forwarder releases its streams and stops. A client that stops reading
-//!   holds at most that queue and never the engine. Its connection still counts towards
+//! - Each subscriber has a forwarder task that copies references to its messages from the
+//!   shared ring into a bounded queue of [`SUBSCRIBER_QUEUE`] entries, waiting for room when the
+//!   queue is full, so a burst larger than the queue reaches a client that keeps reading. A
+//!   queued entry shares the ring's serialized payload (`Arc<str>`); the SSE frame is built only
+//!   when the response writes it.
+//! - A client is dropped with a final `lagged` frame when the response is about to write a
+//!   message published more than [`LAG_DEADLINE`] ago, so no client is ever served a message
+//!   older than that, however slowly it reads. Its forwarder also drops it, after whatever is
+//!   already queued, when it frees no room in its queue for [`LAG_DEADLINE`] from a batch's
+//!   publication, reads a batch already older than that, or is overtaken by the ring. Either
+//!   way its forwarder releases its streams and stops; a client that stops reading holds at
+//!   most its queue and never the engine. Its connection still counts towards
 //!   [`MAX_SUBSCRIBERS`] until it closes.
+//! - A forwarder that sees no tick for two [`SNAPSHOT_INTERVAL`]s asks for a ticker, so a ticker
+//!   that died (a panic) is replaced without waiting for a new subscriber.
 
 use super::streams::{
     native_stream_id, output_stalled, outputs_json, peer_json, session_phase, status_body,
@@ -52,6 +59,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 /// How often subscribers get a `snapshot` (and a `stream` message per stream they named).
 pub const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
@@ -65,8 +73,9 @@ pub const MAX_SUBSCRIBERS: usize = 32;
 pub const MAX_STREAMS: usize = 8;
 /// Frames queued for one subscriber that has not read them yet.
 pub const SUBSCRIBER_QUEUE: usize = 64;
-/// How long after a batch's publication its last frame may enter a subscriber's queue before
-/// the forwarder drops the subscriber.
+/// The oldest a message may be when the response writes it, and how long after a batch's
+/// publication its last message may enter a subscriber's queue; past either, the subscriber
+/// gets `lagged` and is dropped.
 pub const LAG_DEADLINE: Duration = Duration::from_secs(3);
 /// Peer joins and drops of one stream in one tick sent as separate events; more become one
 /// `peers_changed` summary (the `stream` message carries the full list).
@@ -84,6 +93,9 @@ struct Feed {
     /// Ticks built by the ticker, for the zero-subscriber test.
     #[cfg(test)]
     ticks: std::sync::atomic::AtomicU64,
+    /// The running ticker, so a test can kill it the way a panic would.
+    #[cfg(test)]
+    ticker_task: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 #[derive(Default)]
@@ -171,9 +183,21 @@ impl Feed {
             .len()
     }
 
+    /// Start a ticker unless one runs. Called by a new subscriber before it seeds the diff, and
+    /// by a forwarder that has seen no tick for a while (a ticker that panicked).
     fn ensure_ticker(self: &Arc<Self>) {
+        // Under the diff lock: a subscriber that finds a ticker running seeds after any reset
+        // made here, so a reset never wipes its seed.
+        let mut diff = self.diff.lock().unwrap_or_else(|e| e.into_inner());
         if !self.ticker_running.swap(true, Ordering::SeqCst) {
-            tokio::spawn(run_ticker(self.clone()));
+            // A new ticker starts from its subscribers' snapshots, not from a previous ticker's
+            // last tick.
+            *diff = Diff::default();
+            let _task = tokio::spawn(run_ticker(self.clone()));
+            #[cfg(test)]
+            {
+                *self.ticker_task.lock().unwrap() = Some(_task.abort_handle());
+            }
         }
     }
 }
@@ -192,6 +216,8 @@ fn new_feed(manager: Arc<StreamManager>) -> Arc<Feed> {
         diff: Mutex::default(),
         #[cfg(test)]
         ticks: Default::default(),
+        #[cfg(test)]
+        ticker_task: Mutex::default(),
     })
 }
 
@@ -274,6 +300,7 @@ async fn events(
     let first = bus.reserve_seq(count);
     let last = first + count - 1;
     let (tx, out) = mpsc::channel(SUBSCRIBER_QUEUE);
+    let greeted = Instant::now();
     let hello = json!({
         "interval_ms": SNAPSHOT_INTERVAL.as_millis() as u64,
         "heartbeat_ms": HEARTBEAT_INTERVAL.as_millis() as u64,
@@ -281,19 +308,31 @@ async fn events(
         "streams": streams.iter().map(|key| stream_ref(key)).collect::<Vec<_>>(),
     });
     // The queue is empty: the greeting and one snapshot (at most 2 + MAX_STREAMS frames) fit.
-    let _ = tx.try_send(frame(first, "hello", &hello.to_string()));
+    let _ = tx.try_send(Queued {
+        seq: first,
+        kind: "hello",
+        data: hello.to_string().into(),
+        at: greeted,
+    });
     let tick = build_tick(&feed.manager, &streams).await;
+    let built = Instant::now();
     let messages = tick.snapshot_messages();
     debug_assert_eq!(messages.len() as u64, count - 1);
     for (seq, (kind, _, data)) in (first + 1..).zip(messages) {
-        let _ = tx.try_send(frame(seq, kind, &data.to_string()));
+        let _ = tx.try_send(Queued {
+            seq,
+            kind,
+            data: data.to_string().into(),
+            at: built,
+        });
     }
-    // Events report changes after this snapshot.
+    // Make sure a ticker runs first: starting one resets the diff, so seeding after that keeps
+    // the seed. Events then report changes after this snapshot.
+    feed.ensure_ticker();
     feed.diff
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .seed(&tick);
-    feed.ensure_ticker();
     let (lag_tx, lag) = oneshot::channel();
     tokio::spawn(forward(Forwarder {
         rx,
@@ -305,22 +344,35 @@ async fn events(
         lag: lag_tx,
     }));
     let body = Body {
-        out,
+        out: Some(out),
         lag,
         closed: bus.closed(),
-        _connection: connection,
+        connection,
     };
     let body = futures::stream::unfold(body, |mut body| async move {
-        let event = tokio::select! {
+        let out = body.out.as_mut()?;
+        let queued = tokio::select! {
             biased;
             // Shutdown ends the response at once, without waiting for the client to read
             // what is queued, so an open feed never holds the HTTP drain.
             _ = body.closed.wait_for(|closed| *closed) => return None,
-            event = body.out.recv() => match event {
-                Some(event) => event,
-                // The forwarder stopped: end with its `lagged` notice if it left one.
-                None => body.lag.try_recv().ok()?,
-            },
+            queued = out.recv() => queued,
+        };
+        let event = match queued {
+            Some(queued) if queued.at.elapsed() <= LAG_DEADLINE => {
+                frame(queued.seq, queued.kind, &queued.data)
+            }
+            // The client is more than the deadline behind: end with `lagged`. Dropping the
+            // queue stops the forwarder, which releases this subscriber's streams.
+            Some(_) => {
+                body.out = None;
+                lagged(body.connection.0.manager.events().next_seq())
+            }
+            // The forwarder stopped: end with its `lagged` notice if it left one.
+            None => {
+                body.out = None;
+                lagged(body.lag.try_recv().ok()?)
+            }
         };
         Some((Ok::<_, Infallible>(event), body))
     });
@@ -347,30 +399,45 @@ fn frame(seq: u64, kind: &str, data: &str) -> Event {
         .retry(RETRY_AFTER)
 }
 
-/// What an open response's body holds: its queue, the forwarder's final `lagged` notice, and
-/// its place in the connection count.
+/// The final frame of a dropped subscriber.
+fn lagged(seq: u64) -> Event {
+    frame(seq, "lagged", r#"{"reason":"slow_consumer"}"#)
+}
+
+/// One queued message: the ring's shared payload, no copy, and when it was published, so the
+/// body can tell how far behind the client is when it writes the frame.
+struct Queued {
+    seq: u64,
+    kind: &'static str,
+    data: Arc<str>,
+    at: Instant,
+}
+
+/// What an open response's body holds: its queue (gone once it ended with `lagged`), the id of
+/// the forwarder's final `lagged` notice, and its place in the connection count.
 struct Body {
-    out: mpsc::Receiver<Event>,
-    lag: oneshot::Receiver<Event>,
+    out: Option<mpsc::Receiver<Queued>>,
+    lag: oneshot::Receiver<u64>,
     closed: watch::Receiver<bool>,
-    _connection: Connection,
+    connection: Connection,
 }
 
 struct Forwarder {
     rx: broadcast::Receiver<Batch>,
-    tx: mpsc::Sender<Event>,
+    tx: mpsc::Sender<Queued>,
     streams: Streams,
     slot: Slot,
     closed: watch::Receiver<bool>,
-    /// The id of the last frame queued: anything not above it is skipped.
+    /// The id of the last message queued: anything not above it is skipped.
     last: u64,
-    lag: oneshot::Sender<Event>,
+    lag: oneshot::Sender<u64>,
 }
 
-/// Copy this subscriber's messages from the ring into its queue until the client leaves, the
-/// engine shuts down, or the client stays behind: a batch not fully queued within
-/// [`LAG_DEADLINE`] of its publication (a client that frees no room, or too little), or the
-/// ring moved past it. Then leave a `lagged` notice for after the queued frames.
+/// Queue this subscriber's messages from the ring until the client leaves (or its body drops
+/// the queue for being behind), the engine shuts down, or the client stays behind: a batch not
+/// fully queued within [`LAG_DEADLINE`] of its publication (a client that frees no room, or too
+/// little), a batch already older than that, or the ring moved past it. Then leave a `lagged`
+/// notice for after the queued messages.
 async fn forward(forwarder: Forwarder) {
     let Forwarder {
         mut rx,
@@ -381,12 +448,23 @@ async fn forward(forwarder: Forwarder) {
         mut last,
         lag,
     } = forwarder;
+    // When to ask for a ticker if no tick has arrived by then. Reset per tick, so a healthy
+    // ticker never lets it fire.
+    let tick_overdue = tokio::time::sleep(SNAPSHOT_INTERVAL * 2);
+    tokio::pin!(tick_overdue);
     'ring: loop {
         let batch = tokio::select! {
             biased;
             _ = closed.wait_for(|closed| *closed) => return,
             () = tx.closed() => return,
             batch = rx.recv() => batch,
+            () = &mut tick_overdue => {
+                // The ticker died (a panic): start another rather than wait for a new
+                // subscriber.
+                slot.feed.ensure_ticker();
+                tick_overdue.as_mut().reset(Instant::now() + SNAPSHOT_INTERVAL * 2);
+                continue;
+            }
         };
         let batch = match batch {
             // A batch this old means the client reads, but too slowly to keep up: dropping it
@@ -396,6 +474,11 @@ async fn forward(forwarder: Forwarder) {
             Err(RecvError::Lagged(_)) => break 'ring,
             Err(RecvError::Closed) => return,
         };
+        if batch.messages.iter().any(|message| message.kind == "snapshot") {
+            tick_overdue
+                .as_mut()
+                .reset(batch.at + SNAPSHOT_INTERVAL * 2);
+        }
         for message in batch.messages.iter() {
             if message.seq <= last {
                 continue;
@@ -413,7 +496,12 @@ async fn forward(forwarder: Forwarder) {
                 permit = tokio::time::timeout_at(batch.at + LAG_DEADLINE, tx.reserve()) => permit,
             };
             match permit {
-                Ok(Ok(permit)) => permit.send(frame(message.seq, message.kind, &message.data)),
+                Ok(Ok(permit)) => permit.send(Queued {
+                    seq: message.seq,
+                    kind: message.kind,
+                    data: message.data.clone(),
+                    at: batch.at,
+                }),
                 // The client left.
                 Ok(Err(_)) => return,
                 Err(_) => break 'ring,
@@ -424,8 +512,7 @@ async fn forward(forwarder: Forwarder) {
     // Stop asking the ticker for this subscriber's streams before the client drains its queue.
     let feed = slot.feed.clone();
     drop(slot);
-    let data = json!({ "reason": "slow_consumer" }).to_string();
-    let _ = lag.send(frame(feed.manager.events().next_seq(), "lagged", &data));
+    let _ = lag.send(feed.manager.events().next_seq());
 }
 
 /// Publish one tick per [`SNAPSHOT_INTERVAL`] while anyone subscribes; exit when nobody does.
@@ -445,9 +532,9 @@ async fn run_ticker(feed: Arc<Feed>) {
             _ = interval.tick() => {}
         }
         if !bus.has_subscribers() {
+            // The diff stays: a subscriber arriving now may already have seeded it. The next
+            // ticker resets it when it starts (`ensure_ticker`).
             feed.ticker_running.store(false, Ordering::SeqCst);
-            // The next ticker starts from its first subscriber's snapshot.
-            *feed.diff.lock().unwrap_or_else(|e| e.into_inner()) = Diff::default();
             // A subscriber that arrived meanwhile either found the flag set (and relies on
             // this ticker) or cleared (and started its own): continue only in the first case.
             if !bus.has_subscribers() || feed.ticker_running.swap(true, Ordering::SeqCst) {
@@ -841,6 +928,30 @@ pub(super) mod test_support {
         }
         pub(in crate::http) fn connections(&self) -> usize {
             self.0.connection_count()
+        }
+        pub(in crate::http) fn ensure_ticker(&self) {
+            self.0.ensure_ticker();
+        }
+        /// Kill the running ticker the way a panic would: its guard clears `ticker_running`.
+        pub(in crate::http) fn abort_ticker(&self) {
+            if let Some(task) = self.0.ticker_task.lock().unwrap().take() {
+                task.abort();
+            }
+        }
+        /// Put a marker stream into the diff, as a subscriber's seed would.
+        pub(in crate::http) fn mark_diff(&self) {
+            let key: StreamKey = ("probe".into(), "marker".into());
+            let state = state(StartPhase::Playing, false, 0);
+            self.0
+                .diff
+                .lock()
+                .unwrap()
+                .streams
+                .insert(key, (SessionRef::default(), state));
+        }
+        pub(in crate::http) fn diff_marked(&self) -> bool {
+            let key: StreamKey = ("probe".into(), "marker".into());
+            self.0.diff.lock().unwrap().streams.contains_key(&key)
         }
         /// A ticker body that panics: its guard must still clear `ticker_running`.
         pub(in crate::http) fn spawn_panicking_ticker(&self) -> tokio::task::JoinHandle<()> {
