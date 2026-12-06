@@ -469,7 +469,7 @@ pub(super) fn observe_live_window(
     };
     let bounds = value(b"min_piece").zip(value(b"max_piece"));
     c.active_peers.observe_window(peer, bounds);
-    bounds
+    bounds.filter(|(min, max)| min <= max)
 }
 
 #[cfg(test)]

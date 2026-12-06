@@ -77,7 +77,7 @@ pub struct PeerStatsRow {
     pub upload_rate: u64,
     /// Share of the piece range being requested, from the next piece to output (`pos`) to the
     /// request head (`last`), that the peer advertises. Pieces already held in that range
-    /// still count. `None` before the source has a position.
+    /// still count. `None` before the source has a position, or while `last` is behind `pos`.
     pub has_percent: Option<f64>,
 }
 

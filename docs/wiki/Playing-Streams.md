@@ -232,14 +232,14 @@ curl http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/
 | --- | --- |
 | `address` | The peer's IP and port. `null` in [private peer mode](Private-Peer-Mode), which never exposes peer endpoints. |
 | `direction` | `out` when Outpace dialled the peer, `in` when the peer dialled Outpace and was adopted as a source (`OUTPACE_ADOPT_INBOUND`). |
-| `source` | How the address was first learned: `discovery` (DHT, trackers or catalog; Outpace doesn't record which), `pex` (peer exchange), `source_announce` (announced as a source node by another peer), `warm_cache` (a peer that served this stream before), or `incoming`. |
+| `source` | How the address was first learned: `discovery` (DHT, trackers or catalog; Outpace doesn't record which), `pex` (peer exchange), `source_announce` (announced as a source node by another peer), `warm_cache` (a peer that served this stream before), or `incoming`. `null` when Outpace has no record of it, for instance in the moment between a peer joining and its origin being recorded. |
 | `client` | The AceStream `version` and `platform` codes from the peer's handshake, as decimal strings (a peer can send integers too large for a JavaScript number), or `null` when it sent none. |
 | `distance_from_source` | Hops from the broadcaster in the peer's handshake (`0` is the broadcaster itself), or `null`. |
 | `seeder` | `true` when the peer is the broadcaster (`distance_from_source` is `0`). A live stream has no complete copies, so this is the closest meaning. |
 | `am_choking`, `am_interested` | Outpace's side: whether it still chokes the peer (it unchokes peers it serves back while seeding), and whether it asked for data (always `true` for a connected source). |
 | `peer_choking`, `peer_interested` | The peer's side: whether it chokes Outpace, and whether it asked Outpace for data. |
-| `window` | The range of pieces the peer advertises. |
-| `has_percent` | Share of the piece range Outpace is requesting, from the next piece it outputs (`livepos.pos`) to its request head (`livepos.last`), that the peer advertises. Pieces Outpace already holds in that range still count. `null` until the stream has a position. |
+| `window` | The range of pieces the peer advertises, kept current as the peer updates it: a full window update moves both ends, a live HAVE raises `max_piece`, and a trailing-edge frame raises `min_piece` as the peer drops old pieces. `max_piece` never moves back. |
+| `has_percent` | Share of the piece range Outpace is requesting, from the next piece it outputs (`livepos.pos`) to its request head (`livepos.last`), that the peer advertises. Pieces Outpace already holds in that range still count. `null` until the stream has a position, and while the request head is behind the next piece to output. |
 | `download_rate`, `upload_rate` | Bytes per second over the last few seconds, sampled once a second. A peer that just connected shows `0` until its second sample. |
 | `downloaded`, `uploaded` | Piece-message payload bytes received from the peer, and written to it while seeding. |
 | `connected_ms` | How long the connection has been open. |

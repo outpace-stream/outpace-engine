@@ -160,7 +160,7 @@ pub(super) async fn stream_status(
     }
 }
 
-/// `GET /streams/{network}/{id}/peers` — one row per connected upstream peer of a running
+/// `GET /streams/{network}/{id}/peers`: one row per connected upstream peer of a running
 /// session (#700). A separate route, so `/status` pollers never pay for the per-peer copy.
 /// A start that has no session yet (or any more) reports no peers; 404 when neither exists.
 pub(super) async fn stream_peers(

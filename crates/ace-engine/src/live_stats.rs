@@ -576,8 +576,14 @@ mod tests {
         assert_eq!(row.has_percent, Some(50.0), "pieces 15..=19 of 10..=19");
 
         // The peer's window moves past the range still being requested: the share drops.
-        peer.set_window(18, 40);
-        assert_eq!(metrics.peers()[0].has_percent, Some(20.0), "pieces 18..=19");
+        // A trailing-edge frame (id=10) carries `min_piece + 1`.
+        peer.observe_received(&ace_wire::message::PeerMessage::Unknown {
+            id: 10,
+            payload: [[0; 4], 19_u32.to_be_bytes()].concat(),
+        });
+        let row = &metrics.peers()[0];
+        assert_eq!(row.has_percent, Some(20.0), "pieces 18..=19");
+        assert_eq!((row.peer.min_piece, row.peer.max_piece), (18, 30));
         peer.set_window(25, 40);
         let row = &metrics.peers()[0];
         assert_eq!(row.has_percent, Some(0.0));

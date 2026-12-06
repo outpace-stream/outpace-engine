@@ -470,6 +470,11 @@ fn sliding_window_observations_do_not_change_scheduler_coverage() {
     );
     assert_eq!(c.active_peers.coverage_bounds(), Some((180, 250)));
     assert_eq!(
+        observe_live_window(&mut c, 1, b"d9:max_piecei150e9:min_piecei180ee"),
+        None,
+        "inverted bounds never reach the statistics"
+    );
+    assert_eq!(
         observe_live_window(&mut c, 1, b"d9:max_piecei250e9:min_piecei-1ee"),
         None
     );

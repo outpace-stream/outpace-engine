@@ -142,6 +142,12 @@ impl PeerStats {
                 let piece = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
                 self.raise_max_piece(u64::from(piece));
             }
+            // Live trailing edge: real peers advance their eviction pointer with this frame,
+            // carrying `min_piece + 1` (docs/protocol/notes/22-live-edge-never-advances.md).
+            PeerMessage::Unknown { id: 10, payload } if payload.len() == 8 => {
+                let piece = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                self.raise_min_piece(u64::from(piece).saturating_sub(1));
+            }
             PeerMessage::Choke => self.set_flag(PEER_UNCHOKED, false),
             PeerMessage::Unchoke => self.set_flag(PEER_UNCHOKED, true),
             PeerMessage::Interested => self.set_flag(PEER_INTERESTED, true),
@@ -161,6 +167,13 @@ impl PeerStats {
     #[inline]
     fn raise_max_piece(&self, piece: u64) {
         self.max_piece.fetch_max(piece, Ordering::Relaxed);
+    }
+
+    /// Advance the trailing edge, never back, and keep `min <= max`.
+    #[inline]
+    fn raise_min_piece(&self, piece: u64) {
+        self.min_piece.fetch_max(piece, Ordering::Relaxed);
+        self.raise_max_piece(piece);
     }
 
     /// A full window the peer advertised (`mi`): both bounds move, the upper one never back.
@@ -321,6 +334,11 @@ impl SyntheticPeer {
     pub fn set_window(&self, min_piece: u64, max_piece: u64) {
         self.0.stats().set_window(min_piece, max_piece);
     }
+
+    /// Count a frame as if the peer worker had received it.
+    pub fn observe_received(&self, msg: &PeerMessage) {
+        self.0.stats().observe_received(msg);
+    }
 }
 
 /// One admitted peer's statistics; dropping it removes the peer from its table. One pointer,
@@ -439,6 +457,35 @@ mod tests {
         assert_eq!(rows[0].addr, Some(facts(2).addr));
         drop(second);
         assert!(table.snapshot().is_empty());
+    }
+
+    #[test]
+    fn trailing_edge_frames_advance_the_lower_bound() {
+        let table = PeerTable::new();
+        let entry = table.register(facts(4));
+        let trailing = |piece: u32| PeerMessage::Unknown {
+            id: 10,
+            payload: [[0; 4], piece.to_be_bytes()].concat(),
+        };
+        let bounds = || {
+            let row = &table.snapshot()[0];
+            (row.min_piece, row.max_piece)
+        };
+        // The frame carries `min_piece + 1`: the peer now holds 15..=20.
+        entry.stats().observe_received(&trailing(16));
+        assert_eq!(bounds(), (15, 20));
+        // Never back, and malformed frames are ignored.
+        entry.stats().observe_received(&trailing(12));
+        entry.stats().observe_received(&PeerMessage::Unknown {
+            id: 10,
+            payload: vec![0, 0, 0, 30],
+        });
+        assert_eq!(bounds(), (15, 20));
+        // An edge past the advertised head keeps the window ordered.
+        entry.stats().observe_received(&trailing(26));
+        assert_eq!(bounds(), (25, 25));
+        entry.stats().observe_received(&trailing(0));
+        assert_eq!(bounds(), (25, 25));
     }
 
     #[test]

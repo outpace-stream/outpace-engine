@@ -351,3 +351,68 @@ async fn private_activation_and_gossip_wire_do_not_advertise_inbound_port() {
         }
     }
 }
+
+#[cfg(test)]
+mod probe_interest_tests {
+    use super::*;
+
+    /// Run a probe that reads `frames` and return the messages admission would replay.
+    async fn deferred_after(frames: &[PeerMessage]) -> Vec<PeerMessage> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!();
+        };
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut server = PeerSession::new(server);
+        let permit = worker_ownership::WorkerOwnership::new(1)
+            .admission()
+            .acquire()
+            .await;
+        let prepared = Prepared {
+            upstream: ConnectedUpstream {
+                session: PeerSession::new(client),
+                addr,
+                window: WireLivePosition {
+                    min_piece: 0,
+                    max_piece: 10,
+                    position: -1,
+                    distance_from_source: 1,
+                },
+                // Choked: the probe waits for frames until the peer unchokes.
+                unchoked: false,
+                yourip: None,
+                client: Default::default(),
+            },
+            permit,
+            deferred: Vec::new(),
+        };
+        for frame in frames.iter().chain([&PeerMessage::Unchoke]) {
+            server.send(frame).await.unwrap();
+        }
+        let write: WriteJob = Box::pin(async move { Ok(prepared) });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let prepared = await_probe(write, addr, deadline)
+            .await
+            .unwrap_or_else(|_| panic!("probe admitted"));
+        assert!(prepared.upstream.unchoked);
+        prepared.deferred
+    }
+
+    #[tokio::test]
+    async fn withdrawn_interest_is_not_replayed_on_admission() {
+        // Each replayed Interested runs one reciprocal unchoke decision.
+        assert!(deferred_after(&[PeerMessage::Interested, PeerMessage::NotInterested])
+            .await
+            .is_empty());
+        assert_eq!(
+            deferred_after(&[
+                PeerMessage::Interested,
+                PeerMessage::NotInterested,
+                PeerMessage::Interested,
+            ])
+            .await,
+            [PeerMessage::Interested]
+        );
+    }
+}
