@@ -20,9 +20,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch};
 
 /// Batches (ticks or discrete events) the ring holds for subscribers that have not read them
-/// yet. A forwarder waits at most `LAG_DEADLINE` (a few ticks) for its client before it drops
-/// it, so at most those few ticks are retained; the rest of the capacity absorbs bursts of
-/// session starts and stops, which are small. A slot costs a pointer while empty.
+/// yet. A forwarder drops its subscriber when it reads a batch published more than its lag
+/// deadline (a few ticks) ago, or waits that long for room in its queue, so a slow reader
+/// retains at most those few ticks; the rest of the capacity absorbs bursts of session starts
+/// and stops, which are small. A slot costs a pointer and an instant while empty.
 pub(crate) const RING_CAPACITY: usize = 256;
 
 /// `(network, id)` with the manager's internal id, as the session map keys it.
@@ -48,7 +49,14 @@ pub(crate) struct FeedMessage {
 }
 
 /// One ring entry: a whole tick, or one discrete event. Ids increase within and across batches.
-pub(crate) type Batch = Arc<[FeedMessage]>;
+#[derive(Clone, Debug)]
+pub(crate) struct Batch {
+    /// When it was published: a forwarder that reads a batch older than its lag deadline has
+    /// fallen behind and drops its subscriber, which bounds what a slow reader keeps in the
+    /// ring.
+    pub(crate) at: tokio::time::Instant,
+    pub(crate) messages: Arc<[FeedMessage]>,
+}
 
 /// The bus. Owned by the [`StreamManager`](crate::manager::StreamManager).
 pub(crate) struct EventBus {
@@ -117,7 +125,7 @@ impl EventBus {
 
     fn send(&self, messages: Vec<(&'static str, Scope, Arc<str>)>) {
         let mut seq = self.seq.lock().unwrap_or_else(|e| e.into_inner());
-        let batch: Batch = messages
+        let messages: Arc<[FeedMessage]> = messages
             .into_iter()
             .map(|(kind, scope, data)| {
                 *seq += 1;
@@ -129,6 +137,10 @@ impl EventBus {
                 }
             })
             .collect();
+        let batch = Batch {
+            at: tokio::time::Instant::now(),
+            messages,
+        };
         // An error only means the last subscriber left meanwhile.
         let _ = self.tx.send(batch);
     }
@@ -195,8 +207,8 @@ mod tests {
         bus.publish_batch(messages);
         assert_eq!(bus.retained(), 1);
         let batch = rx.try_recv().unwrap();
-        assert_eq!(batch.len(), 1000);
-        let ids: Vec<u64> = batch.iter().map(|message| message.seq).collect();
+        assert_eq!(batch.messages.len(), 1000);
+        let ids: Vec<u64> = batch.messages.iter().map(|message| message.seq).collect();
         assert_eq!(ids, (before + 1..=before + 1000).collect::<Vec<_>>());
         assert_eq!(bus.next_seq(), before + 1001);
     }

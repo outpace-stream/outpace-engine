@@ -24,7 +24,8 @@
 //! - Each subscriber has a forwarder task that copies its messages from the shared ring into a
 //!   bounded queue of [`SUBSCRIBER_QUEUE`] frames, waiting for room when the queue is full, so
 //!   a burst larger than the queue reaches a client that keeps reading. A client that frees no
-//!   room for [`LAG_DEADLINE`], or that the ring moves past, gets a final `lagged` frame after
+//!   room for [`LAG_DEADLINE`], that reads too slowly to take a batch within [`LAG_DEADLINE`]
+//!   of its publication, or that the ring moves past, gets a final `lagged` frame after
 //!   its queue, and its forwarder releases its streams and stops. A client that stops reading
 //!   holds at most that queue and never the engine. Its connection still counts towards
 //!   [`MAX_SUBSCRIBERS`] until it closes.
@@ -64,7 +65,8 @@ pub const MAX_SUBSCRIBERS: usize = 32;
 pub const MAX_STREAMS: usize = 8;
 /// Frames queued for one subscriber that has not read them yet.
 pub const SUBSCRIBER_QUEUE: usize = 64;
-/// How long a forwarder waits for room in a full queue before it drops the subscriber.
+/// How long after a batch's publication its last frame may enter a subscriber's queue before
+/// the forwarder drops the subscriber.
 pub const LAG_DEADLINE: Duration = Duration::from_secs(3);
 /// Peer joins and drops of one stream in one tick sent as separate events; more become one
 /// `peers_changed` summary (the `stream` message carries the full list).
@@ -366,8 +368,9 @@ struct Forwarder {
 }
 
 /// Copy this subscriber's messages from the ring into its queue until the client leaves, the
-/// engine shuts down, or the client stays behind: no room in its queue for [`LAG_DEADLINE`],
-/// or the ring moved past it. Then leave a `lagged` notice for after the queued frames.
+/// engine shuts down, or the client stays behind: a batch not fully queued within
+/// [`LAG_DEADLINE`] of its publication (a client that frees no room, or too little), or the
+/// ring moved past it. Then leave a `lagged` notice for after the queued frames.
 async fn forward(forwarder: Forwarder) {
     let Forwarder {
         mut rx,
@@ -386,11 +389,14 @@ async fn forward(forwarder: Forwarder) {
             batch = rx.recv() => batch,
         };
         let batch = match batch {
+            // A batch this old means the client reads, but too slowly to keep up: dropping it
+            // here bounds what it keeps in the ring to the last few ticks.
+            Ok(batch) if batch.at.elapsed() > LAG_DEADLINE => break 'ring,
             Ok(batch) => batch,
             Err(RecvError::Lagged(_)) => break 'ring,
             Err(RecvError::Closed) => return,
         };
-        for message in batch.iter() {
+        for message in batch.messages.iter() {
             if message.seq <= last {
                 continue;
             }
@@ -402,7 +408,9 @@ async fn forward(forwarder: Forwarder) {
             let permit = tokio::select! {
                 biased;
                 _ = closed.wait_for(|closed| *closed) => return,
-                permit = tokio::time::timeout(LAG_DEADLINE, tx.reserve()) => permit,
+                // One deadline per batch, from its publication: a client that frees room now
+                // and then but takes longer than that over one batch is behind too.
+                permit = tokio::time::timeout_at(batch.at + LAG_DEADLINE, tx.reserve()) => permit,
             };
             match permit {
                 Ok(Ok(permit)) => permit.send(frame(message.seq, message.kind, &message.data)),

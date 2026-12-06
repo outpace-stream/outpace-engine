@@ -53,7 +53,8 @@ retry: 3000
   With snapshots every second it rarely needs to.
 - **Slow clients.** Each subscriber has a queue of 64 messages. A burst larger than that (for
   example many peer events in one second) reaches a client that keeps reading: the engine waits
-  for room. A client that frees no room for 3 seconds gets a final `event: lagged` (data
+  for room. A client that frees no room for 3 seconds, or reads so slowly that it falls more than
+  3 seconds behind, gets a final `event: lagged` (data
   `{"reason": "slow_consumer"}`) after the messages already queued, and the engine stops sending
   to it, so a stalled client never holds engine memory beyond that queue. Reconnect to continue.
   Until the client closes the connection it still counts towards the limit of 32.
@@ -165,7 +166,7 @@ session's phase and peers are a new starting point, compared with nothing from t
 | Open feed connections | 32 (a dropped subscriber counts until it closes) |
 | Streams per subscriber | 8 |
 | Queued messages per subscriber | 64 |
-| Wait for a full queue before `lagged` | 3 seconds |
+| Wait for a full queue, or delay behind the feed, before `lagged` | 3 seconds |
 | Peer events per stream per second | 16, then one `peers_changed` |
 
 These are fixed; there is no setting for them.

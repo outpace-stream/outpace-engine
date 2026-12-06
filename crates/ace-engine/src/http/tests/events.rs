@@ -607,6 +607,54 @@ async fn a_stalled_subscriber_is_dropped_and_cannot_grow_engine_memory() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_subscriber_that_reads_too_slowly_is_dropped_by_batch_age() {
+    let (provider, manager, app, probe) = setup();
+    let names: Vec<String> = (0..4).map(|n| format!("slow{n}")).collect();
+    for name in &names {
+        manager.get_or_start("feed", name).await.unwrap();
+        let control = provider.control(name);
+        for last in 1..=8 {
+            control.add_peer(last);
+        }
+    }
+    let query: Vec<String> = names.iter().map(|name| format!("feed:{name}")).collect();
+    let query = format!("?streams={}", query.join(","));
+    // A neighbour that keeps reading must not be affected.
+    let mut keeper = subscribe(&app, &query).await;
+    let keeper = tokio::spawn(async move {
+        loop {
+            match keeper.next().await {
+                Some(message) if message.event == "lagged" => return false,
+                Some(_) => {}
+                None => return true,
+            }
+        }
+    });
+    // Five frames per tick, one read every half deadline: never blocked for a whole deadline
+    // on a full queue, but further behind every tick.
+    let mut slow = subscribe(&app, &query).await;
+    let bus = manager.events();
+    let bound = LAG_DEADLINE.as_secs() as usize + 2;
+    let mut lagged = false;
+    for _ in 0..200 {
+        tokio::time::sleep(LAG_DEADLINE / 2).await;
+        assert!(bus.retained() <= bound, "ring holds {}", bus.retained());
+        match slow.next().await {
+            Some(message) if message.event == "lagged" => {
+                lagged = true;
+                break;
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    assert!(lagged, "the slow reader was never dropped");
+    assert_eq!(probe.subscribers(), 1);
+    manager.shutdown().await;
+    assert!(keeper.await.unwrap(), "the reading neighbour lagged");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_dropped_subscriber_that_stays_open_still_counts_towards_the_cap() {
     let (_, manager, app, probe) = setup();
     let stalled = send_get(&app, "/events").await;
