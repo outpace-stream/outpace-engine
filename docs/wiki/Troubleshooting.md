@@ -257,11 +257,11 @@ days after it was made; export a fresh one when channels stop connecting. If the
 the bundle from this signer already imported is newer, you copied an older export: use the
 newer file, or pass `--force` if you really mean to go back.
 
-### LaLiga IP blocking in Spain
+### Court-ordered IP blocking in Spain
 
 Some Spanish internet providers block IP addresses under judgment 310/2024 of Barcelona's
 Commercial Court No. 6, issued on 18 December 2024. OONI measured how these blocks affected
-access to unrelated websites sharing those IP addresses during LaLiga matches.
+access to unrelated websites sharing those IP addresses during live football broadcasts.
 [Spanish government response to Congress](https://www.congreso.es/l15p/e7/e_0073172_n_000.pdf) ·
 [OONI network measurements](https://ooni.org/post/2026-laliga-collateral)
 
