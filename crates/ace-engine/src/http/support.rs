@@ -20,16 +20,18 @@ async fn list(State(service): State<ServiceState>) -> Response {
 async fn start(
     State(service): State<ServiceState>,
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
-    command(service, path, body, true).await
+    command(service, path, &headers, body, true).await
 }
 async fn stop(
     State(service): State<ServiceState>,
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
-    command(service, path, body, false).await
+    command(service, path, &headers, body, false).await
 }
 async fn empty_body(mut body: Body) -> Result<(), (StatusCode, &'static str)> {
     let validate = async {
@@ -64,9 +66,15 @@ async fn empty_body(mut body: Body) -> Result<(), (StatusCode, &'static str)> {
 async fn command(
     service: ServiceState,
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+    headers: &HeaderMap,
     body: Body,
     starting: bool,
 ) -> Response {
+    // A bodiless POST needs no CORS preflight, so refuse a web page driving a declared source.
+    // Checked first, so a cross-site page also learns nothing about which names are declared.
+    if cross_site(headers) {
+        return error(StatusCode::FORBIDDEN, "cross_origin");
+    }
     let Ok(Path(name)) = path else {
         return error(StatusCode::NOT_FOUND, "not_found");
     };
