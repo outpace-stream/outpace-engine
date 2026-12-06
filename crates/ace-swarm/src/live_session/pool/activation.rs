@@ -402,9 +402,11 @@ mod probe_interest_tests {
     #[tokio::test]
     async fn withdrawn_interest_is_not_replayed_on_admission() {
         // Each replayed Interested runs one reciprocal unchoke decision.
-        assert!(deferred_after(&[PeerMessage::Interested, PeerMessage::NotInterested])
-            .await
-            .is_empty());
+        assert!(
+            deferred_after(&[PeerMessage::Interested, PeerMessage::NotInterested])
+                .await
+                .is_empty()
+        );
         assert_eq!(
             deferred_after(&[
                 PeerMessage::Interested,
