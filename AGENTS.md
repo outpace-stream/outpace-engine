@@ -86,6 +86,15 @@ Repository branch naming overrides any tool, skill, plugin, or assistant default
 - Create issue branches from `main`, then verify the base with `git merge-base --is-ancestor main <branch>`.
 - If an existing worktree or branch violates these rules, stop and report it. Do not continue publishing from it without user direction.
 
+### Merge Readiness
+
+Merge a PR only when it is ready. A PR is ready when both of the following hold, and not before:
+
+- **CI succeeded.** Every check on the latest head commit has completed and passed. No check may be failing, and none may still be pending or running. Do not merge over a red or unfinished check, even if it looks unrelated or flaky: fix it, or rerun it and confirm it passes.
+- **No review comment is outstanding.** Every review comment, including those from automated reviewers such as CodeRabbit, has been addressed, either by a fix pushed to the branch or by a reply explaining why no change is needed, and its thread is resolved. Wait for automated reviews to finish on the latest push before deciding; a new push can trigger new review comments that must also be handled.
+
+If either condition is not met, do not merge. Keep working on the PR, or report what is blocking it.
+
 ## Security & Configuration Tips
 
 Do not commit closed-source engine blobs, private captures, secrets, or local sandbox state. Target public, unencrypted Acestream swarms; premium/encrypted content and full closed-engine API parity are out of scope unless an issue narrows scope. Be explicit when changing exposed defaults such as `OUTPACE_BIND`, `OUTPACE_RTMP_BIND`, `OUTPACE_PEER_LISTEN`, seeding, inbound serving, or cache paths.
