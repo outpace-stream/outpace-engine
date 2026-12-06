@@ -158,9 +158,11 @@ peer list.
  "address": "192.0.2.9:8621"}
 ```
 
-Each stream and peer event is also kept in that stream's [log](Playing-Streams#stream-log)
-(`peer_joined` there carries only the peer's `address`), so a client that connects later can
-read what happened recently.
+The same kinds of events are also kept in each stream's [log](Playing-Streams#stream-log),
+so a client that connects later can read what happened recently. The log does not depend on this
+feed: it is recorded whether or not anyone subscribes, for every running stream, and it lists
+peers that joined and dropped within the same second, which the feed's once-a-second
+comparison misses. Its `peer_joined` entries carry only the peer's `address`.
 
 ## Timing and limits
 

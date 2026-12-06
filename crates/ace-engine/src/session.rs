@@ -540,6 +540,26 @@ impl StreamSession {
             .and_then(|reader| reader.piece_window())
     }
 
+    /// The connected peer count and upstream reconnect total, without waiting: `None` when a
+    /// source without a live statistics handle is updating its statistics right now. Read by
+    /// the stream log's sampler (#706).
+    pub(crate) fn log_counters(&self) -> Option<(u32, u64)> {
+        if let Some(reader) = &self.live_stats {
+            return Some(reader.log_counters());
+        }
+        let stats = self.stats.try_lock().ok()?;
+        let reconnects = stats.recovery.as_ref().map_or(0, |r| r.upstream_reconnects);
+        Some((stats.peers, reconnects))
+    }
+
+    /// Move the source's peer joins and drops since the previous call into `out` (#706).
+    pub(crate) fn drain_peer_changes(&self, out: &mut ace_swarm::live_session::PeerChanges) {
+        match &self.live_stats {
+            Some(reader) => reader.drain_peer_changes(out),
+            None => out.clear(),
+        }
+    }
+
     pub async fn stats(&self) -> SourceStats {
         if let Some(reader) = &self.live_stats {
             return reader.snapshot();

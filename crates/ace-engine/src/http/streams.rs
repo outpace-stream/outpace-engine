@@ -466,48 +466,14 @@ pub(super) fn peer_json(row: &crate::provider::PeerStatsRow) -> serde_json::Valu
     })
 }
 
-/// A playing session whose source is still open but has published nothing for
-/// [`OUTPUT_STALL_AFTER`] (for example when every upstream peer is gone).
-pub(super) fn output_stalled(phase: StartPhase, idle: Option<Duration>) -> bool {
-    phase == StartPhase::Playing && idle.is_some_and(|idle| idle >= OUTPUT_STALL_AFTER)
-}
+pub(super) use crate::stream_log::output_stalled;
 
-/// Phase of a running session: `failed` when audio normalization failed, `ended` once its
-/// source stopped producing (it leaves the manager shortly after), `playing` once media has left
-/// the session, `buffering` while connected peers have not produced output yet, `connecting`
-/// before any peer connects. A normalization failure after output started reports `playing`
-/// until the source ends.
+/// Phase of a running session (see [`crate::stream_log::session_phase`]).
 pub(super) fn session_phase(
     session: &StreamSession,
     stats: &crate::provider::SourceStats,
 ) -> (StartPhase, Option<StartError>) {
-    let failure = session
-        .playback_state()
-        .and_then(|state| match state.snapshot().phase {
-            crate::audio_normalize::PlaybackPhase::Failed(reason) => Some(reason),
-            _ => None,
-        });
-    let source_ended = session.source_ended();
-    if let Some(reason) = failure {
-        if source_ended || !session.output_started() {
-            return (
-                StartPhase::Failed,
-                Some(StartError::from_normalization(reason)),
-            );
-        }
-    }
-    if source_ended {
-        return (StartPhase::Ended, None);
-    }
-    if session.output_started() {
-        return (StartPhase::Playing, None);
-    }
-    let phase = if stats.peers > 0 {
-        StartPhase::Buffering
-    } else {
-        StartPhase::Connecting
-    };
-    (phase, None)
+    crate::stream_log::session_phase(session, stats.peers)
 }
 
 /// `GET /streams/{network}/{id}/seg/{n}.ts` — a retained HLS segment.
@@ -977,6 +943,7 @@ fn live_lag_json(position: Option<&crate::provider::LivePositionStats>) -> serde
 #[cfg(test)]
 mod liveness_tests {
     use super::*;
+    use crate::start_status::OUTPUT_STALL_AFTER;
 
     #[test]
     fn only_a_playing_session_quiet_for_the_threshold_is_stalled() {

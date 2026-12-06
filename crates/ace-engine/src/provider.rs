@@ -95,6 +95,23 @@ pub trait StatsReader: Send + Sync {
     fn piece_window(&self) -> Option<ace_swarm::live_session::PieceWindowCell> {
         None
     }
+    /// The connected peer count and the upstream reconnect total, for the stream log's sampler
+    /// (#706), once a second per running session. Live sources read both without a lock; the
+    /// default takes a full snapshot. Decorators forward their inner reader.
+    fn log_counters(&self) -> (u32, u64) {
+        let stats = self.snapshot();
+        (
+            stats.peers,
+            stats
+                .recovery
+                .map_or(0, |recovery| recovery.upstream_reconnects),
+        )
+    }
+    /// Move the peer joins and drops since the previous call into `out`, for the stream log
+    /// (#706). Sources without a peer table report none; decorators forward their inner reader.
+    fn drain_peer_changes(&self, out: &mut ace_swarm::live_session::PeerChanges) {
+        out.clear();
+    }
 }
 pub type StatsHandle = Arc<dyn StatsReader>;
 

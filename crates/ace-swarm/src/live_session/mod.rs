@@ -10,7 +10,10 @@ mod peer_stats;
 mod piece_window;
 #[cfg(any(test, feature = "test-support"))]
 pub use peer_stats::SyntheticPeer;
-pub use peer_stats::{PeerClient, PeerDirection, PeerSnapshot, PeerSource, PeerTable};
+pub use peer_stats::{
+    PeerChange, PeerChanges, PeerClient, PeerDirection, PeerSnapshot, PeerSource, PeerTable,
+    PEER_JOURNAL_CAPACITY,
+};
 use peer_stats::{PeerFacts, PeerStats, PeerStatsEntry};
 pub use piece_window::{
     PieceCounts, PieceState, PieceWindow, PieceWindowCell, PIECE_WINDOW_MAX, PIECE_WINDOW_TRAIL,

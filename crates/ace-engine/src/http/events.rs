@@ -44,8 +44,7 @@ use super::streams::{
 use crate::events::{Batch, Scope, StreamKey};
 use crate::hex_id::native_public_stream_id;
 use crate::manager::StreamManager;
-use crate::start_status::StartPhase;
-use crate::stream_log::LogEvent;
+use crate::stream_log::{stream_changes, StreamState};
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -564,14 +563,8 @@ async fn run_ticker(feed: Arc<Feed>) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .update(&tick);
-        // Each event goes to its stream's log and to the feed from this one site.
-        let logs = feed.manager.stream_logs();
-        for event in &events {
-            logs.record(&event.key, event.event.clone());
-        }
         let messages = events
             .into_iter()
-            .map(|event| event.message)
             .chain(tick.snapshot_messages())
             .map(|(kind, scope, data)| (kind, scope, Arc::from(data.to_string())))
             .collect();
@@ -605,28 +598,11 @@ fn stream_event(key: &StreamKey, fields: Value) -> Value {
     value
 }
 
-/// What the diff compares between ticks for one running session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StreamState {
-    phase: StartPhase,
-    stalled: bool,
-    idle_ms: Option<u64>,
-    upstream_reconnects: u64,
-}
-
 /// One connected peer of a stream a subscriber named.
 struct PeerRow {
     key: u64,
-    /// `None` in private peer mode, as on `/peers`.
-    address: Option<std::net::SocketAddrV4>,
+    address: Option<String>,
     json: Value,
-}
-
-/// One discrete event the diff found: what the stream's log records and what the feed sends.
-struct DiffEvent {
-    key: StreamKey,
-    event: LogEvent,
-    message: (&'static str, Scope, Value),
 }
 
 /// Which session a tick saw for a stream, so a stream that stopped and started again between
@@ -762,7 +738,7 @@ async fn build_tick(manager: &StreamManager, wanted: &[Arc<StreamKey>]) -> Tick 
                 .iter()
                 .map(|row| PeerRow {
                     key: row.peer.key,
-                    address: row.peer.addr,
+                    address: row.peer.addr.map(|addr| addr.to_string()),
                     json: peer_json(row),
                 })
                 .collect();
@@ -791,10 +767,12 @@ struct Diff {
     peers: HashMap<Arc<StreamKey>, (SessionRef, PeerMap)>,
 }
 
-type PeerMap = HashMap<u64, Option<std::net::SocketAddrV4>>;
+type PeerMap = HashMap<u64, Option<String>>;
 
 fn peer_map(rows: &[PeerRow]) -> PeerMap {
-    rows.iter().map(|row| (row.key, row.address)).collect()
+    rows.iter()
+        .map(|row| (row.key, row.address.clone()))
+        .collect()
 }
 
 impl Diff {
@@ -818,7 +796,7 @@ impl Diff {
 
     /// Events for what changed since the previous tick. A stream or peer seen for the first
     /// time, or a stream whose session was replaced, is part of the snapshot, not an event.
-    fn update(&mut self, tick: &Tick) -> Vec<DiffEvent> {
+    fn update(&mut self, tick: &Tick) -> Vec<(&'static str, Scope, Value)> {
         let mut events = Vec::new();
         let mut streams = HashMap::with_capacity(tick.states.len());
         for (key, session, now) in &tick.states {
@@ -827,7 +805,7 @@ impl Diff {
                 .get(key)
                 .filter(|(before, _)| self.primed && before == session)
             {
-                stream_changes(key, before, now, &mut events);
+                feed_changes(key, before, now, &mut events);
             }
             streams.insert(key.clone(), (session.clone(), *now));
         }
@@ -848,40 +826,34 @@ impl Diff {
                     .iter()
                     .filter(|row| !before.contains_key(&row.key))
                     .collect();
-                let dropped: Vec<Option<std::net::SocketAddrV4>> = before
+                let dropped: Vec<&Option<String>> = before
                     .iter()
                     .filter(|(key, _)| !now.contains_key(key))
-                    .map(|(_, address)| *address)
+                    .map(|(_, address)| address)
                     .collect();
-                let mut push = |event: LogEvent, fields: Value| {
-                    events.push(DiffEvent {
-                        key: (*detail.key).clone(),
-                        message: (event.kind(), scope(), stream_event(&detail.key, fields)),
-                        event,
-                    })
-                };
                 if joined.len() + dropped.len() > PEER_EVENT_LIMIT {
-                    push(
-                        LogEvent::PeersChanged {
-                            joined: joined.len(),
-                            dropped: dropped.len(),
-                        },
-                        json!({ "joined": joined.len(), "dropped": dropped.len() }),
-                    );
+                    events.push((
+                        "peers_changed",
+                        scope(),
+                        stream_event(
+                            &detail.key,
+                            json!({ "joined": joined.len(), "dropped": dropped.len() }),
+                        ),
+                    ));
                 } else {
                     for row in joined {
-                        push(
-                            LogEvent::PeerJoined {
-                                address: row.address,
-                            },
-                            json!({ "peer": row.json }),
-                        );
+                        events.push((
+                            "peer_joined",
+                            scope(),
+                            stream_event(&detail.key, json!({ "peer": row.json })),
+                        ));
                     }
                     for address in dropped {
-                        push(
-                            LogEvent::PeerDropped { address },
-                            json!({ "address": address.map(|address| address.to_string()) }),
-                        );
+                        events.push((
+                            "peer_dropped",
+                            scope(),
+                            stream_event(&detail.key, json!({ "address": address })),
+                        ));
                     }
                 }
             }
@@ -893,54 +865,29 @@ impl Diff {
     }
 }
 
-fn stream_changes(
+/// The feed messages for what changed between two ticks of one session: the stream log's
+/// events (#706), with the same fields, under the stream's reference.
+fn feed_changes(
     key: &StreamKey,
     before: &StreamState,
     now: &StreamState,
-    events: &mut Vec<DiffEvent>,
+    events: &mut Vec<(&'static str, Scope, Value)>,
 ) {
-    let mut push = |event: LogEvent, fields: Value| {
-        events.push(DiffEvent {
-            key: key.clone(),
-            message: (event.kind(), Scope::All, stream_event(key, fields)),
-            event,
-        })
-    };
-    if before.phase != now.phase {
-        push(
-            LogEvent::Phase {
-                phase: now.phase,
-                previous: before.phase,
-            },
-            json!({ "phase": now.phase.as_str(), "previous": before.phase.as_str() }),
-        );
-    }
-    match (before.stalled, now.stalled) {
-        (false, true) => push(
-            LogEvent::Stalled {
-                idle_ms: now.idle_ms,
-            },
-            json!({ "idle_ms": now.idle_ms }),
-        ),
-        // Only media flowing again is a recovery: a stalled stream that ends is not.
-        (true, false) if now.phase == StartPhase::Playing => push(LogEvent::Recovered, json!({})),
-        _ => {}
-    }
-    if now.upstream_reconnects > before.upstream_reconnects {
-        let count = now.upstream_reconnects - before.upstream_reconnects;
-        push(
-            LogEvent::UpstreamReconnect {
-                count,
-                total: now.upstream_reconnects,
-            },
-            json!({ "count": count, "total": now.upstream_reconnects }),
-        );
-    }
+    stream_changes(before, now, |event| {
+        let mut fields = serde_json::Map::new();
+        event.fields(&mut fields);
+        events.push((
+            event.kind(),
+            Scope::All,
+            stream_event(key, Value::Object(fields)),
+        ));
+    });
 }
 
 #[cfg(test)]
 pub(super) mod test_support {
     use super::*;
+    use crate::start_status::StartPhase;
 
     /// The router with `/events` mounted, and a handle on the feed's internals.
     pub(in crate::http) fn mount_for_test(manager: Arc<StreamManager>) -> (Router, FeedProbe) {
@@ -1030,7 +977,7 @@ pub(super) mod test_support {
         let key: Arc<StreamKey> = Arc::new(("feed".into(), "chan".into()));
         let peer = |address: &str| PeerRow {
             key: 0,
-            address: Some(address.parse().unwrap()),
+            address: Some(address.into()),
             json: json!({ "address": address }),
         };
         let tick = |session: &Arc<crate::session::StreamSession>, stalled, peers| Tick {
@@ -1057,53 +1004,10 @@ pub(super) mod test_support {
         .map(|tick| {
             diff.update(tick)
                 .into_iter()
-                .map(|event| (event.message.0, event.message.2))
+                .map(|(kind, _, data)| (kind, data))
                 .collect()
         })
         .collect()
-    }
-
-    /// Run the diff over three ticks of one named stream whose peer rows carry no address, as
-    /// in private peer mode: peer 1, then peers 1 and 2, then peer 2. Returns each tick's
-    /// logged events.
-    pub(in crate::http) fn diff_redacted_peers(
-        session: &Arc<crate::session::StreamSession>,
-    ) -> Vec<Vec<LogEvent>> {
-        let key: Arc<StreamKey> = Arc::new(("feed".into(), "chan".into()));
-        let tick = |peers: &[u64]| Tick {
-            engine: Value::Null,
-            streams: Vec::new(),
-            states: vec![(
-                (*key).clone(),
-                SessionRef::of(session),
-                state(StartPhase::Playing, false, 0),
-            )],
-            details: vec![Detail {
-                key: key.clone(),
-                status: None,
-                running: Some((
-                    SessionRef::of(session),
-                    peers
-                        .iter()
-                        .map(|&key| PeerRow {
-                            key,
-                            address: None,
-                            json: json!({ "address": null }),
-                        })
-                        .collect(),
-                )),
-            }],
-        };
-        let mut diff = Diff::default();
-        [tick(&[1]), tick(&[1, 2]), tick(&[2])]
-            .iter()
-            .map(|tick| {
-                diff.update(tick)
-                    .into_iter()
-                    .map(|event| event.event)
-                    .collect()
-            })
-            .collect()
     }
 
     /// Run the diff over a sequence of per-tick states of one stream; returns each tick's
@@ -1128,7 +1032,7 @@ pub(super) mod test_support {
                 };
                 diff.update(&tick)
                     .into_iter()
-                    .map(|event| (event.message.0, event.message.2))
+                    .map(|(kind, _, data)| (kind, data))
                     .collect()
             })
             .collect()

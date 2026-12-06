@@ -854,7 +854,7 @@ async fn log_route_serves_the_stream_log_with_since_and_keeps_it_after_stop() {
     state.manager.stream_logs().record(
         &("peerlist".into(), "chan".into()),
         crate::stream_log::LogEvent::Stalled {
-            idle_ms: Some(6000),
+            idle_ms: Some(12000),
         },
     );
     let body =
@@ -862,7 +862,7 @@ async fn log_route_serves_the_stream_log_with_since_and_keeps_it_after_stop() {
     let entries = body["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1, "{body}");
     assert_eq!(entries[0]["type"], "stream_stalled");
-    assert_eq!(entries[0]["idle_ms"], 6000);
+    assert_eq!(entries[0]["idle_ms"], 12000);
     assert_eq!(body["truncated"], false);
 
     let response = send_get(&app, "/streams/peerlist/chan/log?since=x").await;

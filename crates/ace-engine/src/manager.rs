@@ -1150,7 +1150,7 @@ impl StreamManager {
         let session = match map.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                self.publish_started(entry.key());
+                self.publish_started(entry.key(), &session);
                 entry.insert(session).clone()
             }
         };
@@ -1187,6 +1187,7 @@ impl StreamManager {
     }
 
     /// The per-stream event logs.
+    #[cfg(test)]
     pub(crate) fn stream_logs(&self) -> &crate::stream_log::StreamLogs {
         &self.logs
     }
@@ -1204,8 +1205,8 @@ impl StreamManager {
     }
 
     /// Log and feed event for a session just inserted into the map (called under the map lock).
-    fn publish_started(&self, key: &StreamKey) {
-        self.logs.started(key);
+    fn publish_started(&self, key: &StreamKey, session: &Arc<StreamSession>) {
+        self.logs.started(key, session);
         let (network, id) = key;
         self.events
             .publish("stream_started", crate::events::Scope::All, || {
@@ -1417,7 +1418,7 @@ impl StreamManager {
                     self.buffer,
                     &self.cleanup,
                 );
-                self.publish_started(&key);
+                self.publish_started(&key, &session);
                 sessions.insert(key.clone(), session.clone());
                 session
             }
