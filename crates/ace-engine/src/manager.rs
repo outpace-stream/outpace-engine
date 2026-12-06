@@ -1157,7 +1157,10 @@ impl StreamManager {
     /// Whether native HLS (the shared packager) served `(network, id)` within the idle grace,
     /// the same test the reaper uses to keep a session for its HLS clients.
     pub(crate) async fn hls_in_use(&self, network: &str, id: &str) -> bool {
-        let key = (network.to_owned(), self.canonical_id(network, id).into_owned());
+        let key = (
+            network.to_owned(),
+            self.canonical_id(network, id).into_owned(),
+        );
         self.packagers
             .lock()
             .await

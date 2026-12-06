@@ -1,0 +1,629 @@
+//! `GET /events`, the live event feed (#701), and the `/status` fields it carries.
+
+use super::*;
+use crate::http::events::test_support::{diff_kinds, mount_for_test, FeedProbe};
+use crate::http::events::{MAX_STREAMS, MAX_SUBSCRIBERS, SNAPSHOT_INTERVAL, SUBSCRIBER_QUEUE};
+use crate::provider::{LiveRecoveryStats, PeerStatsRow, StatsReader};
+use crate::start_status::StartPhase;
+use ace_swarm::live_session::{PeerClient, PeerTable, SyntheticPeer};
+use futures::StreamExt;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// One stream's knobs: its peers, its media and its counters.
+struct Control {
+    table: PeerTable,
+    peers: Mutex<Vec<SyntheticPeer>>,
+    chunks: mpsc::UnboundedSender<Bytes>,
+    rx: Mutex<Option<mpsc::UnboundedReceiver<Bytes>>>,
+    reconnects: AtomicU64,
+    /// Report peers without addresses, as a private peer policy does.
+    redact: AtomicBool,
+}
+
+impl Control {
+    fn new() -> Arc<Self> {
+        let (chunks, rx) = mpsc::unbounded_channel();
+        Arc::new(Self {
+            table: PeerTable::new(),
+            peers: Mutex::default(),
+            chunks,
+            rx: Mutex::new(Some(rx)),
+            reconnects: AtomicU64::new(0),
+            redact: AtomicBool::new(false),
+        })
+    }
+
+    fn add_peer(&self, last: u8) {
+        let peer = self.table.register_synthetic(
+            std::net::SocketAddrV4::new([192, 0, 2, last].into(), 8621),
+            1,
+            9,
+            PeerClient::default(),
+        );
+        self.peers.lock().unwrap().push(peer);
+    }
+
+    fn drop_peers(&self) {
+        self.peers.lock().unwrap().clear();
+    }
+
+    fn send_media(&self) {
+        let _ = self.chunks.send(Bytes::from(vec![0x47; 188]));
+    }
+}
+
+#[derive(Default)]
+struct FeedProvider {
+    controls: Mutex<HashMap<String, Arc<Control>>>,
+}
+
+impl FeedProvider {
+    fn control(&self, id: &str) -> Arc<Control> {
+        self.controls
+            .lock()
+            .unwrap()
+            .entry(id.to_owned())
+            .or_insert_with(Control::new)
+            .clone()
+    }
+}
+
+struct FeedStats(Arc<Control>);
+
+impl StatsReader for FeedStats {
+    fn snapshot(&self) -> SourceStats {
+        SourceStats {
+            peers: self.0.table.snapshot().len() as u32,
+            download_rate: 1000,
+            upload_rate: 250,
+            recovery: Some(LiveRecoveryStats {
+                upstream_reconnects: self.0.reconnects.load(Ordering::Relaxed),
+                ..LiveRecoveryStats::default()
+            }),
+            ..SourceStats::default()
+        }
+    }
+
+    fn peers(&self) -> Vec<PeerStatsRow> {
+        let redact = self.0.redact.load(Ordering::Relaxed);
+        self.0
+            .table
+            .snapshot()
+            .into_iter()
+            .map(|mut peer| {
+                if redact {
+                    peer.addr = None;
+                }
+                PeerStatsRow {
+                    peer,
+                    download_rate: 0,
+                    upload_rate: 0,
+                    has_percent: None,
+                }
+            })
+            .collect()
+    }
+}
+
+struct FeedSource {
+    stats: Arc<FeedStats>,
+    rx: mpsc::UnboundedReceiver<Bytes>,
+}
+
+#[async_trait]
+impl TsSource for FeedSource {
+    async fn next(&mut self) -> Option<Bytes> {
+        self.rx.recv().await
+    }
+    fn stats(&self) -> SourceStats {
+        self.stats.snapshot()
+    }
+    fn stats_handle(&self) -> Option<crate::provider::StatsHandle> {
+        Some(self.stats.clone())
+    }
+}
+
+#[async_trait]
+impl StreamProvider for Arc<FeedProvider> {
+    fn network(&self) -> &'static str {
+        "feed"
+    }
+    async fn open(&self, id: &str) -> Result<Box<dyn TsSource>, ProviderError> {
+        let control = self.control(id);
+        let rx = control.rx.lock().unwrap().take().expect("opened once");
+        Ok(Box::new(FeedSource {
+            stats: Arc::new(FeedStats(control)),
+            rx,
+        }))
+    }
+}
+
+fn setup() -> (Arc<FeedProvider>, Arc<StreamManager>, Router, FeedProbe) {
+    let provider = Arc::new(FeedProvider::default());
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider.clone()));
+    let manager = StreamManager::new(registry);
+    let (app, probe) = mount_for_test(manager.clone());
+    (provider, manager, app, probe)
+}
+
+#[derive(Debug)]
+struct Message {
+    id: Option<u64>,
+    event: String,
+    data: serde_json::Value,
+    raw: String,
+}
+
+struct Reader {
+    body: axum::body::BodyDataStream,
+    buf: String,
+}
+
+impl Reader {
+    fn new(response: Response) -> Self {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        Self {
+            body: response.into_body().into_data_stream(),
+            buf: String::new(),
+        }
+    }
+
+    /// The next message, skipping heartbeat comments; `None` once the response ends.
+    async fn next(&mut self) -> Option<Message> {
+        loop {
+            while let Some(end) = self.buf.find("\n\n") {
+                let raw: String = self.buf.drain(..end + 2).collect();
+                let mut message = Message {
+                    id: None,
+                    event: String::new(),
+                    data: serde_json::Value::Null,
+                    raw: raw.clone(),
+                };
+                for line in raw.lines() {
+                    if let Some(id) = line.strip_prefix("id: ") {
+                        message.id = Some(id.parse().unwrap());
+                    } else if let Some(event) = line.strip_prefix("event: ") {
+                        message.event = event.to_owned();
+                    } else if let Some(data) = line.strip_prefix("data: ") {
+                        message.data = serde_json::from_str(data).unwrap();
+                    }
+                }
+                if !message.event.is_empty() {
+                    return Some(message);
+                }
+            }
+            let chunk = self.body.next().await?.unwrap();
+            self.buf.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+    }
+
+    /// Read until a message of `kind` arrives.
+    async fn until(&mut self, kind: &str) -> Message {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let message = self.next().await.expect("feed ended");
+                if message.event == kind {
+                    return message;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {kind} message"))
+    }
+}
+
+async fn subscribe(app: &Router, query: &str) -> Reader {
+    Reader::new(send_get(app, format!("/events{query}")).await)
+}
+
+#[tokio::test(start_paused = true)]
+async fn greets_with_hello_and_an_immediate_snapshot() {
+    let (_, manager, app, _probe) = setup();
+    let mut feed = subscribe(&app, "?streams=feed:chan").await;
+    let hello = feed.next().await.unwrap();
+    assert_eq!(hello.event, "hello");
+    assert!(hello.raw.contains("retry: 3000"), "{}", hello.raw);
+    assert_eq!(hello.data["interval_ms"], 1000);
+    assert_eq!(hello.data["heartbeat_ms"], 15000);
+    assert_eq!(hello.data["max_streams"], MAX_STREAMS);
+    assert_eq!(
+        hello.data["streams"],
+        json!([{"network": "feed", "id": "chan"}])
+    );
+    let snapshot = feed.next().await.unwrap();
+    assert_eq!(snapshot.event, "snapshot");
+    assert!(snapshot.id.unwrap() > hello.id.unwrap());
+    assert_eq!(
+        snapshot.data,
+        json!({
+            "engine": {
+                "active_sessions": 0, "viewers": 0, "occupied_sessions": 0,
+                "max_sessions": null, "peers": 0, "download_bps": 0, "upload_bps": 0,
+            },
+            "streams": [],
+        })
+    );
+    // A named stream that is not running has no status and no peers.
+    let stream = feed.next().await.unwrap();
+    assert_eq!(stream.event, "stream");
+    assert_eq!(
+        stream.data,
+        json!({"network": "feed", "id": "chan", "status": null, "peers": []})
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshots_arrive_once_per_interval_with_increasing_ids() {
+    let (_, manager, app, _probe) = setup();
+    let mut feed = subscribe(&app, "").await;
+    let mut last = feed.until("snapshot").await.id.unwrap();
+    let mut at = tokio::time::Instant::now();
+    for _ in 0..5 {
+        let snapshot = feed.until("snapshot").await;
+        assert!(snapshot.id.unwrap() > last);
+        last = snapshot.id.unwrap();
+        let now = tokio::time::Instant::now();
+        assert_eq!(now - at, SNAPSHOT_INTERVAL);
+        at = now;
+    }
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_and_stream_messages_carry_the_stream_list_status_and_peers() {
+    let (provider, manager, app, _probe) = setup();
+    let control = provider.control("chan");
+    control.add_peer(9);
+    let (_session, viewer) = manager.get_or_subscribe("feed", "chan").await.unwrap();
+    viewer.set_output(crate::session::Output::Cast);
+    let mut feed = subscribe(&app, "?streams=feed:chan").await;
+    let snapshot = feed.until("snapshot").await;
+    assert_eq!(snapshot.data["engine"]["active_sessions"], 1);
+    assert_eq!(snapshot.data["engine"]["viewers"], 1);
+    assert_eq!(snapshot.data["engine"]["peers"], 1);
+    assert_eq!(snapshot.data["engine"]["download_bps"], 8000);
+    assert_eq!(snapshot.data["engine"]["upload_bps"], 2000);
+    let entry = &snapshot.data["streams"][0];
+    assert_eq!(entry["network"], "feed");
+    assert_eq!(entry["id"], "chan");
+    assert_eq!(entry["clients"], 1);
+    assert_eq!(entry["client_list"][0]["output"], "cast");
+    assert_eq!(entry["phase"], "buffering");
+    assert_eq!(entry["stalled"], false);
+    assert_eq!(entry["peers"], 1);
+    assert_eq!(entry["outputs"], json!(["cast"]));
+    let stream = feed.until("stream").await;
+    let status = &stream.data["status"];
+    assert_eq!(status["phase"], "buffering");
+    assert_eq!(status["download_bps"], 8000);
+    assert_eq!(status["upload_bps"], 2000);
+    assert_eq!(status["outputs"], json!(["cast"]));
+    assert_eq!(stream.data["peers"][0]["address"], "192.0.2.9:8621");
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn status_reports_rates_and_outputs_in_use() {
+    let provider = Arc::new(FeedProvider::default());
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider.clone()));
+    let state = AppState {
+        peer_policy: Default::default(),
+        manager: StreamManager::new(registry),
+        networks: vec!["feed".into()],
+        resolve_content_ids_in_getstream: false,
+        ace_sessions: Arc::new(AceSessionStore::default()),
+        experimental_ace_compat: false,
+        search: None,
+        origin_hls: None,
+        hls_as_ts: None,
+        broadcasts: None,
+    };
+    let app = router(state.clone());
+    let (_session, ts) = state
+        .manager
+        .get_or_subscribe("feed", "chan")
+        .await
+        .unwrap();
+    let status = response_json(send_get(&app, "/streams/feed/chan/status").await).await;
+    assert_eq!(status["download_bps"], 8000);
+    assert_eq!(status["upload_bps"], 2000);
+    assert_eq!(status["outputs"], json!(["ts"]));
+    assert_eq!(status["client_list"][0]["output"], "ts");
+    let (_, cast) = state
+        .manager
+        .get_or_subscribe("feed", "chan")
+        .await
+        .unwrap();
+    cast.set_output(crate::session::Output::Cast);
+    let (_, replay) = state
+        .manager
+        .get_or_subscribe("feed", "chan")
+        .await
+        .unwrap();
+    replay.set_output(crate::session::Output::Timeshift);
+    let status = response_json(send_get(&app, "/streams/feed/chan/status").await).await;
+    assert_eq!(status["outputs"], json!(["ts", "timeshift", "cast"]));
+    drop((ts, cast, replay));
+    let status = response_json(send_get(&app, "/streams/feed/chan/status").await).await;
+    assert_eq!(status["outputs"], json!([]));
+    state.manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_stop_phase_and_peer_events_are_emitted() {
+    let (provider, manager, app, _probe) = setup();
+    let control = provider.control("chan");
+    let mut feed = subscribe(&app, "?streams=feed:chan").await;
+    feed.until("snapshot").await;
+
+    manager.get_or_start("feed", "chan").await.unwrap();
+    let started = feed.until("stream_started").await;
+    assert_eq!(started.data, json!({"network": "feed", "id": "chan"}));
+    // Let one tick record the session (connecting, no peers) before changing it.
+    feed.until("stream").await;
+    feed.until("stream").await;
+
+    control.add_peer(7);
+    // A tick lists stream events before peer events.
+    let phase = feed.until("stream_phase").await;
+    assert_eq!(
+        phase.data,
+        json!({"network": "feed", "id": "chan", "phase": "buffering", "previous": "connecting"})
+    );
+
+    let joined = feed.until("peer_joined").await;
+    assert_eq!(joined.data["network"], "feed");
+    assert_eq!(joined.data["id"], "chan");
+    assert_eq!(joined.data["peer"]["address"], "192.0.2.7:8621");
+    control.send_media();
+    let phase = feed.until("stream_phase").await;
+    assert_eq!(phase.data["phase"], "playing");
+    assert_eq!(phase.data["previous"], "buffering");
+
+    control.reconnects.store(2, Ordering::Relaxed);
+    let reconnect = feed.until("upstream_reconnect").await;
+    assert_eq!(
+        reconnect.data,
+        json!({"network": "feed", "id": "chan", "count": 2, "total": 2})
+    );
+
+    control.drop_peers();
+    let dropped = feed.until("peer_dropped").await;
+    assert_eq!(
+        dropped.data,
+        json!({"network": "feed", "id": "chan", "address": "192.0.2.7:8621"})
+    );
+
+    assert!(manager.stop("feed", "chan").await);
+    let stopped = feed.until("stream_stopped").await;
+    assert_eq!(
+        stopped.data,
+        json!({"network": "feed", "id": "chan", "reason": "stopped", "error": null})
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_events_stay_on_subscribers_of_the_stream_and_respect_private_mode() {
+    let (provider, manager, app, _probe) = setup();
+    let control = provider.control("chan");
+    control.redact.store(true, Ordering::Relaxed);
+    control.add_peer(7);
+    manager.get_or_start("feed", "chan").await.unwrap();
+    let mut named = subscribe(&app, "?streams=feed:chan").await;
+    let mut other = subscribe(&app, "").await;
+    let stream = named.until("stream").await;
+    assert!(stream.data["peers"][0]["address"].is_null(), "{stream:?}");
+    named.until("stream").await;
+    control.drop_peers();
+    let dropped = named.until("peer_dropped").await;
+    assert!(dropped.data["address"].is_null());
+    // The other subscriber sees snapshots, never this stream's detail or peer events.
+    for _ in 0..4 {
+        let message = other.next().await.unwrap();
+        assert!(
+            !matches!(
+                message.event.as_str(),
+                "stream" | "peer_dropped" | "peer_joined"
+            ),
+            "{message:?}"
+        );
+    }
+    manager.shutdown().await;
+}
+
+#[test]
+fn the_diff_reports_phase_stall_recovery_and_reconnects_after_a_baseline() {
+    let ticks = diff_kinds(&[
+        // The first tick only records state.
+        (StartPhase::Connecting, false, 3),
+        (StartPhase::Buffering, false, 3),
+        (StartPhase::Playing, false, 3),
+        (StartPhase::Playing, true, 3),
+        (StartPhase::Playing, true, 3),
+        (StartPhase::Playing, false, 4),
+    ]);
+    let kinds: Vec<Vec<&str>> = ticks
+        .iter()
+        .map(|events| events.iter().map(|(kind, _)| *kind).collect())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            vec![],
+            vec!["stream_phase"],
+            vec!["stream_phase"],
+            vec!["stream_stalled"],
+            vec![],
+            vec!["stream_recovered", "upstream_reconnect"],
+        ]
+    );
+    assert_eq!(
+        ticks[3][0].1,
+        json!({"network": "ace", "id": "chan", "idle_ms": 6000})
+    );
+    assert_eq!(ticks[5][0].1, json!({"network": "ace", "id": "chan"}));
+    assert_eq!(
+        ticks[5][1].1,
+        json!({"network": "ace", "id": "chan", "count": 1, "total": 4})
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_snapshot_work_happens_without_subscribers() {
+    let (_, manager, app, probe) = setup();
+    manager.get_or_start("feed", "chan").await.unwrap();
+    tokio::time::sleep(SNAPSHOT_INTERVAL * 10).await;
+    assert_eq!(probe.ticks(), 0);
+    assert!(!probe.ticker_running());
+
+    let mut feed = subscribe(&app, "").await;
+    feed.until("snapshot").await;
+    feed.until("snapshot").await;
+    feed.until("snapshot").await;
+    assert!(probe.ticks() >= 2);
+    drop(feed);
+    // The forwarder notices the closed client, then the ticker finds nobody and exits.
+    tokio::time::sleep(SNAPSHOT_INTERVAL * 3).await;
+    assert_eq!(probe.subscribers(), 0);
+    assert!(!probe.ticker_running());
+    let ticks = probe.ticks();
+    tokio::time::sleep(SNAPSHOT_INTERVAL * 10).await;
+    assert_eq!(probe.ticks(), ticks);
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_subscriber_is_dropped_and_cannot_grow_engine_memory() {
+    let (_, manager, app, probe) = setup();
+    // Never read: like a client whose socket stopped draining.
+    let stalled = send_get(&app, "/events").await;
+    let bus = manager.events();
+    for n in 0..(SUBSCRIBER_QUEUE * 20) {
+        bus.publish("snapshot", crate::events::Scope::All, || json!({ "n": n }));
+        assert!(bus.retained() <= crate::events::RING_CAPACITY);
+        tokio::task::yield_now().await;
+    }
+    // The forwarder dropped the subscriber as soon as its queue filled.
+    assert_eq!(probe.subscribers(), 0);
+    assert!(!bus.has_subscribers());
+    // Nothing more is queued for it: draining it yields at most one queue, ending in `lagged`.
+    let mut feed = Reader::new(stalled);
+    let mut frames = Vec::new();
+    while let Some(message) = feed.next().await {
+        frames.push(message);
+    }
+    assert!(frames.len() <= SUBSCRIBER_QUEUE, "{}", frames.len());
+    let last = frames.last().unwrap();
+    assert_eq!(last.event, "lagged");
+    assert_eq!(last.data, json!({"reason": "slow_consumer"}));
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn subscribers_are_bounded_and_a_closed_slot_is_reused() {
+    let (_, manager, app, probe) = setup();
+    let mut feeds = Vec::new();
+    for _ in 0..MAX_SUBSCRIBERS {
+        feeds.push(subscribe(&app, "").await);
+    }
+    let refused = send_get(&app, "/events").await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.headers()[axum::http::header::RETRY_AFTER], "5");
+    assert_eq!(response_json(refused).await["error"]["code"], "capacity");
+    feeds.pop();
+    tokio::time::sleep(SNAPSHOT_INTERVAL * 2).await;
+    assert_eq!(probe.subscribers(), MAX_SUBSCRIBERS - 1);
+    let mut again = subscribe(&app, "").await;
+    again.until("snapshot").await;
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn bad_stream_lists_are_refused() {
+    let (_, manager, app, _probe) = setup();
+    for query in ["?streams=nocolon", "?streams=:chan", "?streams=ace:ih:zz"] {
+        let response = send_get(&app, format!("/events{query}")).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(
+            response_json(response).await["error"]["code"],
+            "invalid_stream"
+        );
+    }
+    let many: Vec<String> = (0..=MAX_STREAMS).map(|n| format!("feed:s{n}")).collect();
+    let response = send_get(&app, format!("/events?streams={}", many.join(","))).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response_json(response).await["error"]["code"],
+        "too_many_streams"
+    );
+    // Duplicates and a bare content id normalize to one native key.
+    let mut feed = subscribe(
+        &app,
+        "?streams=ace:0123456789abcdef0123456789abcdef01234567,ace:cid:0123456789ABCDEF0123456789abcdef01234567",
+    )
+    .await;
+    let hello = feed.until("hello").await;
+    assert_eq!(
+        hello.data["streams"],
+        json!([{"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567"}])
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_ends_open_feeds_and_refuses_new_ones() {
+    let (_, manager, app, _probe) = setup();
+    let mut feed = subscribe(&app, "").await;
+    feed.until("snapshot").await;
+    assert!(manager.shutdown().await);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while feed.next().await.is_some() {}
+    })
+    .await
+    .expect("the feed ended");
+    let response = send_get(&app, "/events").await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response_json(response).await["error"]["code"],
+        "shutting_down"
+    );
+}
+
+#[tokio::test]
+async fn the_host_guard_covers_the_feed() {
+    let (_, manager, app, _probe) = setup();
+    let app = crate::http::host_guard::layer(
+        app,
+        crate::http::host_guard::AllowedHosts::parse("outpace.example.com").unwrap(),
+        crate::http::host_guard::HostCheck::Default,
+    );
+    let response = app
+        .clone()
+        .oneshot(get_request("/events", Some("attacker.example:6878")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_hls_playback_is_listed_as_an_hls_output() {
+    let st = fixture_state(0);
+    let app = router(st.clone());
+    wait_for_hls_playlist(&app, "/streams/fix/chan.m3u8").await;
+    let status = response_json(send_get(&app, "/streams/fix/chan/status").await).await;
+    assert_eq!(status["outputs"], json!(["hls"]), "{status}");
+    st.manager.shutdown().await;
+}

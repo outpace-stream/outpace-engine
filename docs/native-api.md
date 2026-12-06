@@ -55,7 +55,8 @@ outpace broadcast sports --public-host stream.example
 | `GET /streams/<network>/<id>.ts` | `200 video/mp2t` streaming body | Explicit continuous MPEG-TS form; equivalent for dot-free ids, preserves dots within the provider id, and includes `Icy-Name` when the descriptor supplies a title. |
 | `GET /streams/<network>/<id>.m3u8` | `200 application/vnd.apple.mpegurl` | Starts or joins live HLS packaging and returns a sliding playlist. The same `422` applies. |
 | `GET /streams/<network>/<id>/seg/<n>.ts` | `200 video/mp2t` | Retained live HLS segment. Missing, expired, or not-yet-produced segments return `404`; a segment request alone never starts a stream. |
-| `GET /streams/<network>/<id>/status` | `200 application/json` | Active-session status, including `clients` and `client_list`; `404` before playback starts or after teardown. |
+| `GET /streams/<network>/<id>/status` | `200 application/json` | Active-session status, including `clients`, `client_list`, `download_bps`/`upload_bps` (bits per second) and `outputs` (outputs in use: `ts`, `hls`, `timeshift`, `cast`); `404` before playback starts or after teardown. |
+| `GET /events` | `200 text/event-stream` | Live event feed (Server-Sent Events): `hello`, a `snapshot` every second (engine totals and the stream list), a `stream` message (status and peers) per tick for each stream named in `?streams=<network>:<id>,...` (at most 8, else `400 too_many_streams`; a malformed entry is `400 invalid_stream`), and discrete `stream_started`, `stream_stopped`, `stream_phase`, `stream_stalled`, `stream_recovered`, `upstream_reconnect`, `peer_joined`, `peer_dropped` events. Each message has `id:`, `event:` and JSON `data:`; a heartbeat comment after 15 s of silence. At most 32 subscribers (`503 capacity`); a subscriber that falls 64 messages behind gets `event: lagged` and is closed. No work is done while nobody subscribes. Schema in the wiki page Event-Feed. |
 | `GET /streams/<network>/<id>/peers` | `200 application/json`, `{"network":…,"id":…,"peers":[...]}` | Connected upstream peers of an active live session: `address` (`null` in private peer mode), `direction`, `source`, `client` (`version` and `platform` as decimal strings or `null`), `distance_from_source`, `seeder`, choke/interest flags, `window`, `has_percent`, rates, totals and `connected_ms`. Empty `peers` while starting; `404` when neither running nor recently started. Peer addresses are visible to anyone who can reach the API. |
 | `GET /streams/<network>/<id>/pieces` | `200 application/json`, `{"network":…,"id":…,"window":{...}}` | Piece window of an active live session near the live edge (availability: edge): `from`, `to` (at most 512 pieces, anchored on `pos`), `pos`, `delivered`, `head`, `last`, `live_first`, `live_last`, `truncated`, `states` (one character per piece: `p` played, `h` held, `r` requested, `e` evicted, `m` missing), `counts` per state, `in_flight` as `[piece, peers]` pairs and `age_ms`. Built on demand by the download loop and reused for 250 ms. `window` is `null` while starting or before the first snapshot; `404` when neither running nor recently started. No peer addresses. |
 | `POST /streams/<network>/<id>` | `200`/`202` | Starts the session with no viewer and returns its status body (`200` once the session exists, `202` while starting) or a typed start failure; held 60 s after start or the latest POST, then stopped if no viewer joined. Same selectors and suffixes as GET; a cross-site `Origin` gets `403 cross_origin`; an HLS-origin source gets `409 origin_hls` (no redirect, no relay lease). |
@@ -360,9 +361,12 @@ An active stream status response has stable field names and numeric counters:
   "network": "ace",
   "id": "<id>",
   "clients": 1,
-  "client_list": [{"address": "192.168.1.20", "since": 1763100000}],
+  "client_list": [{"address": "192.168.1.20", "since": 1763100000, "output": "ts"}],
   "peers": 4,
   "bitrate": 2450000,
+  "download_bps": 2450000,
+  "upload_bps": 800000,
+  "outputs": ["ts"],
   "buffer_ms": 6200,
   "normalization": null,
   "uploaded": 1048576,
@@ -419,6 +423,12 @@ states have `failure: null`. Failure codes are `unsupported`, `deadline`,
 A failed source remains observable until normal stop/idle teardown; another request
 does not automatically start a replacement child.
 
+`download_bps` and `upload_bps` read the session's existing five-second rate meters (bits per
+second; `download_bps` equals `bitrate`). `outputs` lists the outputs in use, in the fixed order
+`ts`, `hls`, `timeshift`, `cast`: each client entry's `output`, plus `hls` while the native HLS
+packager was fetched within the 30-second idle grace. It is read from the client registry when
+the status is built, never per chunk. The start-attempt form has `0`, `0` and `[]`.
+
 `clients` counts direct consumers of the shared byte stream; internal HLS packaging does not
 inflate it. See [Stream clients](#stream-clients) for what counts and for `client_list`. The top-level `bitrate` is the measured session rate; `metadata.bitrate` is the
 descriptor's advertised rate converted from its raw bytes-per-second unit. Both JSON rates
@@ -442,9 +452,13 @@ so the count and the list are read together and never disagree.
 
 ```json
 {"network":"ace","id":"cid:0123456789abcdef0123456789abcdef01234567","clients":2,
- "client_list":[{"address":"192.168.1.20","since":1763100000},
-                {"address":"127.0.0.1","since":1763100042}]}
+ "client_list":[{"address":"192.168.1.20","since":1763100000,"output":"ts"},
+                {"address":"127.0.0.1","since":1763100042,"output":"cast"}]}
 ```
+
+- `output` is the kind of playback the entry serves: `ts` (default), `hls` (a compat HLS lease
+  on the live edge), `timeshift` (a compat HLS lease whose view replays history) or `cast` (a
+  renderer fetch, or the controller entry while `play` runs).
 
 - `address` is the IP of the TCP peer of the HTTP request that opened the subscription.
   IPv4-mapped IPv6 peers are shown as IPv4. Forwarding headers such as `X-Forwarded-For`

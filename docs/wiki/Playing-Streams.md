@@ -79,9 +79,12 @@ A status response looks like this:
   "idle_ms": 40,
   "stalled": false,
   "clients": 1,
-  "client_list": [{"address": "192.168.1.20", "since": 1763100000}],
+  "client_list": [{"address": "192.168.1.20", "since": 1763100000, "output": "ts"}],
   "peers": 4,
   "bitrate": 2450000,
+  "download_bps": 2450000,
+  "upload_bps": 800000,
+  "outputs": ["ts", "hls"],
   "buffer_ms": 6200,
   "uploaded": 1048576,
   "peers_served": 2,
@@ -102,9 +105,11 @@ A status response looks like this:
 | `idle_ms` | Milliseconds since the stream last sent out media, or `null` before the first media. It is updated at least every few hundred chunks, so during a fast burst it can lag by a fraction of a second. |
 | `stalled` | `true` while `phase` is `playing` but no media has gone out for 10 seconds or more, for example because every upstream peer is gone. It turns `false` again when media resumes. |
 | `clients` | Viewers of the stream: direct MPEG-TS players and compatibility HLS leases. Native HLS (`.m3u8`) viewers don't add to it. See [Who is watching](#who-is-watching). |
-| `client_list` | One `{"address", "since"}` entry per client, oldest first, at most 64. See [Who is watching](#who-is-watching). |
+| `client_list` | One `{"address", "since", "output"}` entry per client, oldest first, at most 64. See [Who is watching](#who-is-watching). |
 | `peers` | Connected upstream peers. |
 | `bitrate` | Measured incoming media rate in bits per second, over about five seconds. |
+| `download_bps`, `upload_bps` | Measured download and upload rates of the stream in bits per second, over the same five seconds. `download_bps` equals `bitrate`; `upload_bps` is what Outpace serves back to other peers. `0` in the short record replies. Available in `edge`. |
+| `outputs` | How the stream is being watched right now, from `ts` (a direct MPEG-TS player), `hls` (native HLS fetched in the last 30 seconds, or a compatibility HLS lease on the live edge), `timeshift` (a compatibility HLS lease [replaying history](Timeshift)) and `cast` (a [cast](Casting) renderer). Empty when nothing is attached, for example a stream [started without a viewer](#starting-a-stream-without-a-viewer). VOD and HLS-as-TS playback are not live sessions and never appear. Available in `edge`. |
 | `buffer_ms` | Media queued on the **server**. It isn't the player's buffer and can correctly be near zero. |
 | `uploaded`, `peers_served` | What you have uploaded to other peers. |
 | `recovery` | Counters for reconnects, pool rebuilds, skipped gaps and rejected pieces. Rising numbers mean a struggling swarm. |
@@ -195,6 +200,8 @@ next to the `clients` count:
 - `address` is the IP address the player connected from. Outpace doesn't read
   `X-Forwarded-For`: behind a reverse proxy, every viewer shows the proxy's address.
 - `since` is when that viewer started, in Unix seconds.
+- `output` is how that viewer watches: `ts`, `hls`, `timeshift` or `cast`, as in `outputs`
+  above. Available in `edge`.
 - A direct MPEG-TS player is one entry for as long as it stays connected. An
   `/ace/manifest.m3u8` HLS viewer is one entry for its playback lease, recorded from the
   request that opened it, and leaves when the lease is stopped, expires or

@@ -23,7 +23,7 @@
 //!   reading holds at most that queue and never the engine.
 
 use super::streams::{
-    native_stream_id, outputs_json, output_stalled, peer_json, session_phase, status_body,
+    native_stream_id, output_stalled, outputs_json, peer_json, session_phase, status_body,
     stream_list_entry,
 };
 use crate::events::{FeedMessage, Scope, StreamKey};
@@ -161,7 +161,7 @@ fn error(status: StatusCode, code: &str, message: &str) -> Response {
 }
 
 /// Parse `?streams=<network>:<id>,...` into native stream keys, deduplicated.
-fn parse_streams(raw: Option<&str>) -> Result<Streams, Response> {
+fn parse_streams(raw: Option<&str>) -> Result<Streams, Box<Response>> {
     let mut keys: Vec<Arc<StreamKey>> = Vec::new();
     for item in raw.unwrap_or("").split(',').map(str::trim) {
         if item.is_empty() {
@@ -175,22 +175,22 @@ fn parse_streams(raw: Option<&str>) -> Result<Streams, Response> {
             )
         };
         let Some((network, id)) = item.split_once(':') else {
-            return Err(invalid());
+            return Err(Box::new(invalid()));
         };
         if network.is_empty() || id.is_empty() || id.len() > 512 {
-            return Err(invalid());
+            return Err(Box::new(invalid()));
         }
-        let id = native_stream_id(network, id).map_err(|_| invalid())?;
+        let id = native_stream_id(network, id).map_err(|_| Box::new(invalid()))?;
         let key = Arc::new((network.to_owned(), id.into_owned()));
         if !keys.contains(&key) {
             keys.push(key);
         }
         if keys.len() > MAX_STREAMS {
-            return Err(error(
+            return Err(Box::new(error(
                 StatusCode::BAD_REQUEST,
                 "too_many_streams",
                 "at most 8 streams per subscription",
-            ));
+            )));
         }
     }
     Ok(keys.into())
@@ -210,7 +210,7 @@ async fn events(
     }
     let streams = match parse_streams(query.get("streams").map(String::as_str)) {
         Ok(streams) => streams,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let Some(slot) = feed.register(streams.clone()) else {
         let mut response = error(
@@ -253,10 +253,9 @@ async fn events(
         )
         .into_response();
     // Ask reverse proxies not to buffer the stream.
-    response.headers_mut().insert(
-        "x-accel-buffering",
-        header::HeaderValue::from_static("no"),
-    );
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", header::HeaderValue::from_static("no"));
     response
 }
 

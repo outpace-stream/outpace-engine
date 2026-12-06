@@ -240,8 +240,10 @@ pub(super) async fn status_body(
         }
         // Retirement records a session's end under the map lock, so a missed session whose
         // record was not there before the lookup has one now.
-        None => match attempt.or_else(|| manager.start_status(network, id)) {
-            Some(attempt) => Some(json!({
+        None => attempt
+            .or_else(|| manager.start_status(network, id))
+            .map(|attempt| {
+                json!({
                 "network": network,
                 "id": native_public_stream_id(network, id),
                 "phase": attempt.phase().as_str(),
@@ -256,9 +258,8 @@ pub(super) async fn status_body(
                 "download_bps": 0,
                 "upload_bps": 0,
                 "outputs": [],
-            })),
-            None => None,
-        },
+                })
+            }),
     }
 }
 

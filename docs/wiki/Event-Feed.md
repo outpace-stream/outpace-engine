@@ -1,0 +1,172 @@
+# Event Feed
+
+`GET /events` is a live feed of what the engine is doing, as
+[Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html). It is
+meant for dashboards and monitoring tools that would otherwise poll `/engine`, `/streams` and
+each stream's `/status` and `/peers`. The [Dashboard](Dashboard) holds one subscription per
+engine and passes it on to browsers. It's available in `edge`, not yet in a numbered release.
+
+The feed needs no setting, never starts a stream, and costs nothing while nobody is subscribed:
+no snapshot is built and no event is prepared until the first subscriber connects.
+
+## Subscribing
+
+```bash
+curl -N http://127.0.0.1:6878/events
+curl -N 'http://127.0.0.1:6878/events?streams=ace:0123456789abcdef0123456789abcdef01234567'
+```
+
+`streams` names up to **8** streams whose detail you want, as comma-separated
+`<network>:<id>` pairs. The id takes the same forms as the playback URL (a bare content id,
+`cid:`, `ih:` or `key:`). Duplicates count once.
+
+| Response | When |
+| --- | --- |
+| `200 text/event-stream` | Subscribed. |
+| `400` with `{"error": {"code": "invalid_stream"}}` | An entry isn't `<network>:<id>`, or its id is malformed. |
+| `400` with `{"error": {"code": "too_many_streams"}}` | More than 8 streams. |
+| `503` with `{"error": {"code": "capacity"}}` and `Retry-After: 5` | 32 subscribers are already connected. |
+| `503` with `{"error": {"code": "shutting_down"}}` | The engine is stopping. |
+
+Like every route, `/events` sits behind the [allowed host names](Configuration#allowed-host-names)
+check. It's read-only, so no cross-site check applies.
+
+## Message format
+
+Every message has an `event:` line naming its type, a `data:` line with a JSON object, and an
+`id:` line:
+
+```text
+id: 42
+event: stream_started
+data: {"network":"ace","id":"cid:0123456789abcdef0123456789abcdef01234567"}
+
+```
+
+- **Ids** come from one engine-wide counter. They increase, but one subscriber does not see every
+  number. There is no replay: a client that reconnects (with or without `Last-Event-ID`) starts
+  again from a fresh `hello` and `snapshot`.
+- **Retry.** The first message carries `retry: 3000`, so browsers wait 3 seconds before
+  reconnecting.
+- **Heartbeat.** After 15 seconds without any message the engine sends a `: keep-alive` comment.
+  With snapshots every second it rarely needs to.
+- **Slow clients.** Each subscriber has a queue of 64 messages. A client that falls that far
+  behind gets a final `event: lagged` (data `{"reason": "slow_consumer"}`) and the engine stops
+  sending to it, so a stalled client never holds engine memory beyond that queue. Reconnect to
+  continue.
+- When the engine shuts down, every feed ends.
+
+## Messages
+
+### `hello`
+
+Sent first, once:
+
+```json
+{"interval_ms": 1000, "heartbeat_ms": 15000, "max_streams": 8,
+ "streams": [{"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567"}]}
+```
+
+`streams` echoes the streams you named, with ids normalized as the routes spell them.
+
+### `snapshot`
+
+Sent right after `hello`, then once per second:
+
+```json
+{"engine": {"active_sessions": 1, "viewers": 2, "occupied_sessions": 1, "max_sessions": null,
+            "peers": 6, "download_bps": 2450000, "upload_bps": 800000},
+ "streams": [{"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567",
+              "clients": 2,
+              "client_list": [{"address": "192.168.1.20", "since": 1763100000, "output": "ts"},
+                              {"address": "192.168.1.30", "since": 1763100042, "output": "cast"}],
+              "metadata": {"title": "My Channel", "bitrate": 2450000, "categories": ["other"]},
+              "phase": "playing", "stalled": false, "idle_ms": 40, "peers": 6,
+              "download_bps": 2450000, "upload_bps": 800000, "outputs": ["ts", "cast"]}]}
+```
+
+`engine` has the session fields of [`GET /engine`](Support-Sources-and-Operations#engine-summary)
+(`max_sessions` is `null` when unlimited) plus totals over all streams. Each `streams` entry is a
+[`GET /streams`](Playing-Streams#who-is-watching) entry plus `phase`, `stalled`, `idle_ms`,
+`peers`, `download_bps`, `upload_bps` and `outputs`, with the meanings they have on the
+[status route](Playing-Streams#watching-a-streams-status). Rates are bits per second.
+
+### `stream`
+
+Sent right after the first `snapshot`, then once per second, for each stream you named:
+
+```json
+{"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567",
+ "status": {"phase": "playing", "peers": 6, "download_bps": 2450000, "...": "..."},
+ "peers": [{"address": "192.0.2.9:8621", "direction": "out", "source": "pex", "...": "..."}]}
+```
+
+`status` is exactly the body of
+[`GET /streams/<network>/<id>/status`](Playing-Streams#watching-a-streams-status), or `null`
+where that route answers `404`. `peers` is the `peers` list of
+[`GET /streams/<network>/<id>/peers`](Playing-Streams#connected-peers), empty while the stream
+isn't running. In [private peer mode](Private-Peer-Mode) every `address` is `null`.
+
+### Stream events
+
+Sent to every subscriber, whichever streams it named. All carry `network` and `id`.
+
+| Event | Extra fields | When |
+| --- | --- | --- |
+| `stream_started` | none | A stream's session started (a player, `POST`, cast, support source or the CLI started it). |
+| `stream_stopped` | `reason`: `stopped`, `idle`, `source_ended` or `failed`; `error`: `{"code", "message"}` when `failed`, else `null` | The session ended. The reasons match the status route's [end record](Playing-Streams#after-a-stream-ends). |
+| `stream_phase` | `phase`, `previous` | The stream's [phase](Playing-Streams#start-phase) changed, for example `connecting` to `buffering` to `playing`. |
+| `stream_stalled` | `idle_ms` | A playing stream sent no media for 10 seconds (`stalled` became `true`). |
+| `stream_recovered` | none | Media flows again after a stall. |
+| `upstream_reconnect` | `count` (new reconnects), `total` | The stream rebuilt its upstream connections (the `recovery.upstream_reconnects` counter rose). |
+
+```json
+{"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567",
+ "reason": "idle", "error": null}
+```
+
+### Peer events
+
+Sent only to subscribers that named the stream.
+
+| Event | Extra fields |
+| --- | --- |
+| `peer_joined` | `peer`: one row of the `/peers` route |
+| `peer_dropped` | `address`: the peer's address, `null` in private peer mode |
+
+```json
+{"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567",
+ "address": "192.0.2.9:8621"}
+```
+
+## Timing and limits
+
+`stream_started` and `stream_stopped` are sent the moment the session starts or ends. The other
+events are found by comparing each one-second snapshot with the previous one, so they arrive
+within about a second, and a change that is undone within one second (a peer that connects and
+drops right away) isn't reported. Nothing is compared before the first subscriber connects, and
+the first snapshot after that only sets the starting point: a stream or peer that is already
+there shows up in the snapshot, not as an event.
+
+| Limit | Value |
+| --- | --- |
+| Snapshot interval | 1 second |
+| Heartbeat | 15 seconds of silence |
+| Subscribers | 32 |
+| Streams per subscriber | 8 |
+| Queued messages per subscriber | 64 |
+
+These are fixed; there is no setting for them.
+
+**The feed shows viewer and peer addresses to anyone who can reach the API**, like `/streams` and
+`/peers` do. Keep `OUTPACE_BIND` on a trusted interface (the default is loopback), as
+[Deployment](Deployment) recommends.
+
+## Example: reading the feed in a browser
+
+```js
+const feed = new EventSource("/events?streams=ace:0123456789abcdef0123456789abcdef01234567");
+feed.addEventListener("snapshot", (e) => render(JSON.parse(e.data)));
+feed.addEventListener("stream_stopped", (e) => log(JSON.parse(e.data)));
+feed.addEventListener("lagged", () => feed.close());
+```
