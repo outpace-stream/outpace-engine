@@ -436,6 +436,7 @@ returns, plus its state:
       "key_name": null,
       "state": "ingesting",
       "ingest": "pull",
+      "ingesting_ms": 3600000,
       "source": {"state": "streaming", "attempts": 1, "last_error": null, "retry_in_ms": null},
       "catalog": "pending",
       "peers": 3,
@@ -452,6 +453,7 @@ returns, plus its state:
 | --- | --- |
 | `state` | `ingesting` while a producer is attached, `idle` otherwise (the identity exists but nothing feeds it). A pull source keeps its producer while it waits to retry, so check `source.state` to tell whether data is actually arriving. |
 | `ingest` | The active producer: `http_put`, `rtmp`, `srt` or `pull`, or `null` when idle. |
+| `ingesting_ms` | How long the active producer has been attached, in milliseconds, or `null` when idle. A producer that reconnects starts over from zero. A pull source counts from when it was attached, through any upstream retries. |
 | `source` | The pull source's status, exactly as `GET /broadcast/<name>/source` reports it, or `null` without one. The source URL, its host and any credentials are never shown. |
 | `catalog` | `off` (not registering), `pending` (registration chosen, waiting to announce or in progress), `registered` (`catalog_content_id` is set) or `disabled` ([private peer mode](Private-Peer-Mode)). |
 | `catalog_content_id`, `key_name` | As in the `PUT /broadcast/<name>` answer: `null` until registered, or without a `key:` name. |

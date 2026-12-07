@@ -954,6 +954,7 @@ async fn list702_lists_each_broadcast_with_its_ingest_and_redacted_source() {
             "key_name": null,
             "state": "idle",
             "ingest": null,
+            "ingesting_ms": null,
             "source": null,
             "catalog": "off",
             "peers": 0,
@@ -968,9 +969,13 @@ async fn list702_lists_each_broadcast_with_its_ingest_and_redacted_source() {
     assert_eq!(summary("c-rtmp")["ingest"], "rtmp");
     assert_eq!(summary("e-ended")["state"], "idle");
     assert_eq!(summary("e-ended")["ingest"], Value::Null);
+    assert_eq!(summary("e-ended")["ingesting_ms"], Value::Null);
+    assert!(summary("b-put")["ingesting_ms"].is_u64());
+    assert!(summary("c-rtmp")["ingesting_ms"].is_u64());
     let pull = summary("d-pull");
     assert_eq!(pull["state"], "ingesting");
     assert_eq!(pull["ingest"], "pull");
+    assert!(pull["ingesting_ms"].is_u64());
     // The source object is exactly what `GET /broadcast/{name}/source` reports.
     let source = response_json(
         app.clone()
