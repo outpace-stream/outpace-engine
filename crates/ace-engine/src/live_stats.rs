@@ -76,6 +76,9 @@ pub(crate) struct LiveMetrics {
     uploaded: Arc<AtomicU64>,
     peers: Arc<AtomicU32>,
     peers_served: Arc<AtomicU32>,
+    /// `recovery.upstream_reconnects`, also kept here so the stream log reads it without
+    /// taking `measured`.
+    upstream_reconnects: AtomicU64,
     /// The pool's connected upstreams; its lock is never held while `measured` is taken.
     peer_table: PeerTable,
     /// The pool's piece window, built by the pool actor only when a reader asks (#705).
@@ -105,6 +108,7 @@ impl LiveMetrics {
             uploaded,
             peers,
             peers_served,
+            upstream_reconnects: AtomicU64::new(0),
             peer_table: PeerTable::new(),
             piece_window: PieceWindowCell::new(),
             measured,
@@ -190,6 +194,9 @@ fn window_share(peer: &PeerSnapshot, (pos, last): (u64, u64)) -> f64 {
 impl ace_swarm::live_session::LiveObserver for LiveMetrics {
     fn recovery_event(&self, event: ace_swarm::live_session::RecoveryEvent) {
         use ace_swarm::live_session::RecoveryEvent;
+        if matches!(event, RecoveryEvent::UpstreamReconnect) {
+            self.upstream_reconnects.fetch_add(1, Ordering::Relaxed);
+        }
         let mut measured = self.measured.lock().unwrap();
         let counter = match event {
             RecoveryEvent::UpstreamReconnect => &mut measured.recovery.upstream_reconnects,
@@ -274,6 +281,17 @@ impl StatsReader for LiveMetrics {
 
     fn peers(&self) -> Vec<PeerStatsRow> {
         self.peer_rows()
+    }
+
+    fn log_counters(&self) -> (u32, u64) {
+        (
+            self.peers.load(Ordering::Relaxed),
+            self.upstream_reconnects.load(Ordering::Relaxed),
+        )
+    }
+
+    fn drain_peer_changes(&self, out: &mut ace_swarm::live_session::PeerChanges) {
+        self.peer_table.drain_changes(out);
     }
 
     fn piece_window(&self) -> Option<PieceWindowCell> {

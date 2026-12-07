@@ -311,6 +311,57 @@ pub(super) async fn stream_peers(
     .into_response()
 }
 
+/// `GET /streams/{network}/{id}/log`: the stream's bounded event log (#706), oldest first,
+/// with `?since=<seq>` for the entries after one already read. A running session serves its
+/// log; a stopped one serves the log it left for as long as that log is retained, whether or
+/// not `/status` still reports its end; a start with no session yet serves an empty log. 404
+/// when there is neither a log, a session nor a start.
+pub(super) async fn stream_log(
+    State(s): State<AppState>,
+    Path((network, id)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let id = match native_stream_id(&network, &id) {
+        Ok(id) => id,
+        Err(reason) => return (StatusCode::BAD_REQUEST, reason).into_response(),
+    };
+    let since = match query.get("since").map(|since| since.parse::<u64>()) {
+        None => 0,
+        Some(Ok(since)) => since,
+        Some(Err(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "since takes a log seq (an integer)",
+            )
+                .into_response()
+        }
+    };
+    // A retained log is served on its own: the start record behind `/status` can be evicted
+    // before the log's retention ends. Otherwise the same lookup order as the status and
+    // peers routes.
+    let log = s.manager.stream_log(&network, &id, since);
+    if log.is_none() {
+        let attempt = s.manager.start_status(&network, &id);
+        let known = s.manager.get(&network, &id).await.is_some()
+            || attempt
+                .or_else(|| s.manager.start_status(&network, &id))
+                .is_some();
+        if !known {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    }
+    Json(json!({
+        "network": network,
+        "id": native_public_stream_id(&network, &id),
+        "capacity": crate::stream_log::LOG_CAPACITY,
+        "running": log.as_ref().is_some_and(|log| log.running),
+        "last_seq": log.as_ref().map_or(0, |log| log.last_seq),
+        "truncated": log.as_ref().is_some_and(|log| log.truncated),
+        "entries": log.as_ref().map_or_else(Vec::new, |log| log.entries_json()),
+    }))
+    .into_response()
+}
+
 /// A piece-window snapshot younger than this is served without asking the pool again.
 const PIECE_WINDOW_FRESH: Duration = Duration::from_millis(250);
 /// How long a request waits for the pool actor to build a new snapshot.
@@ -420,48 +471,14 @@ pub(super) fn peer_json(row: &crate::provider::PeerStatsRow) -> serde_json::Valu
     })
 }
 
-/// A playing session whose source is still open but has published nothing for
-/// [`OUTPUT_STALL_AFTER`] (for example when every upstream peer is gone).
-pub(super) fn output_stalled(phase: StartPhase, idle: Option<Duration>) -> bool {
-    phase == StartPhase::Playing && idle.is_some_and(|idle| idle >= OUTPUT_STALL_AFTER)
-}
+pub(super) use crate::stream_log::output_stalled;
 
-/// Phase of a running session: `failed` when audio normalization failed, `ended` once its
-/// source stopped producing (it leaves the manager shortly after), `playing` once media has left
-/// the session, `buffering` while connected peers have not produced output yet, `connecting`
-/// before any peer connects. A normalization failure after output started reports `playing`
-/// until the source ends.
+/// Phase of a running session (see [`crate::stream_log::session_phase`]).
 pub(super) fn session_phase(
     session: &StreamSession,
     stats: &crate::provider::SourceStats,
 ) -> (StartPhase, Option<StartError>) {
-    let failure = session
-        .playback_state()
-        .and_then(|state| match state.snapshot().phase {
-            crate::audio_normalize::PlaybackPhase::Failed(reason) => Some(reason),
-            _ => None,
-        });
-    let source_ended = session.source_ended();
-    if let Some(reason) = failure {
-        if source_ended || !session.output_started() {
-            return (
-                StartPhase::Failed,
-                Some(StartError::from_normalization(reason)),
-            );
-        }
-    }
-    if source_ended {
-        return (StartPhase::Ended, None);
-    }
-    if session.output_started() {
-        return (StartPhase::Playing, None);
-    }
-    let phase = if stats.peers > 0 {
-        StartPhase::Buffering
-    } else {
-        StartPhase::Connecting
-    };
-    (phase, None)
+    crate::stream_log::session_phase(session, stats.peers)
 }
 
 /// `GET /streams/{network}/{id}/seg/{n}.ts` — a retained HLS segment.
@@ -931,6 +948,7 @@ fn live_lag_json(position: Option<&crate::provider::LivePositionStats>) -> serde
 #[cfg(test)]
 mod liveness_tests {
     use super::*;
+    use crate::start_status::OUTPUT_STALL_AFTER;
 
     #[test]
     fn only_a_playing_session_quiet_for_the_threshold_is_stalled() {

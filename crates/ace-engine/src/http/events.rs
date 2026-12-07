@@ -44,7 +44,7 @@ use super::streams::{
 use crate::events::{Batch, Scope, StreamKey};
 use crate::hex_id::native_public_stream_id;
 use crate::manager::StreamManager;
-use crate::start_status::StartPhase;
+use crate::stream_log::{stream_changes, StreamState};
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -81,8 +81,9 @@ pub const SUBSCRIBER_QUEUE: usize = 64;
 /// gets `lagged` and is dropped.
 pub const LAG_DEADLINE: Duration = Duration::from_secs(3);
 /// Peer joins and drops of one stream in one tick sent as separate events; more become one
-/// `peers_changed` summary (the `stream` message carries the full list).
-pub const PEER_EVENT_LIMIT: usize = 16;
+/// `peers_changed` summary (the `stream` message carries the full list). The stream log's
+/// limit, so the log and the feed summarize the same bursts.
+pub const PEER_EVENT_LIMIT: usize = crate::stream_log::PEER_EVENT_LIMIT;
 
 type Streams = Arc<[Arc<StreamKey>]>;
 
@@ -598,15 +599,6 @@ fn stream_event(key: &StreamKey, fields: Value) -> Value {
     value
 }
 
-/// What the diff compares between ticks for one running session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StreamState {
-    phase: StartPhase,
-    stalled: bool,
-    idle_ms: Option<u64>,
-    upstream_reconnects: u64,
-}
-
 /// One connected peer of a stream a subscriber named.
 struct PeerRow {
     key: u64,
@@ -814,7 +806,7 @@ impl Diff {
                 .get(key)
                 .filter(|(before, _)| self.primed && before == session)
             {
-                stream_changes(key, before, now, &mut events);
+                feed_changes(key, before, now, &mut events);
             }
             streams.insert(key.clone(), (session.clone(), *now));
         }
@@ -874,52 +866,29 @@ impl Diff {
     }
 }
 
-fn stream_changes(
+/// The feed messages for what changed between two ticks of one session: the stream log's
+/// events (#706), with the same fields, under the stream's reference.
+fn feed_changes(
     key: &StreamKey,
     before: &StreamState,
     now: &StreamState,
     events: &mut Vec<(&'static str, Scope, Value)>,
 ) {
-    if before.phase != now.phase {
+    stream_changes(before, now, |event| {
+        let mut fields = serde_json::Map::new();
+        event.fields(&mut fields);
         events.push((
-            "stream_phase",
+            event.kind(),
             Scope::All,
-            stream_event(
-                key,
-                json!({ "phase": now.phase.as_str(), "previous": before.phase.as_str() }),
-            ),
+            stream_event(key, Value::Object(fields)),
         ));
-    }
-    match (before.stalled, now.stalled) {
-        (false, true) => events.push((
-            "stream_stalled",
-            Scope::All,
-            stream_event(key, json!({ "idle_ms": now.idle_ms })),
-        )),
-        // Only media flowing again is a recovery: a stalled stream that ends is not.
-        (true, false) if now.phase == StartPhase::Playing => {
-            events.push(("stream_recovered", Scope::All, stream_ref(key)))
-        }
-        _ => {}
-    }
-    if now.upstream_reconnects > before.upstream_reconnects {
-        events.push((
-            "upstream_reconnect",
-            Scope::All,
-            stream_event(
-                key,
-                json!({
-                    "count": now.upstream_reconnects - before.upstream_reconnects,
-                    "total": now.upstream_reconnects,
-                }),
-            ),
-        ));
-    }
+    });
 }
 
 #[cfg(test)]
 pub(super) mod test_support {
     use super::*;
+    use crate::start_status::StartPhase;
 
     /// The router with `/events` mounted, and a handle on the feed's internals.
     pub(in crate::http) fn mount_for_test(manager: Arc<StreamManager>) -> (Router, FeedProbe) {

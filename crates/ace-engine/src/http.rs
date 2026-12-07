@@ -7,7 +7,7 @@ use crate::hls::{HlsPackager, HlsStatus};
 use crate::manager::StreamManager;
 use crate::provider::{ProviderError, VodByteSource, VodContent};
 use crate::session::{StreamEvent, StreamSession};
-use crate::start_status::{EndReason, StartError, StartPhase, OUTPUT_STALL_AFTER};
+use crate::start_status::{EndReason, StartError, StartPhase};
 use ace_swarm::listen::SeedRegistry;
 use ace_swarm::resolve::infohash_hex;
 use ace_swarm::types::StreamMetadata;
@@ -424,6 +424,7 @@ pub fn router_with_services(
         .route("/streams/{network}/{id}/status", get(stream_status))
         .route("/streams/{network}/{id}/peers", get(stream_peers))
         .route("/streams/{network}/{id}/pieces", get(stream_pieces))
+        .route("/streams/{network}/{id}/log", get(stream_log))
         .route("/streams/{network}/{id}/seg/{seg}", get(stream_segment))
         .route("/vod/{network}/{id}", get(vod_stream))
         .route("/vod/{network}/{id}/manifest.m3u8", get(vod_manifest))

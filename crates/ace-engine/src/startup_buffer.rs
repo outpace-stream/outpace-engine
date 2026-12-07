@@ -361,6 +361,22 @@ impl StatsReader for StartupStatsReader {
     fn piece_window(&self) -> Option<ace_swarm::live_session::PieceWindowCell> {
         self.inner.as_ref().and_then(|inner| inner.piece_window())
     }
+    fn log_counters(&self) -> (u32, u64) {
+        match &self.inner {
+            Some(inner) => inner.log_counters(),
+            None => {
+                let stats = self.snapshot();
+                let reconnects = stats.recovery.map_or(0, |r| r.upstream_reconnects);
+                (stats.peers, reconnects)
+            }
+        }
+    }
+    fn drain_peer_changes(&self, out: &mut ace_swarm::live_session::PeerChanges) {
+        match &self.inner {
+            Some(inner) => inner.drain_peer_changes(out),
+            None => out.clear(),
+        }
+    }
 }
 
 pub struct StartupBufferedSource {
