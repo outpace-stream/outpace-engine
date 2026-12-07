@@ -66,6 +66,9 @@ pub struct SupportTraffic {
 /// The running session a support worker holds, observed without extending its lifetime.
 struct LiveSession {
     session: Weak<StreamSession>,
+    /// The run this session belongs to, so traffic is reported only with its own status.
+    epoch: u64,
+    attempts: u64,
     /// The seed listener's upload rate for this run; a new run starts a new meter.
     seed_upload: RateMeter,
 }
@@ -200,6 +203,8 @@ impl SupportService {
                 .lock()
                 .unwrap()
                 .as_ref()
+                // A run that replaced the one in this status snapshot is not reported with it.
+                .filter(|live| live.epoch == status.epoch && live.attempts == status.attempts)
                 .and_then(|live| live.session.upgrade())
             else {
                 continue;
@@ -436,6 +441,8 @@ async fn run(
                 let session = pin.session().clone();
                 *entry.live.lock().unwrap() = Some(LiveSession {
                     session: Arc::downgrade(&session),
+                    epoch: intent.epoch,
+                    attempts,
                     seed_upload: RateMeter::new(),
                 });
                 let mut completion = session.completion_receiver();

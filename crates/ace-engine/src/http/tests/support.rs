@@ -269,9 +269,8 @@ async fn native_support_reports_traffic_of_running_sources_only() {
         seeds.lease_store(SEED_KEY, || ace_swarm::store::PieceStore::new(4, 4, 1024));
     let coordinator = seeds.coordinator_for(&SEED_KEY, 4).unwrap();
     let (peer, _rx) = coordinator.join();
-    coordinator
-        .track(peer, [192, 0, 2, 30])
-        .fetch_add(2_048, Ordering::Relaxed);
+    let served = coordinator.track(peer, [192, 0, 2, 30]);
+    served.fetch_add(2_048, Ordering::Relaxed);
     let sources = SupportSources::parse(Some(
         r#"{"synthetic":"https://example.invalid/descriptor?token=private-value"}"#,
     ))
@@ -295,6 +294,17 @@ async fn native_support_reports_traffic_of_running_sources_only() {
     assert_eq!(running["peers_served"], 2);
     let encoded = running.to_string();
     assert!(!encoded.contains("example.invalid") && !encoded.contains("private-value"));
+
+    // A later read past the minimum interval counts what the seed listener served since.
+    served.fetch_add(50_000, Ordering::Relaxed);
+    tokio::time::sleep(ace_swarm::traffic::RATE_MIN_INTERVAL + Duration::from_millis(50)).await;
+    let later = support_until(&app, "running").await;
+    assert_eq!(later["uploaded"], 53_048);
+    let rate = later["upload_rate"].as_u64().unwrap();
+    assert!(
+        rate > 40,
+        "upload_rate {rate} includes the seed listener's share"
+    );
 
     service.stop("synthetic").await.unwrap();
     let stopped = support_until(&app, "stopped").await;
