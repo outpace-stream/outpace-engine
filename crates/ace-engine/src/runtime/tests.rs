@@ -50,6 +50,12 @@ fn search_services_environment_is_separate_strict_and_needs_no_key() {
 
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// How a `config_from_env` error names a variable: `path (OUTPACE_NAME)`.
+fn named(name: &str) -> String {
+    let prop = props::by_env(name).unwrap_or_else(|| panic!("{name} is not registered"));
+    format!("{} ({name})", prop.path)
+}
+
 struct CompatEnvRestore([Option<std::ffi::OsString>; 2]);
 
 impl CompatEnvRestore {
@@ -443,13 +449,13 @@ fn allowed_hosts_env_parses_lists_and_rejects_malformed_entries() {
     );
     std::env::set_var("OUTPACE_HOST_CHECK", "secret");
     let error = config_from_env().unwrap_err().to_string();
-    assert!(error.starts_with("OUTPACE_HOST_CHECK"), "{error}");
+    assert!(error.starts_with(&named("OUTPACE_HOST_CHECK")), "{error}");
     assert!(!error.contains("secret"), "{error}");
     std::env::remove_var("OUTPACE_HOST_CHECK");
     for invalid in ["outpace.example.com:443", "http://secret.example"] {
         std::env::set_var(name, invalid);
         let error = config_from_env().unwrap_err().to_string();
-        assert!(error.starts_with(name), "{error}");
+        assert!(error.starts_with(&named(name)), "{error}");
         assert!(!error.contains("secret"), "{error}");
     }
 }
@@ -468,7 +474,7 @@ fn media_cors_origins_env_is_off_by_default_and_rejects_wildcards() {
     for invalid in ["*", "https://secret.example/path", "secret.example"] {
         std::env::set_var(name, invalid);
         let error = config_from_env().unwrap_err().to_string();
-        assert!(error.starts_with(name), "{error}");
+        assert!(error.starts_with(&named(name)), "{error}");
         assert!(!error.contains("secret"), "{error}");
     }
 }
@@ -494,7 +500,10 @@ fn resolvers_env_is_empty_by_default_and_conflicts_with_private_mode() {
     assert!(!format!("{config:?}").contains("synthetic-token"));
     std::env::set_var("OUTPACE_RESOLVERS", "http://resolver.example.invalid");
     let error = config_from_env().unwrap_err().to_string();
-    assert!(error.starts_with("OUTPACE_RESOLVERS entry 1"), "{error}");
+    assert!(
+        error.starts_with(&format!("{} entry 1", named("OUTPACE_RESOLVERS"))),
+        "{error}"
+    );
     assert!(!error.contains("example.invalid"), "{error}");
     std::env::set_var("OUTPACE_RESOLVERS", "https://resolver.example.invalid");
     std::env::set_var("OUTPACE_PRIVATE_PEERS", "127.0.0.1:8621");
@@ -622,7 +631,7 @@ fn catalog_hosts_env_defaults_to_built_ins_and_rejects_malformed_lists() {
     for invalid in ["", "192.0.2.10,", "192.0.2.10:0", "bad_host.example"] {
         std::env::set_var(name, invalid);
         let error = config_from_env().unwrap_err().to_string();
-        assert!(error.starts_with(name), "{error}");
+        assert!(error.starts_with(&named(name)), "{error}");
         assert!(!error.contains("bad_host"), "{error}");
     }
     #[cfg(unix)]
@@ -630,7 +639,10 @@ fn catalog_hosts_env_defaults_to_built_ins_and_rejects_malformed_lists() {
         use std::os::unix::ffi::OsStrExt;
         std::env::set_var(name, std::ffi::OsStr::from_bytes(b"192.0.2.10\xff"));
         let error = config_from_env().unwrap_err().to_string();
-        assert_eq!(error, "OUTPACE_CATALOG_HOSTS must be valid UTF-8");
+        assert_eq!(
+            error,
+            format!("{} must be valid UTF-8", named("OUTPACE_CATALOG_HOSTS"))
+        );
     }
     // Private mode never contacts the catalog; a valid list is not a conflict there.
     std::env::set_var(name, "192.0.2.10");
@@ -1354,7 +1366,7 @@ fn rejects_invalid_live_recovery_relationships() {
     std::env::remove_var("OUTPACE_REQUEST_TIMEOUT_MS");
     std::env::remove_var("OUTPACE_STALE_UPSTREAM_TIMEOUT_MS");
     assert!(
-        err.contains("OUTPACE_REQUEST_TIMEOUT_MS must be < OUTPACE_STALE_UPSTREAM_TIMEOUT_MS"),
+        err.contains("stream.recovery.request_timeout_ms (OUTPACE_REQUEST_TIMEOUT_MS) must be < stream.recovery.stale_upstream_timeout_ms (OUTPACE_STALE_UPSTREAM_TIMEOUT_MS)"),
         "unexpected error: {err}"
     );
 }
@@ -1817,28 +1829,34 @@ fn utf8_value_separates_missing_from_non_unicode() {
 
 #[cfg(unix)]
 #[test]
-fn env_override_rejects_non_utf8_and_keeps_parser_errors() {
+fn env_override_rejects_non_utf8_and_names_the_variable_in_parser_errors() {
     use std::os::unix::ffi::OsStrExt;
     const NAME: &str = "OUTPACE_SEED_TTL_SECS";
+    let prop = &props::STORE_SEED_TTL_SECS;
     let _lock = ENV_LOCK.lock().unwrap();
     let _restore = EnvRestore::clear(&[NAME]);
 
     let mut slot = 7u64;
-    env_override(&mut slot, NAME).unwrap();
+    env_override(&mut slot, prop).unwrap();
     assert_eq!(slot, 7, "unset keeps the default");
 
     std::env::set_var(NAME, std::ffi::OsStr::from_bytes(b"9\xff"));
-    let error = env_override(&mut slot, NAME).unwrap_err().to_string();
+    let error = env_override(&mut slot, prop).unwrap_err().to_string();
     assert_eq!(error, "OUTPACE_SEED_TTL_SECS must be valid UTF-8");
     assert_eq!(slot, 7, "a rejected value leaves the slot untouched");
 
     std::env::set_var(NAME, "42");
-    env_override(&mut slot, NAME).unwrap();
+    env_override(&mut slot, prop).unwrap();
     assert_eq!(slot, 42);
 
     std::env::set_var(NAME, "nope");
-    let error = env_override(&mut slot, NAME).unwrap_err().to_string();
-    assert_eq!(error, "nope".parse::<u64>().unwrap_err().to_string());
+    let error = env_override(&mut slot, prop).unwrap_err().to_string();
+    let parser = "nope".parse::<u64>().unwrap_err().to_string();
+    assert_eq!(error, format!("OUTPACE_SEED_TTL_SECS: {parser}"));
+    assert_eq!(
+        props::annotate_env_error(error.into()).to_string(),
+        format!("store.seed.ttl_secs (OUTPACE_SEED_TTL_SECS): {parser}")
+    );
     assert_eq!(slot, 42, "a parse failure leaves the slot untouched");
 }
 
@@ -1868,7 +1886,10 @@ fn non_path_variables_reject_non_utf8() {
         std::env::set_var(name, std::ffi::OsStr::from_bytes(b"1\xff"));
         match config_from_env() {
             Ok(_) => panic!("{name}: a non-UTF-8 value was ignored"),
-            Err(error) => assert_eq!(error.to_string(), format!("{name} must be valid UTF-8")),
+            Err(error) => assert_eq!(
+                error.to_string(),
+                format!("{} must be valid UTF-8", named(name))
+            ),
         }
         std::env::remove_var(name);
     }
