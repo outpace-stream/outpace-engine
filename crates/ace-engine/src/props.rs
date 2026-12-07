@@ -12,6 +12,7 @@
 //! registry and the layers for `outpace config`. The apply classes are metadata for the later
 //! steps (HTTP API, reload); nothing reads them at runtime yet.
 
+pub mod api;
 pub mod layers;
 pub mod report;
 

@@ -619,7 +619,15 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
     if key_name || key_label.is_some() {
         crate::cli::apply_key_name_flags(&mut config, &name, key_label)?;
     }
+    let hosts_before = config.allowed_hosts.clone();
     allow_public_host(&mut config, public_host.as_deref())?;
+    if config.allowed_hosts != hosts_before {
+        // The design files `--public-host` under the `cli` layer, so `GET /properties`
+        // reports the list the Host guard really uses and where it came from.
+        let prop = &crate::props::HTTP_ALLOWED_HOSTS;
+        let entries = Vec::<String>::from(config.allowed_hosts.clone());
+        crate::props::layers::record_cli(prop, crate::props::layers::list_setting(prop, &entries));
+    }
     let peers = crate::runtime::bootstrap_peers_from_env();
     let runtime = crate::runtime::build_runtime(config, peers).await?;
     let bc = match crate::runtime::mint_broadcast(&runtime, &name).await {

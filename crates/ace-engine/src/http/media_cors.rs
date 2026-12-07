@@ -178,7 +178,7 @@ fn normalize_origin(entry: &str) -> Option<String> {
 
 /// Whether `path` is one of the native media routes listed in the module docs. Pure, so the
 /// classification is tested against the router's route table without serving anything.
-fn is_media_path(path: &str) -> bool {
+pub(crate) fn is_media_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix('/') else {
         return false;
     };

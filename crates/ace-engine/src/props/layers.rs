@@ -742,6 +742,48 @@ fn convert(prop: &Prop, item: &Item) -> Result<(Option<OsString>, String), &'sta
     }
 }
 
+/// A [`Setting::display`] (or [`env_toml`]) value as JSON, for the HTTP API. `None` for the
+/// `(set)` placeholder of a secret and for text that is not one TOML value.
+pub fn display_json(display: &str) -> Option<serde_json::Value> {
+    let document = toml_edit::Document::parse(format!("v = {display}")).ok()?;
+    to_json(document.as_table().get("v")?)
+}
+
+/// Give `prop` a command-line value after startup, when a command-line flag other than
+/// `--set` changed it (`outpace broadcast --public-host` adds to `http.allowed_hosts`). Only
+/// the installed record changes, for reports such as `GET /properties`; the environment
+/// overlay is left alone because the configuration is already read.
+pub fn record_cli(prop: &'static Prop, setting: Setting) {
+    let mut installed = INSTALLED
+        .write()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let mut layers = installed.as_deref().cloned().unwrap_or_default();
+    layers.cli.insert(prop.path, setting);
+    *installed = Some(Arc::new(layers));
+}
+
+/// A list value as a command-line [`Setting`], with a secret's display hidden.
+pub fn list_setting(prop: &Prop, entries: &[String]) -> Setting {
+    let display = if prop.flags.secret() {
+        "(set)".to_owned()
+    } else {
+        format!(
+            "[{}]",
+            entries
+                .iter()
+                .map(|entry| quoted(entry))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    Setting {
+        raw: Some(entries.join(",").into()),
+        display,
+        line: None,
+        origin: None,
+    }
+}
+
 /// A TOML item as JSON, for the map-valued properties, whose environment form is JSON.
 /// Date-times have no JSON form and are refused.
 fn to_json(item: &Item) -> Option<serde_json::Value> {

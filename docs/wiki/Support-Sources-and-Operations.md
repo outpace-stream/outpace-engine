@@ -76,6 +76,7 @@ None of these start a stream. Use them for monitoring, never a playback URL.
 | `GET /healthz` | `ok` while the HTTP server runs. Liveness only: it doesn't prove peers or media. | all |
 | `GET /engine` | Version, build, uptime, memory, session occupancy, enabled features, a read-only config summary and live network state (inbound listener, port mapping, DHT) as JSON. See [Engine summary](#engine-summary). Not in 1.5.1 and earlier. | all |
 | `GET /networks` | Provider networks, normally `{"networks":["ace"]}`. | all |
+| `GET /properties` | Every [property](Properties#reading-properties-over-http): its value and where it comes from, optionally with metadata and every layer. Secrets show only whether they are set. Also `GET /properties/<path>` and `GET /properties/defaults`. | edge |
 | `GET /streams` | Active streams with their viewer count and metadata. | all |
 | `GET /streams/ace/<id>/status` | One stream: start `phase` and `error`, peers, bitrate, server buffer, upload, recovery counters, session occupancy, where the descriptor came from (`resolution`, see [Playing Streams](Playing-Streams)), and `network_path` (`direct` or `proxy`, see [Outbound Proxy](Outbound-Proxy#checking-which-path-is-in-use)). While starting, or shortly after a failed start, only `phase`, `error`, `clients`, `client_list`, `peers` and `network_path`. `404` when neither running nor recently started. | all |
 | `GET /events` | Live event feed (Server-Sent Events): engine totals and the stream list every second, status and peers of streams you name, and events such as stream started, stopped, stalled and peer joined. See [Event Feed](Event-Feed). | edge |
@@ -149,7 +150,8 @@ network. It always answers `200`.
     "dht": {"enabled": true, "disabled_reason": null, "cached_nodes": 12, "bootstrap": "ok",
             "lookups_started": 40, "lookups_in_flight": 1,
             "last_response_unix": 1764900000, "last_success_unix": 1764899990}
-  }
+  },
+  "properties": {"revision": 0, "pending": {"reload": [], "restart": []}}
 }
 ```
 
@@ -172,6 +174,7 @@ The counters above are examples; the config values are the defaults.
 | `network.inbound` | `{"enabled": false}` when inbound serving is off. Otherwise the `bound` listener address, whether its accept loop is `accepting`, whether the port is `advertised` (`false` while an [outbound proxy](Outbound-Proxy) carries traffic), `accepted_total` inbound connections since startup, `reachable` (at least one peer has dialled in), the public IP peers report seeing us at (`observed_ip`, with how many reports agree out of `observed_total`) and `cross_check` against the mapped external IP: `match`, `mismatch` (likely double NAT or CGNAT) or `skipped`. |
 | `network.port_mapping` | `{"enabled": false, "state": "disabled"}` unless UPnP or NAT-PMP mapping runs. Otherwise the configured `backend`, the `state`, the `protocol` in use, `external_ip`, `external_port`, `lease_seconds`, `last_refresh_unix`, `expires_unix` and `last_error`. See [NAT and Port Mapping](NAT-and-Port-Mapping#checking-the-mapping-from-the-api). |
 | `network.dht` | Mainline DHT activity: `enabled`, `disabled_reason` (`private` or `proxy`), `cached_nodes`, `bootstrap`, `lookups_started`, `lookups_in_flight` and the Unix times of the last answer (`last_response_unix`) and of the last answer that carried peers or a key-name record (`last_success_unix`), `null` until one arrives. See [NAT and Port Mapping](NAT-and-Port-Mapping#dht-state). |
+| `properties` | (edge) The properties `revision` and the `pending` lists of [properties](Properties#reading-properties-over-http) waiting for a reload or restart. Always `{"revision": 0, "pending": {"reload": [], "restart": []}}` until properties can change while the engine runs. |
 
 The summary never contains a secret or a file path: no proxy URL or credentials, resolver or relay
 tokens, SRT passphrase or its file, AceStream identity ids, support-source or broadcast-source
