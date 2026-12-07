@@ -886,6 +886,37 @@ async fn peers742_lists_served_peers_and_counts_them() {
 }
 
 #[tokio::test]
+async fn traffic744_lists_ingested_and_uploaded_bytes() {
+    let st = broadcast_state();
+    let bs = st.broadcasts.clone().unwrap();
+    let b = bs.mint("traffic").await.unwrap();
+    b.traffic.add_ingested(9_400);
+    // Served under both keys; one connection has already left, and its bytes still count.
+    let by_infohash = bs.seed_registry.coordinator_for(&b.infohash, 4).unwrap();
+    let by_content_id = bs.seed_registry.coordinator_for(&b.content_id, 4).unwrap();
+    let (gone, _rx1) = by_infohash.join();
+    by_infohash
+        .track(gone, [192, 0, 2, 20])
+        .fetch_add(2_048, std::sync::atomic::Ordering::Relaxed);
+    by_infohash.leave(gone);
+    let (here, _rx2) = by_content_id.join();
+    by_content_id
+        .track(here, [192, 0, 2, 21])
+        .fetch_add(1_000, std::sync::atomic::Ordering::Relaxed);
+    let app = router(st);
+
+    let item = response_json(send_get(&app, "/broadcasts").await).await["broadcasts"][0].clone();
+    assert_eq!(item["peers"], 1);
+    assert_eq!(item["ingested"], 9_400);
+    assert_eq!(item["uploaded"], 3_048);
+    // The first read only takes the rate baselines.
+    assert_eq!(item["ingest_rate"], serde_json::Value::Null);
+    assert_eq!(item["upload_rate"], serde_json::Value::Null);
+
+    bs.registry.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn peers742_hides_addresses_in_private_mode() {
     let mut st = broadcast_state();
     if let Some(bs) = st.broadcasts.as_mut() {

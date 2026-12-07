@@ -438,7 +438,11 @@ returns, plus its state:
       "ingest": "pull",
       "source": {"state": "streaming", "attempts": 1, "last_error": null, "retry_in_ms": null},
       "catalog": "pending",
-      "peers": 3
+      "peers": 3,
+      "ingested": 734003200,
+      "ingest_rate": 524288,
+      "uploaded": 1468006400,
+      "upload_rate": 1048576
     }
   ]
 }
@@ -452,6 +456,10 @@ returns, plus its state:
 | `catalog` | `off` (not registering), `pending` (registration chosen, waiting to announce or in progress), `registered` (`catalog_content_id` is set) or `disabled` ([private peer mode](Private-Peer-Mode)). |
 | `catalog_content_id`, `key_name` | As in the `PUT /broadcast/<name>` answer: `null` until registered, or without a `key:` name. |
 | `peers` | How many inbound peers are connected to this daemon for the broadcast (see below). Choked peers and peers not requesting data count too, until they disconnect. |
+| `ingested`, `ingest_rate` | Media bytes received from producers since the daemon loaded the broadcast, and bytes per second. |
+| `uploaded`, `upload_rate` | Media bytes served to peers under the infohash or the content id since the daemon loaded the broadcast, including peers that have since disconnected, and bytes per second. |
+
+Rates are measured by the daemon between samples at least a second apart and shared by everyone reading the route: the first read takes a baseline and reports `null`, a read at least a second after the last sample measures since it, and a sooner read repeats the last rate.
 
 Broadcasts that are being deleted are not listed.
 

@@ -475,12 +475,11 @@ struct CoordState {
     /// What each connection reports through [`ServeCoordinator::served_peers`]; one entry per
     /// registered connection, so it is bounded by inbound admission like `senders`.
     records: StdHashMap<u64, ServedRecord>,
+    /// Media bytes sent to connections that have left, so the coordinator's total survives
+    /// churn (see [`ServeCoordinator::uploaded_total`]).
+    retired: u64,
     tick: u64,
 }
-
-/// The shortest interval an upload rate is measured over; reads closer together reuse the last
-/// rate instead of dividing a few bytes by a few milliseconds.
-const SERVED_RATE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct ServedRecord {
     ip: [u8; 4],
@@ -488,10 +487,8 @@ struct ServedRecord {
     client: crate::live_session::PeerClient,
     /// Media bytes sent to the peer, added by its serve loop without taking the state lock.
     uploaded: Arc<AtomicU64>,
-    /// The last sample's time and byte count (`None` before the first read), and the rate
-    /// measured then.
-    sample: Option<(std::time::Instant, u64)>,
-    rate: Option<u64>,
+    /// Samples of `uploaded`, for the connection's upload rate.
+    meter: crate::traffic::RateMeter,
 }
 
 /// One connection served from a [`ServeCoordinator`]'s key, as read by
@@ -547,8 +544,7 @@ impl ServeCoordinator {
                     connected_at: now,
                     client: Default::default(),
                     uploaded: uploaded.clone(),
-                    sample: None,
-                    rate: None,
+                    meter: crate::traffic::RateMeter::new(),
                 },
             );
         }
@@ -584,18 +580,7 @@ impl ServeCoordinator {
             .iter_mut()
             .map(|(id, record)| {
                 let uploaded = record.uploaded.load(Ordering::Relaxed);
-                match record.sample {
-                    None => record.sample = Some((now, uploaded)),
-                    Some((at, bytes_then)) => {
-                        let elapsed = now.saturating_duration_since(at);
-                        if elapsed >= SERVED_RATE_MIN_INTERVAL {
-                            let bytes = uploaded.saturating_sub(bytes_then);
-                            record.rate =
-                                Some((bytes as f64 / elapsed.as_secs_f64()).round() as u64);
-                            record.sample = Some((now, uploaded));
-                        }
-                    }
-                }
+                let upload_rate = record.meter.read(now, uploaded);
                 let peer = ServedPeer {
                     ip: (record.ip != [0, 0, 0, 0]).then_some(record.ip),
                     connected_at: record.connected_at,
@@ -604,7 +589,7 @@ impl ServeCoordinator {
                     interested: interested.contains(id),
                     unchoked: senders.get(id).is_some_and(|tx| *tx.borrow()),
                     uploaded,
-                    upload_rate: record.rate,
+                    upload_rate,
                 };
                 (*id, peer)
             })
@@ -617,6 +602,15 @@ impl ServeCoordinator {
     /// How many connections are tracked, without measuring rates.
     pub fn served_count(&self) -> usize {
         self.state.lock().unwrap().records.len()
+    }
+
+    /// Media bytes sent from this coordinator's key since it was created: connections that have
+    /// left plus the ones still connected.
+    pub fn uploaded_total(&self) -> u64 {
+        let st = self.state.lock().unwrap();
+        st.records.values().fold(st.retired, |total, record| {
+            total.saturating_add(record.uploaded.load(Ordering::Relaxed))
+        })
     }
 
     /// Report a peer's interest. Recomputes the unchoked set.
@@ -640,7 +634,10 @@ impl ServeCoordinator {
         {
             let mut st = self.state.lock().unwrap();
             st.senders.remove(&peer);
-            st.records.remove(&peer);
+            if let Some(record) = st.records.remove(&peer) {
+                let sent = record.uploaded.load(Ordering::Relaxed);
+                st.retired = st.retired.saturating_add(sent);
+            }
             if let Some(i) = st.interested.iter().position(|&p| p == peer) {
                 st.interested.remove(i);
             }
@@ -1001,8 +998,7 @@ mod tests {
             // Pretend the baseline was taken 2 s ago.
             let mut st = coord.state.lock().unwrap();
             let record = st.records.get_mut(&id).unwrap();
-            let sample = record.sample.as_mut().unwrap();
-            sample.0 -= std::time::Duration::from_secs(2);
+            record.meter.backdate(std::time::Duration::from_secs(2));
         }
         uploaded.fetch_add(10_000, Ordering::Relaxed);
         let rate = coord.served_peers()[0].upload_rate.unwrap();
@@ -1012,6 +1008,29 @@ mod tests {
         );
         // A read right after keeps the last rate.
         assert_eq!(coord.served_peers()[0].upload_rate, Some(rate));
+    }
+
+    #[test]
+    fn uploaded_total_keeps_bytes_of_connections_that_left() {
+        let coord = ServeCoordinator::new(4);
+        let (a, _rx_a) = coord.join();
+        let (b, _rx_b) = coord.join();
+        coord
+            .track(a, [192, 0, 2, 1])
+            .fetch_add(3_000, Ordering::Relaxed);
+        coord
+            .track(b, [192, 0, 2, 2])
+            .fetch_add(500, Ordering::Relaxed);
+        assert_eq!(coord.uploaded_total(), 3_500);
+        coord.leave(a);
+        assert_eq!(
+            coord.uploaded_total(),
+            3_500,
+            "a's bytes are retired, not lost"
+        );
+        coord.leave(b);
+        assert_eq!(coord.served_count(), 0);
+        assert_eq!(coord.uploaded_total(), 3_500);
     }
 
     #[test]
