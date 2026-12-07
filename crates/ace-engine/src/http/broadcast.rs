@@ -43,6 +43,7 @@ pub(super) async fn broadcast_list(State(s): State<AppState>) -> Response {
                 "ingest": b.ingest.map(|kind| kind.code()),
                 "source": b.source,
                 "catalog": b.catalog.code(),
+                "peers": bs.seed_registry.served_count(&[b.infohash, b.content_id]),
             })
         })
         .collect();
@@ -202,6 +203,52 @@ pub(super) async fn broadcast_key_name(
         "error": status.error,
     }))
     .into_response()
+}
+
+/// `GET /broadcast/{name}/peers`: the inbound peers this daemon serves the broadcast to, under
+/// its infohash or content id, oldest first. Addresses are `null` in private peer mode.
+pub(super) async fn broadcast_peers(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Response {
+    let bs = match broadcast_guard(&s, &name) {
+        Ok(bs) => bs,
+        Err(response) => return *response,
+    };
+    let Some(broadcast) = bs.registry.get(&name).await else {
+        return broadcast_error_code(StatusCode::NOT_FOUND, "broadcast_not_found");
+    };
+    let private = bs.peer_policy.is_private();
+    let peers: Vec<_> = bs
+        .seed_registry
+        .served_peers(&[broadcast.infohash, broadcast.content_id])
+        .into_iter()
+        .map(|peer| served_peer_json(&peer, private))
+        .collect();
+    Json(json!({ "name": name, "peers": peers })).into_response()
+}
+
+pub(super) fn served_peer_json(
+    peer: &ace_swarm::seed::ServedPeer,
+    private: bool,
+) -> serde_json::Value {
+    json!({
+        "address": if private {
+            None
+        } else {
+            peer.ip.map(|ip| std::net::Ipv4Addr::from(ip).to_string())
+        },
+        "client": {
+            // Peer-supplied integers can exceed what a JavaScript number holds exactly.
+            "version": peer.client.version.map(|v| v.to_string()),
+            "platform": peer.client.platform.map(|v| v.to_string()),
+        },
+        "peer_interested": peer.interested,
+        "am_choking": !peer.unchoked,
+        "uploaded": peer.uploaded,
+        "upload_rate": peer.upload_rate,
+        "connected_ms": u64::try_from(peer.connected_for.as_millis()).unwrap_or(u64::MAX),
+    })
 }
 
 pub(super) async fn broadcast_delete(

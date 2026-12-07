@@ -956,6 +956,7 @@ async fn list702_lists_each_broadcast_with_its_ingest_and_redacted_source() {
             "ingest": null,
             "source": null,
             "catalog": "off",
+            "peers": 0,
         })
     );
     assert_eq!(summary("b-put")["state"], "ingesting");
