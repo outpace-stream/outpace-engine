@@ -5,7 +5,8 @@
 //! Properties change only at startup until the write path exists, so every entry is built once,
 //! when the router is assembled, from the installed [`Layers`], the environment and the running
 //! [`Config`]. A request only filters the prebuilt entries, clones the parts it asked for and
-//! checks whether the config file changed on disk (one `stat`).
+//! checks whether the config file changed on disk (one `stat`, compared with the stamp taken
+//! when the file was read).
 //!
 //! Secrets follow `outpace config show` (design section 2.4): their value is `null` with
 //! `"set": true|false`, a map-valued secret also lists its keys, and the same applies to every
@@ -58,7 +59,7 @@ pub struct Snapshot {
 struct ConfigFile {
     path: PathBuf,
     exists: bool,
-    /// Length and modification time when the snapshot was built; `None` when absent.
+    /// Length and modification time when the file was read; `None` when absent.
     stamp: Option<(u64, Option<SystemTime>)>,
 }
 
@@ -92,7 +93,7 @@ impl Snapshot {
         let config_file = layers.file.as_ref().map(|file| ConfigFile {
             path: file.path.clone(),
             exists: file.exists,
-            stamp: stamp(&file.path),
+            stamp: file.stamp.map(|stamp| (stamp.len, stamp.modified)),
         });
         let entries = PROPS
             .iter()
@@ -133,12 +134,6 @@ impl Snapshot {
     }
 }
 
-fn stamp(path: &std::path::Path) -> Option<(u64, Option<SystemTime>)> {
-    std::fs::metadata(path)
-        .ok()
-        .map(|metadata| (metadata.len(), metadata.modified().ok()))
-}
-
 impl Entry {
     fn build(
         prop: &'static Prop,
@@ -173,16 +168,20 @@ impl Entry {
                 Source::Env(name) => env_json(prop, env(name)),
                 _ => layers
                     .value(prop, source)
-                    .map_or(JsonValue::Null, setting_json),
+                    .map_or(JsonValue::Null, |setting| setting_json(prop, setting)),
             };
             base.insert("value".into(), value);
         }
         base.insert("source".into(), source.to_string().into());
         base.insert("pending".into(), JsonValue::Null);
 
+        // A secret's `default` and `image` take the redacted read shape, so a client can tell
+        // a value that is set but hidden from one that is not set.
         let mut defaults_entry = Map::new();
         if secret {
-            defaults_entry.insert("default".into(), JsonValue::Null);
+            let mut item = Map::new();
+            redacted(&mut item, prop, false, None);
+            defaults_entry.insert("default".into(), JsonValue::Object(item));
         } else {
             defaults_entry.insert("default".into(), default.0.clone());
         }
@@ -191,9 +190,16 @@ impl Entry {
         }
         if let Some(setting) = layers.value(prop, Source::Image) {
             let image = if secret {
-                JsonValue::Null
+                let mut item = Map::new();
+                redacted(
+                    &mut item,
+                    prop,
+                    is_set(setting.raw.as_ref()),
+                    setting.raw.clone(),
+                );
+                JsonValue::Object(item)
             } else {
-                setting_json(setting)
+                setting_json(prop, setting)
             };
             defaults_entry.insert("image".into(), image);
         }
@@ -228,6 +234,11 @@ fn redacted(out: &mut Map<String, JsonValue>, prop: &Prop, set: bool, raw: Optio
     }
 }
 
+/// Whether a secret layer value counts as set: the engine reads an empty value as unset.
+fn is_set(raw: Option<&OsString>) -> bool {
+    raw.is_some_and(|raw| !raw.is_empty())
+}
+
 /// The names of a map value in its environment (JSON) form. The names are public through
 /// `/broadcasts` and `/support`; the values are not.
 fn map_keys(raw: Option<&OsString>) -> Vec<String> {
@@ -259,14 +270,36 @@ fn scalar_json(value: &Value) -> JsonValue {
     }
 }
 
-fn setting_json(setting: &Setting) -> JsonValue {
-    display_json(&setting.display).unwrap_or(JsonValue::Null)
+fn setting_json(prop: &Prop, setting: &Setting) -> JsonValue {
+    canonical(
+        prop,
+        display_json(&setting.display).unwrap_or(JsonValue::Null),
+    )
 }
 
 /// An environment value, read the way the engine reads it (as `outpace config show` does).
 fn env_json(prop: &Prop, raw: Option<OsString>) -> JsonValue {
     let raw = raw.unwrap_or_default();
-    display_json(&env_toml(prop, &raw.to_string_lossy())).unwrap_or(JsonValue::Null)
+    canonical(
+        prop,
+        display_json(&env_toml(prop, &raw.to_string_lossy())).unwrap_or(JsonValue::Null),
+    )
+}
+
+/// An enum value in its declared spelling: the engine trims and ignores case (`STRICT` runs
+/// as `strict`), so the API reports the value it runs. Anything else is unchanged.
+fn canonical(prop: &Prop, value: JsonValue) -> JsonValue {
+    let Type::Enum(values) = prop.ty else {
+        return value;
+    };
+    match value.as_str().map(str::trim).and_then(|text| {
+        values
+            .iter()
+            .find(|declared| declared.eq_ignore_ascii_case(text))
+    }) {
+        Some(declared) => (*declared).into(),
+        None => value,
+    }
 }
 
 /// Every layer that sets `prop`, lowest first.
@@ -282,7 +315,7 @@ fn layers_json(
         let mut item = Map::new();
         item.insert("source".into(), source.into());
         if secret {
-            redacted(&mut item, prop, true, raw);
+            redacted(&mut item, prop, is_set(raw.as_ref()), raw);
         } else {
             item.insert("value".into(), value);
         }
@@ -302,7 +335,7 @@ fn layers_json(
         if let Some(setting) = layers.value(prop, source) {
             let mut item = entry(
                 source.to_string(),
-                setting_json(setting),
+                setting_json(prop, setting),
                 setting.raw.clone(),
             );
             if let Some(line) = setting.line {
@@ -314,7 +347,15 @@ fn layers_json(
             out.push(JsonValue::Object(item));
         }
     }
-    for name in std::iter::once(prop.env).chain(prop.aliases.iter().copied()) {
+    // Deprecated aliases first, in reverse precedence, then the property's own variable, so the
+    // variable that wins (`layers::env_name`) is the last environment layer.
+    for name in prop
+        .aliases
+        .iter()
+        .rev()
+        .copied()
+        .chain(std::iter::once(prop.env))
+    {
         if let Some(raw) = env(name) {
             let value = if secret {
                 JsonValue::Null
@@ -331,7 +372,7 @@ fn layers_json(
     if let Some(setting) = layers.value(prop, Source::Cli) {
         out.push(JsonValue::Object(entry(
             "cli".to_owned(),
-            setting_json(setting),
+            setting_json(prop, setting),
             setting.raw.clone(),
         )));
     }

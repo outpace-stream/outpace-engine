@@ -74,6 +74,17 @@ pub struct FileLayer {
     /// False when the file does not exist (the layer is then empty).
     pub exists: bool,
     pub values: BTreeMap<&'static str, Setting>,
+    /// The file as it was when it was read; `None` when absent or not read from a file.
+    pub stamp: Option<FileStamp>,
+}
+
+/// A config file's length and modification time when it was read. The modification time is
+/// taken from the open file before reading and the length from the bytes parsed, so an edit
+/// made while the file is read shows as a change rather than being missed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
 }
 
 /// Which config file to read.
@@ -542,9 +553,9 @@ fn quoted(text: &str) -> String {
     serde_json::Value::from(text).to_string()
 }
 
-fn read_layer(path: &Path, what: &str, required: bool) -> Result<FileLayer, LoadError> {
+pub(crate) fn read_layer(path: &Path, what: &str, required: bool) -> Result<FileLayer, LoadError> {
     match std::fs::File::open(path) {
-        Ok(file) => layer_from_reader(path, what, file),
+        Ok(file) => layer_from_file(path, what, file),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {
             Ok(absent_layer(path))
         }
@@ -561,11 +572,30 @@ pub fn absent_layer(path: &Path) -> FileLayer {
         path: path.to_owned(),
         exists: false,
         values: BTreeMap::new(),
+        stamp: None,
     }
 }
 
+/// [`layer_from_reader`] for an open file, stamped with its modification time before reading
+/// and the length of the bytes read. The Windows service opens and checks the file itself.
+pub fn layer_from_file(
+    path: &Path,
+    what: &str,
+    file: std::fs::File,
+) -> Result<FileLayer, LoadError> {
+    let modified = file
+        .metadata()
+        .ok()
+        .and_then(|metadata| metadata.modified().ok());
+    let mut layer = layer_from_reader(path, what, file)?;
+    if let Some(stamp) = &mut layer.stamp {
+        stamp.modified = modified;
+    }
+    Ok(layer)
+}
+
 /// Read and parse a config or defaults file already opened (`what` names it in errors). The
-/// Windows service opens and checks the file itself, then reads it through this.
+/// stamp has the length read and no modification time; [`layer_from_file`] adds it.
 pub fn layer_from_reader(
     path: &Path,
     what: &str,
@@ -583,6 +613,7 @@ pub fn layer_from_reader(
             path.display()
         )));
     }
+    let len = bytes.len() as u64;
     let text = String::from_utf8(bytes)
         .map_err(|_| LoadError(format!("{what} {} is not valid UTF-8", path.display())))?;
     let values = parse_toml(&text)
@@ -591,6 +622,10 @@ pub fn layer_from_reader(
         path: path.to_owned(),
         exists: true,
         values,
+        stamp: Some(FileStamp {
+            len,
+            modified: None,
+        }),
     })
 }
 

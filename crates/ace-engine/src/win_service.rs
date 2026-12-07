@@ -373,12 +373,12 @@ fn service_layers(
     ),
     BoxError,
 > {
-    use crate::props::layers::{absent_layer, layer_from_reader, Layers};
+    use crate::props::layers::{absent_layer, layer_from_file, Layers};
     let sources = service_sources(process_var, program_data);
     use crate::win_acl::OwnerRule;
     let read_trusted = |path: &Path, what: &str, required: bool, owner: OwnerRule| {
         match crate::win_acl::open_trusted_file(path, SERVICE_ACCOUNT, owner)? {
-            Some(file) => Ok(layer_from_reader(path, what, file)?),
+            Some(file) => Ok(layer_from_file(path, what, file)?),
             None if required => {
                 Err(format!("cannot read {what} {}: not found", path.display()).into())
             }

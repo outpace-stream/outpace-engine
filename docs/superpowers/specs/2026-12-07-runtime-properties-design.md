@@ -420,17 +420,21 @@ tests and operator runbooks that grep for the env name keep working.
 
 Secret properties: `identity.acestream.device_id`, `identity.acestream.hardware_key`,
 `identity.acestream.user_agent`, `proxy.url`, `relay.tokens`, `discovery.resolvers` (may carry
-tokens), `broadcast.sources` (URLs carry access tokens) and `support.sources` (a selector may be
-a transport-file URL whose query carries a token). This matches the fields the code already keeps
-out of `Debug` and out of serde (`#[serde(skip)]` on `acestream_identity`, `proxy`, `resolvers`,
-`relay`; `broadcast_sources` URLs "remain private and are never persisted"; `SupportSources` has
-a redacting `Debug`).
+tokens), `broadcast.sources` (URLs carry access tokens), `support.sources` (a selector may be
+a transport-file URL whose query carries a token), `private.peers` (the addresses of a private
+network) and `private.descriptors` (local descriptor paths). This matches the fields the code
+already keeps out of `Debug` and out of serde (`#[serde(skip)]` on `acestream_identity`,
+`proxy`, `resolvers`, `relay`; `broadcast_sources` URLs "remain private and are never
+persisted"; `SupportSources` has a redacting `Debug`; `PeerPolicy` prints only a count, and
+`/engine` and `/network-policy` report private peers and descriptors only as counts).
 
-- **Reads**: the value is replaced by `null` with `"set": true|false`. Map-valued secrets also
-  report their keys (`"keys": ["sports"]`), since names are already public through `/broadcasts`
-  and `/support`.
+- **Reads**: the value is replaced by `null` with `"set": true|false`; an empty value counts as
+  unset, as the engine reads it. Map-valued secrets also report their keys (`"keys": ["sports"]`),
+  since names are already public through `/broadcasts` and `/support` (descriptor aliases name
+  routes, not paths).
 - **Defaults**: `GET /properties/defaults` applies the same redaction to both its `default` and
-  `image` fields. The built-in defaults of secrets are all unset today, but an image defaults file
+  `image` fields: each is `{"value": null, "set": true|false}` (plus `keys` for a map), so a
+  client can tell an image value that is set but hidden from no value. The built-in defaults of secrets are all unset today, but an image defaults file
   could set one (for example `relay.tokens`), and that value must not be readable either.
 - **Writes**: allowed (write-only).
 - **Logs**: a change is logged as `[props] set <path> from api (secret)` with no value. Non-secret
@@ -634,7 +638,13 @@ never applies to them, so a browser preflight for them always fails.
 the running engine uses, `pending.effective` shows the running value. `GET /properties/{path}`
 returns one entry of the same shape plus the top-level `revision`. `GET /properties/defaults`
 returns `{"properties": {"<path>": {"default": ..., "image": ...}}}`, with `image` only where the
-image layer sets the property.
+image layer sets the property (redacted for secrets, section 2.4). `layers=true` lists layers
+lowest first, so the last entry is the layer `source` names; a deprecated alias comes before the
+variable that overrides it. Enum values are reported in their declared spelling, as the engine
+runs them.
+
+Every non-secret property is readable by any client that reaches the API; only the secrets of
+section 2.4 are hidden.
 
 Reads are not cross-origin guarded (they are `GET`, and the server sends no CORS headers, so a
 cross-origin page cannot read the response), matching every other `GET` route.

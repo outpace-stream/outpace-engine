@@ -17,6 +17,7 @@ fn file_layer(path: &str, text: &str) -> FileLayer {
         path: PathBuf::from(path),
         exists: true,
         values: parse_toml(text).unwrap(),
+        stamp: None,
     }
 }
 
@@ -302,9 +303,79 @@ async fn secrets_are_redacted_in_values_layers_meta_and_defaults() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body["properties"]["relay.tokens"],
-        json!({"default": null, "image": null})
+        json!({
+            "default": {"value": null, "set": false},
+            "image": {"value": null, "set": true},
+        })
     );
-    assert_eq!(body["properties"]["proxy.url"], json!({"default": null}));
+    assert_eq!(
+        body["properties"]["proxy.url"],
+        json!({"default": {"value": null, "set": false}})
+    );
+}
+
+#[tokio::test]
+async fn the_winning_environment_variable_is_the_last_layer() {
+    let env = BTreeMap::from([
+        ("OUTPACE_ACE_COMPAT", OsString::from("1")),
+        ("OUTPACE_EXPERIMENTAL_ACE_COMPAT", OsString::from("0")),
+    ]);
+    let app = app_with(&Layers::default(), &env);
+    let (_, body) = get(app, "/properties/compat.enabled?layers=true").await;
+    assert_eq!(body["source"], "env:OUTPACE_ACE_COMPAT");
+    assert_eq!(body["value"], true);
+    let layers = body["layers"].as_array().unwrap();
+    let last = layers.last().unwrap();
+    assert_eq!(last["source"], body["source"]);
+    assert_eq!(last["value"], body["value"]);
+    assert_eq!(
+        layers[1],
+        json!({"source": "env:OUTPACE_EXPERIMENTAL_ACE_COMPAT", "value": false})
+    );
+}
+
+#[tokio::test]
+async fn enum_values_are_reported_in_their_declared_spelling() {
+    let env = BTreeMap::from([("OUTPACE_HOST_CHECK", OsString::from(" STRICT"))]);
+    let app = app_with(&Layers::default(), &env);
+    let (_, body) = get(app, "/properties/http.host_check?layers=true").await;
+    assert_eq!(body["value"], "strict");
+    assert_eq!(body["layers"][1]["value"], "strict");
+}
+
+#[tokio::test]
+async fn an_empty_secret_variable_is_not_set() {
+    let env = BTreeMap::from([("OUTPACE_PROXY", OsString::new())]);
+    let app = app_with(&Layers::default(), &env);
+    let (_, body) = get(app, "/properties/proxy.url?layers=true").await;
+    assert_eq!(body["set"], false);
+    assert_eq!(
+        body["layers"][1],
+        json!({"source": "env:OUTPACE_PROXY", "value": null, "set": false})
+    );
+}
+
+#[tokio::test]
+async fn private_peer_settings_are_secret() {
+    let env = BTreeMap::from([
+        ("OUTPACE_PRIVATE_PEERS", OsString::from("192.0.2.7:8621")),
+        (
+            "OUTPACE_PRIVATE_DESCRIPTORS",
+            OsString::from(r#"{"studio":"/srv/private/studio.acelive"}"#),
+        ),
+    ]);
+    let app = app_with(&Layers::default(), &env);
+    let (_, text) = get_raw(app, "/properties?prefix=private&meta=true&layers=true").await;
+    assert!(!text.contains("192.0.2.7"), "{text}");
+    assert!(!text.contains("/srv/private"), "{text}");
+    let body: JsonValue = serde_json::from_str(&text).unwrap();
+    let peers = &body["properties"]["private.peers"];
+    assert_eq!(peers["value"], JsonValue::Null);
+    assert_eq!(peers["meta"]["secret"], true);
+    assert_eq!(peers["layers"][1]["set"], true);
+    let descriptors = &body["properties"]["private.descriptors"];
+    assert_eq!(descriptors["value"], JsonValue::Null);
+    assert_eq!(descriptors["keys"], json!(["studio"]));
 }
 
 #[tokio::test]
@@ -332,7 +403,7 @@ async fn defaults_report_built_in_and_image_values() {
     );
     assert!(properties["engine.data_dir"]["default"].is_string());
     let device = &properties["identity.acestream.device_id"];
-    assert_eq!(device["default"], JsonValue::Null);
+    assert_eq!(device["default"], json!({"value": null, "set": false}));
     assert!(device["default_note"].is_string());
     let (status, body) = get(app(), "/properties/defaults?prefix=http").await;
     assert_eq!(status, StatusCode::OK);
@@ -457,11 +528,7 @@ async fn config_file_reports_changes_on_disk() {
     let dir = TestDir::new("props-api");
     let path = dir.join("outpace.toml");
     std::fs::write(&path, "[stream.hls]\nwindow_segments = 10\n").unwrap();
-    let mut file = file_layer(
-        path.to_str().unwrap(),
-        "[stream.hls]\nwindow_segments = 10\n",
-    );
-    file.path = path.clone();
+    let file = crate::props::layers::read_layer(&path, "config file", true).unwrap();
     let layers = Layers {
         file: Some(file),
         ..Layers::default()

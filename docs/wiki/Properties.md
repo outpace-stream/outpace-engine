@@ -118,7 +118,8 @@ is handy for one-off `outpace play` runs and for tests.
 ### Secrets in the file
 
 Some properties are secrets: `proxy.url`, `relay.tokens`, `discovery.resolvers`,
-`broadcast.sources`, `support.sources` and the AceStream identity's `device_id`,
+`broadcast.sources`, `support.sources`, the [private peer mode](Private-Peer-Mode) settings
+`private.peers` and `private.descriptors`, and the AceStream identity's `device_id`,
 `hardware_key` and `user_agent`. The engine never prints their values, in `outpace config` or in
 errors. On Linux, macOS and the BSDs, if the config file sets one and other users can read the
 file, the daemon logs a `[props] WARNING` at startup and keeps running; make the file private
@@ -177,6 +178,11 @@ these sit behind the [`Host` check](Configuration#allowed-host-names), and they 
 cross-origin headers of `OUTPACE_MEDIA_CORS_ORIGINS`, so a web page on another origin can't read
 them.
 
+`GET /properties` shows every setting that isn't a secret to anyone who can reach the HTTP API,
+including addresses, paths and host names from your configuration. Only the secrets listed
+[above](#secrets-in-the-file) are hidden. Keep the API on a trusted network, as you would for
+the rest of it (see [Configuration](Configuration#allowed-host-names)).
+
 | Route | Returns |
 | --- | --- |
 | `GET /properties` | Every property: its value and the layer it comes from. |
@@ -201,16 +207,22 @@ curl 'http://127.0.0.1:6878/properties?prefix=stream.hls,proxy.url'
 ```
 
 - `source` is `default`, `image`, `file`, `env:OUTPACE_X` (the variable that set it, which can
-  be a deprecated alias) or `cli` (`--set`, and `outpace broadcast --public-host`, which adds to
-  `http.allowed_hosts`).
+  be a deprecated alias) or `cli`: `--set`, and what `outpace broadcast` changes itself
+  (`--public-host` adds to `http.allowed_hosts`, `peer.inbound.enabled` is always on, and
+  `--key-name` or `--key-label` change `broadcast.options`).
+- An enum value is reported in its listed spelling: `OUTPACE_HOST_CHECK=STRICT` shows as
+  `strict`, which is what the engine runs.
 - `value` is in JSON: numbers, booleans, strings, arrays and objects. An unset optional
   property is `null`.
 - **Secrets** (listed [above](#secrets-in-the-file)) are never returned: `value` is `null` and
-  `set` says whether one is configured. `broadcast.sources` and `support.sources` also list their
-  `keys` (the names, which `/broadcasts` and `/support` already show). The same applies
-  everywhere below.
+  `set` says whether one is configured (an empty value, such as `OUTPACE_PROXY=`, is not set).
+  `broadcast.sources`, `support.sources` and `private.descriptors` also list their `keys` (the
+  names, not the URLs or paths). `private.peers` shows only whether it is set; `GET /network-policy` gives the number of
+  allowed peers. The same applies everywhere below,
+  including `GET /properties/defaults`, where a secret's `default` and `image` are
+  `{"value": null, "set": ...}` objects instead of values.
 - `config_file` is the file the daemon read, `null` with `--no-config`. `changed_on_disk` is
-  `true` once the file's size or modification time differs from when the daemon started: the
+  `true` once the file's size or modification time differs from when the daemon read it: the
   running engine doesn't have those changes until you restart it.
 - `revision` is `0`, every `pending` is `null` and the `pending` lists are empty. They become
   useful once properties can change while the daemon runs.
@@ -226,8 +238,9 @@ Query parameters:
   `aliases`, `apply` (`live`, `reload` or `restart`) with its `effect` or `reload_unit`,
   `secret`, `local_access`, `api_writable` and `doc`. The same data as
   `outpace config schema`.
-- `layers=true`: add `layers`, every layer that sets the property, lowest first. A file value
-  has its `line`. This answers "why is my file setting ignored": a later layer shadows it.
+- `layers=true`: add `layers`, every layer that sets the property, lowest first, so the last one
+  is the layer `source` names. A file value has its `line`. When both a variable and its
+  deprecated alias are set, the alias comes first because the variable wins. This answers "why is my file setting ignored": a later layer shadows it.
 
 ```bash
 curl 'http://127.0.0.1:6878/properties/stream.hls.window_segments?layers=true'
