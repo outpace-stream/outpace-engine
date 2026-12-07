@@ -543,6 +543,13 @@ impl StreamSession {
             .and_then(|reader| reader.piece_window())
     }
 
+    /// The seed-registry key of a live swarm source (see [`crate::provider::StatsReader::seed_key`]).
+    pub fn seed_key(&self) -> Option<[u8; 20]> {
+        self.live_stats
+            .as_ref()
+            .and_then(|reader| reader.seed_key())
+    }
+
     /// The connected peer count and upstream reconnect total, without waiting: `None` when a
     /// source without a live statistics handle is updating its statistics right now. Read by
     /// the stream log's sampler (#706).

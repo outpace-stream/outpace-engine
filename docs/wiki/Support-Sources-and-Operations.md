@@ -37,7 +37,7 @@ The value is a JSON object mapping a name of your choice to a live selector: a c
 
 | Request | Effect |
 | --- | --- |
-| `GET /support` | Lists each declaration: name, desired and observed state, reason, attempts, bytes emitted, retry delay. It never shows selectors. |
+| `GET /support` | Lists each declaration: name, desired and observed state, reason, attempts, bytes emitted, retry delay. A running declaration also shows its traffic: `uploaded` (bytes), `download_rate` and `upload_rate` (bytes per second), `peers` (upstream peers connected) and `peers_served`. They are `null` while it is not running. It never shows selectors. |
 | `POST /support/<name>/stop` | Stops supporting that source. Real viewers keep watching. |
 | `POST /support/<name>/start` | Starts it again, or restarts it after a terminal error. |
 

@@ -15,7 +15,11 @@ fn error(status: StatusCode, code: &'static str) -> Response {
     (status, Json(json!({"error": {"code": code}}))).into_response()
 }
 async fn list(State(service): State<ServiceState>) -> Response {
-    Json(service.map_or_else(Vec::new, |service| service.status())).into_response()
+    let statuses = match service {
+        Some(service) => service.report().await,
+        None => Vec::new(),
+    };
+    Json(statuses).into_response()
 }
 async fn start(
     State(service): State<ServiceState>,

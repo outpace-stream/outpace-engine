@@ -135,6 +135,12 @@ pub trait StatsReader: Send + Sync {
     fn drain_peer_changes(&self, out: &mut ace_swarm::live_session::PeerChanges) {
         out.clear();
     }
+    /// The seed-registry key a live swarm source stores its pieces under (its infohash), so a
+    /// traffic report can add what the seed listener served from them (#746). `None` for
+    /// sources without one; decorators forward their inner reader.
+    fn seed_key(&self) -> Option<[u8; 20]> {
+        None
+    }
 }
 pub type StatsHandle = Arc<dyn StatsReader>;
 
