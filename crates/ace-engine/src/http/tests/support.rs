@@ -291,7 +291,8 @@ async fn native_support_reports_traffic_of_running_sources_only() {
     // The seed listener's share is a baseline on the first read.
     assert_eq!(running["upload_rate"], 40);
     assert_eq!(running["peers"], 3);
-    assert_eq!(running["peers_served"], 3);
+    // The session's own count, as on the stream status route: no seed-listener peers added.
+    assert_eq!(running["peers_served"], 2);
     let encoded = running.to_string();
     assert!(!encoded.contains("example.invalid") && !encoded.contains("private-value"));
 

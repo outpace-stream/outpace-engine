@@ -59,8 +59,8 @@ pub struct SupportTraffic {
     pub upload_rate: Option<u64>,
     /// Upstream peers connected.
     pub peers: Option<u32>,
-    /// Peers the session served at least one chunk to, plus inbound peers connected to the
-    /// seed listener for its pieces.
+    /// Distinct peers the session served at least one chunk to, as `peers_served` on the stream
+    /// status route (seed-listener peers are not added: they can be the same peers).
     pub peers_served: Option<u64>,
 }
 /// The running session a support worker holds, observed without extending its lifetime.
@@ -225,9 +225,7 @@ impl SupportService {
                 download_rate: Some(stats.download_rate),
                 upload_rate: Some(stats.upload_rate.saturating_add(seed_rate)),
                 peers: Some(stats.peers),
-                peers_served: Some(
-                    u64::from(stats.peers_served) + self.seed_registry.served_count(&keys) as u64,
-                ),
+                peers_served: Some(u64::from(stats.peers_served)),
             };
         }
         statuses
