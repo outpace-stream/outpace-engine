@@ -358,6 +358,19 @@ impl StatsReader for StartupStatsReader {
             .as_ref()
             .map_or_else(Vec::new, |inner| inner.peers())
     }
+    fn traffic(&self) -> crate::provider::SourceTraffic {
+        match &self.inner {
+            Some(inner) => inner.traffic(),
+            None => {
+                let stats = self.snapshot();
+                crate::provider::SourceTraffic {
+                    downloaded: stats.downloaded,
+                    uploaded: stats.uploaded,
+                    seed_key: None,
+                }
+            }
+        }
+    }
     fn piece_window(&self) -> Option<ace_swarm::live_session::PieceWindowCell> {
         self.inner.as_ref().and_then(|inner| inner.piece_window())
     }

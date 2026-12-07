@@ -27,6 +27,9 @@ struct Control {
     reconnects: AtomicU64,
     /// Report peers without addresses, as a private peer policy does.
     redact: AtomicBool,
+    /// Cumulative byte counters, as `SourceStats::downloaded` and `uploaded`.
+    downloaded: AtomicU64,
+    uploaded: AtomicU64,
 }
 
 impl Control {
@@ -39,6 +42,8 @@ impl Control {
             rx: Mutex::new(Some(rx)),
             reconnects: AtomicU64::new(0),
             redact: AtomicBool::new(false),
+            downloaded: AtomicU64::new(0),
+            uploaded: AtomicU64::new(0),
         })
     }
 
@@ -89,6 +94,8 @@ impl StatsReader for FeedStats {
                 upstream_reconnects: self.0.reconnects.load(Ordering::Relaxed),
                 ..LiveRecoveryStats::default()
             }),
+            downloaded: self.0.downloaded.load(Ordering::Relaxed),
+            uploaded: self.0.uploaded.load(Ordering::Relaxed),
             ..SourceStats::default()
         }
     }
@@ -258,6 +265,7 @@ async fn greets_with_hello_and_an_immediate_snapshot() {
             "engine": {
                 "active_sessions": 0, "viewers": 0, "occupied_sessions": 0,
                 "max_sessions": null, "peers": 0, "download_bps": 0, "upload_bps": 0,
+                "traffic": idle_traffic(),
             },
             "streams": [],
         })
@@ -268,6 +276,56 @@ async fn greets_with_hello_and_an_immediate_snapshot() {
     assert_eq!(
         stream.data,
         json!({"network": "feed", "id": "chan", "status": null, "peers": []})
+    );
+    manager.shutdown().await;
+}
+
+/// The `traffic` object of an engine that has moved nothing yet: the first read only takes
+/// the rate baselines.
+fn idle_traffic() -> serde_json::Value {
+    let kind = json!({
+        "downloaded": 0, "download_rate": null, "uploaded": 0, "upload_rate": null,
+    });
+    json!({ "played": kind, "seeding": kind, "broadcast": kind, "total": kind })
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_traffic_splits_played_and_seeding_and_survives_stops() {
+    let (provider, manager, app, _probe) = setup();
+    let played = provider.control("played");
+    let seeded = provider.control("seeded");
+    played.downloaded.store(5_000, Ordering::Relaxed);
+    played.uploaded.store(700, Ordering::Relaxed);
+    seeded.downloaded.store(2_000, Ordering::Relaxed);
+    seeded.uploaded.store(300, Ordering::Relaxed);
+    let (_session, viewer) = manager.get_or_subscribe("feed", "played").await.unwrap();
+    let pin = manager.acquire_support("feed", "seeded").await.unwrap();
+    let mut feed = subscribe(&app, "").await;
+    let snapshot = feed.until("snapshot").await;
+    let traffic = &snapshot.data["engine"]["traffic"];
+    assert_eq!(traffic["played"]["downloaded"], 5_000);
+    assert_eq!(traffic["played"]["uploaded"], 700);
+    assert_eq!(traffic["seeding"]["downloaded"], 2_000);
+    assert_eq!(traffic["seeding"]["uploaded"], 300);
+    assert_eq!(traffic["broadcast"]["downloaded"], 0);
+    assert_eq!(traffic["total"]["downloaded"], 7_000);
+    assert_eq!(traffic["total"]["uploaded"], 1_000);
+    // The played stream moves more, then both stop: what they moved stays counted.
+    played.downloaded.store(6_000, Ordering::Relaxed);
+    drop(viewer);
+    assert!(manager.stop("feed", "played").await);
+    drop(pin);
+    assert!(manager.stop("feed", "seeded").await);
+    let report = manager.traffic().await;
+    assert_eq!(report.played.downloaded, 6_000);
+    assert_eq!(report.seeding.downloaded, 2_000);
+    assert_eq!(report.total.downloaded, 8_000);
+    assert_eq!(report.total.uploaded, 1_000);
+    let snapshot = feed.until("snapshot").await;
+    assert_eq!(snapshot.data["engine"]["active_sessions"], 0);
+    assert_eq!(
+        snapshot.data["engine"]["traffic"]["total"]["downloaded"],
+        8_000
     );
     manager.shutdown().await;
 }

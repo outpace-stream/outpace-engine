@@ -84,6 +84,8 @@ pub(crate) struct LiveMetrics {
     /// The pool's piece window, built by the pool actor only when a reader asks (#705).
     piece_window: PieceWindowCell,
     measured: Mutex<Measurement>,
+    /// The seed registry key this source serves inbound peers from, once it does (#745).
+    seed_key: std::sync::OnceLock<[u8; 20]>,
 }
 impl LiveMetrics {
     pub(crate) fn new(
@@ -112,7 +114,13 @@ impl LiveMetrics {
             peer_table: PeerTable::new(),
             piece_window: PieceWindowCell::new(),
             measured,
+            seed_key: std::sync::OnceLock::new(),
         })
+    }
+    /// Record the seed registry key this source serves inbound peers from, so the engine's
+    /// traffic totals count those uploads (#745). Only the first call takes effect.
+    pub(crate) fn set_seed_key(&self, key: [u8; 20]) {
+        let _ = self.seed_key.set(key);
     }
     pub(crate) fn publish_position(&self, position: Option<LivePositionStats>, buffer_ms: u64) {
         let mut measured = self.measured.lock().unwrap();
@@ -281,6 +289,14 @@ impl StatsReader for LiveMetrics {
 
     fn peers(&self) -> Vec<PeerStatsRow> {
         self.peer_rows()
+    }
+
+    fn traffic(&self) -> crate::provider::SourceTraffic {
+        crate::provider::SourceTraffic {
+            downloaded: self.downloaded.load(Ordering::Relaxed),
+            uploaded: self.uploaded.load(Ordering::Relaxed),
+            seed_key: self.seed_key.get().copied(),
+        }
     }
 
     fn log_counters(&self) -> (u32, u64) {

@@ -191,6 +191,9 @@ impl AceProvider {
             stats_peers.clone(),
             stats_peers_served.clone(),
         );
+        // The live loop leases its seed store under the infohash; inbound peers it serves are
+        // counted by that key's coordinator.
+        metrics.set_seed_key(info.infohash);
         let sampler = crate::live_stats::spawn_sampler(metrics.clone());
         let prefetch_pieces = self.prefetch_policy_for(&info);
         let startup_buffer = self.startup_buffer;

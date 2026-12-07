@@ -28,6 +28,8 @@ pub struct StreamSession {
     /// count and the client list can never disagree.
     clients: Arc<std::sync::Mutex<ClientRegistry>>,
     support_pins: AtomicU64,
+    /// This session's counters already in the engine's traffic totals (#745).
+    traffic: crate::traffic::TrafficCursor,
     /// When the pump last published a media chunk, as [`OutputClock`] ticks; zero before the
     /// first chunk. Written by the pump only, and amortized: see [`OUTPUT_STAMP_EVERY`].
     last_output: Arc<AtomicU64>,
@@ -391,6 +393,7 @@ impl StreamSession {
             tx: weak_tx,
             clients: Arc::default(),
             support_pins: AtomicU64::new(0),
+            traffic: crate::traffic::TrafficCursor::default(),
             last_output,
             output_clock,
             stats,
@@ -560,6 +563,20 @@ impl StreamSession {
         }
     }
 
+    /// The cumulative counters for the engine's traffic totals, without waiting: `None` when
+    /// a source without a live statistics handle is updating its statistics right now.
+    pub(crate) fn traffic_counters(&self) -> Option<crate::provider::SourceTraffic> {
+        if let Some(reader) = &self.live_stats {
+            return Some(reader.traffic());
+        }
+        let stats = self.stats.try_lock().ok()?;
+        Some(crate::provider::SourceTraffic {
+            downloaded: stats.downloaded,
+            uploaded: stats.uploaded,
+            seed_key: None,
+        })
+    }
+
     pub async fn stats(&self) -> SourceStats {
         if let Some(reader) = &self.live_stats {
             return reader.snapshot();
@@ -574,6 +591,23 @@ impl StreamSession {
     /// Where the stream's descriptor came from, when the provider recorded it.
     pub fn resolution(&self) -> Option<crate::provider::ResolutionProvenance> {
         self.resolution
+    }
+}
+
+impl crate::traffic::TrafficSource for StreamSession {
+    fn traffic_cursor(&self) -> &crate::traffic::TrafficCursor {
+        &self.traffic
+    }
+    /// A support source with no viewer is seeding; anything else is played.
+    fn traffic_kind(&self) -> crate::traffic::TrafficKind {
+        if self.support_pin_count() > 0 && self.subscriber_count() == 0 {
+            crate::traffic::TrafficKind::Seeding
+        } else {
+            crate::traffic::TrafficKind::Played
+        }
+    }
+    fn traffic_sample(&self) -> Option<crate::provider::SourceTraffic> {
+        self.traffic_counters()
     }
 }
 

@@ -74,7 +74,7 @@ None of these start a stream. Use them for monitoring, never a playback URL.
 | Endpoint | Shows | Avail. |
 | --- | --- | --- |
 | `GET /healthz` | `ok` while the HTTP server runs. Liveness only: it doesn't prove peers or media. | all |
-| `GET /engine` | Version, build, uptime, memory, session occupancy, enabled features, a read-only config summary and live network state (inbound listener, port mapping, DHT) as JSON. See [Engine summary](#engine-summary). Not in 1.5.1 and earlier. | all |
+| `GET /engine` | Version, build, uptime, memory, session occupancy, enabled features, a read-only config summary, live network state (inbound listener, port mapping, DHT) and traffic totals by kind as JSON. See [Engine summary](#engine-summary). Not in 1.5.1 and earlier. | all |
 | `GET /networks` | Provider networks, normally `{"networks":["ace"]}`. | all |
 | `GET /streams` | Active streams with their viewer count and metadata. | all |
 | `GET /streams/ace/<id>/status` | One stream: start `phase` and `error`, peers, bitrate, server buffer, upload, recovery counters, session occupancy, where the descriptor came from (`resolution`, see [Playing Streams](Playing-Streams)), and `network_path` (`direct` or `proxy`, see [Outbound Proxy](Outbound-Proxy#checking-which-path-is-in-use)). While starting, or shortly after a failed start, only `phase`, `error`, `clients`, `client_list`, `peers` and `network_path`. `404` when neither running nor recently started. | all |
@@ -96,8 +96,9 @@ The provided Compose file health-checks `/healthz` every 10 seconds.
 `GET /engine` returns one JSON object describing the running engine, for dashboards and
 monitoring that would rather not parse Prometheus text. It is always on, needs no setting, starts
 nothing and is cheap: the build, features and config parts are computed once at startup, and each
-request only reads uptime, allocator counters, session counts and the network state the listener,
-port-mapping and DHT tasks already keep. Like every route it sits behind
+request only reads uptime, allocator counters, session counts, the network state the listener,
+port-mapping and DHT tasks already keep, and the byte counters of each running stream and
+broadcast for the traffic totals. Like every route it sits behind
 the [host check](Configuration#allowed-host-names) and has no authentication, so keep `OUTPACE_BIND` on a trusted
 network. It always answers `200`.
 
@@ -149,6 +150,14 @@ network. It always answers `200`.
     "dht": {"enabled": true, "disabled_reason": null, "cached_nodes": 12, "bootstrap": "ok",
             "lookups_started": 40, "lookups_in_flight": 1,
             "last_response_unix": 1764900000, "last_success_unix": 1764899990}
+  },
+  "traffic": {
+    "played": {"downloaded": 734003200, "download_rate": 306250,
+               "uploaded": 104857600, "upload_rate": 100000},
+    "seeding": {"downloaded": 52428800, "download_rate": 0, "uploaded": 8388608, "upload_rate": 0},
+    "broadcast": {"downloaded": 0, "download_rate": 0, "uploaded": 0, "upload_rate": 0},
+    "total": {"downloaded": 786432000, "download_rate": 306250,
+              "uploaded": 113246208, "upload_rate": 100000}
   }
 }
 ```
@@ -171,7 +180,32 @@ The counters above are examples; the config values are the defaults.
 | `network.mode` | `public`, or `private` in [private peer mode](Private-Peer-Mode), where inbound serving, port mapping and the DHT all report disabled. |
 | `network.inbound` | `{"enabled": false}` when inbound serving is off. Otherwise the `bound` listener address, whether its accept loop is `accepting`, whether the port is `advertised` (`false` while an [outbound proxy](Outbound-Proxy) carries traffic), `accepted_total` inbound connections since startup, `reachable` (at least one peer has dialled in), the public IP peers report seeing us at (`observed_ip`, with how many reports agree out of `observed_total`) and `cross_check` against the mapped external IP: `match`, `mismatch` (likely double NAT or CGNAT) or `skipped`. |
 | `network.port_mapping` | `{"enabled": false, "state": "disabled"}` unless UPnP or NAT-PMP mapping runs. Otherwise the configured `backend`, the `state`, the `protocol` in use, `external_ip`, `external_port`, `lease_seconds`, `last_refresh_unix`, `expires_unix` and `last_error`. See [NAT and Port Mapping](NAT-and-Port-Mapping#checking-the-mapping-from-the-api). |
+| `traffic` | Media moved since the engine started, split by kind (see [Traffic totals](#traffic-totals)). |
 | `network.dht` | Mainline DHT activity: `enabled`, `disabled_reason` (`private` or `proxy`), `cached_nodes`, `bootstrap`, `lookups_started`, `lookups_in_flight` and the Unix times of the last answer (`last_response_unix`) and of the last answer that carried peers or a key-name record (`last_success_unix`), `null` until one arrives. See [NAT and Port Mapping](NAT-and-Port-Mapping#dht-state). |
+
+#### Traffic totals
+
+`traffic` has four objects with the same fields:
+
+| Kind | `downloaded` | `uploaded` |
+| --- | --- | --- |
+| `played` | Media downloaded from the swarm by streams started for viewers. | Media those streams served to peers: reciprocal uploads to the peers they download from, plus inbound peers served from their seed store. |
+| `seeding` | The same, for [support sources](#support-sources) running with no viewer. | The same, for those support sources. |
+| `broadcast` | Media your producers pushed into [broadcasts](Broadcasting) (RTMP, SRT or a pull source). | Media served from your broadcasts to peers. |
+| `total` | The sum of the three. | The sum of the three. |
+
+- `downloaded` and `uploaded` are cumulative bytes since the engine started. They never go
+  backwards: when a stream stops or a broadcast is deleted, what it moved stays in its kind's
+  total. They count live streams and broadcasts only, not VOD downloads.
+- `download_rate` and `upload_rate` are bytes per second (not bits, unlike `download_bps` on
+  the status route), measured by the engine between reads at least one second apart. A sooner
+  read repeats the last rate, and every reader shares the same measurement, including the
+  [event feed](Event-Feed#snapshot). They are `null` until the second read after startup.
+- A support source counts as `seeding` while it has no viewer. Once someone watches it, its later
+  bytes count as `played`; bytes already counted stay where they were.
+- When a broadcast is played on the same engine, the reciprocal uploads of that playback count
+  as `played` and the inbound peers served from the broadcast count as `broadcast`, so nothing is
+  counted twice.
 
 The summary never contains a secret or a file path: no proxy URL or credentials, resolver or relay
 tokens, SRT passphrase or its file, AceStream identity ids, support-source or broadcast-source

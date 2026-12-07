@@ -230,6 +230,8 @@ pub struct StreamManager {
     events: crate::events::EventBus,
     /// Bounded per-stream event logs (`GET /streams/{network}/{id}/log`).
     logs: crate::stream_log::StreamLogs,
+    /// Engine-wide traffic totals by kind (#745); sessions fold into it when they end.
+    traffic: Arc<crate::traffic::EngineTraffic>,
 }
 
 impl StreamManager {
@@ -504,6 +506,7 @@ impl StreamManager {
             warm: Default::default(),
             events: crate::events::EventBus::new(),
             logs: Default::default(),
+            traffic: Default::default(),
         })
     }
 
@@ -1176,6 +1179,19 @@ impl StreamManager {
         &self.events
     }
 
+    /// The engine's traffic totals, for the runtime to attach the seed registry and broadcasts.
+    pub fn engine_traffic(&self) -> &Arc<crate::traffic::EngineTraffic> {
+        &self.traffic
+    }
+
+    /// Read the engine's traffic totals by kind (#745), bringing them up to date with the
+    /// running sessions. The session map lock is released before the totals' lock is taken.
+    pub async fn traffic(&self) -> crate::traffic::TrafficReport {
+        let sessions = self.sessions().await;
+        self.traffic
+            .read(sessions.iter().map(|(_, session)| &**session))
+    }
+
     /// Every running session, copied out of the map for the event feed's snapshots.
     pub(crate) async fn sessions(&self) -> Vec<(StreamKey, Arc<StreamSession>)> {
         self.sessions
@@ -1230,6 +1246,7 @@ impl StreamManager {
     /// `source_ended` (unless an operator stopped it), and anything else ends with `fallback`.
     fn record_session_end(&self, key: &StreamKey, session: &StreamSession, fallback: EndReason) {
         use crate::start_status::{AttemptStatus, StartError};
+        self.traffic.retire(session);
         let failure = session
             .playback_state()
             .and_then(|state| match state.snapshot().phase {

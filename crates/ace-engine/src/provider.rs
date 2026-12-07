@@ -27,6 +27,18 @@ pub struct SourceStats {
     pub peers_served: u32,
 }
 
+/// The cumulative counters the engine's traffic totals read from a source (#745).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SourceTraffic {
+    /// As [`SourceStats::downloaded`].
+    pub downloaded: u64,
+    /// As [`SourceStats::uploaded`]: the live pool's reciprocal uploads only.
+    pub uploaded: u64,
+    /// The seed registry key of the store this source serves inbound peers from, whose
+    /// coordinator counts those uploads; `None` when it serves none.
+    pub seed_key: Option<[u8; 20]>,
+}
+
 /// Where a stream's descriptor came from: the source that answered, the namespace of the name
 /// it answered, and, for a saved copy served after the source failed, the copy's age. Labels
 /// only: never a name, host or URL.
@@ -84,6 +96,17 @@ pub struct PeerStatsRow {
 /// Independently readable; implementations must never lock the source across an await.
 pub trait StatsReader: Send + Sync {
     fn snapshot(&self) -> SourceStats;
+    /// The counters the engine's traffic totals read (#745). The default takes a snapshot and
+    /// reports no seed store; live sources read their counters directly. Decorators forward
+    /// their inner reader.
+    fn traffic(&self) -> SourceTraffic {
+        let stats = self.snapshot();
+        SourceTraffic {
+            downloaded: stats.downloaded,
+            uploaded: stats.uploaded,
+            seed_key: None,
+        }
+    }
     /// Connected peers, for `/streams/{network}/{id}/peers`. Sources without peers (and
     /// fallbacks that cache a snapshot) report none; decorators forward their inner reader.
     fn peers(&self) -> Vec<PeerStatsRow> {
