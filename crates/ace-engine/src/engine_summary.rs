@@ -250,6 +250,7 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
         "config": summary.config,
         "network": network_json(&summary.network),
         "traffic": traffic.to_json(),
+        "properties": crate::props::api::engine_json(),
     }))
 }
 

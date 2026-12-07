@@ -11,8 +11,9 @@ properties in four places:
 - for container images and the Windows service, an **image defaults file** that the
   distribution ships.
 
-The daemon still reads them once at startup: restart it after a change. Changing properties
-while it runs is planned, not available yet.
+The daemon still reads them once at startup: restart it after a change. You can read every
+property over the HTTP API ([below](#reading-properties-over-http)); changing properties while
+the daemon runs is planned, not available yet.
 
 ## Where a value comes from
 
@@ -117,7 +118,8 @@ is handy for one-off `outpace play` runs and for tests.
 ### Secrets in the file
 
 Some properties are secrets: `proxy.url`, `relay.tokens`, `discovery.resolvers`,
-`broadcast.sources`, `support.sources` and the AceStream identity's `device_id`,
+`broadcast.sources`, `support.sources`, the [private peer mode](Private-Peer-Mode) settings
+`private.peers` and `private.descriptors`, and the AceStream identity's `device_id`,
 `hardware_key` and `user_agent`. The engine never prints their values, in `outpace config` or in
 errors. On Linux, macOS and the BSDs, if the config file sets one and other users can read the
 file, the daemon logs a `[props] WARNING` at startup and keeps running; make the file private
@@ -168,6 +170,106 @@ proxy.url = (set)  # file
 
 These commands start nothing and use no network. See [Command Line](Command-Line#outpace-config)
 for every option.
+
+## Reading properties over HTTP
+
+(edge) The daemon reports its properties on the normal HTTP API, read-only. Like every route,
+these sit behind the [`Host` check](Configuration#allowed-host-names), and they never get the
+cross-origin headers of `OUTPACE_MEDIA_CORS_ORIGINS`, so a web page on another origin can't read
+them.
+
+`GET /properties` shows every setting that isn't a secret to anyone who can reach the HTTP API,
+including addresses, paths and host names from your configuration. Only the secrets listed
+[above](#secrets-in-the-file) are hidden. Keep the API on a trusted network, as you would for
+the rest of it (see [Configuration](Configuration#allowed-host-names)).
+
+| Route | Returns |
+| --- | --- |
+| `GET /properties` | Every property: its value and the layer it comes from. |
+| `GET /properties/<path>` | One property, such as `GET /properties/stream.hls.window_segments`. |
+| `GET /properties/defaults` | The built-in default of every property, and the image default where the image defaults file sets one. |
+
+```bash
+curl 'http://127.0.0.1:6878/properties?prefix=stream.hls,proxy.url'
+```
+
+```json
+{
+  "revision": 0,
+  "config_file": {"path": "/home/me/.config/outpace/outpace.toml", "exists": true, "changed_on_disk": false},
+  "pending": {"reload": [], "restart": []},
+  "properties": {
+    "stream.hls.window_segments": {"value": 12, "source": "env:OUTPACE_HLS_WINDOW_SEGMENTS", "pending": null},
+    "stream.hls.segment_duration_ms": {"value": 5000, "source": "default", "pending": null},
+    "proxy.url": {"value": null, "set": true, "source": "file", "pending": null}
+  }
+}
+```
+
+- `source` is `default`, `image`, `file`, `env:OUTPACE_X` (the variable that set it, which can
+  be a deprecated alias) or `cli`: `--set`, and what `outpace broadcast` changes itself
+  (`--public-host` adds to `http.allowed_hosts`, `peer.inbound.enabled` is always on, and
+  `--key-name` or `--key-label` change `broadcast.options`).
+- An enum value is reported in its listed spelling: `OUTPACE_HOST_CHECK=STRICT` shows as
+  `strict`, which is what the engine runs.
+- `value` is in JSON: numbers, booleans, strings, arrays and objects. An unset optional
+  property is `null`.
+- **Secrets** (listed [above](#secrets-in-the-file)) are never returned: `value` is `null` and
+  `set` says whether one is configured (an empty value, such as `OUTPACE_PROXY=`, is not set).
+  `broadcast.sources`, `support.sources` and `private.descriptors` also list their `keys` (the
+  names, not the URLs or paths). `private.peers` shows only whether it is set; `GET /network-policy` gives the number of
+  allowed peers. The same applies everywhere below,
+  including `GET /properties/defaults`, where a secret's `default` and `image` are
+  `{"value": null, "set": ...}` objects instead of values.
+- `config_file` is the file the daemon read, `null` with `--no-config`. `changed_on_disk` is
+  `true` once the file's size or modification time differs from when the daemon read it: the
+  running engine doesn't have those changes until you restart it.
+- `revision` is `0`, every `pending` is `null` and the `pending` lists are empty. They become
+  useful once properties can change while the daemon runs.
+
+Query parameters:
+
+- `prefix=stream.hls,peer.inbound`: only the properties under these prefixes. A prefix matches
+  whole name segments, so `stream.hls` matches `stream.hls.window_segments` but not a
+  `stream.hlsx`. Up to 16 prefixes, comma-separated or repeated. Works on `/properties` and
+  `/properties/defaults`.
+- `meta=true`: add each property's registry entry under `meta`: `type` (with the allowed
+  `values` of an enum or the `items` of a list), `unit`, `default`, `env` and any deprecated
+  `aliases`, `apply` (`live`, `reload` or `restart`) with its `effect` or `reload_unit`,
+  `secret`, `local_access`, `api_writable` and `doc`. The same data as
+  `outpace config schema`.
+- `layers=true`: add `layers`, every layer that sets the property, lowest first, so the last one
+  is the layer `source` names. A file value has its `line`. When both a variable and its
+  deprecated alias are set, the alias comes first because the variable wins. This answers "why is my file setting ignored": a later layer shadows it.
+
+```bash
+curl 'http://127.0.0.1:6878/properties/stream.hls.window_segments?layers=true'
+```
+
+```json
+{
+  "revision": 0,
+  "value": 12,
+  "source": "env:OUTPACE_HLS_WINDOW_SEGMENTS",
+  "pending": null,
+  "layers": [
+    {"source": "default", "value": 8},
+    {"source": "file", "value": 10, "line": 7},
+    {"source": "env:OUTPACE_HLS_WINDOW_SEGMENTS", "value": 12}
+  ]
+}
+```
+
+Errors are JSON, as on every native route, and never repeat a value:
+
+| Status | Code | When |
+| --- | --- | --- |
+| `400` | `invalid_request` | An unknown query parameter, or `meta` or `layers` not `true`, `false`, `1` or `0`. |
+| `400` | `too_many_prefixes` | More than 16 prefixes. |
+| `404` | `unknown_property` | A path or prefix no property has. `errors` lists each one, in request order; something that doesn't look like a property name is listed as `{"code": "invalid_path"}` without repeating it. |
+
+`GET /engine` also has a `properties` object with the same `revision` and `pending` lists (see
+[Engine summary](Support-Sources-and-Operations#engine-summary)).
 
 ## Property names
 

@@ -38,6 +38,10 @@ async fn reports_version_sessions_and_default_features() {
     assert_eq!(body["build"]["os"], std::env::consts::OS);
     assert!(body["uptime_seconds"].is_u64());
     assert!(body["memory"]["allocator"].is_string());
+    assert_eq!(
+        body["properties"],
+        json!({"revision": 0, "pending": {"reload": [], "restart": []}})
+    );
     assert_eq!(body["sessions"]["active_sessions"], 0);
     assert_eq!(body["sessions"]["viewers"], 0);
     assert_eq!(body["sessions"]["occupied_sessions"], 0);

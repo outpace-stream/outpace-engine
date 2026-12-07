@@ -583,6 +583,33 @@ fn broadcast_config(
     Ok(config)
 }
 
+/// The settings `outpace broadcast` changes after the configuration is read, as `cli` layer
+/// values, so `GET /properties` reports what the engine runs and where it came from: inbound
+/// serving, which [`broadcast_config`] always turns on, and `broadcast.options` when
+/// `--key-name` or `--key-label` changed a profile.
+fn broadcast_cli_settings(
+    config: &crate::config::Config,
+    key_names: bool,
+) -> Vec<(&'static crate::props::Prop, crate::props::layers::Setting)> {
+    let mut values = vec![(
+        &crate::props::PEER_INBOUND_ENABLED,
+        config.enable_inbound.to_string(),
+    )];
+    if key_names {
+        if let Ok(json) = serde_json::to_string(&config.broadcast_options) {
+            values.push((&crate::props::BROADCAST_OPTIONS, json));
+        }
+    }
+    values
+        .into_iter()
+        .filter_map(|(prop, value)| {
+            crate::props::layers::parse_set(&format!("{}={value}", prop.path))
+                .ok()
+                .map(|(_, setting)| (prop, setting))
+        })
+        .collect()
+}
+
 /// The printed URLs use `--public-host`, so the HTTP API must answer that `Host` too. Its port
 /// is dropped and an IP literal needs no entry. A value that is not a host name is only warned
 /// about (the guard keeps refusing it); a full allowlist is an error.
@@ -616,10 +643,22 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
     } = args;
     let mut config = broadcast_config(crate::runtime::config_from_env()?)?;
     crate::props::layers::log_installed();
-    if key_name || key_label.is_some() {
+    let key_names = key_name || key_label.is_some();
+    if key_names {
         crate::cli::apply_key_name_flags(&mut config, &name, key_label)?;
     }
+    for (prop, setting) in broadcast_cli_settings(&config, key_names) {
+        crate::props::layers::record_cli(prop, setting);
+    }
+    let hosts_before = config.allowed_hosts.clone();
     allow_public_host(&mut config, public_host.as_deref())?;
+    if config.allowed_hosts != hosts_before {
+        // The design files `--public-host` under the `cli` layer, so `GET /properties`
+        // reports the list the Host guard really uses and where it came from.
+        let prop = &crate::props::HTTP_ALLOWED_HOSTS;
+        let entries = Vec::<String>::from(config.allowed_hosts.clone());
+        crate::props::layers::record_cli(prop, crate::props::layers::list_setting(prop, &entries));
+    }
     let peers = crate::runtime::bootstrap_peers_from_env();
     let runtime = crate::runtime::build_runtime(config, peers).await?;
     let bc = match crate::runtime::mint_broadcast(&runtime, &name).await {
@@ -1677,6 +1716,56 @@ mod private_broadcast_tests {
             ..Default::default()
         };
         assert!(broadcast_config(public).unwrap().enable_inbound);
+    }
+
+    /// `outpace broadcast` files what it overrides under the `cli` layer, so the properties
+    /// API reports the running value and its source instead of the default.
+    #[tokio::test]
+    async fn broadcast_overrides_are_reported_as_cli_settings() {
+        use crate::props::api::{mount, Snapshot};
+        use crate::props::layers::Layers;
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let config = broadcast_config(crate::config::Config::default()).unwrap();
+        let settings = super::broadcast_cli_settings(&config, false);
+        assert_eq!(settings.len(), 1);
+
+        let mut config = config;
+        crate::cli::apply_key_name_flags(&mut config, "sports", Some("live".into())).unwrap();
+        let mut layers = Layers::default();
+        for (prop, setting) in super::broadcast_cli_settings(&config, true) {
+            layers.cli.insert(prop.path, setting);
+        }
+        let app = mount(
+            axum::Router::new(),
+            Snapshot::build_with(&layers, &config, &|_| None),
+        );
+        let get = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        let inbound = get("/properties/peer.inbound.enabled").await;
+        assert_eq!(
+            (inbound["value"].clone(), inbound["source"].clone()),
+            (serde_json::json!(true), serde_json::json!("cli"))
+        );
+        let options = get("/properties/broadcast.options").await;
+        assert_eq!(options["source"], "cli");
+        assert_eq!(
+            options["value"],
+            serde_json::json!({"sports": {"key_name": true, "key_label": "live"}})
+        );
     }
 }
 

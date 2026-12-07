@@ -12,6 +12,7 @@
 //! registry and the layers for `outpace config`. The apply classes are metadata for the later
 //! steps (HTTP API, reload); nothing reads them at runtime yet.
 
+pub mod api;
 pub mod layers;
 pub mod report;
 
@@ -1181,7 +1182,7 @@ props! {
         env: "OUTPACE_PRIVATE_PEERS",
         ty: Type::List("IPv4 address"),
         apply: Restart,
-        flags: NONE,
+        flags: SECRET,
         default: Fixed(Value::Unset),
         get: |c| Value::set_if(c.peer_policy.is_private(), Value::Unset),
         doc: "Private peer mode: the only peers the engine contacts.",
@@ -1191,7 +1192,7 @@ props! {
         env: "OUTPACE_PRIVATE_DESCRIPTORS",
         ty: Type::Map,
         apply: Restart,
-        flags: LOCAL_ACCESS,
+        flags: SECRET.with(LOCAL_ACCESS),
         default: Fixed(Value::Unset),
         get: |c| Value::set_if(!c.private_descriptors.is_empty(), Value::Unset),
         doc: "Private-mode descriptor files, by alias.",

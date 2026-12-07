@@ -156,6 +156,8 @@ fn registry_flags_match_the_design() {
             "discovery.resolvers",
             "broadcast.sources",
             "support.sources",
+            "private.peers",
+            "private.descriptors",
         ])
     );
     let local_access: BTreeSet<_> = PROPS

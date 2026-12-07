@@ -1637,6 +1637,7 @@ async fn serve_http_inner(
             manager.clone(),
         );
         app = crate::http::events::mount(app, manager.clone());
+        app = crate::props::api::mount(app, crate::props::api::Snapshot::build(&config));
         if config.metrics {
             app = crate::metrics::instrument(app, manager, &networks);
         }

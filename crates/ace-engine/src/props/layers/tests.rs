@@ -10,6 +10,7 @@ fn file_layer(text: &str) -> FileLayer {
         path: PathBuf::from("/etc/outpace/outpace.toml"),
         exists: true,
         values: parse_toml(text).unwrap(),
+        stamp: None,
     }
 }
 
@@ -284,6 +285,7 @@ fn no_layers_install_nothing() {
             path: "/missing.toml".into(),
             exists: false,
             values: BTreeMap::new(),
+            stamp: None,
         }),
         ..Default::default()
     };

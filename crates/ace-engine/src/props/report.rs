@@ -136,7 +136,7 @@ fn type_name(ty: Type) -> String {
     }
 }
 
-fn unit_name(unit: Unit) -> &'static str {
+pub(super) fn unit_name(unit: Unit) -> &'static str {
     match unit {
         Unit::Http => "http",
         Unit::Rtmp => "rtmp",
@@ -157,7 +157,7 @@ fn apply_name(apply: Apply) -> String {
     }
 }
 
-fn default_json(prop: &Prop) -> (serde_json::Value, Option<&'static str>) {
+pub(super) fn default_json(prop: &Prop) -> (serde_json::Value, Option<&'static str>) {
     use serde_json::Value as Json;
     match &prop.default {
         DefaultValue::Fixed(value) => match value {
