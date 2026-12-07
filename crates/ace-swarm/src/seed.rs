@@ -45,8 +45,10 @@ impl SeederSession {
     /// `piece_header` is the fallback 8-byte per-piece timestamp header used only when the store
     /// has no header for that piece (note 33). Returns on close.
     ///
-    /// Upload accounting (bytes/peers served) is not tracked here. Reciprocal serving in
-    /// `live_session` shares reply preparation but retains its own connection loops and counters.
+    /// With a coordinator, the connection is tracked for
+    /// [`ServeCoordinator::served_peers`] (address, client, interest, choke state and sent media
+    /// bytes). Reciprocal serving in `live_session` shares reply preparation but retains its own
+    /// connection loops and counters.
     #[allow(clippy::too_many_arguments)]
     pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         session: &mut PeerSession<S>,
@@ -106,6 +108,11 @@ impl SeederSession {
             (Some(c), Some(id)) => Some((c.clone(), id)),
             _ => None,
         });
+        // Sent media bytes, for the coordinator's served-peer list: one relaxed add per reply.
+        let uploaded = match (&coordinator, peer_id) {
+            (Some(c), Some(id)) => Some(c.track(id, peer_ip)),
+            _ => None,
+        };
         let mut unchoked = false;
         let mut advertised_bitfields = false;
         // BEP-10 ids are directional: requests arrive on the id 2 we advertised, but replies go
@@ -164,11 +171,18 @@ impl SeederSession {
             }
             match msg {
                 PeerMessage::Extended { ext_id: 0, payload } => {
-                    if let Some(id) = ExtendedHandshake::parse(&payload)
-                        .ok()
-                        .and_then(|eh| eh.ut_metadata_id())
-                    {
+                    let handshake = ExtendedHandshake::parse(&payload).ok();
+                    if let Some(id) = handshake.as_ref().and_then(|eh| eh.ut_metadata_id()) {
                         peer_ut_metadata_id = u8::try_from(id).ok().filter(|&id| id != 0);
+                    }
+                    if let (Some(eh), Some(c), Some(id)) = (&handshake, &coordinator, peer_id) {
+                        c.set_client(
+                            id,
+                            crate::live_session::PeerClient {
+                                version: eh.raw.get(b"v").and_then(Bencode::as_int),
+                                platform: eh.raw.get(b"platform").and_then(Bencode::as_int),
+                            },
+                        );
                     }
                     if !advertised_bitfields {
                         if let Some(store) = &store {
@@ -243,6 +257,9 @@ impl SeederSession {
                     .await
                     {
                         session.send(&reply.message).await?;
+                        if let Some(uploaded) = &uploaded {
+                            uploaded.fetch_add(reply.media_bytes as u64, Ordering::Relaxed);
+                        }
                         if debug && matches!(request, PeerMessage::Unknown { id: 6, .. }) {
                             if let PeerMessage::Piece {
                                 index: stream,
@@ -455,7 +472,41 @@ struct CoordState {
     interested: Vec<u64>,
     /// Per-peer unchoke signal sender.
     senders: StdHashMap<u64, watch::Sender<bool>>,
+    /// What each connection reports through [`ServeCoordinator::served_peers`]; one entry per
+    /// registered connection, so it is bounded by inbound admission like `senders`.
+    records: StdHashMap<u64, ServedRecord>,
     tick: u64,
+}
+
+/// The shortest interval an upload rate is measured over; reads closer together reuse the last
+/// rate instead of dividing a few bytes by a few milliseconds.
+const SERVED_RATE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+struct ServedRecord {
+    ip: [u8; 4],
+    connected_at: std::time::Instant,
+    client: crate::live_session::PeerClient,
+    /// Media bytes sent to the peer, added by its serve loop without taking the state lock.
+    uploaded: Arc<AtomicU64>,
+    /// The previous read's time and byte count, and the rate measured then.
+    sample: (std::time::Instant, u64),
+    rate: Option<u64>,
+}
+
+/// One connection served from a [`ServeCoordinator`]'s key, as read by
+/// [`ServeCoordinator::served_peers`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedPeer {
+    /// The peer's IPv4 address; `None` for IPv6 peers, which the listener does not record.
+    pub ip: Option<[u8; 4]>,
+    pub connected_for: std::time::Duration,
+    pub client: crate::live_session::PeerClient,
+    pub interested: bool,
+    pub unchoked: bool,
+    /// Media bytes sent so far.
+    pub uploaded: u64,
+    /// Bytes per second since the previous read (at least a second apart); `None` until then.
+    pub upload_rate: Option<u64>,
 }
 
 impl ServeCoordinator {
@@ -474,6 +525,79 @@ impl ServeCoordinator {
         let (tx, rx) = watch::channel(false);
         self.state.lock().unwrap().senders.insert(id, tx);
         (id, rx)
+    }
+
+    /// Record what [`served_peers`](Self::served_peers) reports for a joined connection, and
+    /// return the counter its serve loop adds sent media bytes to. A peer id that has already
+    /// left is not recorded.
+    pub fn track(&self, peer: u64, ip: [u8; 4]) -> Arc<AtomicU64> {
+        let uploaded = Arc::new(AtomicU64::new(0));
+        let mut st = self.state.lock().unwrap();
+        if st.senders.contains_key(&peer) {
+            let now = std::time::Instant::now();
+            st.records.insert(
+                peer,
+                ServedRecord {
+                    ip,
+                    connected_at: now,
+                    client: Default::default(),
+                    uploaded: uploaded.clone(),
+                    sample: (now, 0),
+                    rate: None,
+                },
+            );
+        }
+        uploaded
+    }
+
+    /// Record the client fields of a tracked peer's extended handshake.
+    pub fn set_client(&self, peer: u64, client: crate::live_session::PeerClient) {
+        if let Some(record) = self.state.lock().unwrap().records.get_mut(&peer) {
+            record.client = client;
+        }
+    }
+
+    /// The tracked connections, oldest first, with each one's upload rate measured since the
+    /// previous read.
+    pub fn served_peers(&self) -> Vec<ServedPeer> {
+        let now = std::time::Instant::now();
+        let mut st = self.state.lock().unwrap();
+        let CoordState {
+            interested,
+            senders,
+            records,
+            ..
+        } = &mut *st;
+        let mut peers: Vec<(u64, ServedPeer)> = records
+            .iter_mut()
+            .map(|(id, record)| {
+                let uploaded = record.uploaded.load(Ordering::Relaxed);
+                let elapsed = now.saturating_duration_since(record.sample.0);
+                if elapsed >= SERVED_RATE_MIN_INTERVAL {
+                    let bytes = uploaded.saturating_sub(record.sample.1);
+                    record.rate = Some((bytes as f64 / elapsed.as_secs_f64()).round() as u64);
+                    record.sample = (now, uploaded);
+                }
+                let peer = ServedPeer {
+                    ip: (record.ip != [0, 0, 0, 0]).then_some(record.ip),
+                    connected_for: now.saturating_duration_since(record.connected_at),
+                    client: record.client,
+                    interested: interested.contains(id),
+                    unchoked: senders.get(id).is_some_and(|tx| *tx.borrow()),
+                    uploaded,
+                    upload_rate: record.rate,
+                };
+                (*id, peer)
+            })
+            .collect();
+        // Ids are handed out in join order.
+        peers.sort_by_key(|(id, _)| *id);
+        peers.into_iter().map(|(_, peer)| peer).collect()
+    }
+
+    /// How many connections are tracked, without measuring rates.
+    pub fn served_count(&self) -> usize {
+        self.state.lock().unwrap().records.len()
     }
 
     /// Report a peer's interest. Recomputes the unchoked set.
@@ -497,6 +621,7 @@ impl ServeCoordinator {
         {
             let mut st = self.state.lock().unwrap();
             st.senders.remove(&peer);
+            st.records.remove(&peer);
             if let Some(i) = st.interested.iter().position(|&p| p == peer) {
                 st.interested.remove(i);
             }
@@ -795,6 +920,72 @@ mod tests {
         assert!(!*rx.borrow(), "not unchoked before Interested");
         coord.set_interested(id, true);
         assert!(*rx.borrow(), "unchoked after Interested when under the cap");
+    }
+
+    #[test]
+    fn coordinator_reports_tracked_peers_with_interest_choke_and_uploads() {
+        // max_unchoked = 0: only the single optimistic slot, so of two interested peers one
+        // stays choked.
+        let coord = ServeCoordinator::new(0);
+        let (a, _rx_a) = coord.join();
+        let (b, _rx_b) = coord.join();
+        let (untracked, _rx_u) = coord.join();
+        let uploaded_a = coord.track(a, [192, 0, 2, 7]);
+        coord.track(b, [0, 0, 0, 0]);
+        coord.set_client(
+            a,
+            crate::live_session::PeerClient {
+                version: Some(3_020_000),
+                platform: Some(2),
+            },
+        );
+        coord.set_interested(a, true);
+        coord.set_interested(b, true);
+        coord.set_interested(untracked, true);
+        uploaded_a.fetch_add(4096, Ordering::Relaxed);
+        assert_eq!(
+            coord.served_count(),
+            2,
+            "only tracked connections are reported"
+        );
+
+        let peers = coord.served_peers();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0].ip, Some([192, 0, 2, 7]));
+        assert_eq!(peers[0].client.version, Some(3_020_000));
+        assert_eq!(peers[0].uploaded, 4096);
+        assert!(peers[0].interested && peers[0].unchoked);
+        assert_eq!(peers[0].upload_rate, None, "no rate before a full interval");
+        // The IPv6 placeholder is reported as unknown.
+        assert_eq!(peers[1].ip, None);
+        assert!(peers[1].interested && !peers[1].unchoked);
+
+        coord.leave(a);
+        assert_eq!(coord.served_count(), 1, "leaving drops the record");
+        // A peer id that already left is not recorded again.
+        coord.track(a, [192, 0, 2, 7]);
+        assert_eq!(coord.served_count(), 1);
+    }
+
+    #[test]
+    fn served_upload_rate_is_measured_between_reads_a_second_apart() {
+        let coord = ServeCoordinator::new(4);
+        let (id, _rx) = coord.join();
+        let uploaded = coord.track(id, [192, 0, 2, 1]);
+        {
+            // Pretend the record was sampled 2 s ago with nothing sent.
+            let mut st = coord.state.lock().unwrap();
+            let record = st.records.get_mut(&id).unwrap();
+            record.sample.0 -= std::time::Duration::from_secs(2);
+        }
+        uploaded.fetch_add(10_000, Ordering::Relaxed);
+        let rate = coord.served_peers()[0].upload_rate.unwrap();
+        assert!(
+            (4_900..=5_000).contains(&rate),
+            "about 10 000 B over 2 s, got {rate}"
+        );
+        // A read right after keeps the last rate.
+        assert_eq!(coord.served_peers()[0].upload_rate, Some(rate));
     }
 
     #[test]
@@ -1493,5 +1684,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod session_bench;
 #[cfg(test)]
 mod session_tests;

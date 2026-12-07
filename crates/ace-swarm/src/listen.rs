@@ -555,6 +555,38 @@ impl SeedRegistry {
         )
     }
 
+    /// The coordinators serving any of `keys`, without duplicates. A broadcast is served under
+    /// both its infohash and its content id, and each key has its own coordinator.
+    fn coordinators(&self, keys: &[[u8; 20]]) -> Vec<Arc<ServeCoordinator>> {
+        let map = self.stores.lock().unwrap();
+        let mut out: Vec<Arc<ServeCoordinator>> = Vec::new();
+        for key in keys {
+            if let Some(coordinator) = map.get(key).and_then(|entry| entry.coordinator.clone()) {
+                if !out.iter().any(|known| Arc::ptr_eq(known, &coordinator)) {
+                    out.push(coordinator);
+                }
+            }
+        }
+        out
+    }
+
+    /// The inbound peers served under any of `keys` (see [`ServeCoordinator::served_peers`]).
+    /// The registry lock is released before each coordinator is read.
+    pub fn served_peers(&self, keys: &[[u8; 20]]) -> Vec<crate::seed::ServedPeer> {
+        self.coordinators(keys)
+            .iter()
+            .flat_map(|coordinator| coordinator.served_peers())
+            .collect()
+    }
+
+    /// How many inbound peers are served under any of `keys`.
+    pub fn served_count(&self, keys: &[[u8; 20]]) -> usize {
+        self.coordinators(keys)
+            .iter()
+            .map(|coordinator| coordinator.served_count())
+            .sum()
+    }
+
     /// Advance every live coordinator's optimistic-unchoke rotation. Called by the listener's
     /// periodic rechoke ticker.
     pub fn rechoke_all(&self) {

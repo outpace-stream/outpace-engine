@@ -516,6 +516,7 @@ mod tests {
             "/origin-hls/tok/replay/2",
             "/broadcast/name",
             "/broadcast/name/source",
+            "/broadcast/name/peers",
             "/broadcasts",
             "/ace/getstream",
             "/ace/manifest.m3u8",

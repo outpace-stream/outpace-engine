@@ -443,7 +443,8 @@ pub fn router_with_services(
         )
         .route("/broadcasts", get(broadcast_list))
         .route("/broadcast/{name}/register", post(broadcast_register))
-        .route("/broadcast/{name}/key-name", get(broadcast_key_name));
+        .route("/broadcast/{name}/key-name", get(broadcast_key_name))
+        .route("/broadcast/{name}/peers", get(broadcast_peers));
     if compat {
         router = router
             .route("/ace/getstream", get(ace_getstream))

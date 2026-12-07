@@ -843,3 +843,81 @@ async fn list702_private_mode_reports_catalog_disabled() {
     assert_eq!(item["catalog_content_id"], serde_json::Value::Null);
     bs.registry.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn peers742_lists_served_peers_and_counts_them() {
+    let st = broadcast_state();
+    let bs = st.broadcasts.clone().unwrap();
+    let b = bs.mint("served").await.unwrap();
+    // One peer served under the infohash, one under the content id, as inbound admission
+    // registers them.
+    let by_infohash = bs.seed_registry.coordinator_for(&b.infohash, 4).unwrap();
+    let by_content_id = bs.seed_registry.coordinator_for(&b.content_id, 4).unwrap();
+    let (first, _rx1) = by_infohash.join();
+    let uploaded = by_infohash.track(first, [192, 0, 2, 10]);
+    uploaded.fetch_add(2048, std::sync::atomic::Ordering::Relaxed);
+    by_infohash.set_interested(first, true);
+    let (second, _rx2) = by_content_id.join();
+    by_content_id.track(second, [192, 0, 2, 11]);
+    let app = router(st);
+
+    let list = response_json(send_get(&app, "/broadcasts").await).await;
+    assert_eq!(list["broadcasts"][0]["peers"], 2);
+
+    let resp = send_get(&app, "/broadcast/served/peers").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["name"], "served");
+    let peers = body["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 2);
+    let served = peers
+        .iter()
+        .find(|peer| peer["address"] == "192.0.2.10")
+        .expect("infohash peer");
+    assert_eq!(served["uploaded"], 2048);
+    assert_eq!(served["peer_interested"], true);
+    assert_eq!(served["am_choking"], false);
+    assert_eq!(served["upload_rate"], serde_json::Value::Null);
+    assert_eq!(served["client"]["version"], serde_json::Value::Null);
+    assert!(served["connected_ms"].is_u64());
+    assert!(peers.iter().any(|peer| peer["address"] == "192.0.2.11"));
+
+    bs.registry.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn peers742_hides_addresses_in_private_mode() {
+    let mut st = broadcast_state();
+    if let Some(bs) = st.broadcasts.as_mut() {
+        bs.peer_policy =
+            ace_swarm::peer_policy::PeerPolicy::from_private_peers(Some("127.0.0.1:1234")).unwrap();
+    }
+    let bs = st.broadcasts.clone().unwrap();
+    let b = bs.mint("private-peers").await.unwrap();
+    let coordinator = bs.seed_registry.coordinator_for(&b.infohash, 4).unwrap();
+    let (id, _rx) = coordinator.join();
+    coordinator.track(id, [192, 0, 2, 12]);
+    let app = router(st);
+    let body = response_json(send_get(&app, "/broadcast/private-peers/peers").await).await;
+    assert_eq!(body["peers"][0]["address"], serde_json::Value::Null);
+    bs.registry.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn peers742_unknown_and_disabled() {
+    let app = router(broadcast_state());
+    let resp = send_get(&app, "/broadcast/never-minted/peers").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response_json(resp).await,
+        serde_json::json!({"error":{"code":"broadcast_not_found"}})
+    );
+    let resp = send_get(&router(state()), "/broadcast/x/peers").await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response_json(resp).await,
+        serde_json::json!({"error":{"code":"broadcasts_disabled"}})
+    );
+    let resp = send_get(&app, "/broadcast/bad%20name/peers").await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
