@@ -573,10 +573,12 @@ impl SeedRegistry {
     /// The inbound peers served under any of `keys` (see [`ServeCoordinator::served_peers`]).
     /// The registry lock is released before each coordinator is read.
     pub fn served_peers(&self, keys: &[[u8; 20]]) -> Vec<crate::seed::ServedPeer> {
-        self.coordinators(keys)
-            .iter()
-            .flat_map(|coordinator| coordinator.served_peers())
-            .collect()
+        oldest_first(
+            self.coordinators(keys)
+                .iter()
+                .flat_map(|coordinator| coordinator.served_peers())
+                .collect(),
+        )
     }
 
     /// How many inbound peers are served under any of `keys`.
@@ -943,6 +945,13 @@ async fn handle_inbound<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     result
 }
 
+/// Orders peers merged from several coordinators oldest connection first. Each coordinator's ids
+/// only order its own connections, so the connection age is the common key; the sort is stable.
+fn oldest_first(mut peers: Vec<crate::seed::ServedPeer>) -> Vec<crate::seed::ServedPeer> {
+    peers.sort_by_key(|peer| std::cmp::Reverse(peer.connected_for));
+    peers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1197,6 +1206,29 @@ mod tests {
             reg.coordinator_for(&[99u8; 20], 4).is_none(),
             "no coordinator for an unserved infohash"
         );
+    }
+
+    #[test]
+    fn served_peers_merge_both_keys_oldest_connection_first() {
+        let reg = SeedRegistry::new();
+        let infohash = [12u8; 20];
+        let content_id = [13u8; 20];
+        let (_s1, _l1) = reg.lease_store(infohash, || PieceStore::new(4, 4, 1024));
+        let (_s2, _l2) = reg.lease_store(content_id, || PieceStore::new(4, 4, 1024));
+        // The content-id peer connects first, the infohash peer later: key order is the reverse
+        // of connection order.
+        let by_content_id = reg.coordinator_for(&content_id, 4).unwrap();
+        let (old, _rx_old) = by_content_id.join();
+        by_content_id.track(old, [192, 0, 2, 1]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let by_infohash = reg.coordinator_for(&infohash, 4).unwrap();
+        let (new, _rx_new) = by_infohash.join();
+        by_infohash.track(new, [192, 0, 2, 2]);
+
+        let peers = reg.served_peers(&[infohash, content_id]);
+        let ips: Vec<_> = peers.iter().map(|peer| peer.ip).collect();
+        assert_eq!(ips, [Some([192, 0, 2, 1]), Some([192, 0, 2, 2])]);
+        assert_eq!(reg.served_count(&[infohash, content_id]), 2);
     }
 }
 

@@ -398,7 +398,7 @@ receiver has nothing to serve under that key.
 | --- | --- |
 | `GET /broadcasts` | Lists every broadcast, ordered by name, as `{"broadcasts":[...]}`. See [Listing broadcasts](#listing-broadcasts). |
 | `GET /broadcast/<name>` | The transport descriptor, or `404` before the identity exists. |
-| `GET /broadcast/<name>/peers` | The peers downloading the broadcast from this daemon. See [Broadcast peers](#broadcast-peers). |
+| `GET /broadcast/<name>/peers` | The inbound peers connected to this daemon for the broadcast. See [Broadcast peers](#broadcast-peers). |
 | `DELETE /broadcast/<name>` | Stops all producers and announcements, and **permanently deletes the identity**, including its saved catalog choice and id. Returns `204` when finished. |
 | `POST /broadcast/<name>/register` | Saves the broadcast's [catalog registration](#registering-with-the-acestream-catalog) choice, and starts registering it if the broadcast is announcing (otherwise once it starts announcing). `200` with `catalog_content_id` when known, `202` otherwise. Publishes the descriptor and can't be undone. A browser request whose `Origin` differs from the `Host` it was sent to gets `403 cross_origin`, so a web page can't trigger it; curl and other clients that send no `Origin` are unaffected. |
 | `DELETE /broadcast/<name>/source` | Stops only the pull source. The identity stays. |
@@ -451,7 +451,7 @@ returns, plus its state:
 | `source` | The pull source's status, exactly as `GET /broadcast/<name>/source` reports it, or `null` without one. The source URL, its host and any credentials are never shown. |
 | `catalog` | `off` (not registering), `pending` (registration chosen, waiting to announce or in progress), `registered` (`catalog_content_id` is set) or `disabled` ([private peer mode](Private-Peer-Mode)). |
 | `catalog_content_id`, `key_name` | As in the `PUT /broadcast/<name>` answer: `null` until registered, or without a `key:` name. |
-| `peers` | How many peers are downloading the broadcast from this daemon right now (see below). |
+| `peers` | How many inbound peers are connected to this daemon for the broadcast (see below). Choked peers and peers not requesting data count too, until they disconnect. |
 
 Broadcasts that are being deleted are not listed.
 
@@ -484,7 +484,7 @@ whether they asked for the broadcast by its infohash or its content id:
 | `address` | The peer's IPv4 address. `null` for IPv6 peers and in [private peer mode](Private-Peer-Mode). Anyone who can reach the API can see it. |
 | `client` | The engine version and platform codes from the peer's handshake, as decimal strings, or `null` when it sent none. |
 | `peer_interested`, `am_choking` | Whether the peer wants data, and whether this daemon is currently choking it (only a few interested peers are unchoked at a time, see `OUTPACE_MAX_UNCHOKED`). |
-| `uploaded`, `upload_rate` | Media bytes sent to the peer, and bytes per second since the previous read of this route (`null` until reads are at least a second apart). |
+| `uploaded`, `upload_rate` | Media bytes sent to the peer, and bytes per second between the last two samples. The first read of a connection takes a baseline and reports `null`; a read at least a second after the last sample measures since it and takes a new one; a sooner read repeats the last rate. Samples are shared by everyone reading the route. |
 | `connected_ms` | How long the peer has been connected. |
 
 It answers `404 broadcast_not_found` for an unknown name and `404 broadcasts_disabled` when

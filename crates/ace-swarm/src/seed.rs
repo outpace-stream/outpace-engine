@@ -488,8 +488,9 @@ struct ServedRecord {
     client: crate::live_session::PeerClient,
     /// Media bytes sent to the peer, added by its serve loop without taking the state lock.
     uploaded: Arc<AtomicU64>,
-    /// The previous read's time and byte count, and the rate measured then.
-    sample: (std::time::Instant, u64),
+    /// The last sample's time and byte count (`None` before the first read), and the rate
+    /// measured then.
+    sample: Option<(std::time::Instant, u64)>,
     rate: Option<u64>,
 }
 
@@ -505,7 +506,8 @@ pub struct ServedPeer {
     pub unchoked: bool,
     /// Media bytes sent so far.
     pub uploaded: u64,
-    /// Bytes per second since the previous read (at least a second apart); `None` until then.
+    /// Bytes per second between the last two samples, which are reads at least a second apart;
+    /// `None` until the second one.
     pub upload_rate: Option<u64>,
 }
 
@@ -542,7 +544,7 @@ impl ServeCoordinator {
                     connected_at: now,
                     client: Default::default(),
                     uploaded: uploaded.clone(),
-                    sample: (now, 0),
+                    sample: None,
                     rate: None,
                 },
             );
@@ -550,15 +552,22 @@ impl ServeCoordinator {
         uploaded
     }
 
-    /// Record the client fields of a tracked peer's extended handshake.
+    /// Record the client fields of a tracked peer's extended handshake. A field a later
+    /// handshake omits keeps its earlier value.
     pub fn set_client(&self, peer: u64, client: crate::live_session::PeerClient) {
         if let Some(record) = self.state.lock().unwrap().records.get_mut(&peer) {
-            record.client = client;
+            if client.version.is_some() {
+                record.client.version = client.version;
+            }
+            if client.platform.is_some() {
+                record.client.platform = client.platform;
+            }
         }
     }
 
-    /// The tracked connections, oldest first, with each one's upload rate measured since the
-    /// previous read.
+    /// The tracked connections, oldest first. The first read takes each one's baseline sample;
+    /// a read at least a second after the last sample measures the upload rate since it and
+    /// takes a new sample, and a sooner read repeats the last rate.
     pub fn served_peers(&self) -> Vec<ServedPeer> {
         let now = std::time::Instant::now();
         let mut st = self.state.lock().unwrap();
@@ -572,11 +581,17 @@ impl ServeCoordinator {
             .iter_mut()
             .map(|(id, record)| {
                 let uploaded = record.uploaded.load(Ordering::Relaxed);
-                let elapsed = now.saturating_duration_since(record.sample.0);
-                if elapsed >= SERVED_RATE_MIN_INTERVAL {
-                    let bytes = uploaded.saturating_sub(record.sample.1);
-                    record.rate = Some((bytes as f64 / elapsed.as_secs_f64()).round() as u64);
-                    record.sample = (now, uploaded);
+                match record.sample {
+                    None => record.sample = Some((now, uploaded)),
+                    Some((at, bytes_then)) => {
+                        let elapsed = now.saturating_duration_since(at);
+                        if elapsed >= SERVED_RATE_MIN_INTERVAL {
+                            let bytes = uploaded.saturating_sub(bytes_then);
+                            record.rate =
+                                Some((bytes as f64 / elapsed.as_secs_f64()).round() as u64);
+                            record.sample = Some((now, uploaded));
+                        }
+                    }
                 }
                 let peer = ServedPeer {
                     ip: (record.ip != [0, 0, 0, 0]).then_some(record.ip),
@@ -955,7 +970,10 @@ mod tests {
         assert_eq!(peers[0].client.version, Some(3_020_000));
         assert_eq!(peers[0].uploaded, 4096);
         assert!(peers[0].interested && peers[0].unchoked);
-        assert_eq!(peers[0].upload_rate, None, "no rate before a full interval");
+        assert_eq!(
+            peers[0].upload_rate, None,
+            "the first read only takes a baseline"
+        );
         // The IPv6 placeholder is reported as unknown.
         assert_eq!(peers[1].ip, None);
         assert!(peers[1].interested && !peers[1].unchoked);
@@ -972,11 +990,15 @@ mod tests {
         let coord = ServeCoordinator::new(4);
         let (id, _rx) = coord.join();
         let uploaded = coord.track(id, [192, 0, 2, 1]);
+        // Bytes sent before the first read are not part of any rate.
+        uploaded.fetch_add(1_000_000, Ordering::Relaxed);
+        assert_eq!(coord.served_peers()[0].upload_rate, None, "baseline read");
         {
-            // Pretend the record was sampled 2 s ago with nothing sent.
+            // Pretend the baseline was taken 2 s ago.
             let mut st = coord.state.lock().unwrap();
             let record = st.records.get_mut(&id).unwrap();
-            record.sample.0 -= std::time::Duration::from_secs(2);
+            let sample = record.sample.as_mut().unwrap();
+            sample.0 -= std::time::Duration::from_secs(2);
         }
         uploaded.fetch_add(10_000, Ordering::Relaxed);
         let rate = coord.served_peers()[0].upload_rate.unwrap();
@@ -986,6 +1008,30 @@ mod tests {
         );
         // A read right after keeps the last rate.
         assert_eq!(coord.served_peers()[0].upload_rate, Some(rate));
+    }
+
+    #[test]
+    fn a_later_handshake_without_client_fields_keeps_them() {
+        let coord = ServeCoordinator::new(4);
+        let (id, _rx) = coord.join();
+        coord.track(id, [192, 0, 2, 1]);
+        coord.set_client(
+            id,
+            crate::live_session::PeerClient {
+                version: Some(3_020_000),
+                platform: Some(2),
+            },
+        );
+        coord.set_client(
+            id,
+            crate::live_session::PeerClient {
+                version: None,
+                platform: Some(3),
+            },
+        );
+        let client = coord.served_peers()[0].client;
+        assert_eq!(client.version, Some(3_020_000));
+        assert_eq!(client.platform, Some(3));
     }
 
     #[test]
