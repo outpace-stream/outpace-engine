@@ -38,6 +38,7 @@ dependencies = [
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
+ "toml_edit",
  "tower",
  "tower-layer",
  "tower-service",

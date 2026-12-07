@@ -34,6 +34,7 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       revision: ${{ steps.release.outputs.revision }}
       minimal: ${{ steps.minimal.outputs.minimal }}
+      layered: ${{ steps.layered.outputs.layered }}
     env:
       RELEASE_TAG: ${{ inputs.tag }}
       GH_TOKEN: ${{ github.token }}
@@ -82,6 +83,7 @@ jobs:
           python3 tools/release/prepare_container.py "$RELEASE_TAG" release-assets container-context
           cp Dockerfile.release container-context/Dockerfile
           cp LICENSE container-context/LICENSE
+          cp packaging/docker/image-defaults.toml container-context/image-defaults.toml
 
       # The scratch image has no curl: its HEALTHCHECK runs `outpace healthcheck`. Releases
       # whose binary predates that subcommand (v0.9.0 and older) get no minimal image.
@@ -96,6 +98,21 @@ jobs:
           else
             echo "::notice::Release binary has no healthcheck subcommand; skipping the minimal image"
             echo "minimal=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Releases that read OUTPACE_DEFAULTS_FILE take the image binds and data directory from
+      # image-defaults.toml; older ones (no `outpace config`) need them as variables, from the
+      # Dockerfile.release `-env` stages.
+      - name: Check whether the release reads an image defaults file
+        id: layered
+        shell: bash
+        run: |
+          set -euo pipefail
+          if container-context/amd64/outpace config --help >/dev/null 2>&1; then
+            echo "layered=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Release binary has no config subcommand; using the -env image stages"
+            echo "layered=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Upload verified runtime context
@@ -165,6 +182,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: container-context
+          target: ${{ needs.prepare.outputs.layered == 'true' && 'runtime' || 'runtime-env' }}
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           labels: |
@@ -210,7 +228,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: container-context
-          target: minimal
+          target: ${{ needs.prepare.outputs.layered == 'true' && 'minimal' || 'minimal-env' }}
           platforms: ${{ matrix.platform }}
           outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           labels: |

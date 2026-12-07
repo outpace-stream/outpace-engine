@@ -7,8 +7,13 @@
 //!
 //! Today the registry drives the environment path only: [`crate::runtime::config_from_env`]
 //! takes each variable name from here, and [`annotate_env_error`] makes every configuration
-//! error name the property next to its variable. The apply classes and flags are metadata for
-//! the later steps (config file, HTTP API, reload); nothing reads them at runtime yet.
+//! error name the property next to its variable. [`layers`] adds the config file, the image
+//! defaults file and `--set` beneath and above the environment; [`report`] renders the
+//! registry and the layers for `outpace config`. The apply classes are metadata for the later
+//! steps (HTTP API, reload); nothing reads them at runtime yet.
+
+pub mod layers;
+pub mod report;
 
 use crate::config::Config;
 use std::borrow::Cow;
@@ -1134,7 +1139,7 @@ props! {
     SUPPORT_SOURCES {
         path: "support.sources",
         env: "OUTPACE_SUPPORT_SOURCES",
-        ty: Type::List("declaration"),
+        ty: Type::Map,
         apply: Reload(Unit::Support),
         flags: SECRET,
         default: Fixed(Value::Unset),

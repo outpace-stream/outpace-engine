@@ -6,7 +6,7 @@ use ace_swarm::proxy::ProxySettings;
 
 /// Read both variables. Values never appear in errors: the URL may carry a password.
 pub fn settings_from_env() -> Result<ProxySettings, Box<dyn std::error::Error>> {
-    let read = |name: &'static str| match std::env::var(name) {
+    let read = |name: &'static str| match ace_swarm::config_env::var(name) {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must be valid UTF-8")),

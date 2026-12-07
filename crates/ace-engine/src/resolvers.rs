@@ -156,7 +156,7 @@ impl ResolverSettings {
     /// Read the settings from the environment. Diagnostics name the setting and the entry,
     /// never a URL or a token.
     pub fn from_env() -> Result<Self, String> {
-        let read = |name: &str| match std::env::var(name) {
+        let read = |name: &str| match ace_swarm::config_env::var(name) {
             Ok(value) => Ok(Some(value)),
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must be valid UTF-8")),

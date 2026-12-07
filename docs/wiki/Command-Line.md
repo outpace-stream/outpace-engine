@@ -1,8 +1,8 @@
 # Command Line
 
-Outpace is one executable with a few commands. Daemon behaviour is configured with `OUTPACE_*`
-environment variables, not flags; see [Configuration](Configuration) and the
-[A–Z list](Environment-Variables).
+Outpace is one executable with a few commands. Daemon behaviour is configured with
+[properties](Properties): a config file, `OUTPACE_*` environment variables, or `--set` for one
+run. See [Configuration](Configuration) and the [A–Z list](Environment-Variables).
 
 ```text
 outpace [serve]                         run the daemon (the default)
@@ -11,19 +11,45 @@ outpace broadcast [--public-host HOST] <name>
 outpace descriptors export [--out FILE] [--sign-key FILE]
 outpace descriptors import [--signer KEY] [--trust acestream|none] [--force] <file>
 outpace healthcheck [--addr IP:PORT] [--timeout SECONDS]
+outpace config show [--prefix PATH]... [--layers]
+outpace config check
+outpace config schema [--format json|markdown]
 outpace --version | --help | <command> --help
 ```
+
+Every command except `outpace service` also takes the
+[property source options](#property-source-options): `--config PATH`, `--no-config` and
+`--set PATH=VALUE`.
+
+## Property source options
+
+(edge) These choose where [properties](Properties) come from. They are accepted before or after
+any command, so `outpace --config f.toml serve` and `outpace serve --config f.toml` are the
+same. `outpace service` rejects them with an error: the Service Control Manager starts the
+service without arguments, so set `OUTPACE_CONFIG` in its `Environment` registry value instead
+(see [Deployment](Deployment#windows-service)).
+
+| Option | Meaning |
+| --- | --- |
+| `--config PATH` | Read this config file instead of `OUTPACE_CONFIG` or the platform default (`~/.config/outpace/outpace.toml` on Linux). A missing file sets nothing. |
+| `--no-config` | Read no config file. Can't be combined with `--config`. |
+| `--set PATH=VALUE` | Set one property for this run, above the environment and the config file. Repeat it for several; for the same property the last one wins. Booleans take `true`, `false`, `1` or `0`; other values are written as their variable takes them. |
+
+`outpace --config f.toml` with no command runs `serve`, like plain `outpace`. See
+[Properties](Properties#where-a-value-comes-from) for the precedence of the layers.
 
 ## `outpace serve`
 
 Runs the daemon:
 
-- the HTTP API on `OUTPACE_BIND`;
-- RTMP ingest on `OUTPACE_RTMP_BIND`;
+- the HTTP API on `http.bind` (`OUTPACE_BIND`);
+- RTMP ingest on `broadcast.ingest.rtmp.bind` (`OUTPACE_RTMP_BIND`);
 - SRT ingest, if configured and built in;
 - the peer services that are enabled.
 
-It takes no flags. Running `outpace` with no command does the same.
+It takes only the [property source options](#property-source-options). Running `outpace` with
+no command does the same. When a config file, a defaults file or `--set` is in use, it logs
+them once at startup as a `[props] startup layers:` line.
 
 At startup it prints, for example:
 
@@ -138,7 +164,8 @@ This command exists only in Windows builds:
 | `outpace service uninstall` | Stops the service if it's running, then removes it. Needs an elevated prompt. |
 | `outpace service run` | The entry point the Service Control Manager starts. Not for running by hand. |
 
-See [Deployment](Deployment#windows-service) for settings, data and logs.
+None of them takes `--config`, `--no-config` or `--set`. See
+[Deployment](Deployment#windows-service) for settings, the config file, data and logs.
 
 ## `outpace descriptors`
 
@@ -160,7 +187,7 @@ outpace descriptors import channels.resolver-bundle --signer <64-hex public key>
 | `import --trust acestream\|none` | Whether the bundle vouches for content ids on its own. Defaults to `acestream` with `--signer` and `none` without it; an unsigned `--trust acestream` import warns that the file's maker decides what its content ids play. See [Resolvers](Resolvers#importing-one). |
 | `import --force` | Import a bundle from the same signer even though it is older than the one already imported. |
 
-Both read only `OUTPACE_DATA_DIR`, and start nothing.
+Both read only the data directory (`engine.data_dir`, `OUTPACE_DATA_DIR`), and start nothing.
 Errors exit with code 1 and name a line number, never an id.
 
 ## `outpace healthcheck`
@@ -170,16 +197,39 @@ then exits `0` if it does and `1` if it doesn't. Use it for container and servic
 on systems without `curl`, such as the minimal image.
 
 ```bash
-outpace healthcheck                       # probes OUTPACE_BIND, else 127.0.0.1:6878
+outpace healthcheck                       # probes http.bind, else 127.0.0.1:6878
 outpace healthcheck --addr 127.0.0.1:7000 --timeout 5
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--addr IP:PORT` | The HTTP API to probe. Defaults to `OUTPACE_BIND`. A wildcard bind (`0.0.0.0` or `[::]`) is probed on loopback. |
+| `--addr IP:PORT` | The HTTP API to probe. Defaults to `http.bind` as the daemon would read it: from the image defaults file, the config file, `OUTPACE_BIND` and `--set`, in that order of precedence. A wildcard bind (`0.0.0.0` or `[::]`) is probed on loopback. |
 | `--timeout SECONDS` | How long to wait for the connection and the response. Default `3`. |
 
-It reads no other settings and doesn't start anything.
+It reads the startup layers but validates only `http.bind`, and doesn't start anything. A
+config file that can't be read or parsed makes it fail, as it makes the daemon fail.
+
+## `outpace config`
+
+(edge) Inspects the engine's [properties](Properties). These commands start nothing and use no
+network.
+
+```bash
+outpace config show
+outpace config show --prefix stream.hls --prefix http --layers
+outpace --config /etc/outpace/outpace.toml config check
+outpace config schema --format markdown
+```
+
+| Command and option | Meaning |
+| --- | --- |
+| `show` | Print every property's value in TOML form, with the layer it comes from as a comment: `default`, `image`, `file`, `env:OUTPACE_X` or `cli`. Secret values print as `(set)`. |
+| `show --prefix PATH` | Only properties at or under `PATH`, on dotted-segment boundaries. Repeat it for several. An unknown prefix is an error. |
+| `show --layers` | Under each property, list its built-in default and every layer that sets it, with the config file's line number. |
+| `check` | Read the defaults file, the config file, the environment and `--set`, and validate them together exactly as `serve` would. Exits `0` and prints `outpace config: valid (...)`, or exits `1` with the error. It doesn't check what only happens at startup, such as whether a port is free or the disk cache directory is usable. |
+| `schema` | Print the property registry: path, variable, type, unit, default, how a change applies, and the `secret` and `local_access` flags. |
+| `schema --format json\|markdown` | JSON (the default) or a Markdown table. `schema` reads no config file. |
+
 
 ## `--version` and `--help`
 
@@ -196,7 +246,8 @@ release's; see
 ## In a container
 
 The image's entry point is `outpace` and its default command is `serve`, so arguments go after
-the image name:
+the image name. `config show` there reports the image's own binds and data directory as
+`image`:
 
 ```bash
 docker run --rm ghcr.io/outpace-stream/outpace-engine:1.5.1 --version
@@ -204,6 +255,7 @@ docker run --rm -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-
   play acestream://0123456789abcdef0123456789abcdef01234567 > live.ts
 docker run -d -p 127.0.0.1:6878:6878 -p 127.0.0.1:1935:1935 -p 8621:8621/tcp \
   -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.5.1 broadcast my-channel
+docker run --rm -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:edge config show
 ```
 
 ## Related pages
@@ -211,3 +263,4 @@ docker run -d -p 127.0.0.1:6878:6878 -p 127.0.0.1:1935:1935 -p 8621:8621/tcp \
 - [Getting Started](Getting-Started)
 - [Playing Streams](Playing-Streams)
 - [Environment Variables](Environment-Variables)
+- [Properties](Properties)

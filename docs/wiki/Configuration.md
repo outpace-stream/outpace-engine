@@ -1,19 +1,25 @@
 # Configuration
 
-Outpace is configured entirely through `OUTPACE_*` environment variables. There is no config
-file and no command-line flag for daemon settings. This page lists every setting the daemon
-reads.
+Outpace is configured through `OUTPACE_*` environment variables and, from edge, through the
+same settings as dotted [properties](Properties) in a TOML config file or `--set` on the command
+line. This page lists every setting the daemon reads, by its variable; the
+[Environment Variables](Environment-Variables) page gives each one's property name, and
+`outpace config schema` lists them all.
 
 ## How settings are applied
 
-- **Precedence:** your environment wins over the container image's defaults, and those win over
-  the built-in defaults.
+- **Precedence:** `--set` wins over your environment, the environment over the
+  [config file](Properties#the-config-file), the config file over the container image's
+  defaults file, and that over the built-in defaults. Each setting is decided on its own; see
+  [Properties](Properties#where-a-value-comes-from). `outpace config show` prints where each
+  value comes from.
 - **Read once at startup.** Nothing reloads while the daemon runs. Restart it after any change.
   With Docker Compose, recreate the container (`docker compose up -d --wait`); a plain
   `docker compose restart` keeps the old environment.
 - **Strict validation.** A malformed value or an impossible combination stops the daemon before
   it opens any listener, with a message naming the setting. A typo never silently turns a
-  feature off.
+  feature off. The config file follows the same rules, and an unknown key in it is an error
+  too. `outpace config check` runs this validation without starting anything.
 - **Booleans** accept exactly `1`, `true`, `0` or `false`. Anything else, including an empty
   value, is an error.
 - **"Exact `1`" switches.** Three security-sensitive switches
@@ -32,8 +38,8 @@ These settings decide what the daemon exposes to the network. Change them delibe
 
 | Setting | Default | Exposure |
 | --- | --- | --- |
-| `OUTPACE_BIND` | `127.0.0.1:6878` (container: `0.0.0.0:6878`) | HTTP API and playback. No authentication. |
-| `OUTPACE_RTMP_BIND` | `127.0.0.1:1935` (container: `0.0.0.0:1935`) | RTMP broadcast ingest. Always listening. |
+| `OUTPACE_BIND` | `127.0.0.1:6878` (container image: `0.0.0.0:6878`) | HTTP API and playback. No authentication. |
+| `OUTPACE_RTMP_BIND` | `127.0.0.1:1935` (container image: `0.0.0.0:1935`) | RTMP broadcast ingest. Always listening. |
 | `OUTPACE_SRT_BIND` | unset (off) | Encrypted SRT ingest on UDP, in SRT-enabled builds only. |
 | `OUTPACE_RESOLVER_BIND` | unset (off) | (from v1.5.0) The [resolver relay](Resolvers#running-a-relay): the open resolver API `/v1` on its own listener. Bearer tokens are required on any address other than loopback; without them the daemon refuses to start. Plain HTTP: add TLS with a reverse proxy. |
 | `OUTPACE_PEER_LISTEN` | `0.0.0.0:8621` | Inbound peer port on **all interfaces**. Used when inbound serving is on. |
@@ -47,6 +53,8 @@ These settings decide what the daemon exposes to the network. Change them delibe
 | `OUTPACE_CACHE_DIR` | `<data dir>/cache` | Disk cache and recent peer hints. **Wiped at startup** when disk caching is on. |
 
 The image binds HTTP and RTMP to `0.0.0.0` *inside the container* so that published ports work.
+It sets these in its image defaults file, so the environment or a config file on the data
+volume can change them.
 What reaches your network is decided by the `-p`/`ports:` mapping. See
 [Deployment](Deployment#exposing-the-api-safely).
 
@@ -598,5 +606,5 @@ Compose only passes a fixed list of daemon settings from `.env` into the contain
 `OUTPACE_COMPAT_ACESTREAM_SERVICES`, `OUTPACE_ALLOWED_HOSTS`, `OUTPACE_HOST_CHECK` and
 `OUTPACE_MEDIA_CORS_ORIGINS`.
 The bind addresses and data directory are fixed in the file. **Any other setting you put in
-`.env` is ignored.** Add those to a `compose.override.yml`; see
-[Deployment](Deployment#passing-other-settings).
+`.env` is ignored.** Add those to a `compose.override.yml`, or to a config file on the data
+volume; see [Deployment](Deployment#passing-other-settings).

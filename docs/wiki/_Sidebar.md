@@ -6,6 +6,7 @@
 - [Getting Started](Getting-Started)
 - [Installation](Installation)
 - [Configuration](Configuration)
+- [Properties](Properties)
 - [Environment Variables](Environment-Variables)
 - [Command Line](Command-Line)
 

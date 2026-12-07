@@ -4,6 +4,30 @@ Every setting is an `OUTPACE_*` environment variable read once at daemon startup
 [user wiki](https://github.com/outpace-stream/outpace-engine/wiki/Configuration) groups the same
 settings by task with defaults and examples; this page keeps the detailed contract.
 
+Each variable is also a dotted property (`outpace config schema` lists them) that two more
+startup layers can set, resolved before any variable is parsed (design:
+`docs/superpowers/specs/2026-12-07-runtime-properties-design.md`, section 3):
+
+- `OUTPACE_CONFIG` - path of the engine config file (TOML). `--config PATH` overrides it,
+  `--no-config` skips the file, and unset or empty selects `<config dir>/outpace/outpace.toml`
+  (`dirs::config_dir()`; `%ProgramData%\outpace\outpace.toml` for the Windows service). A
+  missing file is an empty layer. A file that cannot be read, is larger than 4 MiB, is not
+  UTF-8 or TOML, has an unknown key or a wrongly typed value fails startup with the key and its
+  line, never the value. Values rank below the environment and above the image defaults.
+- `OUTPACE_DEFAULTS_FILE` - path of a distribution's image defaults file, same format, ranked
+  just above the built-in defaults. The container images set
+  `/usr/share/outpace/image-defaults.toml` (HTTP and RTMP binds on `0.0.0.0`, data directory
+  `/var/lib/outpace`); the Windows service adds its `%ProgramData%\outpace` data directory to
+  this layer. Unlike the config file, a missing defaults file fails startup.
+- `--set PATH=VALUE` (repeatable) ranks above the environment.
+
+Every layer is reduced to the environment's text form (booleans `true`/`false`, exact-`1`
+switches `1` or unset, lists comma-joined, maps as JSON) and read through
+`ace_swarm::config_env`, so all layers share each variable's parser and the merged result is
+validated once, exactly as the environment alone was. An environment variable, including a
+deprecated alias, hides the file values of its property. With no file, no defaults file and no
+`--set`, nothing is installed and reads are the plain process environment.
+
 [Outbound-only private peer mode](private-peer-mode.md) restricts peer traffic to
 an exact operator allowlist and disables public discovery and advertising.
 
