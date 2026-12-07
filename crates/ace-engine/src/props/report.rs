@@ -113,20 +113,14 @@ fn value_display(prop: &Prop, value: &Value) -> String {
     }
 }
 
-/// An environment value in TOML form; secrets show only that they are set.
+/// An environment value in TOML form (see [`super::layers::env_toml`]); secrets show only
+/// that they are set.
 fn env_display(prop: &Prop, name: &str) -> String {
     if prop.flags.secret() {
         return "(set)".to_owned();
     }
     let raw = std::env::var_os(name).unwrap_or_default();
-    let raw = raw.to_string_lossy();
-    match prop.ty {
-        Type::Uint => raw.into_owned(),
-        Type::Bool if matches!(raw.as_ref(), "true" | "false") => raw.into_owned(),
-        Type::Bool if raw == "1" => "true".to_owned(),
-        Type::Bool if raw == "0" => "false".to_owned(),
-        _ => serde_json::Value::from(raw.as_ref()).to_string(),
-    }
+    super::layers::env_toml(prop, &raw.to_string_lossy())
 }
 
 fn type_name(ty: Type) -> String {

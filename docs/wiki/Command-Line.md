@@ -17,14 +17,17 @@ outpace config schema [--format json|markdown]
 outpace --version | --help | <command> --help
 ```
 
-Every command also takes the [property source options](#property-source-options):
-`--config PATH`, `--no-config` and `--set PATH=VALUE`.
+Every command except `outpace service` also takes the
+[property source options](#property-source-options): `--config PATH`, `--no-config` and
+`--set PATH=VALUE`.
 
 ## Property source options
 
 (edge) These choose where [properties](Properties) come from. They are accepted before or after
 any command, so `outpace --config f.toml serve` and `outpace serve --config f.toml` are the
-same.
+same. `outpace service` rejects them with an error: the Service Control Manager starts the
+service without arguments, so set `OUTPACE_CONFIG` in its `Environment` registry value instead
+(see [Deployment](Deployment#windows-service)).
 
 | Option | Meaning |
 | --- | --- |
@@ -161,7 +164,8 @@ This command exists only in Windows builds:
 | `outpace service uninstall` | Stops the service if it's running, then removes it. Needs an elevated prompt. |
 | `outpace service run` | The entry point the Service Control Manager starts. Not for running by hand. |
 
-See [Deployment](Deployment#windows-service) for settings, data and logs.
+None of them takes `--config`, `--no-config` or `--set`. See
+[Deployment](Deployment#windows-service) for settings, the config file, data and logs.
 
 ## `outpace descriptors`
 

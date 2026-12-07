@@ -184,7 +184,10 @@ fn serve(
     status: service_control_handler::ServiceStatusHandle,
     stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), BoxError> {
-    service_layers(std::env::var_os("ProgramData").as_deref())?.install();
+    // Held until the service stops, like the data directory below: the private directory
+    // the fallback config file is read from cannot be swapped out.
+    let (layers, _config_dir) = service_layers(std::env::var_os("ProgramData").as_deref())?;
+    layers.install();
     let config = crate::runtime::config_from_env()?;
     // Fail closed: the identity seed and broadcast keys are never written into a directory
     // that is not provably private (see win_acl).
@@ -228,24 +231,123 @@ fn serve(
     })
 }
 
-/// The service's startup layers. Its config file defaults to `%ProgramData%\outpace\outpace.toml`
-/// (unless `OUTPACE_CONFIG` names one), and its data directory to `%ProgramData%\outpace` as an
-/// image-layer default: the defaults file, the config file and `OUTPACE_DATA_DIR` all outrank
-/// it, and the disk cache follows the data directory unless `OUTPACE_CACHE_DIR` says otherwise.
+/// The label errors give the service's own data directory default.
+const SERVICE_DEFAULT: &str = "the service default";
+
+/// The files the service reads settings from, decided from its environment alone.
+#[derive(Debug, PartialEq, Eq)]
+struct ServiceSources {
+    /// `OUTPACE_DEFAULTS_FILE`: read only through [`crate::win_acl::open_trusted_file`].
+    defaults: Option<PathBuf>,
+    config: ServiceConfig,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ServiceConfig {
+    /// `OUTPACE_CONFIG`: a file anywhere, so it must be changeable only by trusted accounts.
+    Named(PathBuf),
+    /// `%ProgramData%\outpace\outpace.toml`: read only once its directory is proven private,
+    /// since any local user may create `%ProgramData%\outpace` while it does not exist.
+    Fallback { dir: PathBuf, file: PathBuf },
+    /// No `OUTPACE_CONFIG` and no `%ProgramData%`.
+    None,
+}
+
+/// `env` returns a variable's value; an empty value counts as unset, as in the loader.
+fn service_sources(
+    env: impl Fn(&str) -> Option<OsString>,
+    program_data: Option<&OsStr>,
+) -> ServiceSources {
+    use crate::props::layers::{CONFIG_ENV, DEFAULTS_FILE_ENV};
+    let set = |name| {
+        env(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let config = match (set(CONFIG_ENV), default_data_dir(program_data)) {
+        (Some(path), _) => ServiceConfig::Named(path),
+        (None, Some(dir)) => ServiceConfig::Fallback {
+            file: dir.join("outpace.toml"),
+            dir,
+        },
+        (None, None) => ServiceConfig::None,
+    };
+    ServiceSources {
+        defaults: set(DEFAULTS_FILE_ENV),
+        config,
+    }
+}
+
+fn process_var(name: &str) -> Option<OsString> {
+    std::env::var_os(name)
+}
+
+/// The service's startup layers, and the pinned private directory of its fallback config file.
+///
+/// Its config file is `OUTPACE_CONFIG` when set, else `%ProgramData%\outpace\outpace.toml`.
+/// Neither is trusted by path: a named file (and `OUTPACE_DEFAULTS_FILE`) must be changeable
+/// only by SYSTEM, Administrators, TrustedInstaller or the service, and the fallback is read
+/// only after its directory passes the same check as the data directory (created private when
+/// missing). Anything else refuses to start. The data directory defaults to
+/// `%ProgramData%\outpace` as an image-layer value: the defaults file, the config file and
+/// `OUTPACE_DATA_DIR` all outrank it, and the disk cache follows the data directory unless
+/// `OUTPACE_CACHE_DIR` says otherwise.
 fn service_layers(
     program_data: Option<&OsStr>,
-) -> Result<crate::props::layers::Layers, crate::props::layers::LoadError> {
-    use crate::props::layers::{load, ConfigChoice, Options};
-    let data_dir = default_data_dir(program_data);
-    let mut layers = load(&Options {
-        config: ConfigChoice::Auto,
-        fallback: data_dir.as_ref().map(|dir| dir.join("outpace.toml")),
-        set: Vec::new(),
-    })?;
-    if let Some(dir) = data_dir {
-        layers.set_image_default(&crate::props::ENGINE_DATA_DIR, dir.into_os_string());
+) -> Result<
+    (
+        crate::props::layers::Layers,
+        Option<crate::win_acl::PrivateDir>,
+    ),
+    BoxError,
+> {
+    use crate::props::layers::{absent_layer, layer_from_reader, Layers};
+    let sources = service_sources(process_var, program_data);
+    let read_trusted = |path: &Path, what: &str, required: bool| -> Result<_, BoxError> {
+        match crate::win_acl::open_trusted_file(path, SERVICE_ACCOUNT)? {
+            Some(file) => Ok(layer_from_reader(path, what, file)?),
+            None if required => {
+                Err(format!("cannot read {what} {}: not found", path.display()).into())
+            }
+            None => Ok(absent_layer(path)),
+        }
+    };
+    let mut layers = Layers::default();
+    if let Some(path) = &sources.defaults {
+        layers.image = Some(read_trusted(path, "defaults file", true)?);
     }
-    Ok(layers)
+    let mut pinned = None;
+    layers.file = match &sources.config {
+        ServiceConfig::Named(path) => Some(read_trusted(path, "config file", false)?),
+        ServiceConfig::Fallback { dir, file } => {
+            pinned = Some(crate::win_acl::ensure_private_dir(
+                dir,
+                SERVICE_ACCOUNT,
+                false,
+            )?);
+            // Only trusted accounts can create or change anything in the pinned directory, so
+            // the file needs no owner check of its own (an administrator's file may be owned
+            // by their user account).
+            Some(match std::fs::File::open(file) {
+                Ok(opened) => layer_from_reader(file, "config file", opened)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => absent_layer(file),
+                Err(error) => {
+                    return Err(
+                        format!("cannot read config file {}: {error}", file.display()).into(),
+                    )
+                }
+            })
+        }
+        ServiceConfig::None => None,
+    };
+    if let Some(dir) = default_data_dir(program_data) {
+        layers.set_image_default(
+            &crate::props::ENGINE_DATA_DIR,
+            dir.into_os_string(),
+            SERVICE_DEFAULT,
+        );
+    }
+    Ok((layers, pinned))
 }
 
 fn default_data_dir(program_data: Option<&OsStr>) -> Option<PathBuf> {
@@ -276,21 +378,110 @@ fn redirect_stderr(path: &Path) -> Result<(), BoxError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn service_layers_default_to_program_data() {
-        // A directory that does not exist: the config file is an absent, empty layer.
-        let program_data = std::env::temp_dir().join("outpace-service-layers-missing");
-        let layers = service_layers(Some(program_data.as_os_str())).unwrap();
-        let data_dir = program_data.join("outpace");
-        if std::env::var_os(crate::props::layers::CONFIG_ENV).is_none() {
-            let file = layers.file.as_ref().unwrap();
-            assert_eq!(file.path, data_dir.join("outpace.toml"));
-            assert!(!file.exists);
+    fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(value))
         }
-        let image = layers.image.as_ref().unwrap();
+    }
+
+    #[test]
+    fn win_service_sources_follow_the_environment() {
+        let program_data = Some(OsStr::new(r"C:\ProgramData"));
         assert_eq!(
-            image.values[crate::props::ENGINE_DATA_DIR.path].raw,
-            Some(data_dir.into_os_string())
+            service_sources(env(&[]), program_data),
+            ServiceSources {
+                defaults: None,
+                config: ServiceConfig::Fallback {
+                    dir: PathBuf::from(r"C:\ProgramData\outpace"),
+                    file: PathBuf::from(r"C:\ProgramData\outpace\outpace.toml"),
+                },
+            }
+        );
+        // OUTPACE_CONFIG replaces the fallback, so its directory is not checked.
+        let named = [
+            ("OUTPACE_CONFIG", r"D:\conf\outpace.toml"),
+            ("OUTPACE_DEFAULTS_FILE", r"D:\conf\defaults.toml"),
+        ];
+        assert_eq!(
+            service_sources(env(&named), program_data),
+            ServiceSources {
+                defaults: Some(PathBuf::from(r"D:\conf\defaults.toml")),
+                config: ServiceConfig::Named(PathBuf::from(r"D:\conf\outpace.toml")),
+            }
+        );
+        // An empty value is unset, as in the loader.
+        assert_eq!(
+            service_sources(env(&[("OUTPACE_CONFIG", "")]), None).config,
+            ServiceConfig::None
+        );
+    }
+
+    fn ace(allow: bool, mask: u32, trusted: bool) -> crate::win_acl::AceFacts {
+        crate::win_acl::AceFacts {
+            allow,
+            inherit_only: false,
+            mask,
+            trusted,
+        }
+    }
+
+    #[test]
+    fn win_service_config_files_must_be_changeable_only_by_trusted_accounts() {
+        use crate::win_acl::{file_acl_verdict, FILE_TAMPER_RIGHTS};
+        const READ: u32 = 0x0012_0089; // FILE_GENERIC_READ
+        const MODIFY: u32 = 0x0013_01bf;
+        // Administrators full control, Users read: accepted.
+        let typical = [ace(true, 0x001f_01ff, true), ace(true, READ, false)];
+        assert!(file_acl_verdict(true, Some(&typical)).is_ok());
+        // An untrusted owner could rewrite the access list.
+        assert!(file_acl_verdict(false, Some(&typical)).is_err());
+        // A null access list grants everyone everything.
+        assert!(file_acl_verdict(true, None).is_err());
+        // Any untrusted allow entry with a tampering right is refused.
+        for mask in [
+            MODIFY,
+            0x2,
+            0x4,
+            0x1_0000,
+            0x4_0000,
+            0x8_0000,
+            0x4000_0000,
+            0x1000_0000,
+        ] {
+            assert_ne!(mask & FILE_TAMPER_RIGHTS, 0);
+            let aces = [ace(true, 0x001f_01ff, true), ace(true, mask, false)];
+            assert!(file_acl_verdict(true, Some(&aces)).is_err(), "{mask:#x}");
+        }
+        // Deny entries and inherit-only entries do not grant access to the file itself.
+        let mut inherit_only = ace(true, MODIFY, false);
+        inherit_only.inherit_only = true;
+        let aces = [
+            ace(false, MODIFY, false),
+            inherit_only,
+            ace(true, MODIFY, true),
+        ];
+        assert!(file_acl_verdict(true, Some(&aces)).is_ok());
+    }
+
+    #[test]
+    fn win_service_data_dir_default_is_named_in_errors() {
+        if std::env::var_os("OUTPACE_DATA_DIR").is_some() {
+            return;
+        }
+        let mut layers = crate::props::layers::Layers::default();
+        layers.set_image_default(
+            &crate::props::ENGINE_DATA_DIR,
+            r"C:\ProgramData\outpace".into(),
+            SERVICE_DEFAULT,
+        );
+        let error = layers.explain("engine.data_dir (OUTPACE_DATA_DIR) is unusable".into());
+        assert!(
+            error
+                .to_string()
+                .ends_with("; engine.data_dir comes from the service default"),
+            "{error}"
         );
     }
 

@@ -16,13 +16,20 @@
 //! `FILE_SHARE_DELETE`. The caller keeps that handle ([`PrivateDir`]) for as long as it uses
 //! the directory, so the verified entry cannot be renamed, deleted or swapped for a junction
 //! between the check and every later open by path.
+//!
+//! A config or defaults file the service reads from outside that directory
+//! ([`open_trusted_file`]) must be owned by SYSTEM, Administrators, TrustedInstaller or the
+//! service account, and no allow entry may give anyone else a right that changes its content,
+//! permissions or owner, or deletes it. It is opened once, without following reparse points and
+//! sharing only read access, and read through that same handle.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+    GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -31,14 +38,15 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     CreateWellKnownSid, EqualSid, GetAce, GetSecurityDescriptorControl, LookupAccountNameW,
     WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, WELL_KNOWN_SID_TYPE,
+    DACL_SECURITY_INFORMATION, INHERIT_ONLY_ACE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, WELL_KNOWN_SID_TYPE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING, READ_CONTROL,
+    CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
+    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 
@@ -320,6 +328,186 @@ fn verify_private_dir(dir: &Path, service: &Sid) -> Result<PrivateDir, Error> {
     })();
     unsafe { LocalFree(descriptor as _) };
     verdict.map(|()| pinned)
+}
+
+/// Rights that let a holder change a config file's content, permissions or owner, or replace
+/// it by deleting it. Reading, and writing attributes or extended attributes, are harmless.
+pub const FILE_TAMPER_RIGHTS: u32 = FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | GENERIC_WRITE
+    | GENERIC_ALL;
+
+/// One allow or deny entry of a file's access list, reduced to what [`file_acl_verdict`] needs.
+#[derive(Debug, Clone, Copy)]
+pub struct AceFacts {
+    pub allow: bool,
+    /// The entry applies only to children (`INHERIT_ONLY_ACE`), not to the file itself.
+    pub inherit_only: bool,
+    pub mask: u32,
+    /// Whether the entry names SYSTEM, Administrators, TrustedInstaller or the service.
+    pub trusted: bool,
+}
+
+/// Whether a config file with this owner and access list is safe for the service to read:
+/// only trusted accounts own it or may change it. `aces` is `None` for a null access list,
+/// which grants everyone everything.
+pub fn file_acl_verdict(owner_trusted: bool, aces: Option<&[AceFacts]>) -> Result<(), Error> {
+    if !owner_trusted {
+        return Err("it is owned by an account other than SYSTEM, Administrators, TrustedInstaller and the service".into());
+    }
+    let aces = aces.ok_or("it has no access list (everyone may change it)")?;
+    for ace in aces {
+        if ace.allow && !ace.inherit_only && !ace.trusted && ace.mask & FILE_TAMPER_RIGHTS != 0 {
+            return Err("accounts other than SYSTEM, Administrators, TrustedInstaller and the service may change it".into());
+        }
+    }
+    Ok(())
+}
+
+/// Open a config or defaults file for the service and check that only trusted accounts can
+/// change it ([`file_acl_verdict`]). `Ok(None)` when it does not exist. The returned file is
+/// the verified handle; read it rather than reopening the path. While it is open nobody can
+/// write, delete or rename the file.
+pub fn open_trusted_file(
+    path: &Path,
+    service_account: &str,
+) -> Result<Option<std::fs::File>, Error> {
+    use std::os::windows::io::FromRawHandle;
+    let refuse = |reason: String| {
+        format!(
+            "refusing {}: {reason}. The service runs with its own privileges, so a file it reads \
+             settings from must be changeable only by SYSTEM and Administrators; \
+             `icacls <file> /setowner Administrators` and remove write access for other accounts",
+            path.display()
+        )
+    };
+    let wide_path = wide(path.as_os_str());
+    // SAFETY: `wide_path` is NUL-terminated; a valid handle is owned by the File below.
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_READ | READ_CONTROL,
+            // Readers only: no writer, and no delete or rename while it is held.
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            // Never follow a symbolic link or junction; it is detected and refused below.
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        if matches!(
+            error.raw_os_error(),
+            Some(code) if code == ERROR_FILE_NOT_FOUND as i32 || code == ERROR_PATH_NOT_FOUND as i32
+        ) {
+            return Ok(None);
+        }
+        return Err(format!("cannot open {}: {error}", path.display()));
+    }
+    // SAFETY: `handle` is a valid file handle this function owns from here on.
+    let file = unsafe { std::fs::File::from_raw_handle(handle as _) };
+    // SAFETY: zeroed is a valid BY_HANDLE_FILE_INFORMATION; the handle is open.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(refuse(format!(
+            "read attributes: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(refuse("it is a link".into()));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(refuse("it is a directory".into()));
+    }
+    let service = Sid::account(service_account).map_err(refuse)?;
+    let mut trusted = vec![
+        Sid::well_known(WinLocalSystemSid).map_err(refuse)?,
+        Sid::well_known(WinBuiltinAdministratorsSid).map_err(refuse)?,
+        service,
+    ];
+    // TrustedInstaller owns system files; trusting it adds nothing an attacker controls.
+    if let Ok(installer) = Sid::account(r"NT SERVICE\TrustedInstaller") {
+        trusted.push(installer);
+    }
+    // SAFETY: both pointers refer to valid SIDs for the duration of the call.
+    let is_trusted = |sid: PSID| {
+        trusted
+            .iter()
+            .any(|t| unsafe { EqualSid(t.as_psid(), sid) } != 0)
+    };
+
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: out-pointers are valid; owner and dacl point into `descriptor`, freed below.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(refuse(format!(
+            "read permissions: {}",
+            std::io::Error::from_raw_os_error(status as i32)
+        )));
+    }
+    let facts = (|| {
+        let owner_trusted = !owner.is_null() && is_trusted(owner);
+        if dacl.is_null() {
+            return Ok((owner_trusted, None));
+        }
+        let mut aces = Vec::new();
+        // SAFETY: `dacl` is non-null and part of `descriptor`.
+        let count = unsafe { (*dacl).AceCount };
+        for index in 0..u32::from(count) {
+            let mut ace = std::ptr::null_mut();
+            // SAFETY: index < AceCount; `ace` receives a pointer into the ACL.
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 {
+                return Err("its access list is unreadable".to_string());
+            }
+            // SAFETY: every ACE starts with an ACE_HEADER.
+            let header = unsafe { *(ace as *const ACE_HEADER) };
+            let kind = u32::from(header.AceType);
+            let allow = match kind {
+                ACCESS_ALLOWED_ACE_TYPE => true,
+                ACCESS_DENIED_ACE_TYPE => false,
+                _ => {
+                    return Err(format!(
+                        "its access list has an unexpected entry type {kind}"
+                    ))
+                }
+            };
+            // SAFETY: allow and deny ACEs share this layout: header, mask, then the SID.
+            let (mask, sid) = unsafe {
+                let ace = ace as *const ACCESS_ALLOWED_ACE;
+                ((*ace).Mask, std::ptr::addr_of!((*ace).SidStart) as PSID)
+            };
+            aces.push(AceFacts {
+                allow,
+                inherit_only: u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0,
+                mask,
+                trusted: is_trusted(sid),
+            });
+        }
+        Ok((owner_trusted, Some(aces)))
+    })();
+    unsafe { LocalFree(descriptor as _) };
+    let (owner_trusted, aces) = facts.map_err(refuse)?;
+    file_acl_verdict(owner_trusted, aces.as_deref()).map_err(refuse)?;
+    Ok(Some(file))
 }
 
 #[cfg(test)]

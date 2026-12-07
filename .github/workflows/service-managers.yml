@@ -39,7 +39,7 @@ jobs:
         run: cargo clippy --locked -p ace-engine --all-targets -- -D warnings
 
       - name: Unit tests (Windows service)
-        run: cargo test --locked -p ace-engine --lib win_service
+        run: cargo test --locked -p ace-engine --lib win_
 
       - name: Build release binary
         run: cargo build --locked --release -p ace-engine --bin outpace
@@ -98,6 +98,35 @@ jobs:
             $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier])
             if ($sid -eq $users) { throw 'BUILTIN\Users can access the data dir' }
           }
+          # A config file named by OUTPACE_CONFIG is read when only trusted accounts can change
+          # it: the bind it sets is served.
+          $svcKey = 'HKLM\SYSTEM\CurrentControlSet\Services\outpace'
+          $confDir = 'C:\outpace-ci'
+          New-Item -ItemType Directory -Force $confDir | Out-Null
+          $conf = Join-Path $confDir 'outpace.toml'
+          Set-Content -Path $conf -Value '[http]', 'bind = "127.0.0.1:16880"' -Encoding ascii
+          icacls $conf /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' 'NT SERVICE\outpace:R' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'icacls grant failed' }
+          icacls $conf /setowner '*S-1-5-32-544' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'icacls setowner failed' }
+          reg add $svcKey /v Environment /t REG_MULTI_SZ `
+            /d "OUTPACE_CONFIG=$conf\0OUTPACE_RTMP_BIND=127.0.0.1:16879\0OUTPACE_ENABLE_INBOUND=0\0OUTPACE_ENABLE_SEEDING=0" /f | Out-Null
+          sc.exe start outpace | Out-Null
+          $healthy = $false
+          foreach ($i in 1..60) {
+            curl.exe --fail --silent --max-time 2 http://127.0.0.1:16880/healthz 2>$null
+            if ($LASTEXITCODE -eq 0) { $healthy = $true; break }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $healthy) { sc.exe query outpace; Get-Content $log -Tail 20; throw 'service ignored a trusted OUTPACE_CONFIG file' }
+          sc.exe stop outpace | Out-Null
+          foreach ($i in 1..40) {
+            if ((Get-Service outpace).Status -eq 'Stopped') { break }
+            Start-Sleep -Seconds 1
+          }
+          if ((Get-Service outpace).Status -ne 'Stopped') { throw 'service did not stop' }
+          reg add $svcKey /v Environment /t REG_MULTI_SZ `
+            /d "OUTPACE_BIND=127.0.0.1:16878\0OUTPACE_RTMP_BIND=127.0.0.1:16879\0OUTPACE_ENABLE_INBOUND=0\0OUTPACE_ENABLE_SEEDING=0" /f | Out-Null
           # With the HTTP port taken, the service must never report Running.
           $blocker = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 16878)
           $blocker.Start()
@@ -107,6 +136,23 @@ jobs:
             Start-Sleep -Milliseconds 250
           }
           $blocker.Stop()
+          # A config file other users may change must stop the service from starting.
+          sc.exe stop outpace | Out-Null
+          foreach ($i in 1..40) {
+            if ((Get-Service outpace).Status -eq 'Stopped') { break }
+            Start-Sleep -Seconds 1
+          }
+          icacls $conf /grant '*S-1-5-32-545:M' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'icacls grant Users failed' }
+          reg add $svcKey /v Environment /t REG_MULTI_SZ `
+            /d "OUTPACE_CONFIG=$conf\0OUTPACE_RTMP_BIND=127.0.0.1:16879\0OUTPACE_ENABLE_INBOUND=0\0OUTPACE_ENABLE_SEEDING=0" /f | Out-Null
+          sc.exe start outpace | Out-Null
+          foreach ($i in 1..40) {
+            if ((Get-Service outpace).Status -eq 'Running') { throw 'service started with a config file Users can change' }
+            Start-Sleep -Milliseconds 250
+          }
+          curl.exe --fail --silent --max-time 2 http://127.0.0.1:16880/healthz 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'service served a config file Users can change' }
           & $exe service uninstall
           if ($LASTEXITCODE -ne 0) { throw 'uninstall failed' }
           if (Get-Service outpace -ErrorAction SilentlyContinue) { throw 'service still registered' }

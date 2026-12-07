@@ -163,6 +163,86 @@ fn an_invalid_merged_value_names_the_file_and_line() {
         stderr.contains("line 2: unknown property stream.hls.window_segment"),
         "{stderr}"
     );
+    // A load error prints like every other startup error, not as a debug struct.
+    assert!(!stderr.contains("LoadError"), "{stderr}");
+    let config_error = run(outpace(&dir)
+        .args(["config", "check", "--config"])
+        .arg(&config))
+    .2;
+    let other_error = run(outpace(&dir).args(["config", "show", "--prefix", "nope"])).2;
+    assert!(config_error.starts_with("Error: \""), "{config_error}");
+    assert!(other_error.starts_with("Error: \""), "{other_error}");
+
+    // A malformed --set never echoes its argument, which may hold a secret.
+    let (ok, _, stderr) = run(outpace(&dir).args([
+        "config",
+        "check",
+        "--set",
+        "proxy.url:socks5://u:hunter2@h:1",
+    ]));
+    assert!(!ok);
+    assert!(
+        stderr.contains("--set: expected PATH=VALUE (for proxy.url)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("hunter2"), "{stderr}");
+}
+
+#[test]
+fn env_values_shown_paste_into_the_config_file() {
+    let dir = TestDir::new("config-cli-env-paste");
+    let env = [
+        ("OUTPACE_ALLOWED_HOSTS", "tv.example,*.lan"),
+        (
+            "OUTPACE_BROADCAST_OPTIONS",
+            r#"{"sports":{"video":true,"segment_secs":2}}"#,
+        ),
+        ("OUTPACE_TRACKER_ALLOW_NON_GLOBAL", "1"),
+        ("OUTPACE_SEED_DEBUG", "0"),
+        ("OUTPACE_ACE_COMPAT", "1"),
+        ("OUTPACE_HLS_WINDOW_SEGMENTS", "10"),
+    ];
+    let paths = [
+        "http.allowed_hosts",
+        "broadcast.options",
+        "discovery.tracker_allow_non_global",
+        "diagnostics.seed_debug",
+        "compat.enabled",
+        "stream.hls.window_segments",
+    ];
+    let mut command = outpace(&dir);
+    command.args(["config", "show", "--no-config"]);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let (ok, show, stderr) = run(&mut command);
+    assert!(ok, "{stderr}");
+    // Each env line, pasted into a config file, gives the same shown value from the file.
+    let mut pasted = String::new();
+    for path in paths {
+        let line = line(&show, path);
+        assert!(line.contains("# env:"), "{line}");
+        pasted.push_str(line.split("  # ").next().unwrap());
+        pasted.push('\n');
+    }
+    let config = dir.join("pasted.toml");
+    std::fs::write(&config, &pasted).unwrap();
+    let (ok, from_file, stderr) = run(outpace(&dir)
+        .args(["config", "show", "--config"])
+        .arg(&config));
+    assert!(ok, "{pasted}\n{stderr}");
+    for path in paths {
+        let file_line = line(&from_file, path);
+        assert!(file_line.ends_with("# file"), "{file_line}");
+        assert_eq!(
+            file_line.split("  # ").next(),
+            line(&show, path).split("  # ").next(),
+            "{pasted}"
+        );
+    }
+    assert!(line(&show, "http.allowed_hosts")
+        .starts_with(r#"http.allowed_hosts = ["tv.example", "*.lan"]"#));
+    assert!(line(&show, "diagnostics.seed_debug").starts_with("diagnostics.seed_debug = true"));
 }
 
 #[test]

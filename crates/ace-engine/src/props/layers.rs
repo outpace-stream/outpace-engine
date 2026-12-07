@@ -63,6 +63,8 @@ pub struct Setting {
     pub display: String,
     /// The line in the file that set it.
     pub line: Option<usize>,
+    /// Where the value comes from when no file set it, such as "the service default".
+    pub origin: Option<&'static str>,
 }
 
 /// A file layer: the image defaults or the engine config file.
@@ -123,8 +125,16 @@ pub struct Layers {
 }
 
 /// A layer could not be read or is invalid. The message never contains a value.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LoadError(pub String);
+
+/// The message as a boxed `String` error debug-prints it, so `main`'s `Error: {:?}` shows a
+/// load error like every other startup error, not as `LoadError("...")`.
+impl std::fmt::Debug for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
 
 impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -198,14 +208,15 @@ impl Layers {
         }
     }
 
-    /// Give `prop` an image-layer value unless the defaults file already sets it. The Windows
-    /// service uses this for its own data directory.
-    pub fn set_image_default(&mut self, prop: &'static Prop, raw: OsString) {
+    /// Give `prop` an image-layer value unless the defaults file already sets it; `origin`
+    /// names it in errors. The Windows service uses this for its own data directory.
+    pub fn set_image_default(&mut self, prop: &'static Prop, raw: OsString, origin: &'static str) {
         let layer = self.image.get_or_insert_with(FileLayer::default);
         layer.values.entry(prop.path).or_insert_with(|| Setting {
             display: quoted(&raw.to_string_lossy()),
             raw: Some(raw),
             line: None,
+            origin: Some(origin),
         });
     }
 
@@ -283,8 +294,12 @@ impl Layers {
                         &self.image
                     };
                     let Some(layer) = layer else { continue };
-                    let line = self
-                        .value(prop, source)
+                    let setting = self.value(prop, source);
+                    if let Some(origin) = setting.and_then(|setting| setting.origin) {
+                        let _ = write!(notes, "; {} comes from {origin}", prop.path);
+                        continue;
+                    }
+                    let line = setting
                         .and_then(|setting| setting.line)
                         .map(|line| format!(", line {line}"))
                         .unwrap_or_default();
@@ -415,6 +430,105 @@ fn presence_switch(prop: &Prop) -> bool {
     .any(|switch| std::ptr::eq(*switch, prop))
 }
 
+/// The one property whose variable is a presence switch: any value, even `0`, turns it on.
+fn presence_only(prop: &Prop) -> bool {
+    std::ptr::eq(prop, &super::DIAGNOSTICS_SEED_DEBUG)
+}
+
+/// An environment-form value as the config file spells it, read the way the engine reads the
+/// variable: a list splits on `,` (every list parser does), a map is its JSON as an inline
+/// table, an exact-`1` switch is `true` only for `1`, a presence switch is always `true`.
+/// Pasting `path = <this>` into the config file gives the same effective value. A value the
+/// engine would reject at startup (a malformed bool, integer or JSON map) is shown as a
+/// string, which the file rejects too.
+pub fn env_toml(prop: &Prop, raw: &str) -> String {
+    match prop.ty {
+        Type::Bool if presence_only(prop) => "true".to_owned(),
+        Type::Bool if presence_switch(prop) => (raw == "1").to_string(),
+        Type::Bool => match raw {
+            "1" | "true" => "true".to_owned(),
+            "0" | "false" => "false".to_owned(),
+            _ => quoted(raw),
+        },
+        Type::Uint => match raw.parse::<i64>() {
+            Ok(value) if value >= 0 => value.to_string(),
+            _ => quoted(raw),
+        },
+        Type::List(_) => format!(
+            "[{}]",
+            raw.split(',').map(quoted).collect::<Vec<_>>().join(", ")
+        ),
+        Type::Map => match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(json @ serde_json::Value::Object(_)) => {
+                let mut out = String::new();
+                if json_to_toml(&json, &mut out) {
+                    out
+                } else {
+                    quoted(raw)
+                }
+            }
+            _ => quoted(raw),
+        },
+        Type::Addr | Type::Path | Type::Str | Type::Enum(_) => quoted(raw),
+    }
+}
+
+/// Write `json` as a TOML inline value; false when TOML cannot hold it (`null`, or an integer
+/// above `i64::MAX`).
+fn json_to_toml(json: &serde_json::Value, out: &mut String) -> bool {
+    use serde_json::Value as Json;
+    match json {
+        Json::Null => return false,
+        Json::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+        Json::Number(number) => {
+            if !(number.is_i64() || number.is_f64()) {
+                return false;
+            }
+            out.push_str(&number.to_string());
+        }
+        Json::String(text) => out.push_str(&quoted(text)),
+        Json::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                if !json_to_toml(item, out) {
+                    return false;
+                }
+            }
+            out.push(']');
+        }
+        Json::Object(object) => {
+            if object.is_empty() {
+                out.push_str("{}");
+                return true;
+            }
+            out.push_str("{ ");
+            for (index, (key, item)) in object.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                let bare = !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+                if bare {
+                    out.push_str(key);
+                } else {
+                    out.push_str(&quoted(key));
+                }
+                out.push_str(" = ");
+                if !json_to_toml(item, out) {
+                    return false;
+                }
+            }
+            out.push_str(" }");
+        }
+    }
+    true
+}
+
 fn bool_raw(prop: &Prop, value: bool) -> Option<OsString> {
     match (presence_switch(prop), value) {
         (true, true) => Some("1".into()),
@@ -429,25 +543,38 @@ fn quoted(text: &str) -> String {
 }
 
 fn read_layer(path: &Path, what: &str, required: bool) -> Result<FileLayer, LoadError> {
-    use std::io::Read;
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
+    match std::fs::File::open(path) {
+        Ok(file) => layer_from_reader(path, what, file),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {
-            return Ok(FileLayer {
-                path: path.to_owned(),
-                exists: false,
-                values: BTreeMap::new(),
-            });
+            Ok(absent_layer(path))
         }
-        Err(error) => {
-            return Err(LoadError(format!(
-                "cannot read {what} {}: {error}",
-                path.display()
-            )))
-        }
-    };
+        Err(error) => Err(LoadError(format!(
+            "cannot read {what} {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// The empty layer of a config file that does not exist.
+pub fn absent_layer(path: &Path) -> FileLayer {
+    FileLayer {
+        path: path.to_owned(),
+        exists: false,
+        values: BTreeMap::new(),
+    }
+}
+
+/// Read and parse a config or defaults file already opened (`what` names it in errors). The
+/// Windows service opens and checks the file itself, then reads it through this.
+pub fn layer_from_reader(
+    path: &Path,
+    what: &str,
+    reader: impl std::io::Read,
+) -> Result<FileLayer, LoadError> {
+    use std::io::Read;
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
+    reader
+        .take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| LoadError(format!("cannot read {what} {}: {error}", path.display())))?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
@@ -526,6 +653,7 @@ fn walk(
                         display
                     },
                     line,
+                    origin: None,
                 },
             );
         } else if is_group(&path) {
@@ -549,6 +677,11 @@ fn is_group(path: &str) -> bool {
     })
 }
 
+/// The [`convert`] complaint for `[]`. An empty list has no single meaning across the list
+/// properties (some read an empty variable as "none", others as "the default"), so the file
+/// refuses it and the operator removes the key instead.
+const EMPTY_LIST: &str = "a non-empty array (empty list; remove the key to use the default)";
+
 /// A TOML item as `(environment form, display form)`, or what the property expects.
 fn convert(prop: &Prop, item: &Item) -> Result<(Option<OsString>, String), &'static str> {
     if let Type::Map = prop.ty {
@@ -557,7 +690,8 @@ fn convert(prop: &Prop, item: &Item) -> Result<(Option<OsString>, String), &'sta
             return Err("a table");
         }
         let text = json.to_string();
-        return Ok((Some(text.clone().into()), text));
+        let display = env_toml(prop, &text);
+        return Ok((Some(text.into()), display));
     }
     let value = item.as_value();
     match prop.ty {
@@ -582,6 +716,9 @@ fn convert(prop: &Prop, item: &Item) -> Result<(Option<OsString>, String), &'sta
             let array = value
                 .and_then(|value| value.as_array())
                 .ok_or("an array of strings")?;
+            if array.is_empty() {
+                return Err(EMPTY_LIST);
+            }
             let mut entries = Vec::with_capacity(array.len());
             for entry in array.iter() {
                 let entry = entry.as_str().ok_or("an array of strings")?;
@@ -651,11 +788,30 @@ fn value_to_json(value: &toml_edit::Value) -> Option<serde_json::Value> {
 /// `--set path=value`. Booleans take `true`, `false`, `1` or `0`; every other value is
 /// written as the environment variable would be (comma-separated lists, JSON maps).
 pub fn parse_set(arg: &str) -> Result<(&'static Prop, Setting), LoadError> {
-    let (path, value) = arg
-        .split_once('=')
-        .ok_or_else(|| LoadError(format!("--set {arg}: expected PATH=VALUE")))?;
+    // A malformed argument may hold a secret, so the error names at most a known path.
+    let (path, value) = arg.split_once('=').ok_or_else(|| {
+        let head = arg
+            .split(['=', ':', ' '])
+            .next()
+            .map(str::trim)
+            .and_then(by_path)
+            .map(|prop| format!(" (for {})", prop.path))
+            .unwrap_or_default();
+        LoadError(format!("--set: expected PATH=VALUE{head}"))
+    })?;
     let path = path.trim();
-    let prop = by_path(path).ok_or_else(|| LoadError(format!("--set: unknown property {path}")))?;
+    let prop = by_path(path).ok_or_else(|| {
+        // Echo the path only when it looks like one, never text that may be a value.
+        let looks_like_path = path.contains('.')
+            && path
+                .bytes()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.'));
+        if looks_like_path {
+            LoadError(format!("--set: unknown property {path}"))
+        } else {
+            LoadError("--set: unknown property (expected a dotted property path)".to_owned())
+        }
+    })?;
     let invalid = |expected: &str| LoadError(format!("--set {path}: expected {expected}"));
     let (raw, display) = match prop.ty {
         Type::Bool => {
@@ -670,9 +826,9 @@ pub fn parse_set(arg: &str) -> Result<(&'static Prop, Setting), LoadError> {
             value
                 .parse::<u64>()
                 .map_err(|_| invalid("a non-negative integer"))?;
-            (Some(value.into()), value.to_owned())
+            (Some(value.into()), env_toml(prop, value))
         }
-        _ => (Some(value.into()), quoted(value)),
+        _ => (Some(value.into()), env_toml(prop, value)),
     };
     let display = if prop.flags.secret() {
         "(set)".to_owned()
@@ -685,6 +841,7 @@ pub fn parse_set(arg: &str) -> Result<(&'static Prop, Setting), LoadError> {
             raw,
             display,
             line: None,
+            origin: None,
         },
     ))
 }

@@ -43,7 +43,6 @@ discovery.tracker_allow_non_global = true
 discovery.transport_allow_non_global = false
 diagnostics.seed_debug = true
 http.allowed_hosts = ["tv.example", "*.lan"]
-discovery.trackers = []
 [broadcast.sources.sports]
 url = "https://origin.example/live.ts"
 [support.sources]
@@ -67,7 +66,6 @@ feed = "0123456789abcdef0123456789abcdef01234567"
         values["http.allowed_hosts"].display,
         r#"["tv.example", "*.lan"]"#
     );
-    assert_eq!(raw(&values, "discovery.trackers"), Some("".into()));
     assert_eq!(
         raw(&values, "broadcast.sources"),
         Some(r#"{"sports":{"url":"https://origin.example/live.ts"}}"#.into())
@@ -105,6 +103,10 @@ fn invalid_files_name_the_key_and_line_but_not_the_value() {
             "must be an array of strings",
         ),
         ("http.allowed_hosts = [\"a,b\"]\n", "without commas"),
+        (
+            "\n[discovery]\ntrackers = []\n",
+            "line 3: discovery.trackers must be a non-empty array (empty list; remove the key to use the default)",
+        ),
         (
             "broadcast.options = \"x\"\n",
             "broadcast.options must be a table",
@@ -147,6 +149,36 @@ fn set_arguments_parse_by_type() {
     ] {
         assert!(parse_set(bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn malformed_set_arguments_never_echo_a_value() {
+    let message = |arg: &str| parse_set(arg).unwrap_err().to_string();
+    // No `=`: at most the leading path, and only when it is a known property.
+    assert_eq!(
+        message("proxy.url socks5://u:hunter2@h:1"),
+        "--set: expected PATH=VALUE (for proxy.url)"
+    );
+    assert_eq!(
+        message("proxy.url:socks5://u:hunter2@h:1"),
+        "--set: expected PATH=VALUE (for proxy.url)"
+    );
+    assert_eq!(message("hunter2"), "--set: expected PATH=VALUE");
+    assert_eq!(message("hunter2 secret"), "--set: expected PATH=VALUE");
+    // An unknown path is echoed only when it looks like one.
+    assert_eq!(
+        message("stream.hls.windw=1"),
+        "--set: unknown property stream.hls.windw"
+    );
+    assert!(!message("Hunter2:x=1").contains("Hunter2"));
+}
+
+#[test]
+fn load_errors_debug_print_their_message() {
+    let message = "config file /x: line 1: unknown property y";
+    let boxed: Box<dyn std::error::Error> = LoadError(message.to_owned()).into();
+    let plain: Box<dyn std::error::Error> = message.into();
+    assert_eq!(format!("{boxed:?}"), format!("{plain:?}"));
 }
 
 #[test]
@@ -224,13 +256,21 @@ fn image_defaults_set_by_the_service_yield_to_the_defaults_file() {
         image: Some(file_layer("engine.data_dir = \"/srv/outpace\"\n")),
         ..Default::default()
     };
-    layers.set_image_default(&props::ENGINE_DATA_DIR, "/elsewhere".into());
+    layers.set_image_default(
+        &props::ENGINE_DATA_DIR,
+        "/elsewhere".into(),
+        "the service default",
+    );
     assert_eq!(
         layers.overlay_with(&no_env).below.get("OUTPACE_DATA_DIR"),
         Some(&Some("/srv/outpace".into()))
     );
     let mut layers = Layers::default();
-    layers.set_image_default(&props::ENGINE_DATA_DIR, "/elsewhere".into());
+    layers.set_image_default(
+        &props::ENGINE_DATA_DIR,
+        "/elsewhere".into(),
+        "the service default",
+    );
     assert_eq!(
         layers.source_with(&props::ENGINE_DATA_DIR, &no_env),
         Source::Image
@@ -267,6 +307,20 @@ fn errors_say_which_layer_set_the_property() {
         error.to_string(),
         "stream.hls.window_segments (OUTPACE_HLS_WINDOW_SEGMENTS) must be >= 1; stream.hls.window_segments is set in /etc/outpace/outpace.toml, line 3"
     );
+    // A built-in image value is named by its origin, never by the defaults file's empty path.
+    if std::env::var_os("OUTPACE_DATA_DIR").is_none() {
+        let mut service = Layers::default();
+        service.set_image_default(
+            &props::ENGINE_DATA_DIR,
+            "/srv".into(),
+            "the service default",
+        );
+        let error = service.explain("engine.data_dir (OUTPACE_DATA_DIR) is not usable".into());
+        assert_eq!(
+            error.to_string(),
+            "engine.data_dir (OUTPACE_DATA_DIR) is not usable; engine.data_dir comes from the service default"
+        );
+    }
     let untouched = layers.explain("invalid_broadcast_options".into());
     assert_eq!(untouched.to_string(), "invalid_broadcast_options");
 }
@@ -287,4 +341,80 @@ fn every_property_converts_from_a_file_value() {
         let _ = writeln!(text, "{} = {value}", prop.path);
     }
     assert_eq!(parse_toml(&text).unwrap().len(), PROPS.len());
+}
+
+/// How the engine reads a property's environment value, reduced to what decides the
+/// effective value, so an env value and its `config show` line can be compared.
+fn effective(prop: &Prop, raw: Option<&OsString>) -> Option<String> {
+    let raw = raw.map(|raw| raw.to_string_lossy().into_owned());
+    match prop.ty {
+        Type::Bool if presence_only(prop) => Some(raw.is_some().to_string()),
+        Type::Bool if presence_switch(prop) => Some((raw.as_deref() == Some("1")).to_string()),
+        Type::Bool => raw.map(|raw| matches!(raw.as_str(), "1" | "true").to_string()),
+        Type::Map => raw.map(|raw| {
+            serde_json::from_str::<serde_json::Value>(&raw)
+                .unwrap()
+                .to_string()
+        }),
+        _ => raw,
+    }
+}
+
+#[test]
+fn env_values_shown_by_config_show_parse_back_to_the_same_value() {
+    let samples = |prop: &Prop| -> Vec<&'static str> {
+        match prop.ty {
+            // Any value is valid for a switch; a plain bool accepts only these four.
+            Type::Bool if presence_switch(prop) => vec!["1", "0", "true", "yes", ""],
+            Type::Bool => vec!["1", "0", "true", "false"],
+            Type::Uint => vec!["0", "42"],
+            Type::Addr => vec!["127.0.0.1:6878"],
+            Type::Path => vec!["/var/lib/outpace", "C:\\ProgramData\\outpace"],
+            Type::Str | Type::Enum(_) => vec!["x", "with \"quotes\" and \\ backslash"],
+            Type::List(_) => vec!["a.example", "a.example, b.example", "a,,b", ""],
+            Type::Map => vec![
+                "{}",
+                r#"{"sports":{"url":"https://origin.example/live.ts","video":true,"n":3,"f":1.5}}"#,
+                r#"{"a b":{"list":[1,"x",{"k":false}]},"":{}}"#,
+            ],
+        }
+    };
+    for prop in PROPS {
+        for raw in samples(prop) {
+            let raw = OsString::from(raw);
+            let display = env_toml(prop, &raw.to_string_lossy());
+            let line = format!("{} = {display}\n", prop.path);
+            let values = parse_toml(&line).unwrap_or_else(|error| panic!("{line:?}: {error}"));
+            let parsed = values[prop.path].raw.as_ref();
+            assert_eq!(
+                effective(prop, parsed),
+                effective(prop, Some(&raw)),
+                "{line:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn env_toml_renders_lists_maps_and_switches() {
+    assert_eq!(
+        env_toml(&props::HTTP_ALLOWED_HOSTS, "a.example,*.lan"),
+        r#"["a.example", "*.lan"]"#
+    );
+    assert_eq!(
+        env_toml(&props::BROADCAST_OPTIONS, r#"{"s":{"video":true}}"#),
+        "{ s = { video = true } }"
+    );
+    assert_eq!(
+        env_toml(&props::DISCOVERY_TRACKER_ALLOW_NON_GLOBAL, "true"),
+        "false"
+    );
+    assert_eq!(env_toml(&props::DIAGNOSTICS_SEED_DEBUG, "0"), "true");
+    assert_eq!(env_toml(&props::COMPAT_ENABLED, "1"), "true");
+    // Values the engine would reject stay visible, as strings the file refuses too.
+    assert_eq!(env_toml(&props::BROADCAST_OPTIONS, "{bad"), r#""{bad""#);
+    assert_eq!(
+        env_toml(&props::BROADCAST_OPTIONS, r#"{"a":null}"#),
+        r#""{\"a\":null}""#
+    );
 }

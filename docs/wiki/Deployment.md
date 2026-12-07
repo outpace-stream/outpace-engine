@@ -229,7 +229,20 @@ sc.exe start outpace
   `%ProgramData%\outpace\outpace.log`, because a service has no console.
 - (edge) The service reads its [config file](Properties#the-config-file) from
   `%ProgramData%\outpace\outpace.toml` unless `OUTPACE_CONFIG` names another. A data
-  directory set there, or with `OUTPACE_DATA_DIR`, replaces `%ProgramData%\outpace`.
+  directory set there, or with `OUTPACE_DATA_DIR`, replaces `%ProgramData%\outpace`. The
+  `outpace service` commands don't take `--config`, `--no-config` or `--set`.
+- (edge) The service runs with its own privileges, so it only reads settings files that ordinary
+  users can't change, and otherwise refuses to start:
+  - Before it reads `%ProgramData%\outpace\outpace.toml`, `%ProgramData%\outpace` must pass the
+    same private-directory check as the data directory, even when `OUTPACE_DATA_DIR` points
+    elsewhere. If the directory is missing, the service creates it privately. If it exists with
+    any other owner or access, remove it, or run `service install` again to recreate it.
+  - A file named by `OUTPACE_CONFIG` or `OUTPACE_DEFAULTS_FILE` must be owned by SYSTEM,
+    Administrators, TrustedInstaller or the service account, and no other account may write,
+    append to, delete or re-permission it. Other accounts may read it, but it's best to remove
+    their read access too if the file holds a secret. A file an administrator creates may be
+    owned by their own user account; fix that with
+    `icacls <file> /setowner Administrators`. Links to the file are refused.
 - Settings also come from the service's `Environment` registry value: one `NAME=value` per
   entry, separated by `\0`, and these win over the config file. Restart the service after
   changing either:

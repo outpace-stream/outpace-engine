@@ -47,6 +47,22 @@ impl SourceArgs {
         };
         Ok(Options::new(config, self.set.clone()))
     }
+
+    /// `outpace service` takes none of these flags: the Service Control Manager starts
+    /// `service run` with no arguments, so a flag given to `install` would not reach it, and the
+    /// service chooses its config file itself (see the Deployment wiki page).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn reject_for_service(&self) -> Result<(), String> {
+        if self.config.is_none() && !self.no_config && self.set.is_empty() {
+            return Ok(());
+        }
+        Err(
+            "--config, --no-config and --set do not apply to `outpace service`; the service \
+             reads OUTPACE_CONFIG from its Environment registry value, else \
+             %ProgramData%\\outpace\\outpace.toml"
+                .into(),
+        )
+    }
 }
 
 impl Cli {
@@ -323,7 +339,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let layers = match &cli.command {
         Command::Config(ConfigCommand::Schema(_)) => None,
         #[cfg(windows)]
-        Command::Service(_) => None,
+        Command::Service(_) => {
+            cli.sources.reject_for_service()?;
+            None
+        }
         _ => Some(load_layers(&cli.sources)?),
     };
     match cli.command {

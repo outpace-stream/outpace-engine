@@ -41,6 +41,9 @@ Error: "stream.hls.startup_segments (OUTPACE_HLS_STARTUP_SEGMENTS) must be <= st
 
 Run `outpace config show` to see each property's value and the layer it comes from.
 
+For the Windows service, its own data directory default (`%ProgramData%\outpace`) is an image
+value, and an error caused by it says `engine.data_dir comes from the service default`.
+
 ## The config file
 
 ```toml
@@ -62,7 +65,7 @@ url = "https://origin.example/live.ts"
 
 ### Which file
 
-1. `--config PATH`, accepted by every command;
+1. `--config PATH`, accepted by every command except `outpace service`;
 2. else the `OUTPACE_CONFIG` environment variable;
 3. else the platform default, `<config dir>/outpace/outpace.toml`:
    - Linux and the BSDs: `$XDG_CONFIG_HOME/outpace/outpace.toml`, or
@@ -89,7 +92,9 @@ is handy for one-off `outpace play` runs and for tests.
 - **Units are in the name:** `_ms` is milliseconds, `_secs` and `max_seconds` are seconds,
   `_bytes` is bytes.
 - **Lists** are arrays of strings, for example `allowed_hosts = ["a.example", "*.lan"]`. An
-  entry can't contain a comma, because the variable form separates entries with commas.
+  entry can't contain a comma, because the variable form separates entries with commas. An
+  empty list, `[]`, is an error ("empty list; remove the key to use the default"): leave the
+  key out instead.
 - **Maps** (`broadcast.sources`, `broadcast.options`, `private.descriptors`,
   `support.sources`) are tables whose keys are your names, written the same way as the JSON the
   variable takes:
@@ -112,8 +117,11 @@ is handy for one-off `outpace play` runs and for tests.
 Some properties are secrets: `proxy.url`, `relay.tokens`, `discovery.resolvers`,
 `broadcast.sources`, `support.sources` and the AceStream identity's `device_id`,
 `hardware_key` and `user_agent`. The engine never prints their values, in `outpace config` or in
-errors. If the config file sets one and other users can read the file, the daemon logs a
-`[props] WARNING` at startup and keeps running; make the file private with `chmod 600`.
+errors. On Linux, macOS and the BSDs, if the config file sets one and other users can read the
+file, the daemon logs a `[props] WARNING` at startup and keeps running; make the file private
+with `chmod 600`. Windows has no such warning: there the
+[Windows service](Deployment#windows-service) refuses a config file that accounts other than
+SYSTEM and Administrators can change, and you restrict reading with the file's access list.
 
 ## `--set`
 
@@ -126,7 +134,8 @@ outpace --no-config play --set stream.prebuffer.duration_ms=5000 acestream://012
 ```
 
 Booleans take `true`, `false`, `1` or `0`. Every other value is written the way its environment
-variable takes it: lists comma-separated, maps as JSON.
+variable takes it: lists comma-separated, maps as JSON. A malformed `--set` is reported without
+its value, which may be a secret: the error names at most the property.
 
 ## Checking the configuration
 
@@ -138,7 +147,12 @@ outpace config check                    # validate as serve would, then exit 0 o
 outpace config schema --format markdown # the full property list
 ```
 
-`outpace config show` prints TOML, with the source as a comment:
+`outpace config show` prints TOML, with the source as a comment. Every value it prints from the
+config file, the environment or `--set` is valid in the config file: copy a line into the file
+and it means the same thing. Environment values are shown as the engine reads them, so
+`OUTPACE_ALLOWED_HOSTS=a.example,b.example` shows as `["a.example", "b.example"]`, a JSON map as
+an inline table, and an exact-`1` switch as `true` only when it is `1`. Secrets show as `(set)`,
+and a default the engine works out at startup is described in parentheses.
 
 ```text
 # config file: /home/me/.config/outpace/outpace.toml
