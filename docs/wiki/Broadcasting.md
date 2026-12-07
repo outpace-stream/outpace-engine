@@ -69,9 +69,12 @@ must be exactly the broadcast name. RTMP listens on `127.0.0.1:1935` by default
 (`OUTPACE_RTMP_BIND`). It has no authentication, so expose it only on trusted networks.
 
 Outpace remuxes RTMP into MPEG-TS itself. It repeats the program tables before every keyframe
-and keeps a clock reference in the stream at least every 61 ms, even when video is slow or
-absent, so viewers who join mid-stream can watch over HLS, including in the
-[dashboard](Dashboard). Each new RTMP publish starts with a discontinuity marker, so HLS viewers
+and carries a clock reference on every video frame, so viewers who join mid-stream can watch
+over HLS, including in the [dashboard](Dashboard). When the publish has audio, audio frames add
+clock references between slow or stalled video frames, keeping the gap to about 61 ms or less.
+A video-only publish below 10 fps has a clock gap as long as one frame, for example 200 ms at
+5 fps. HLS still needs video: an audio-only RTMP publish keeps a clock, but HLS viewers cannot
+start it. Each new RTMP publish starts with a discontinuity marker, so HLS viewers
 continue across an encoder reconnect even though its timestamps restart. Earlier releases sent
 the tables only once, so a late viewer's HLS never started; only direct-TS players such as VLC
 and mpv coped.
