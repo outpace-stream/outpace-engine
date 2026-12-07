@@ -68,6 +68,11 @@ In OBS, use `rtmp://<host>:1935/live` as the server and `my-channel` as the stre
 must be exactly the broadcast name. RTMP listens on `127.0.0.1:1935` by default
 (`OUTPACE_RTMP_BIND`). It has no authentication, so expose it only on trusted networks.
 
+Outpace remuxes RTMP into MPEG-TS itself. It repeats the program tables before every keyframe
+and puts a clock reference on every video frame, so viewers who join mid-stream can watch over
+HLS, including in the [dashboard](Dashboard). Earlier releases sent the tables only once, so a
+late viewer's HLS never started; only direct-TS players such as VLC and mpv coped.
+
 ### HTTP pull sources
 
 Outpace can pull a continuous HTTP(S) MPEG-TS stream and broadcast it, reconnecting on its own

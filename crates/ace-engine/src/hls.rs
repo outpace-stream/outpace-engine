@@ -3744,4 +3744,14 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn rtmp_ingest_joined_mid_stream_yields_segments() {
+        let ts = crate::rtmp_ts::test_support::rtmp_stream(8, 50);
+        // A viewer joining an RTMP-fed broadcast mid-GOP, long after the publish started.
+        let join = (ts.len() / TS_PACKET / 4) * TS_PACKET;
+        let p = clean_pkg(65_536);
+        p.feed(&ts[join..]);
+        assert!(p.is_ready(), "a late joiner must get a complete segment");
+    }
 }
