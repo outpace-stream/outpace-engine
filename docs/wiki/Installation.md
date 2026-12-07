@@ -327,8 +327,14 @@ What the image sets up:
 - It runs as an unprivileged `outpace` user.
 - Data lives in the `/var/lib/outpace` volume.
 - The default command is `outpace serve`.
-- It sets `OUTPACE_BIND=0.0.0.0:6878`, `OUTPACE_RTMP_BIND=0.0.0.0:1935` and
-  `OUTPACE_DATA_DIR=/var/lib/outpace`, so the listeners are reachable through published ports.
+- It binds HTTP to `0.0.0.0:6878` and RTMP to `0.0.0.0:1935` inside the container, so the
+  listeners are reachable through published ports, and keeps its data in `/var/lib/outpace`.
+- (edge) Those three values come from an image defaults file,
+  `/usr/share/outpace/image-defaults.toml` (`OUTPACE_DEFAULTS_FILE`), not from environment
+  variables, so `-e OUTPACE_BIND=...` and a [config file](Properties#the-config-file) can both
+  override them. The image reads its config file from the data volume,
+  `/var/lib/outpace/outpace.toml` (`OUTPACE_CONFIG`). Release images up to v1.5.1 set the three
+  as `OUTPACE_*` variables instead.
 - It exposes `6878/tcp` (HTTP), `1935/tcp` (RTMP ingest) and `8621/tcp` (peers).
 
 ```bash
@@ -346,6 +352,29 @@ nothing to publish for UDP.
 
 The image doesn't include FFmpeg; see [FFmpeg](#ffmpeg) below.
 
+### Configuring with a file
+
+(edge) Instead of passing every setting as a `-e` variable, write them to `outpace.toml` on the
+data volume and restart the engine. With the Debian image, copy a local `outpace.toml` in
+through the running container, so the engine's own user owns it:
+
+```bash
+docker exec -i outpace sh -c 'umask 077 && cat > /var/lib/outpace/outpace.toml' < outpace.toml
+docker restart outpace
+docker exec outpace outpace config show --prefix stream.hls
+```
+
+The [minimal image](#minimal-image) has no shell; write the file from another container as its
+user instead:
+
+```bash
+docker run --rm -i --user 10001:10001 -v outpace-data:/var/lib/outpace --entrypoint sh \
+  debian:bookworm-slim -c 'umask 077 && cat > /var/lib/outpace/outpace.toml' < outpace.toml
+```
+
+A variable passed with `-e` still wins over the file for that setting. See
+[Properties](Properties) for the file format.
+
 ### Minimal image
 
 Every release image also comes as `X.Y.Z-minimal` (and `minimal` for the
@@ -357,7 +386,8 @@ with no shell, package manager or `curl`. It is about a fifth of the size of the
 - Its built-in health check runs `outpace healthcheck`, because there is no `curl`. In Compose,
   override the health check (see [Deployment](Deployment#docker-compose)).
 - You can't extend it with `apt`. To add FFmpeg, start from the Debian image.
-- Everything else matches the Debian image: environment, ports, volume and default command.
+- Everything else matches the Debian image: environment, image defaults file, ports, volume
+  and default command.
 
 ### Docker Compose
 

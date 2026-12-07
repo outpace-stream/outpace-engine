@@ -85,7 +85,17 @@ services:
 
 `compose.yml` only forwards a fixed list of variables into the container (listed in
 [Configuration](Configuration#docker-compose-variables)). Anything else in `.env` is silently
-ignored. Put other settings in a `compose.override.yml` next to it:
+ignored. (edge) The simplest place for other settings is a
+[config file](Properties#the-config-file) on the data volume, `/var/lib/outpace/outpace.toml`,
+which the image reads by default; see
+[Configuring with a file](Installation#configuring-with-a-file).
+
+`compose.yml` sets every variable it forwards, so those always win over the config file. To
+manage one of them in the file instead, remove its line from `environment:` in your copy of
+`compose.yml`. `docker compose exec outpace outpace config show` shows which source each
+setting comes from.
+
+Or put other settings in a `compose.override.yml` next to it:
 
 ```yaml
 services:
@@ -217,8 +227,12 @@ sc.exe start outpace
   private.
 - Without `OUTPACE_DATA_DIR`, data lives in `%ProgramData%\outpace`. The log is
   `%ProgramData%\outpace\outpace.log`, because a service has no console.
-- Settings come from the service's `Environment` registry value: one `NAME=value` per entry,
-  separated by `\0`. Restart the service after changing it:
+- (edge) The service reads its [config file](Properties#the-config-file) from
+  `%ProgramData%\outpace\outpace.toml` unless `OUTPACE_CONFIG` names another. A data
+  directory set there, or with `OUTPACE_DATA_DIR`, replaces `%ProgramData%\outpace`.
+- Settings also come from the service's `Environment` registry value: one `NAME=value` per
+  entry, separated by `\0`, and these win over the config file. Restart the service after
+  changing either:
 
 ```powershell
 reg add HKLM\SYSTEM\CurrentControlSet\Services\outpace /v Environment /t REG_MULTI_SZ `

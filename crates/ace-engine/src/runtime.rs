@@ -19,6 +19,7 @@ use crate::http::{AppState, BroadcastState};
 use crate::manager::StreamManager;
 use crate::props::{self, Prop};
 use crate::provider::ProviderRegistry;
+use ace_swarm::config_env;
 use ace_swarm::http_fetch::FetchPolicy;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
@@ -128,14 +129,16 @@ impl Drop for RuntimeTasks {
 /// serve-time checks, such as requiring a resolver for `OUTPACE_RESOLVER_ATTESTERS`, that
 /// would stop them before the import that satisfies those checks.
 pub fn data_dir_from_env() -> std::path::PathBuf {
-    match std::env::var_os(props::ENGINE_DATA_DIR.env) {
+    match config_env::var_os(props::ENGINE_DATA_DIR.env) {
         Some(dir) => dir.into(),
         None => Config::default().data_dir,
     }
 }
 
 pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
-    env_config().map_err(props::annotate_env_error)
+    env_config()
+        .map_err(props::annotate_env_error)
+        .map_err(props::layers::explain_installed)
 }
 
 /// [`config_from_env`] before its errors are annotated with property paths. Every variable
@@ -160,14 +163,14 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
         ),
         ..defaults
     };
-    config.srt = crate::srt::config::SrtConfig::from_lookup(|name| std::env::var_os(name))?;
+    config.srt = crate::srt::config::SrtConfig::from_lookup(config_env::var_os)?;
     config.support_sources = match utf8_env(props::SUPPORT_SOURCES.env, || {
         crate::support_config::SupportConfigError
     })? {
         Some(raw) => crate::support_config::SupportSources::parse(Some(&raw))?,
         None => Default::default(),
     };
-    apply_broadcast_options_env(&mut config, std::env::var(props::BROADCAST_OPTIONS.env))?;
+    apply_broadcast_options_env(&mut config, config_env::var(props::BROADCAST_OPTIONS.env))?;
     let raw_sources = utf8_env(props::BROADCAST_SOURCES.env, || "invalid_source_config")?;
     config.broadcast_sources = parse_source_configs(raw_sources.as_deref())?;
     validate_source_map(
@@ -192,10 +195,10 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
             .ok_or("OUTPACE_HOST_CHECK must be default or strict")?;
     }
     env_override(&mut config.rtmp_bind, &props::BROADCAST_INGEST_RTMP_BIND)?;
-    if let Some(dir) = std::env::var_os(props::ENGINE_DATA_DIR.env) {
+    if let Some(dir) = config_env::var_os(props::ENGINE_DATA_DIR.env) {
         config.data_dir = dir.into();
     }
-    if let Some(v) = std::env::var_os(props::ENGINE_MAX_SESSIONS.env) {
+    if let Some(v) = config_env::var_os(props::ENGINE_MAX_SESSIONS.env) {
         config.max_sessions = v
             .to_str()
             .ok_or("invalid OUTPACE_MAX_SESSIONS")?
@@ -215,7 +218,7 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
             other => return Err(format!("invalid OUTPACE_CACHE_TYPE: {other}").into()),
         };
     }
-    if let Some(v) = std::env::var_os(props::STORE_CACHE_DIR.env) {
+    if let Some(v) = config_env::var_os(props::STORE_CACHE_DIR.env) {
         config.cache_dir = v.into();
     } else {
         // `Config::default()` derived its cache dir from the default data dir; re-derive it
@@ -283,7 +286,7 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
         &mut config.hls_audio.normalize,
         &props::STREAM_AUDIO_HLS_NORMALIZE,
     )?;
-    if let Some(v) = std::env::var_os(props::STREAM_AUDIO_FFMPEG_PATH.env) {
+    if let Some(v) = config_env::var_os(props::STREAM_AUDIO_FFMPEG_PATH.env) {
         config.hls_audio.ffmpeg_path = v.into();
     }
     env_override(
@@ -325,7 +328,7 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
     )?;
     apply_inbound_per_stream_env(
         &mut config,
-        std::env::var(props::PEER_INBOUND_MAX_PER_STREAM.env),
+        config_env::var(props::PEER_INBOUND_MAX_PER_STREAM.env),
     )?;
     env_override(&mut config.seed_ttl_secs, &props::STORE_SEED_TTL_SECS)?;
     bool_env_override(&mut config.enable_seeding, &props::PEER_SEEDING_ENABLED)?;
@@ -385,7 +388,7 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
     bool_env_override(&mut config.enable_cast, &props::CAST_ENABLED)?;
     config.proxy = crate::outbound_proxy::settings_from_env()?;
     config.catalog_hosts =
-        catalog_hosts_from_env(std::env::var(props::DISCOVERY_CATALOG_HOSTS.env))?;
+        catalog_hosts_from_env(config_env::var(props::DISCOVERY_CATALOG_HOSTS.env))?;
     config.resolvers =
         crate::resolvers::ResolverSettings::from_env()?.with_imported(&config.data_dir)?;
     config.relay = crate::relay::RelaySettings::from_env()?;
@@ -403,7 +406,7 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
         private_descriptors.as_deref(),
         enable_inbound_env,
         enable_port_mapping_env,
-        std::env::var_os(props::DISCOVERY_TRACKERS.env).is_some(),
+        config_env::var_os(props::DISCOVERY_TRACKERS.env).is_some(),
     )?;
     if config.peer_policy.is_private() {
         if let Some(raw) = optional_private_env(props::DISCOVERY_BOOTSTRAP_PEERS.env)?
@@ -493,7 +496,7 @@ fn validate_descriptor_fallback_entries(entries: usize) -> Result<(), Box<dyn st
 /// Policy (#674): path-valued `OUTPACE_*` variables are read with `var_os` and accept any
 /// bytes; every other `OUTPACE_*` variable rejects a non-UTF-8 value with an error naming it.
 fn utf8_env<E>(name: &str, non_unicode: impl FnOnce() -> E) -> Result<Option<String>, E> {
-    utf8_value(std::env::var(name), non_unicode)
+    utf8_value(config_env::var(name), non_unicode)
 }
 
 /// [`utf8_env`] with the standard `"{name} must be valid UTF-8"` error.
@@ -555,7 +558,7 @@ fn bool_env_override(slot: &mut bool, prop: &Prop) -> Result<(), Box<dyn std::er
 }
 
 pub(crate) fn bool_from_env(name: &str) -> Result<Option<bool>, Box<dyn std::error::Error>> {
-    let value = match std::env::var(name) {
+    let value = match config_env::var(name) {
         Ok(value) => value,
         Err(std::env::VarError::NotPresent) => return Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => {
@@ -779,7 +782,7 @@ fn validate_cache_budget_for_object_limit(
 pub fn bootstrap_peers_from_env() -> Vec<SocketAddrV4> {
     // OUTPACE_ACE_PEERS=ip:port,ip:port — bootstrap peers for the proven live path
     // until DHT / ut_metadata discovery is wired.
-    std::env::var(props::DISCOVERY_BOOTSTRAP_PEERS.env)
+    config_env::var(props::DISCOVERY_BOOTSTRAP_PEERS.env)
         .unwrap_or_default()
         .split(',')
         .filter_map(|s| s.trim().parse().ok())
@@ -809,7 +812,7 @@ pub fn bootstrap_peers_from_env() -> Vec<SocketAddrV4> {
 /// it and silently re-announcing on a public tracker would defeat the point of the override.
 pub fn broadcast_trackers_from_env() -> Vec<String> {
     use ace_swarm::discover::{MAX_TRACKERS, MAX_TRACKER_URL_LEN};
-    let raw = std::env::var(props::DISCOVERY_TRACKERS.env).unwrap_or_default();
+    let raw = config_env::var(props::DISCOVERY_TRACKERS.env).unwrap_or_default();
     if raw.trim().is_empty() {
         return DEFAULT_BROADCAST_TRACKERS
             .iter()

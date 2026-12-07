@@ -184,13 +184,8 @@ fn serve(
     status: service_control_handler::ServiceStatusHandle,
     stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), BoxError> {
-    let mut config = crate::runtime::config_from_env()?;
-    apply_service_data_dir(
-        &mut config,
-        std::env::var_os("OUTPACE_DATA_DIR").as_deref(),
-        std::env::var_os("OUTPACE_CACHE_DIR").as_deref(),
-        std::env::var_os("ProgramData").as_deref(),
-    );
+    service_layers(std::env::var_os("ProgramData").as_deref())?.install();
+    let config = crate::runtime::config_from_env()?;
     // Fail closed: the identity seed and broadcast keys are never written into a directory
     // that is not provably private (see win_acl).
     // Held until the service stops, so the verified directory cannot be swapped out.
@@ -200,6 +195,7 @@ fn serve(
         "[service] starting (data dir {})",
         config.data_dir.display()
     );
+    crate::props::layers::log_installed();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -232,24 +228,24 @@ fn serve(
     })
 }
 
-/// Without `OUTPACE_DATA_DIR`, a service keeps its data in `%ProgramData%\outpace` (and the
-/// disk cache under it unless `OUTPACE_CACHE_DIR` says otherwise).
-fn apply_service_data_dir(
-    config: &mut crate::config::Config,
-    data_dir_env: Option<&OsStr>,
-    cache_dir_env: Option<&OsStr>,
+/// The service's startup layers. Its config file defaults to `%ProgramData%\outpace\outpace.toml`
+/// (unless `OUTPACE_CONFIG` names one), and its data directory to `%ProgramData%\outpace` as an
+/// image-layer default: the defaults file, the config file and `OUTPACE_DATA_DIR` all outrank
+/// it, and the disk cache follows the data directory unless `OUTPACE_CACHE_DIR` says otherwise.
+fn service_layers(
     program_data: Option<&OsStr>,
-) {
-    if data_dir_env.is_some() {
-        return;
+) -> Result<crate::props::layers::Layers, crate::props::layers::LoadError> {
+    use crate::props::layers::{load, ConfigChoice, Options};
+    let data_dir = default_data_dir(program_data);
+    let mut layers = load(&Options {
+        config: ConfigChoice::Auto,
+        fallback: data_dir.as_ref().map(|dir| dir.join("outpace.toml")),
+        set: Vec::new(),
+    })?;
+    if let Some(dir) = data_dir {
+        layers.set_image_default(&crate::props::ENGINE_DATA_DIR, dir.into_os_string());
     }
-    let Some(data_dir) = default_data_dir(program_data) else {
-        return;
-    };
-    config.data_dir = data_dir;
-    if cache_dir_env.is_none() {
-        config.cache_dir = config.data_dir.join("cache");
-    }
+    Ok(layers)
 }
 
 fn default_data_dir(program_data: Option<&OsStr>) -> Option<PathBuf> {
@@ -281,42 +277,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn service_data_dir_defaults_to_program_data() {
-        let mut config = crate::config::Config::default();
-        apply_service_data_dir(&mut config, None, None, Some(OsStr::new(r"C:\ProgramData")));
-        assert_eq!(config.data_dir, PathBuf::from(r"C:\ProgramData\outpace"));
+    fn service_layers_default_to_program_data() {
+        // A directory that does not exist: the config file is an absent, empty layer.
+        let program_data = std::env::temp_dir().join("outpace-service-layers-missing");
+        let layers = service_layers(Some(program_data.as_os_str())).unwrap();
+        let data_dir = program_data.join("outpace");
+        if std::env::var_os(crate::props::layers::CONFIG_ENV).is_none() {
+            let file = layers.file.as_ref().unwrap();
+            assert_eq!(file.path, data_dir.join("outpace.toml"));
+            assert!(!file.exists);
+        }
+        let image = layers.image.as_ref().unwrap();
         assert_eq!(
-            config.cache_dir,
-            PathBuf::from(r"C:\ProgramData\outpace\cache")
+            image.values[crate::props::ENGINE_DATA_DIR.path].raw,
+            Some(data_dir.into_os_string())
         );
-    }
-
-    #[test]
-    fn explicit_data_dir_wins() {
-        let mut config = crate::config::Config::default();
-        let before = config.data_dir.clone();
-        apply_service_data_dir(
-            &mut config,
-            Some(OsStr::new(r"D:\outpace")),
-            None,
-            Some(OsStr::new(r"C:\ProgramData")),
-        );
-        assert_eq!(config.data_dir, before);
-    }
-
-    #[test]
-    fn explicit_cache_dir_is_kept() {
-        let mut config = crate::config::Config {
-            cache_dir: PathBuf::from(r"E:\cache"),
-            ..Default::default()
-        };
-        apply_service_data_dir(
-            &mut config,
-            None,
-            Some(OsStr::new(r"E:\cache")),
-            Some(OsStr::new(r"C:\ProgramData")),
-        );
-        assert_eq!(config.cache_dir, PathBuf::from(r"E:\cache"));
     }
 
     #[test]

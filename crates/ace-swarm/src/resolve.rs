@@ -1301,7 +1301,7 @@ fn decode_hex20(hex: &str) -> Option<[u8; 20]> {
 /// [`crate::discover::TrackerPolicy`]'s `OUTPACE_TRACKER_ALLOW_NON_GLOBAL`.
 fn allow_non_global_transport() -> bool {
     allow_non_global_transport_value(
-        std::env::var("OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT")
+        crate::config_env::var("OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT")
             .ok()
             .as_deref(),
     )

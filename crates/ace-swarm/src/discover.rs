@@ -55,7 +55,7 @@ impl TrackerPolicy {
     /// non-globally-routable tracker destinations; anything else (including unset) denies.
     pub fn from_env() -> Self {
         Self::from_env_value(
-            std::env::var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL")
+            crate::config_env::var("OUTPACE_TRACKER_ALLOW_NON_GLOBAL")
                 .ok()
                 .as_deref(),
         )

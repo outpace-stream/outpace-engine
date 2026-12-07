@@ -756,10 +756,7 @@ async fn out_of_order_and_corrupt_upstream_never_reseed_unverified_bytes() {
             break;
         }
     }
-    for (index, expected) in [content[..16].as_ref(), content[16..].as_ref()]
-        .into_iter()
-        .enumerate()
-    {
+    for (index, expected) in [&content[..16], &content[16..]].into_iter().enumerate() {
         peer.send(&PeerMessage::Request {
             index: index as u32,
             begin: 0,
