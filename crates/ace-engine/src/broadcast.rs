@@ -2070,18 +2070,25 @@ impl BroadcastRegistry {
                 Ok(())
             };
             if result.is_ok() {
-                // Count the broadcast's last bytes while its seed lease still holds the
-                // coordinators that served them.
-                if let (Some(traffic), Some(bc)) = (&traffic, &bc) {
-                    traffic.retire_broadcast(&[bc.infohash, bc.content_id], &bc.traffic);
-                }
+                // Take the coordinators that served the broadcast while its seed lease still
+                // holds them, and count their totals once the lease has dropped (#745).
+                let coordinators = match (&traffic, &bc) {
+                    (Some(traffic), Some(bc)) => {
+                        traffic.broadcast_coordinators(&[bc.infohash, bc.content_id])
+                    }
+                    _ => Vec::new(),
+                };
                 let mut data = state.data.lock().unwrap();
-                data.lease.take();
+                let lease = data.lease.take();
                 data.broadcast.take();
                 data.producer.take();
                 data.source.take();
                 data.closed = true;
                 drop(data);
+                drop(lease);
+                if let (Some(traffic), Some(bc)) = (&traffic, &bc) {
+                    traffic.retire_broadcast(&coordinators, &bc.traffic);
+                }
                 if delete {
                     if let Some(map) = map.upgrade() {
                         let mut map = map.lock().unwrap();

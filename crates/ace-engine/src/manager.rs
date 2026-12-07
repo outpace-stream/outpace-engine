@@ -144,14 +144,29 @@ struct HlsEntry {
 
 /// Entries an idle sweep has already fenced, cancelled and removed from the maps.
 struct IdleRetirement {
-    sessions: Vec<Arc<StreamSession>>,
+    sessions: Vec<SessionRetirement>,
     controls: Vec<WorkerControl>,
+}
+
+/// A session's traffic retirement (#745), finished once its source has stopped.
+type SessionRetirement = crate::traffic::TrafficRetirement<StreamSession>;
+
+/// Count a stopped session's final traffic, waiting for busy counters, together with the
+/// `running` sessions (see [`crate::traffic::TrafficRetirement::finish`]).
+async fn finish_traffic(
+    retirement: SessionRetirement,
+    running: &[(StreamKey, Arc<StreamSession>)],
+) {
+    let sample = retirement.session().final_traffic_counters().await;
+    retirement.finish(sample, running.iter().map(|(_, session)| &**session));
 }
 
 impl IdleRetirement {
     async fn confirm(self) {
-        for session in self.sessions {
-            session.stop().await;
+        // Idle sessions have no viewer and no pin, so they count as played whatever else runs.
+        for retirement in self.sessions {
+            retirement.session().stop().await;
+            finish_traffic(retirement, &[]).await;
         }
         for control in self.controls {
             control.join().await;
@@ -870,7 +885,9 @@ impl StreamManager {
         let id = &*self.canonical_id(network, id);
         let key = (network.to_owned(), id.to_owned());
         let session = pin.session().clone();
-        let entry = {
+        // The kind the session ran as, before its last pin goes (#745).
+        let kind = crate::traffic::TrafficSource::traffic_kind(&*session);
+        let (entry, retirement) = {
             let _finalizing = self.hls_finalization.lock().await;
             drop(pin);
             if session.cancellation_requested() {
@@ -907,6 +924,7 @@ impl StreamManager {
             }
             sessions.remove(&key);
             self.record_session_end(&key, &session, EndReason::Idle);
+            let retirement = self.traffic.begin_retire(session.clone(), kind);
             self.record_stop(&key, session.completion_receiver());
             session.cancel();
             let entry = packagers.remove(&key);
@@ -915,9 +933,10 @@ impl StreamManager {
                 entry.media.stop();
                 entry.control.cancel();
             }
-            entry
+            (entry, retirement)
         };
         let mut success = session.stop().await;
+        finish_traffic(retirement, &self.sessions().await).await;
         if let Some(entry) = entry {
             success &= entry.control.join().await;
         }
@@ -1246,7 +1265,6 @@ impl StreamManager {
     /// `source_ended` (unless an operator stopped it), and anything else ends with `fallback`.
     fn record_session_end(&self, key: &StreamKey, session: &StreamSession, fallback: EndReason) {
         use crate::start_status::{AttemptStatus, StartError};
-        self.traffic.retire(session);
         let failure = session
             .playback_state()
             .and_then(|state| match state.snapshot().phase {
@@ -1522,7 +1540,7 @@ impl StreamManager {
     pub(crate) async fn stop_checked(&self, network: &str, id: &str) -> Result<bool, StopError> {
         let id = &*self.canonical_id(network, id);
         let key = (network.to_string(), id.to_string());
-        let (entry, session, completions) = {
+        let (entry, retirement, completions) = {
             let _finalizing = self.hls_finalization.lock().await;
             self.disable_support_controls(Some(&key));
             {
@@ -1556,16 +1574,21 @@ impl StreamManager {
                 }
                 session
             };
+            let retirement = session.as_ref().map(|session| {
+                let kind = crate::traffic::TrafficSource::traffic_kind(&**session);
+                self.traffic.begin_retire(session.clone(), kind)
+            });
             if let Some(session) = &session {
                 self.record_stop(&key, session.completion_receiver());
                 session.cancel();
             }
-            (entry, session, self.stop_completions(&key))
+            (entry, retirement, self.stop_completions(&key))
         };
         let mut success = true;
-        let existed = session.is_some() || !completions.is_empty();
-        if let Some(session) = session {
-            success &= session.stop().await;
+        let existed = retirement.is_some() || !completions.is_empty();
+        if let Some(retirement) = retirement {
+            success &= retirement.session().stop().await;
+            finish_traffic(retirement, &self.sessions().await).await;
         }
         if let Some(entry) = entry {
             success &= entry.control.join().await;
@@ -1700,7 +1723,10 @@ impl StreamManager {
                         self.record_session_end(&key, &session, EndReason::Idle);
                         self.record_stop(&key, session.completion_receiver());
                         session.cancel();
-                        retired_sessions.push(session);
+                        retired_sessions.push(
+                            self.traffic
+                                .begin_retire(session, crate::traffic::TrafficKind::Played),
+                        );
                     }
                 }
                 sessions.keys().cloned().collect()
@@ -1800,16 +1826,19 @@ impl StreamManager {
                 let mut map = self.sessions.lock().await;
                 for (key, session) in map.drain() {
                     self.record_session_end(&key, &session, EndReason::Stopped);
-                    sessions.push(session);
+                    let kind = crate::traffic::TrafficSource::traffic_kind(&*session);
+                    sessions.push(self.traffic.begin_retire(session, kind));
                 }
             }
-            for session in &sessions {
-                session.cancel();
+            for retirement in &sessions {
+                retirement.session().cancel();
             }
             self.vod_cache.lock().await.clear();
         }
-        for session in sessions {
-            success &= session.stop().await;
+        // Every session is retiring, so none shares a coordinator with a running one.
+        for retirement in sessions {
+            success &= retirement.session().stop().await;
+            finish_traffic(retirement, &[]).await;
         }
         for control in controls {
             success &= control.join().await;

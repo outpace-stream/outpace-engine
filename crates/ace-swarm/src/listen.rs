@@ -557,7 +557,7 @@ impl SeedRegistry {
 
     /// The coordinators serving any of `keys`, without duplicates. A broadcast is served under
     /// both its infohash and its content id, and each key has its own coordinator.
-    fn coordinators(&self, keys: &[[u8; 20]]) -> Vec<Arc<ServeCoordinator>> {
+    pub fn coordinators(&self, keys: &[[u8; 20]]) -> Vec<Arc<ServeCoordinator>> {
         let map = self.stores.lock().unwrap();
         let mut out: Vec<Arc<ServeCoordinator>> = Vec::new();
         for key in keys {

@@ -196,13 +196,18 @@ The counters above are examples; the config values are the defaults.
 
 - `downloaded` and `uploaded` are cumulative bytes since the engine started. They never go
   backwards: when a stream stops or a broadcast is deleted, what it moved stays in its kind's
-  total. They count live streams and broadcasts only, not VOD downloads.
+  total. Bytes a seed store still sends to already connected peers after its stream stopped or
+  its broadcast was deleted are not counted, unless another running stream still serves the
+  same store. They count live streams and broadcasts only, not VOD downloads.
 - `download_rate` and `upload_rate` are bytes per second (not bits, unlike `download_bps` on
   the status route), measured by the engine between reads at least one second apart. A sooner
   read repeats the last rate, and every reader shares the same measurement, including the
   [event feed](Event-Feed#snapshot). They are `null` until the second read after startup.
-- A support source counts as `seeding` while it has no viewer. Once someone watches it, its later
-  bytes count as `played`; bytes already counted stay where they were.
+- A support source counts as `seeding` while it has no viewer and as `played` while someone
+  watches it. Bytes go to the kind the source has when the totals are next read, not when they
+  moved: bytes moved before a viewer joined but not yet read count as `played`. Bytes already
+  counted stay where they were. A stream that stops is counted one last time as the kind it ran
+  as, so a support source released with no viewer stays `seeding`.
 - When a broadcast is played on the same engine, the reciprocal uploads of that playback count
   as `played` and the inbound peers served from the broadcast count as `broadcast`, so nothing is
   counted twice.

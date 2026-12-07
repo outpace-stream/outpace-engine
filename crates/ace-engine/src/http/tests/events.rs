@@ -330,6 +330,34 @@ async fn snapshot_traffic_splits_played_and_seeding_and_survives_stops() {
     manager.shutdown().await;
 }
 
+/// Releasing a support source's last pin retires it as `seeding`, even when nothing read the
+/// totals while it ran (#745).
+#[tokio::test]
+async fn a_released_support_source_counts_as_seeding() {
+    let (provider, manager, _app, _probe) = setup();
+    let seeded = provider.control("seeded");
+    seeded.downloaded.store(1_234, Ordering::Relaxed);
+    seeded.uploaded.store(56, Ordering::Relaxed);
+    let pin = manager.acquire_support("feed", "seeded").await.unwrap();
+    let session = pin.session().clone();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while session.stats().await.downloaded != 1_234 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(manager
+        .release_support("feed", "seeded", pin)
+        .await
+        .unwrap());
+    let report = manager.traffic().await;
+    assert_eq!(report.seeding.downloaded, 1_234);
+    assert_eq!(report.seeding.uploaded, 56);
+    assert_eq!(report.played.downloaded, 0);
+    manager.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn snapshots_arrive_once_per_interval_with_increasing_ids() {
     let (_, manager, app, _probe) = setup();
