@@ -22,7 +22,8 @@ pub(super) async fn broadcast_transport(
 }
 
 /// `GET /broadcasts`: every broadcast, ordered by name, with the identity fields
-/// `PUT /broadcast/{name}` answers plus its state, active ingest kind, pull source status
+/// `PUT /broadcast/{name}` answers plus its state, active ingest kind and how long that producer
+/// has been attached, pull source status
 /// (as redacted as `GET /broadcast/{name}/source`: no URL), catalog registration, and its traffic:
 /// served peers, bytes ingested and uploaded, and their rates.
 pub(super) async fn broadcast_list(State(s): State<AppState>) -> Response {
@@ -44,6 +45,7 @@ pub(super) async fn broadcast_list(State(s): State<AppState>) -> Response {
                 "key_name": b.key_name,
                 "state": if b.ingest.is_some() { "ingesting" } else { "idle" },
                 "ingest": b.ingest.map(|kind| kind.code()),
+                "ingesting_ms": b.ingest_since.map(|since| since.elapsed().as_millis() as u64),
                 "source": b.source,
                 "catalog": b.catalog.code(),
                 "peers": bs.seed_registry.served_count(&keys),
