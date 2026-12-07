@@ -56,6 +56,7 @@ pub mod origin_hls;
 pub mod outbound_proxy;
 pub mod panic_log;
 pub mod private_network;
+pub mod props;
 pub mod provider;
 pub mod relay;
 pub mod resolvers;

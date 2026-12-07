@@ -16,7 +16,7 @@ Values must be valid UTF-8, except for file and directory paths. The path variab
 `OUTPACE_DATA_DIR`, `OUTPACE_CACHE_DIR`, `OUTPACE_FFMPEG_PATH`, `OUTPACE_SRT_PASSPHRASE_FILE`,
 `OUTPACE_RESOLVER_TOKENS_FILE` and `OUTPACE_RESOLVER_ATTESTATION_KEY_FILE` accept any bytes
 the operating system allows in a path. Any other variable set to a non-UTF-8 value stops startup
-with an error that names it, usually `OUTPACE_X must be valid UTF-8`; it is never silently
+with an error that names it, usually `<property> (OUTPACE_X) must be valid UTF-8`; it is never silently
 treated as unset. `OUTPACE_SEED_DEBUG` is the one exception: it only checks whether the variable
 is set. Unset variables keep their defaults.
 
