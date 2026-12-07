@@ -370,11 +370,14 @@ impl BroadcastTraffic {
         self.ingested.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
-    /// Read the counters and advance both rate meters, given the bytes served so far.
-    pub fn read(&self, uploaded: u64) -> TrafficReading {
+    /// Read the counters and advance both rate meters. `uploaded` reports the bytes served so far;
+    /// it is called, and the clock and ingest counter read, under the meters' lock, so a reader
+    /// that paused never replaces a newer sample with an older observation.
+    pub fn read(&self, uploaded: impl FnOnce() -> u64) -> TrafficReading {
+        let mut meters = self.meters.lock().unwrap();
         let now = std::time::Instant::now();
         let ingested = self.ingested.load(Ordering::Relaxed);
-        let mut meters = self.meters.lock().unwrap();
+        let uploaded = uploaded();
         TrafficReading {
             ingested,
             ingest_rate: meters.0.read(now, ingested),

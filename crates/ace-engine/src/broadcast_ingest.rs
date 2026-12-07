@@ -335,7 +335,7 @@ mod tests {
         ingest.push_bytes(&ts_packets(400)).await.unwrap();
         ingest.finish().await.unwrap();
         assert_eq!(
-            broadcast.traffic.read(0).ingested,
+            broadcast.traffic.read(|| 0).ingested,
             400 * 188,
             "every pushed byte is counted as ingested (#744)"
         );

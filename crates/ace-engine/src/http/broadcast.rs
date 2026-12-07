@@ -35,7 +35,7 @@ pub(super) async fn broadcast_list(State(s): State<AppState>) -> Response {
         .into_iter()
         .map(|b| {
             let keys = [b.infohash, b.content_id];
-            let traffic = b.traffic.read(bs.seed_registry.uploaded_total(&keys));
+            let traffic = b.traffic.read(|| bs.seed_registry.uploaded_total(&keys));
             json!({
                 "name": b.name,
                 "content_id": infohash_hex(&b.content_id),
