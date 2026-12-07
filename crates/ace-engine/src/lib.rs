@@ -82,6 +82,7 @@ pub(crate) mod test_media;
 #[cfg(test)]
 pub(crate) mod test_url;
 pub mod testprovider;
+pub mod traffic;
 pub mod transport_url;
 pub mod vod_select;
 #[cfg(windows)]

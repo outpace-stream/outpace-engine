@@ -83,7 +83,11 @@ Sent right after `hello`, then once per second:
 
 ```json
 {"engine": {"active_sessions": 1, "viewers": 2, "occupied_sessions": 1, "max_sessions": null,
-            "peers": 6, "download_bps": 2450000, "upload_bps": 800000},
+            "peers": 6, "download_bps": 2450000, "upload_bps": 800000,
+            "traffic": {"played": {"downloaded": 734003200, "download_rate": 306250,
+                                   "uploaded": 104857600, "upload_rate": 100000},
+                        "seeding": {"...": "..."}, "broadcast": {"...": "..."},
+                        "total": {"...": "..."}}},
  "streams": [{"network": "ace", "id": "cid:0123456789abcdef0123456789abcdef01234567",
               "clients": 2,
               "client_list": [{"address": "192.168.1.20", "since": 1763100000, "output": "ts"},
@@ -94,10 +98,13 @@ Sent right after `hello`, then once per second:
 ```
 
 `engine` has the session fields of [`GET /engine`](Support-Sources-and-Operations#engine-summary)
-(`max_sessions` is `null` when unlimited) plus totals over all streams. Each `streams` entry is a
+(`max_sessions` is `null` when unlimited) plus totals over all streams, and its `traffic` object:
+cumulative bytes and byte rates by kind (`played`, `seeding`, `broadcast`, `total`), described in
+[Traffic totals](Support-Sources-and-Operations#traffic-totals). Its rates are bytes per second
+and share their measurement with `GET /engine`. Each `streams` entry is a
 [`GET /streams`](Playing-Streams#who-is-watching) entry plus `phase`, `stalled`, `idle_ms`,
 `peers`, `download_bps`, `upload_bps` and `outputs`, with the meanings they have on the
-[status route](Playing-Streams#watching-a-streams-status). Rates are bits per second.
+[status route](Playing-Streams#watching-a-streams-status). The `*_bps` rates are bits per second.
 
 ### `stream`
 

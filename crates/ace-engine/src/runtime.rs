@@ -1133,6 +1133,14 @@ pub async fn build_runtime(
         inbound_peer_port: announce_port_rx,
     };
 
+    // Engine-wide traffic totals (#745) count inbound uploads from the seed registry and fold in
+    // each broadcast as it is removed.
+    manager
+        .engine_traffic()
+        .attach(seed_registry.clone(), Some(&broadcasts.registry));
+    broadcasts
+        .registry
+        .set_traffic(manager.engine_traffic().clone());
     broadcasts.registry.set_source_policy(source_policy);
     // A private-mode daemon never publishes descriptors to the public catalog.
     broadcasts.registry.set_catalog_registration(

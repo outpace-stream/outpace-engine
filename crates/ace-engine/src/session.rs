@@ -28,6 +28,8 @@ pub struct StreamSession {
     /// count and the client list can never disagree.
     clients: Arc<std::sync::Mutex<ClientRegistry>>,
     support_pins: AtomicU64,
+    /// This session's counters already in the engine's traffic totals (#745).
+    traffic: crate::traffic::TrafficCursor,
     /// When the pump last published a media chunk, as [`OutputClock`] ticks; zero before the
     /// first chunk. Written by the pump only, and amortized: see [`OUTPUT_STAMP_EVERY`].
     last_output: Arc<AtomicU64>,
@@ -391,6 +393,7 @@ impl StreamSession {
             tx: weak_tx,
             clients: Arc::default(),
             support_pins: AtomicU64::new(0),
+            traffic: crate::traffic::TrafficCursor::default(),
             last_output,
             output_clock,
             stats,
@@ -567,6 +570,35 @@ impl StreamSession {
         }
     }
 
+    /// The cumulative counters for the engine's traffic totals, without waiting: `None` when
+    /// a source without a live statistics handle is updating its statistics right now.
+    pub(crate) fn traffic_counters(&self) -> Option<crate::provider::SourceTraffic> {
+        if let Some(reader) = &self.live_stats {
+            return Some(reader.traffic());
+        }
+        let stats = self.stats.try_lock().ok()?;
+        Some(crate::provider::SourceTraffic {
+            downloaded: stats.downloaded,
+            uploaded: stats.uploaded,
+            seed_key: None,
+        })
+    }
+
+    /// The cumulative counters for a session that has stopped, waiting for a source without a
+    /// live statistics handle to finish updating them. `None` when the statistics panic.
+    pub(crate) async fn final_traffic_counters(&self) -> Option<crate::provider::SourceTraffic> {
+        if let Some(reader) = &self.live_stats {
+            return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader.traffic()))
+                .ok();
+        }
+        let stats = self.stats.lock().await;
+        Some(crate::provider::SourceTraffic {
+            downloaded: stats.downloaded,
+            uploaded: stats.uploaded,
+            seed_key: None,
+        })
+    }
+
     pub async fn stats(&self) -> SourceStats {
         if let Some(reader) = &self.live_stats {
             return reader.snapshot();
@@ -581,6 +613,23 @@ impl StreamSession {
     /// Where the stream's descriptor came from, when the provider recorded it.
     pub fn resolution(&self) -> Option<crate::provider::ResolutionProvenance> {
         self.resolution
+    }
+}
+
+impl crate::traffic::TrafficSource for StreamSession {
+    fn traffic_cursor(&self) -> &crate::traffic::TrafficCursor {
+        &self.traffic
+    }
+    /// A support source with no viewer is seeding; anything else is played.
+    fn traffic_kind(&self) -> crate::traffic::TrafficKind {
+        if self.support_pin_count() > 0 && self.subscriber_count() == 0 {
+            crate::traffic::TrafficKind::Seeding
+        } else {
+            crate::traffic::TrafficKind::Played
+        }
+    }
+    fn traffic_sample(&self) -> Option<crate::provider::SourceTraffic> {
+        self.traffic_counters()
     }
 }
 
@@ -1044,5 +1093,50 @@ mod tests {
         drop(subs);
         assert_eq!(session.client_snapshot().count, 0);
         session.stop().await;
+    }
+
+    /// A stopped session's final traffic waits for busy statistics instead of being dropped
+    /// (#745): the non-waiting sample gives up while a stats update holds the lock.
+    #[tokio::test]
+    async fn final_traffic_counters_wait_for_busy_statistics() {
+        struct Counted(bool);
+        #[async_trait::async_trait]
+        impl TsSource for Counted {
+            async fn next(&mut self) -> Option<Bytes> {
+                // One chunk, after which the pump records these statistics, then the end.
+                if std::mem::replace(&mut self.0, true) {
+                    None
+                } else {
+                    Some(Bytes::from_static(&[0x47; 188]))
+                }
+            }
+            fn stats(&self) -> SourceStats {
+                SourceStats {
+                    downloaded: 1_500,
+                    uploaded: 150,
+                    ..SourceStats::default()
+                }
+            }
+        }
+        let session = StreamSession::start(Box::new(Counted(false)), 4);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !session.source_ended() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(session.stop().await);
+        let held = session.stats.lock().await;
+        assert_eq!(session.traffic_counters(), None, "busy");
+        let waiting = {
+            let session = session.clone();
+            tokio::spawn(async move { session.final_traffic_counters().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "waits for the update");
+        drop(held);
+        let sample = waiting.await.unwrap().expect("sampled");
+        assert_eq!((sample.downloaded, sample.uploaded), (1_500, 150));
     }
 }

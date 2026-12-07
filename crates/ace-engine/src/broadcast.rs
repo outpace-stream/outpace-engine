@@ -21,7 +21,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{watch, Mutex, OwnedMutexGuard};
 use tokio::task::{AbortHandle, JoinHandle};
@@ -355,6 +355,8 @@ impl BroadcastCursor {
 pub struct BroadcastTraffic {
     ingested: AtomicU64,
     meters: StdMutex<(ace_swarm::traffic::RateMeter, ace_swarm::traffic::RateMeter)>,
+    /// The counters already in the engine's traffic totals (#745).
+    pub(crate) cursor: crate::traffic::TrafficCursor,
 }
 
 /// One read of a [`BroadcastTraffic`].
@@ -370,6 +372,11 @@ impl BroadcastTraffic {
     /// Count bytes a producer pushed. Called once per `push_bytes`, not per piece.
     pub fn add_ingested(&self, bytes: usize) {
         self.ingested.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Media bytes producers pushed so far.
+    pub fn ingested(&self) -> u64 {
+        self.ingested.load(Ordering::Relaxed)
     }
 
     /// Read the counters and advance both rate meters. `uploaded` reports the bytes served so far;
@@ -631,6 +638,8 @@ pub struct BroadcastRegistry {
     /// Label (`""` for none) → the broadcast whose key name uses it. Taken when a broadcast is
     /// admitted, released when it is deleted. A leaf lock: never held with entry state.
     key_labels: Arc<StdMutex<BTreeMap<String, String>>>,
+    /// The engine's traffic totals (#745), which a removed broadcast folds into.
+    traffic: OnceLock<Arc<crate::traffic::EngineTraffic>>,
     #[cfg(test)]
     source_hooks: StdMutex<crate::broadcast_pull::SourceTestHooks>,
     #[cfg(test)]
@@ -788,6 +797,7 @@ impl BroadcastRegistry {
             key_publisher: StdMutex::new(None),
             key_names_all: AtomicBool::new(false),
             key_labels: Arc::new(StdMutex::new(BTreeMap::new())),
+            traffic: OnceLock::new(),
             #[cfg(test)]
             source_hooks: StdMutex::new(crate::broadcast_pull::SourceTestHooks::default()),
             #[cfg(test)]
@@ -910,6 +920,29 @@ impl BroadcastRegistry {
                     catalog_content_id,
                     traffic: broadcast.traffic.clone(),
                 })
+            })
+            .collect()
+    }
+
+    /// Fold each broadcast's traffic into `traffic` when it is removed (#745). Only the first
+    /// call takes effect.
+    pub fn set_traffic(&self, traffic: Arc<crate::traffic::EngineTraffic>) {
+        let _ = self.traffic.set(traffic);
+    }
+
+    /// The seed keys and traffic of every loaded broadcast, stopping ones included (their
+    /// cursor stops counting once they are removed), for the engine's traffic totals.
+    pub(crate) fn traffic_sources(&self) -> Vec<([[u8; 20]; 2], Arc<BroadcastTraffic>)> {
+        let entries: Vec<_> = self.by_name.lock().unwrap().values().cloned().collect();
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let data = entry.state.data.lock().unwrap();
+                let broadcast = data.broadcast.as_ref()?;
+                Some((
+                    [broadcast.infohash, broadcast.content_id],
+                    broadcast.traffic.clone(),
+                ))
             })
             .collect()
     }
@@ -1979,6 +2012,7 @@ impl BroadcastRegistry {
         let persist = self.persist.clone();
         let name = name.to_owned();
         let map = Arc::downgrade(&self.by_name);
+        let traffic = self.traffic.get().cloned();
         let (tx, rx) = watch::channel(None);
         let job = tokio::spawn(async move {
             let _lifecycle = lifecycle.lock_owned().await;
@@ -2036,13 +2070,25 @@ impl BroadcastRegistry {
                 Ok(())
             };
             if result.is_ok() {
+                // Take the coordinators that served the broadcast while its seed lease still
+                // holds them, and count their totals once the lease has dropped (#745).
+                let coordinators = match (&traffic, &bc) {
+                    (Some(traffic), Some(bc)) => {
+                        traffic.broadcast_coordinators(&[bc.infohash, bc.content_id])
+                    }
+                    _ => Vec::new(),
+                };
                 let mut data = state.data.lock().unwrap();
-                data.lease.take();
+                let lease = data.lease.take();
                 data.broadcast.take();
                 data.producer.take();
                 data.source.take();
                 data.closed = true;
                 drop(data);
+                drop(lease);
+                if let (Some(traffic), Some(bc)) = (&traffic, &bc) {
+                    traffic.retire_broadcast(&coordinators, &bc.traffic);
+                }
                 if delete {
                     if let Some(map) = map.upgrade() {
                         let mut map = map.lock().unwrap();

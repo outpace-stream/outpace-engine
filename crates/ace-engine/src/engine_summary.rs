@@ -2,10 +2,12 @@
 //!
 //! The static part (build, enabled features, read-only config summary) is built once from the
 //! resolved [`Config`] when the router is assembled. Each request adds only cheap live values:
-//! uptime, allocator counters, session counts, admission occupancy and the `network` object
+//! uptime, allocator counters, session counts, admission occupancy, the `network` object
 //! (inbound listener, port mapping, DHT), which reads atomics and `watch` snapshots the
-//! network tasks already publish. It never awaits per-session stats or the network, so it
-//! needs none of the scrape limits `/metrics` has.
+//! network tasks already publish, and the `traffic` totals (#745), which sample each running
+//! session's and broadcast's byte counters without waiting (see [`crate::traffic`]). It never
+//! awaits per-session stats or the network, so it needs none of the scrape limits `/metrics`
+//! has.
 //!
 //! The config summary is an allowlist, never a filtered serialization of `Config`: secrets
 //! (proxy credentials, resolver and relay tokens, the SRT passphrase, AceStream identity ids)
@@ -230,6 +232,7 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
     let (occupied, max) = state.manager.admission_status();
     let sessions = state.manager.list().await;
     let viewers: u64 = sessions.iter().map(|(_, _, viewers, _)| *viewers).sum();
+    let traffic = state.manager.traffic().await;
     let summary = &state.summary;
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -246,6 +249,7 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
         "features": summary.features,
         "config": summary.config,
         "network": network_json(&summary.network),
+        "traffic": traffic.to_json(),
     }))
 }
 
