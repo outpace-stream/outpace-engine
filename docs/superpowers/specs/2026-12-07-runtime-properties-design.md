@@ -319,7 +319,7 @@ at admission (`configure_key_names`, profile lookup).
 
 | Property | Env | Type (unit) | Default | Validation | Apply | Flags |
 | --- | --- | --- | --- | --- | --- | --- |
-| `support.sources` | `OUTPACE_SUPPORT_SOURCES` | list (declarations) | unset (off) | at most 8 declarations, 64 KiB, selectors up to 4096 bytes | reload (`support`) | |
+| `support.sources` | `OUTPACE_SUPPORT_SOURCES` | list (declarations) | unset (off) | at most 8 declarations, 64 KiB, selectors up to 4096 bytes | reload (`support`) | secret |
 | `cast.enabled` | `OUTPACE_ENABLE_CAST` | bool | `false` | warns when `http.bind` is loopback | live (now) | |
 | `proxy.url` | `OUTPACE_PROXY` | string (`socks5://[user:password@]host:port`) | unset | valid SOCKS5 URL | restart | secret |
 | `proxy.mode` | `OUTPACE_PROXY_MODE` | enum `off`, `on`, `fallback` | `off` | `on`/`fallback` need `proxy.url`; `on` conflicts with inbound and port mapping | restart | |
@@ -416,13 +416,18 @@ tests and operator runbooks that grep for the env name keep working.
 
 Secret properties: `identity.acestream.device_id`, `identity.acestream.hardware_key`,
 `identity.acestream.user_agent`, `proxy.url`, `relay.tokens`, `discovery.resolvers` (may carry
-tokens) and `broadcast.sources` (URLs carry access tokens). This matches the fields the code
-already keeps out of `Debug` and out of serde (`#[serde(skip)]` on `acestream_identity`, `proxy`,
-`resolvers`, `relay`; `broadcast_sources` URLs "remain private and are never persisted").
+tokens), `broadcast.sources` (URLs carry access tokens) and `support.sources` (a selector may be
+a transport-file URL whose query carries a token). This matches the fields the code already keeps
+out of `Debug` and out of serde (`#[serde(skip)]` on `acestream_identity`, `proxy`, `resolvers`,
+`relay`; `broadcast_sources` URLs "remain private and are never persisted"; `SupportSources` has
+a redacting `Debug`).
 
 - **Reads**: the value is replaced by `null` with `"set": true|false`. Map-valued secrets also
-  report their keys (`"keys": ["sports"]`), since names are already public through `/broadcasts`.
-  `GET /properties/defaults` returns defaults of secrets normally (they are all unset or built-in).
+  report their keys (`"keys": ["sports"]`), since names are already public through `/broadcasts`
+  and `/support`.
+- **Defaults**: `GET /properties/defaults` applies the same redaction to both its `default` and
+  `image` fields. The built-in defaults of secrets are all unset today, but an image defaults file
+  could set one (for example `relay.tokens`), and that value must not be readable either.
 - **Writes**: allowed (write-only) unless the property is also startup-only.
 - **Logs**: a change is logged as `[props] set <path> from api (secret)` with no value. Non-secret
   changes log old and new values. Validation errors never echo the supplied value (native API
@@ -532,7 +537,11 @@ other `OUTPACE_*` name.
   Mode `effective`: additionally every non-default property whose source is `env`, `cli` or
   `image`, except secrets from env or CLI (2.4). `paths` restricts either mode to listed paths
   or prefixes. A property whose API value equals its built-in default is written explicitly
-  (the operator chose it), and `unset` through the API removes the key from the file.
+  (the operator chose it).
+- **Unset is not delete.** `unset` through `PATCH` only drops the API-layer value; a file value it
+  was overriding becomes effective again and is preserved by the next save. Removing a key from
+  the file is a separate, explicit operation: the save body's `remove` list (4.4), which deletes
+  those keys from the file (and so from the file layer, at once).
 - **What is not written.** Defaults the operator never set, so a future default change still
   reaches them. Properties shadowed by env or CLI are written (the operator asked for them) but
   listed in the response under `shadowed` with the shadowing source, because after a restart
@@ -543,15 +552,25 @@ other `OUTPACE_*` name.
   with them. Whitespace and key order elsewhere are untouched.
 - **Atomic write.** Write to `.<name>.<pid>.tmp` in the same directory with mode `0600`,
   `sync_all`, `rename` over the target, then `dir_sync::sync_directory`, the same sequence as
-  `write_acestream_device_id`. A failure removes the temporary file and leaves the old file
-  intact.
+  `write_acestream_device_id`. Two failure cases are distinguished:
+  - before the `rename` (create, write, `sync_all` or `rename` itself fails): the temporary file
+    is removed, the old file is intact and unchanged, the engine's view of the file is unchanged,
+    and the save answers `500 config_write_failed`;
+  - after the `rename` (only the directory sync fails): the new content is already the file, but
+    a crash could still lose the rename. The engine treats the save as done (file layer, recorded
+    hash and `saved` markers updated, so it never re-detects its own write as an external edit)
+    and answers `500 config_sync_failed` with the usual `written` and `removed` lists. Saving
+    again re-runs the whole sequence and is the recovery; it is idempotent.
 - **External edits.** The engine records the file's length, modification time and a SHA-256 of
   its content when it loads it. Before saving it re-reads the file; if it changed, the save fails
   with `409 config_file_changed` unless the request sets `"force": true`. An operator who edited
   the file by hand runs `POST /engine/reload` with `reread_file` first.
-- **After a save** the saved values move from the `api` layer to the `file` layer, so their
-  source reads `file` and the `api` layer holds only unsaved changes.
-- Saving never applies anything and never reloads.
+- **After a save** the file layer holds the saved values, and the `api` layer keeps them too:
+  a saved API value must stay effective until restart even where env or CLI would outrank the
+  file (3.1). Each API-layer value carries a `saved` marker, set when the file holds the same
+  value and cleared when the value changes again; reads report it (`"source": "api", "saved":
+  true`), and `POST /properties/save` in `overrides` mode skips values already saved.
+- Saving never applies anything, never changes an effective value and never reloads.
 
 ## 4. HTTP API
 
@@ -644,8 +663,21 @@ Processing, all under one writer lock:
 3. Validate the whole candidate with the same validators as startup, plus the live preflights the
    change needs (FFmpeg probe for audio normalization, disk-cache path checks for
    `store.cache.*`). Any failure: apply nothing.
-4. Commit: bump `revision`, publish live changes (section 5.1), record reload and restart changes
-   as pending. Publishing is infallible by construction: everything fallible happened in step 3,
+4. Validate what will actually run. The configured candidate can be valid while the engine runs
+   something else: a `restart`-class value stays at its effective value until restart, and a
+   `reload`-class value until reload. So the same validators also run on the **next effective**
+   configuration: the current effective values with this change's live properties applied, and,
+   for each reload unit, with that unit's pending properties applied. A live or reload change
+   whose next effective configuration is invalid is not applied on its own: it is committed to
+   `configured` but held as pending with `"needs": "restart"` and `"blocked_by": [paths]` until
+   the values it depends on can take effect with it. Example: with `proxy.mode = on` effective,
+   a `PATCH` setting `proxy.mode = off` and `peer.inbound.enabled = true` is valid as configured,
+   but a reload of the `peer` unit would open an inbound listener while the installed proxy still
+   says `on`; `peer.inbound.enabled` is therefore held with `blocked_by: ["proxy.mode"]` and
+   applies at the next start together with the proxy change. `POST /engine/reload` re-runs this
+   check per unit before `prepare`, so it can never publish an invalid effective combination.
+5. Commit: bump `revision`, publish live changes (section 5.1), record reload and restart changes
+   as pending. Publishing is infallible by construction: everything fallible happened in steps 3 and 4,
    and its products (for example the `PreparedNormalizer`) are carried into the commit.
 
 Success is `200`:
@@ -665,7 +697,10 @@ revision.
 ### 4.4 Save and reload
 
 `POST /properties/save`, optional JSON body `{"mode": "overrides" | "effective", "paths": [...],
-"force": false}`:
+"remove": [...], "force": false}`.
+
+`remove` (optional list of paths) deletes those keys from the file; it never touches the `api`
+layer. The response:
 
 ```json
 {
@@ -923,8 +958,14 @@ creates a config file sees no change except new routes and two new optional vari
 (`OUTPACE_CONFIG`, `OUTPACE_DEFAULTS_FILE`). Error messages gain the property path in front of the
 env name. `OUTPACE_EXPERIMENTAL_ACE_COMPAT` stays a deprecated alias of `compat.enabled`.
 
-`outpace healthcheck` keeps reading only the bind address, now resolved through the same layers
-(file, env, `--set`), so a bind set in the config file is probed correctly.
+`outpace healthcheck` must probe the address the daemon actually listens on, which a `PATCH`
+plus reload can change without any startup layer knowing. The daemon therefore records its
+active HTTP address in `<data_dir>/http-addr` (atomic write, rewritten at startup and after every
+`http` unit commit; `engine.data_dir` is `restart`-class, so both processes agree on the
+directory). Without `--addr`, the healthcheck resolves the data directory through the startup
+layers (file, env, `--set`), probes the address in that file when present, and otherwise falls
+back to `http.bind` from the same layers. A stale file from an earlier run is harmless: the daemon
+rewrites it before it reports healthy, and a dead daemon fails the probe either way.
 
 ### 7.2 Docker image, Compose and the Windows service
 
@@ -945,7 +986,7 @@ bind = "0.0.0.0:1935"
 with `ENV OUTPACE_DEFAULTS_FILE=/usr/share/outpace/image-defaults.toml` and
 `OUTPACE_CONFIG=/var/lib/outpace/outpace.toml`. Effective values are identical for every existing
 `docker run -e` and Compose deployment (their env still wins), and a config file on the volume now
-works. The healthcheck resolves the bind through the same layers. `compose.yml` keeps its explicit
+works. The healthcheck finds the active bind as described in 7.1. `compose.yml` keeps its explicit
 `environment:` entries, since they are its documented interface; the Docker wiki page says that an
 operator who manages a setting through the config file must remove its `environment:` line.
 
@@ -1018,7 +1059,7 @@ the same PR, and states its performance impact.
    secret rules, `shadowed` report.
 9. **Reload framework and listener units.** Unit split of `EngineRuntime`, two-phase
    `prepare`/`commit`, `POST /engine/reload` with `reread_file`, units `http`, `rtmp`, `srt`,
-   `peer`, `relay`; router-by-watch; `SIGHUP`. Measure the router swap.
+   `peer`, `relay`; router-by-watch; `<data_dir>/http-addr` for the healthcheck; `SIGHUP`. Measure the router swap.
 10. **Declaration units.** `support` and `broadcast_sources` diff-based reload.
 11. **Runtime unit and degraded mode.** `store.cache.*` reload with rollback and degraded mode;
     `/healthz` degraded answer. Wiki: Properties (reload part), Storage.
