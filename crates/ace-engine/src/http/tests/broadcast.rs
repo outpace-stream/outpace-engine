@@ -948,6 +948,50 @@ async fn traffic745_counts_broadcasts_and_keeps_them_after_delete() {
 }
 
 #[tokio::test]
+async fn uptime749_reports_producer_attach_time_and_restarts_on_reconnect() {
+    let st = broadcast_state();
+    let bs = st.broadcasts.clone().unwrap();
+    bs.mint("uptime").await.unwrap();
+    let app = router(st);
+    let ingesting_ms = |body: serde_json::Value| body["broadcasts"][0]["ingesting_ms"].clone();
+
+    // Idle: no producer, no uptime.
+    let body = response_json(send_get(&app, "/broadcasts").await).await;
+    assert_eq!(body["broadcasts"][0]["state"], "idle");
+    assert_eq!(ingesting_ms(body), serde_json::Value::Null);
+
+    let first = bs
+        .acquire_producer("uptime", crate::broadcast::ProducerKind::RawPut)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let body = response_json(send_get(&app, "/broadcasts").await).await;
+    assert_eq!(body["broadcasts"][0]["state"], "ingesting");
+    let attached = ingesting_ms(body).as_u64().expect("uptime while ingesting");
+    assert!(attached >= 60, "uptime {attached} counts from the attach");
+
+    // Detach: back to idle and null.
+    drop(first);
+    let body = response_json(send_get(&app, "/broadcasts").await).await;
+    assert_eq!(body["broadcasts"][0]["state"], "idle");
+    assert_eq!(ingesting_ms(body), serde_json::Value::Null);
+
+    // A producer that reconnects starts over.
+    let _second = bs
+        .acquire_producer("uptime", crate::broadcast::ProducerKind::Rtmp)
+        .await
+        .unwrap();
+    let body = response_json(send_get(&app, "/broadcasts").await).await;
+    let restarted = ingesting_ms(body).as_u64().expect("uptime after reconnect");
+    assert!(
+        restarted < attached,
+        "{restarted} restarts below {attached}"
+    );
+
+    bs.registry.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn peers742_hides_addresses_in_private_mode() {
     let mut st = broadcast_state();
     if let Some(bs) = st.broadcasts.as_mut() {

@@ -96,6 +96,8 @@ pub struct BroadcastSummary {
     pub infohash: [u8; 20],
     /// The active producer, if any.
     pub ingest: Option<ProducerKind>,
+    /// When the active producer attached (monotonic); `None` while idle.
+    pub ingest_since: Option<std::time::Instant>,
     /// The pull source's status, exactly as `GET /broadcast/{name}/source` reports it.
     pub source: Option<crate::broadcast_pull::SourceStatus>,
     pub catalog: CatalogStatus,
@@ -419,6 +421,8 @@ pub(crate) struct ProducerAuthority {
     ingress: StdMutex<Option<IngressTask>>,
     transport_retirement: Option<watch::Receiver<bool>>,
     kind: ProducerKind,
+    /// When this claim was admitted; a reconnecting producer gets a new claim.
+    attached_at: std::time::Instant,
 }
 
 impl ProducerAuthority {
@@ -888,7 +892,7 @@ impl BroadcastRegistry {
                         .producer
                         .as_ref()
                         .filter(|p| p.owner_alive.load(Ordering::SeqCst))
-                        .map(|p| p.kind);
+                        .map(|p| (p.kind, p.attached_at));
                     let source = data.source.as_ref().map(|s| s.status.snapshot());
                     (broadcast, ingest, source)
                 };
@@ -909,7 +913,8 @@ impl BroadcastRegistry {
                     name,
                     content_id: broadcast.content_id,
                     infohash: broadcast.infohash,
-                    ingest,
+                    ingest: ingest.map(|(kind, _)| kind),
+                    ingest_since: ingest.map(|(_, since)| since),
                     source,
                     catalog,
                     catalog_content_id,
@@ -1173,6 +1178,7 @@ impl BroadcastRegistry {
             ingress: StdMutex::new(None),
             transport_retirement,
             kind,
+            attached_at: std::time::Instant::now(),
         });
         data.producer = Some(authority.clone());
         Ok((
