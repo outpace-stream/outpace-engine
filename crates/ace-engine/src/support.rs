@@ -212,11 +212,12 @@ impl SupportService {
             let stats = session.stats().await;
             let keys: Vec<[u8; 20]> = session.seed_key().into_iter().collect();
             let mut live = entry.live.lock().unwrap();
-            // The run ended while its statistics were read.
-            let Some(live) = live
-                .as_mut()
-                .filter(|live| std::ptr::eq(live.session.as_ptr(), Arc::as_ptr(&session)))
-            else {
+            // The run ended, or a restart reused the same session, while its statistics were read.
+            let Some(live) = live.as_mut().filter(|live| {
+                std::ptr::eq(live.session.as_ptr(), Arc::as_ptr(&session))
+                    && live.epoch == status.epoch
+                    && live.attempts == status.attempts
+            }) else {
                 continue;
             };
             let seeded = self.seed_registry.uploaded_total(&keys);
