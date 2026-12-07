@@ -58,12 +58,12 @@ settings.
 
 ```bash
 cargo build --release -p bouncecast
-# Publish to a broadcast over RTMP (ffmpeg must be on PATH)
-bouncecast --output rtmp://127.0.0.1:1935/live/my-channel
-# or over Outpace's raw HTTP ingest (MPEG-TS, chunked PUT)
+# Publish to a broadcast over Outpace's raw HTTP ingest (MPEG-TS, chunked PUT; ffmpeg on PATH)
 bouncecast --output http://127.0.0.1:6878/broadcast/my-channel
+# or over RTMP
+bouncecast --output rtmp://127.0.0.1:1935/live/my-channel
 # Everything on the GPU (needs a build with --features gpu and a VAAPI/Vulkan render node)
-bouncecast --renderer gpu --encoder vaapi --output rtmp://127.0.0.1:1935/live/my-channel
+bouncecast --renderer gpu --encoder vaapi --output http://127.0.0.1:6878/broadcast/my-channel
 # The Matroska stream to stdout, rendered as fast as possible
 bouncecast --frames 300 --no-pace > /dev/null
 ```
@@ -111,7 +111,8 @@ together hold about 210 MB; the iGPU is about 4% busy.
 ## 24/7 deployment
 
 `deploy/` holds a systemd setup for one Linux host (for example a Proxmox LXC). It runs
-`outpace broadcast outpace-bounce`, with bouncecast feeding it over loopback RTMP. The unit
+`outpace broadcast outpace-bounce`, with bouncecast feeding it MPEG-TS over loopback HTTP PUT.
+HTTP PUT sends ffmpeg's MPEG-TS as it is, so Outpace's RTMP remuxing is not involved. The unit
 uses the GPU renderer and encoder. Without a GPU, drop `--renderer` and `--encoder` from it
 and `SupplementaryGroups=render`. In an unprivileged LXC, pass the render node with
 `pct set <id> --dev0 /dev/dri/renderD128,gid=<container render gid>`.

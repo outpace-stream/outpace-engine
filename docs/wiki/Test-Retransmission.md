@@ -49,12 +49,12 @@ chord, panned to the side the logo hit.
 Three separate programs, joined by a pipe and a socket. bouncecast shares no code with Outpace.
 
 ```text
-bouncecast ──Matroska──▶ ffmpeg ──RTMP──▶ outpace broadcast ──▶ peers ──▶ players
+bouncecast ──Matroska──▶ ffmpeg ──HTTP PUT──▶ outpace broadcast ──▶ peers ──▶ players
 (picture + music)      (H.264 + AAC)      (signs and serves)
 ```
 
 bouncecast writes one self-describing stream (raw video plus PCM) to stdout. ffmpeg encodes it
-and publishes it over RTMP to `outpace broadcast`. That process cuts the stream into signed
+and publishes it as MPEG-TS to `outpace broadcast` over its raw HTTP ingest. That process cuts the stream into signed
 pieces, announces the swarm and serves peers.
 
 ## 1. Create the container
@@ -101,13 +101,19 @@ Debian 13:
 cargo build --release -p bouncecast --features gpu
 ```
 
-`bouncecast.service` runs it with the RTMP shortcut, which starts ffmpeg for you. It is
-`PartOf` the broadcaster, so restarting the broadcast restarts the feed:
+`bouncecast.service` runs it with the HTTP shortcut, which starts ffmpeg for you and sends
+its MPEG-TS with a chunked PUT. It is `PartOf` the broadcaster, so restarting the broadcast
+restarts the feed:
 
 ```bash
 bouncecast --renderer gpu --encoder vaapi --fps 60 \
-  --output rtmp://127.0.0.1:1935/live/outpace-bounce
+  --output http://127.0.0.1:6878/broadcast/outpace-bounce
 ```
+
+The feed used RTMP until 2026-12-07. HTTP PUT is the better fit when ffmpeg is already in the
+chain: Outpace stores ffmpeg's MPEG-TS as it is, with ffmpeg's program tables and clock,
+instead of converting RTMP itself. See "What didn't work at first" below for the problem that
+prompted the change.
 
 Enable both units: `systemctl enable --now outpace-broadcast bouncecast`.
 
@@ -180,6 +186,13 @@ Live, the container runs at about 7% of a core for bouncecast and 10% for ffmpeg
   report. To register using a released build, follow step 5.
 - **Playing your own broadcast on the same daemon.** The engine dials its own peer port and
   the handshake times out. Test from a second daemon or another machine.
+- **No HLS for late viewers (fixed after v1.5.1).** With the RTMP feed, the website dashboard
+  and any other HLS player stayed on "Waiting for the first HLS segment", while VLC, mpv and the
+  Android app played normally. Outpace's RTMP-to-MPEG-TS conversion sent the program tables
+  (PAT/PMT) only once, when the feed connected, and never sent a clock reference (PCR). A
+  viewer who joined later could not be cut into HLS segments. Players that read raw MPEG-TS
+  work the stream out by themselves, which hid the problem. Newer releases repeat the tables
+  and send the clock, and the feed now uses HTTP PUT anyway.
 - **No automatic port mapping.** UPnP and NAT-PMP went unanswered, hence the manual forward.
 - **A memory-hungry encoder.** At 1080p, libx264's lookahead held 1.5 GB. Hardware encoding
   brought ffmpeg down to about 140 MB.
