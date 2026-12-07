@@ -8,6 +8,8 @@ const PAT_PID: u16 = 0x0000;
 const PMT_PID: u16 = 0x1000;
 const VIDEO_PID: u16 = 0x0100;
 const AUDIO_PID: u16 = 0x0101;
+/// The PMT names the video PID as the PCR PID; audio-driven clock packets ride on it too.
+const PCR_PID: u16 = VIDEO_PID;
 const VIDEO_STREAM_ID: u8 = 0xe0;
 const AUDIO_STREAM_ID: u8 = 0xc0;
 const TS_PAYLOAD: usize = 184;
@@ -17,10 +19,15 @@ const PCR_DELAY_90K: u64 = 63_000;
 /// PAT/PMT go before every keyframe; this caps the gap (in RTMP timestamp ms) when keyframes
 /// are sparse or video is absent, so a joiner always finds tables soon.
 const PSI_INTERVAL_MS: u32 = 500;
+/// Audio frames add a PCR-only packet once this long (ms) has passed without a PCR. Video at
+/// 25 fps or more never trips it; slower, stalled or absent video still gets a PCR at least
+/// every 40 ms plus one audio frame (about 61 ms), inside ISO 13818-1's 100 ms.
+const PCR_PERIOD_MS: u32 = 40;
 
 /// Remuxes RTMP H.264/AAC into MPEG-TS that a viewer can join at any keyframe: PAT/PMT
-/// precede every keyframe, video PES starts carry the PCR, and keyframes set
-/// `random_access_indicator`.
+/// precede every keyframe, the PCR rides on video PES starts and, between frames, on
+/// PCR-only packets, and keyframes set `random_access_indicator`. Each muxer is one RTMP
+/// publish: its first packet flags a discontinuity, because timestamps restart.
 pub struct RtmpTsMuxer {
     video_config: Option<AvcConfig>,
     audio_config: Option<AudioSpecificConfig>,
@@ -30,6 +37,8 @@ pub struct RtmpTsMuxer {
     audio_cc: u8,
     /// RTMP timestamp of the last PAT/PMT, `None` before the first.
     last_tables_ms: Option<u32>,
+    /// RTMP timestamp of the last PCR, `None` before the first (the restart marker).
+    last_pcr_ms: Option<u32>,
 }
 
 impl Default for RtmpTsMuxer {
@@ -38,11 +47,25 @@ impl Default for RtmpTsMuxer {
     }
 }
 
-/// Adaptation-field content for a PES-start packet.
+/// Adaptation-field content for a TS packet.
 #[derive(Clone, Copy, Default)]
-struct StartFlags {
+struct AdaptationFlags {
+    discontinuity: bool,
     random_access: bool,
     pcr: Option<u64>,
+}
+
+impl AdaptationFlags {
+    fn byte(self) -> u8 {
+        (u8::from(self.discontinuity) << 7)
+            | (u8::from(self.random_access) << 6)
+            | (u8::from(self.pcr.is_some()) << 4)
+    }
+}
+
+/// `a` is at or after `b` on the wrapping RTMP millisecond clock.
+fn at_or_after(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b) < 1 << 31
 }
 
 impl RtmpTsMuxer {
@@ -55,6 +78,7 @@ impl RtmpTsMuxer {
             video_cc: 0,
             audio_cc: 0,
             last_tables_ms: None,
+            last_pcr_ms: None,
         }
     }
 
@@ -85,22 +109,31 @@ impl RtmpTsMuxer {
                 for nalu in NaluIterator::new(nalus.as_ref(), config.nalu_length_size) {
                     push_annex_b_nalu(&mut access_unit, nalu);
                 }
-                let decode = pts90(timestamp_ms);
+                let mut out = Vec::new();
+                self.start_unit(&mut out, timestamp_ms, *keyframe);
+                // A frame interleaved behind an audio-driven PCR keeps the clock monotonic by
+                // carrying none; the next frame or audio packet resumes it.
+                let pcr = self
+                    .last_pcr_ms
+                    .is_none_or(|last| at_or_after(timestamp_ms, last))
+                    .then(|| {
+                        self.last_pcr_ms = Some(timestamp_ms);
+                        pts90(timestamp_ms)
+                    });
                 let pts_ms = timestamp_ms.saturating_add((*composition_time).max(0) as u32);
-                let flags = StartFlags {
-                    random_access: *keyframe,
-                    pcr: Some(decode),
-                };
-                self.packetize_pes(
-                    VIDEO_PID,
+                let pes = pes_packet(
                     VIDEO_STREAM_ID,
-                    timestamp_ms,
-                    *keyframe,
-                    decode + PCR_DELAY_90K,
+                    pts90(timestamp_ms) + PCR_DELAY_90K,
                     Some(pts90(pts_ms) + PCR_DELAY_90K),
-                    flags,
                     &access_unit,
-                )
+                );
+                let flags = AdaptationFlags {
+                    random_access: *keyframe,
+                    pcr,
+                    ..Default::default()
+                };
+                write_ts_payload(&mut out, VIDEO_PID, &mut self.video_cc, Some(flags), &pes);
+                out
             }
             H264Data::EndOfSequence => Vec::new(),
         }
@@ -119,69 +152,54 @@ impl RtmpTsMuxer {
                 let mut aac = Vec::with_capacity(7 + data.len());
                 aac.extend_from_slice(&generate_adts_header(config, data.len()));
                 aac.extend_from_slice(data);
-                let pts = pts90(timestamp_ms) + PCR_DELAY_90K;
-                self.packetize_pes(
-                    AUDIO_PID,
+                let mut out = Vec::new();
+                self.start_unit(&mut out, timestamp_ms, false);
+                if self.last_pcr_ms.is_some_and(|last| {
+                    at_or_after(timestamp_ms, last)
+                        && timestamp_ms.wrapping_sub(last) >= PCR_PERIOD_MS
+                }) {
+                    self.last_pcr_ms = Some(timestamp_ms);
+                    let flags = AdaptationFlags {
+                        pcr: Some(pts90(timestamp_ms)),
+                        ..Default::default()
+                    };
+                    write_adaptation_only(&mut out, PCR_PID, self.video_cc, flags);
+                }
+                let pes = pes_packet(
                     AUDIO_STREAM_ID,
-                    timestamp_ms,
-                    false,
-                    pts,
+                    pts90(timestamp_ms) + PCR_DELAY_90K,
                     None,
-                    StartFlags::default(),
                     &aac,
-                )
+                );
+                let start = Some(AdaptationFlags::default());
+                write_ts_payload(&mut out, AUDIO_PID, &mut self.audio_cc, start, &pes);
+                out
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn packetize_pes(
-        &mut self,
-        pid: u16,
-        stream_id: u8,
-        timestamp_ms: u32,
-        keyframe: bool,
-        dts: u64,
-        pts: Option<u64>,
-        flags: StartFlags,
-        payload: &[u8],
-    ) -> Vec<u8> {
-        let mut out = Vec::new();
-        let tables_due = match self.last_tables_ms {
-            None => true,
-            Some(last) => keyframe || timestamp_ms.wrapping_sub(last) >= PSI_INTERVAL_MS,
-        };
+    /// Everything that precedes a frame's PES: on the publish's first frame, the restart
+    /// marker (a payload-free PCR packet flagging the time-base discontinuity, so receivers
+    /// reset on it rather than on the first keyframe); then PAT/PMT when due.
+    fn start_unit(&mut self, out: &mut Vec<u8>, timestamp_ms: u32, keyframe: bool) {
+        if self.last_pcr_ms.is_none() {
+            self.last_pcr_ms = Some(timestamp_ms);
+            let flags = AdaptationFlags {
+                discontinuity: true,
+                pcr: Some(pts90(timestamp_ms)),
+                ..Default::default()
+            };
+            write_adaptation_only(out, PCR_PID, self.video_cc, flags);
+        }
+        let tables_due = self
+            .last_tables_ms
+            .is_none_or(|last| keyframe || timestamp_ms.wrapping_sub(last) >= PSI_INTERVAL_MS);
         if tables_due {
-            self.write_tables(&mut out);
+            let start = Some(AdaptationFlags::default());
+            write_ts_payload(out, PAT_PID, &mut self.pat_cc, start, &pat_section());
+            write_ts_payload(out, PMT_PID, &mut self.pmt_cc, start, &pmt_section());
             self.last_tables_ms = Some(timestamp_ms);
         }
-        let pes = pes_packet(stream_id, dts, pts, payload);
-        let cc = if pid == VIDEO_PID {
-            &mut self.video_cc
-        } else {
-            &mut self.audio_cc
-        };
-        write_ts_payload(&mut out, pid, cc, Some(flags), &pes);
-        out
-    }
-
-    fn write_tables(&mut self, out: &mut Vec<u8>) {
-        let pat = pat_section();
-        let pmt = pmt_section();
-        write_ts_payload(
-            out,
-            PAT_PID,
-            &mut self.pat_cc,
-            Some(StartFlags::default()),
-            &pat,
-        );
-        write_ts_payload(
-            out,
-            PMT_PID,
-            &mut self.pmt_cc,
-            Some(StartFlags::default()),
-            &pmt,
-        );
     }
 }
 
@@ -218,6 +236,12 @@ fn pes_packet(stream_id: u8, dts: u64, pts: Option<u64>, payload: &[u8]) -> Vec<
         }
     }
     out.extend_from_slice(payload);
+    // PES_packet_length 0 ("unbounded") is only allowed for video; audio states its length.
+    if stream_id != VIDEO_STREAM_ID {
+        if let Ok(length) = u16::try_from(out.len() - 6) {
+            out[4..6].copy_from_slice(&length.to_be_bytes());
+        }
+    }
     out
 }
 
@@ -237,7 +261,7 @@ fn write_ts_payload(
     out: &mut Vec<u8>,
     pid: u16,
     cc: &mut u8,
-    start: Option<StartFlags>,
+    start: Option<AdaptationFlags>,
     payload: &[u8],
 ) {
     let mut rest = payload;
@@ -246,9 +270,8 @@ fn write_ts_payload(
         let flags = if first { start } else { None };
         let payload_start = flags.is_some();
         let flags = flags.unwrap_or_default();
-        let flag_byte = (u8::from(flags.random_access) << 6) | (u8::from(flags.pcr.is_some()) << 4);
         // Adaptation bytes (length byte included) this packet needs before any stuffing.
-        let required = match (flag_byte, flags.pcr) {
+        let required = match (flags.byte(), flags.pcr) {
             (0, _) => 0,
             (_, Some(_)) => 2 + 6,
             (_, None) => 2,
@@ -263,21 +286,38 @@ fn write_ts_payload(
         *cc = (*cc + 1) & 0x0f;
 
         if adaptation > 0 {
-            out.push(adaptation as u8 - 1);
-            if adaptation > 1 {
-                out.push(flag_byte);
-                let mut written = 2;
-                if let Some(pcr) = flags.pcr {
-                    write_pcr(out, pcr);
-                    written += 6;
-                }
-                out.extend(std::iter::repeat_n(0xff, adaptation - written));
-            }
+            write_adaptation(out, adaptation, flags);
         }
 
         out.extend_from_slice(&rest[..take]);
         rest = &rest[take..];
         first = false;
+    }
+}
+
+/// One payload-free packet (adaptation field only) on `pid`. Such a packet repeats the
+/// continuity counter of the PID's previous packet; `next_cc` is the counter the next
+/// payload packet will use.
+fn write_adaptation_only(out: &mut Vec<u8>, pid: u16, next_cc: u8, flags: AdaptationFlags) {
+    out.push(0x47);
+    out.push((pid >> 8) as u8 & 0x1f);
+    out.push(pid as u8);
+    out.push(0x20 | (next_cc.wrapping_sub(1) & 0x0f));
+    write_adaptation(out, TS_PAYLOAD, flags);
+}
+
+/// An adaptation field of `size` bytes (length byte included): flags, the PCR when set,
+/// then stuffing.
+fn write_adaptation(out: &mut Vec<u8>, size: usize, flags: AdaptationFlags) {
+    out.push(size as u8 - 1);
+    if size > 1 {
+        out.push(flags.byte());
+        let mut written = 2;
+        if let Some(pcr) = flags.pcr {
+            write_pcr(out, pcr);
+            written += 6;
+        }
+        out.extend(std::iter::repeat_n(0xff, size - written));
     }
 }
 
@@ -375,13 +415,18 @@ pub(crate) mod test_support {
     /// `gop` frames (each frame large enough to span several TS packets) and AAC every
     /// ~21 ms, muxed as the broadcast ingest does.
     pub(crate) fn rtmp_stream(seconds: u32, gop: u32) -> Vec<u8> {
+        rtmp_stream_at(seconds, 25, gop)
+    }
+
+    /// [`rtmp_stream`] at `fps` frames per second.
+    pub(crate) fn rtmp_stream_at(seconds: u32, fps: u32, gop: u32) -> Vec<u8> {
         let mut muxer = RtmpTsMuxer::new();
         let mut out = Vec::new();
         out.extend(muxer.push_video(&H264Data::SequenceHeader(avc_config()), 0));
         out.extend(muxer.push_audio(&AacData::SequenceHeader(aac_config()), 0));
         let mut next_audio_ms = 0u32;
-        for frame in 0..seconds * 25 {
-            let ts = frame * 40;
+        for frame in 0..seconds * fps {
+            let ts = frame * 1000 / fps;
             while next_audio_ms <= ts {
                 out.extend(muxer.push_audio(
                     &AacData::Frame {
@@ -463,7 +508,7 @@ mod bench {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{aac_config, avc_config, rtmp_stream};
+    use super::test_support::{aac_config, avc_config, rtmp_stream, rtmp_stream_at};
     use super::*;
     use ace_media::mpegts::{ts_pid, ts_timing, VideoAccessPointState, TS_PACKET_LEN};
     use bytes::Bytes;
@@ -549,8 +594,10 @@ mod tests {
         for packet in packets(&ts) {
             let pid = ts_pid(packet);
             let cc = packet[3] & 0x0f;
+            // A payload-free packet repeats the previous counter (ISO 13818-1 2.4.3.3).
+            let step = u8::from(packet[3] & 0x10 != 0);
             if let Some(last) = counters.insert(pid, cc) {
-                assert_eq!(cc, (last + 1) & 0x0f, "continuity on PID {pid:#x}");
+                assert_eq!(cc, (last + step) & 0x0f, "continuity on PID {pid:#x}");
             }
             let pusi = packet[1] & 0x40 != 0;
             if pid == VIDEO_PID && pusi {
@@ -602,5 +649,95 @@ mod tests {
             | (u64::from(b[2] >> 1) << 15)
             | (u64::from(b[3]) << 7)
             | u64::from(b[4] >> 1)
+    }
+
+    fn pcr_times(ts: &[u8]) -> Vec<u64> {
+        packets(ts)
+            .filter(|p| ts_pid(*p) == PCR_PID)
+            .filter_map(|p| ts_timing(p).pcr)
+            .collect()
+    }
+
+    #[test]
+    fn publish_opens_with_a_payload_free_discontinuity_marker() {
+        let ts = rtmp_stream(1, 25);
+        let first: &[u8; TS_PACKET_LEN] = packets(&ts).next().unwrap();
+        assert_eq!(ts_pid(first), PCR_PID);
+        assert_eq!(first[3] & 0x30, 0x20, "adaptation field only, no payload");
+        let timing = ts_timing(first);
+        assert!(timing.discontinuity && timing.pcr == Some(0));
+        let later = packets(&ts).skip(1).filter(|p| ts_timing(p).discontinuity);
+        assert_eq!(
+            later.count(),
+            0,
+            "only the opening packet flags a discontinuity"
+        );
+        let second: Vec<u16> = packets(&ts).skip(1).take(2).map(|p| ts_pid(p)).collect();
+        assert_eq!(second, [PAT_PID, PMT_PID]);
+    }
+
+    #[test]
+    fn clock_stays_frequent_and_monotonic_below_25_fps() {
+        for fps in [10, 15, 25, 60] {
+            let pcrs = pcr_times(&rtmp_stream_at(4, fps, fps * 2));
+            let max_gap = pcrs.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+            assert!(
+                pcrs.windows(2).all(|w| w[1] >= w[0]),
+                "monotonic at {fps} fps"
+            );
+            // Video's own interval at 25 fps and up; otherwise PCR_PERIOD_MS plus one 21 ms
+            // audio frame. ISO 13818-1 allows 100 ms.
+            let bound = if fps >= 25 {
+                1000u32.div_ceil(fps)
+            } else {
+                PCR_PERIOD_MS + 21
+            };
+            assert!(
+                max_gap <= u64::from(bound) * 90,
+                "{fps} fps: max gap {} ms",
+                max_gap / 90
+            );
+        }
+    }
+
+    #[test]
+    fn audio_only_publish_still_carries_a_clock() {
+        let mut muxer = RtmpTsMuxer::new();
+        muxer.push_audio(&AacData::SequenceHeader(aac_config()), 0);
+        let mut ts = Vec::new();
+        for ms in (0..1_000).step_by(21) {
+            let data = bytes::Bytes::from_static(&[0x21, 0x10, 0x56]);
+            ts.extend(muxer.push_audio(&AacData::Frame { data }, ms));
+        }
+        let pcrs = pcr_times(&ts);
+        let max_gap = pcrs.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(
+            max_gap <= 63 * 90,
+            "audio-only max PCR gap {} ms",
+            max_gap / 90
+        );
+    }
+
+    #[test]
+    fn audio_pes_states_its_length_and_video_pes_is_unbounded() {
+        let ts = rtmp_stream(1, 25);
+        for packet in packets(&ts).filter(|p| p[1] & 0x40 != 0) {
+            let pid = ts_pid(packet);
+            if pid != AUDIO_PID && pid != VIDEO_PID {
+                continue;
+            }
+            let at = if packet[3] & 0x20 != 0 {
+                5 + packet[4] as usize
+            } else {
+                4
+            };
+            let length = u16::from_be_bytes([packet[at + 4], packet[at + 5]]);
+            if pid == VIDEO_PID {
+                assert_eq!(length, 0);
+            } else {
+                // 200-byte AAC payload + 7-byte ADTS + 8-byte PES header remainder.
+                assert_eq!(length, 3 + 5 + 7 + 200);
+            }
+        }
     }
 }

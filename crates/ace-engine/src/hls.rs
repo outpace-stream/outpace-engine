@@ -1180,6 +1180,8 @@ pub(crate) fn native_live_segment_prefix(public_id: &str) -> String {
 mod audio_tests;
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod rtmp_reference_tests;
 
 #[cfg(test)]
 mod tests {

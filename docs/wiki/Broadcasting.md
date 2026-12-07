@@ -69,9 +69,16 @@ must be exactly the broadcast name. RTMP listens on `127.0.0.1:1935` by default
 (`OUTPACE_RTMP_BIND`). It has no authentication, so expose it only on trusted networks.
 
 Outpace remuxes RTMP into MPEG-TS itself. It repeats the program tables before every keyframe
-and puts a clock reference on every video frame, so viewers who join mid-stream can watch over
-HLS, including in the [dashboard](Dashboard). Earlier releases sent the tables only once, so a
-late viewer's HLS never started; only direct-TS players such as VLC and mpv coped.
+and keeps a clock reference in the stream at least every 61 ms, even when video is slow or
+absent, so viewers who join mid-stream can watch over HLS, including in the
+[dashboard](Dashboard). Each new RTMP publish starts with a discontinuity marker, so HLS viewers
+continue across an encoder reconnect even though its timestamps restart. Earlier releases sent
+the tables only once, so a late viewer's HLS never started; only direct-TS players such as VLC
+and mpv coped.
+
+If your encoder already produces MPEG-TS (ffmpeg, for example), the
+[raw HTTP PUT](#raw-http-put) or [SRT](#srt-ingest) ingest stores its output as it is, with no
+RTMP conversion.
 
 ### HTTP pull sources
 
