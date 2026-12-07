@@ -226,7 +226,18 @@ sc.exe start outpace
   that doesn't exist yet is created the same way. If it already exists, it must already be
   private.
 - Without `OUTPACE_DATA_DIR`, data lives in `%ProgramData%\outpace`. The log is
-  `%ProgramData%\outpace\outpace.log`, because a service has no console.
+  `outpace.log` in the data directory, because a service has no console.
+- If the service stops right after starting (`sc.exe query outpace` shows a service-specific
+  exit code of 1), it says why in two places:
+  - the Windows **Application** event log, as an Error from source `outpace` with event ID 1.
+    Event Viewer first says the description for that event ID can't be found, because the
+    source isn't registered; the reason follows it. From PowerShell:
+    `Get-WinEvent -LogName Application -MaxEvents 50 | Where-Object ProviderName -eq outpace | ForEach-Object { $_.Properties.Value }`;
+  - the end of the log file: `outpace.log` in the data directory once the service has read
+    its settings, or `%ProgramData%\outpace\outpace.log` for a failure before that (an unsafe
+    or missing config file, an unsafe data directory). The service writes to
+    `%ProgramData%\outpace` only when that directory passes the private-directory check
+    below, so for a failure there, look only in the event log.
 - (edge) The service reads its [config file](Properties#the-config-file) from
   `%ProgramData%\outpace\outpace.toml` unless `OUTPACE_CONFIG` names another. A data
   directory set there, or with `OUTPACE_DATA_DIR`, replaces `%ProgramData%\outpace`. The
@@ -236,13 +247,25 @@ sc.exe start outpace
   - Before it reads `%ProgramData%\outpace\outpace.toml`, `%ProgramData%\outpace` must pass the
     same private-directory check as the data directory, even when `OUTPACE_DATA_DIR` points
     elsewhere. If the directory is missing, the service creates it privately. If it exists with
-    any other owner or access, remove it, or run `service install` again to recreate it.
+    any other owner or access, remove it, or run `service install` again to recreate it. The
+    file itself may be missing, and may be owned by an administrator's own account, but no
+    account other than SYSTEM, Administrators, TrustedInstaller or the service may write,
+    append to, delete or re-permission it. A file moved in from another folder keeps that
+    folder's permissions, so check it with `icacls`.
   - A file named by `OUTPACE_CONFIG` or `OUTPACE_DEFAULTS_FILE` must be owned by SYSTEM,
     Administrators, TrustedInstaller or the service account, and no other account may write,
     append to, delete or re-permission it. Other accounts may read it, but it's best to remove
     their read access too if the file holds a secret. A file an administrator creates may be
     owned by their own user account; fix that with
-    `icacls <file> /setowner Administrators`. Links to the file are refused.
+    `icacls <file> /setowner Administrators`. Links and other reparse points are refused.
+  - A file named by `OUTPACE_CONFIG` must exist; a missing one refuses to start rather than
+    falling back to defaults. Keep it in a folder ordinary users can't write to, rename or
+    replace (not one made directly under `C:\`, which lets every signed-in user modify its
+    contents), so they can't move it away to stop the service.
+  - (edge) The service opens these files without letting anyone else write them, and
+    Windows lets any account that can read a file hold it open the same way. So an ordinary
+    user with read access to a named config file can keep the service from starting while they
+    hold it open. Remove their read access if that matters.
 - Settings also come from the service's `Environment` registry value: one `NAME=value` per
   entry, separated by `\0`, and these win over the config file. Restart the service after
   changing either:
@@ -258,7 +281,7 @@ while ((Get-Service outpace).Status -ne 'Stopped') {
   Start-Sleep -Seconds 1
 }
 sc.exe start outpace
-if ($LASTEXITCODE -ne 0) { throw 'outpace did not start; see %ProgramData%\outpace\outpace.log' }
+if ($LASTEXITCODE -ne 0) { throw 'outpace did not start; see the Application event log (source outpace)' }
 ```
 
 To remove it, run `outpace.exe service uninstall`, which stops the service first. The data

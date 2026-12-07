@@ -17,11 +17,11 @@
 //! the directory, so the verified entry cannot be renamed, deleted or swapped for a junction
 //! between the check and every later open by path.
 //!
-//! A config or defaults file the service reads from outside that directory
-//! ([`open_trusted_file`]) must be owned by SYSTEM, Administrators, TrustedInstaller or the
-//! service account, and no allow entry may give anyone else a right that changes its content,
-//! permissions or owner, or deletes it. It is opened once, without following reparse points and
-//! sharing only read access, and read through that same handle.
+//! A config or defaults file the service reads ([`open_trusted_file`]) must allow no account
+//! other than SYSTEM, Administrators, TrustedInstaller or the service a right that changes its
+//! content, permissions or owner, or deletes it. Outside a pinned private directory it must
+//! also be owned by one of those accounts ([`OwnerRule::Trusted`]). It is opened once, without
+//! following reparse points and sharing only read access, and read through that same handle.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -32,8 +32,8 @@ use windows_sys::Win32::Foundation::{
     GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     CreateWellKnownSid, EqualSid, GetAce, GetSecurityDescriptorControl, LookupAccountNameW,
@@ -52,6 +52,9 @@ use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS
 
 /// "Modify" (icacls `M`): read, write, execute and delete, but not change permissions or owner.
 const MODIFY: u32 = 0x0013_01bf;
+/// `NT SERVICE\TrustedInstaller`, the service SID Windows derives from that fixed name.
+const TRUSTED_INSTALLER_SID: &str =
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
 type Error = String;
 
@@ -100,6 +103,28 @@ impl Sid {
         }
         buf.truncate(size as usize);
         Ok(Self(buf))
+    }
+
+    /// A SID from its string form, e.g. `S-1-5-18`.
+    fn parse(text: &str) -> Result<Self, Error> {
+        let text = wide(OsStr::new(text));
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: `text` is NUL-terminated; on success `sid` is LocalAlloc'd and freed below.
+        if unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) } == 0 {
+            return Err(format!(
+                "ConvertStringSidToSid: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: a valid SID is at most SECURITY_MAX_SID_SIZE bytes; its real length is
+        // 8 + 4 * SubAuthorityCount (byte 1).
+        let bytes = unsafe {
+            let base = sid as *const u8;
+            let len = 8 + 4 * usize::from(*base.add(1));
+            std::slice::from_raw_parts(base, len).to_vec()
+        };
+        unsafe { LocalFree(sid as _) };
+        Ok(Self(bytes))
     }
 
     /// The virtual account SID of a service, e.g. `NT SERVICE\outpace`.
@@ -351,11 +376,27 @@ pub struct AceFacts {
     pub trusted: bool,
 }
 
+/// Who may own a settings file the service reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerRule {
+    /// SYSTEM, Administrators, TrustedInstaller or the service: the owner can always rewrite
+    /// the access list, so a file anywhere else must be owned by one of them.
+    Trusted,
+    /// Any account. Only for a file in a pinned private directory, where only trusted
+    /// accounts can create files or move them in; an administrator's file may be owned by
+    /// their own user account.
+    Any,
+}
+
 /// Whether a config file with this owner and access list is safe for the service to read:
-/// only trusted accounts own it or may change it. `aces` is `None` for a null access list,
-/// which grants everyone everything.
-pub fn file_acl_verdict(owner_trusted: bool, aces: Option<&[AceFacts]>) -> Result<(), Error> {
-    if !owner_trusted {
+/// only trusted accounts may change it, and, under [`OwnerRule::Trusted`], own it. `aces` is
+/// `None` for a null access list, which grants everyone everything.
+pub fn file_acl_verdict(
+    owner: OwnerRule,
+    owner_trusted: bool,
+    aces: Option<&[AceFacts]>,
+) -> Result<(), Error> {
+    if owner == OwnerRule::Trusted && !owner_trusted {
         return Err("it is owned by an account other than SYSTEM, Administrators, TrustedInstaller and the service".into());
     }
     let aces = aces.ok_or("it has no access list (everyone may change it)")?;
@@ -374,6 +415,7 @@ pub fn file_acl_verdict(owner_trusted: bool, aces: Option<&[AceFacts]>) -> Resul
 pub fn open_trusted_file(
     path: &Path,
     service_account: &str,
+    owner_rule: OwnerRule,
 ) -> Result<Option<std::fs::File>, Error> {
     use std::os::windows::io::FromRawHandle;
     let refuse = |reason: String| {
@@ -420,21 +462,19 @@ pub fn open_trusted_file(
         )));
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(refuse("it is a link".into()));
+        return Err(refuse("it is a link or other reparse point".into()));
     }
     if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
         return Err(refuse("it is a directory".into()));
     }
     let service = Sid::account(service_account).map_err(refuse)?;
-    let mut trusted = vec![
+    let trusted = [
         Sid::well_known(WinLocalSystemSid).map_err(refuse)?,
         Sid::well_known(WinBuiltinAdministratorsSid).map_err(refuse)?,
         service,
+        // TrustedInstaller owns system files; trusting it adds nothing an attacker controls.
+        Sid::parse(TRUSTED_INSTALLER_SID).map_err(refuse)?,
     ];
-    // TrustedInstaller owns system files; trusting it adds nothing an attacker controls.
-    if let Ok(installer) = Sid::account(r"NT SERVICE\TrustedInstaller") {
-        trusted.push(installer);
-    }
     // SAFETY: both pointers refer to valid SIDs for the duration of the call.
     let is_trusted = |sid: PSID| {
         trusted
@@ -506,7 +546,7 @@ pub fn open_trusted_file(
     })();
     unsafe { LocalFree(descriptor as _) };
     let (owner_trusted, aces) = facts.map_err(refuse)?;
-    file_acl_verdict(owner_trusted, aces.as_deref()).map_err(refuse)?;
+    file_acl_verdict(owner_rule, owner_trusted, aces.as_deref()).map_err(refuse)?;
     Ok(Some(file))
 }
 
@@ -539,6 +579,13 @@ mod tests {
                 .to_sddl()
                 .unwrap(),
             "S-1-5-32-544"
+        );
+        assert_eq!(
+            Sid::parse(TRUSTED_INSTALLER_SID)
+                .unwrap()
+                .to_sddl()
+                .unwrap(),
+            TRUSTED_INSTALLER_SID
         );
     }
 

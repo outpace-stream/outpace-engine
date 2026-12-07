@@ -76,7 +76,9 @@ url = "https://origin.example/live.ts"
 
 The container image sets `OUTPACE_CONFIG=/var/lib/outpace/outpace.toml`, on the data volume.
 
-A missing file is not an error: it just sets nothing. A file that exists but can't be read,
+A missing file is not an error: it just sets nothing. The exception is the
+[Windows service](Deployment#windows-service), which refuses to start when the file
+`OUTPACE_CONFIG` names is missing. A file that exists but can't be read,
 isn't valid UTF-8 or isn't valid TOML stops startup. `--no-config` reads no file at all, which
 is handy for one-off `outpace play` runs and for tests.
 
