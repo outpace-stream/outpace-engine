@@ -500,6 +500,9 @@ struct ServedRecord {
 pub struct ServedPeer {
     /// The peer's IPv4 address; `None` for IPv6 peers, which the listener does not record.
     pub ip: Option<[u8; 4]>,
+    /// When the connection was tracked: a time basis shared by every coordinator, unlike
+    /// `connected_for`, which each read measures against its own clock reading.
+    pub connected_at: std::time::Instant,
     pub connected_for: std::time::Duration,
     pub client: crate::live_session::PeerClient,
     pub interested: bool,
@@ -595,6 +598,7 @@ impl ServeCoordinator {
                 }
                 let peer = ServedPeer {
                     ip: (record.ip != [0, 0, 0, 0]).then_some(record.ip),
+                    connected_at: record.connected_at,
                     connected_for: now.saturating_duration_since(record.connected_at),
                     client: record.client,
                     interested: interested.contains(id),

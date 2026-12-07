@@ -946,9 +946,10 @@ async fn handle_inbound<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 }
 
 /// Orders peers merged from several coordinators oldest connection first. Each coordinator's ids
-/// only order its own connections, so the connection age is the common key; the sort is stable.
+/// only order its own connections, and each snapshot measures `connected_for` at its own moment,
+/// so the stored connection time is the common key; the sort is stable.
 fn oldest_first(mut peers: Vec<crate::seed::ServedPeer>) -> Vec<crate::seed::ServedPeer> {
-    peers.sort_by_key(|peer| std::cmp::Reverse(peer.connected_for));
+    peers.sort_by_key(|peer| peer.connected_at);
     peers
 }
 
@@ -1229,6 +1230,37 @@ mod tests {
         let ips: Vec<_> = peers.iter().map(|peer| peer.ip).collect();
         assert_eq!(ips, [Some([192, 0, 2, 1]), Some([192, 0, 2, 2])]);
         assert_eq!(reg.served_count(&[infohash, content_id]), 2);
+    }
+
+    #[test]
+    fn oldest_first_ignores_skew_between_coordinator_snapshots() {
+        use std::time::{Duration, Instant};
+        let base = Instant::now();
+        let peer =
+            |ip: u8, connected_at: Instant, connected_for: Duration| crate::seed::ServedPeer {
+                ip: Some([192, 0, 2, ip]),
+                connected_at,
+                connected_for,
+                client: Default::default(),
+                interested: false,
+                unchoked: false,
+                uploaded: 0,
+                upload_rate: None,
+            };
+        // The older peer (connected at `base`) comes from a snapshot taken right away, 1 s of
+        // age; the newer one (500 ms later) from a snapshot taken 2 s later, which makes it look
+        // older by `connected_for` alone.
+        let older = peer(1, base, Duration::from_secs(1));
+        let newer = peer(
+            2,
+            base + Duration::from_millis(500),
+            Duration::from_millis(2_500),
+        );
+        let ips: Vec<_> = oldest_first(vec![newer, older])
+            .iter()
+            .map(|p| p.ip)
+            .collect();
+        assert_eq!(ips, [Some([192, 0, 2, 1]), Some([192, 0, 2, 2])]);
     }
 }
 
