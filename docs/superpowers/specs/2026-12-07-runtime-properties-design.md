@@ -77,7 +77,7 @@ On the maintainer's examples: `broadcast.ingest.*` is used as given. `broadcast.
 `AceProvider`) serve **every** live stream, played or broadcast; placing them under `broadcast.`
 would tell an operator that playback is unaffected. They live at `stream.hls.*` and
 `stream.recovery.*`. If the maintainer prefers the `broadcast.` spelling anyway, it is a rename in
-the registry and nothing else in this design changes (open question Q1).
+the registry and nothing else in this design changes (maintainer decision D1).
 
 ### 1.2 Apply classes
 
@@ -89,16 +89,19 @@ the registry and nothing else in this design changes (open question Q1).
 
 A property is `restart` only when the value is installed into process-global state that the
 rest of the process relies on never changing, and when changing it mid-process would break a
-guarantee the docs make. There are four such groups, justified in section 1.4.
+guarantee the docs make. There are four such groups, justified in section 1.4, plus
+`store.cache.*`, which is `restart` by maintainer decision so a reload never stops every session.
 
 ### 1.3 Flags
 
 - **secret**: the value is never returned by a read, never written to a log, and never copied
   from env or CLI into the config file (section 2.4).
-- **startup-only**: the property names a local file, directory or executable, or makes the engine
-  read other environment variables or local files. It can be set from the config file, env and
-  CLI, but the HTTP API refuses to set it (`403 property_read_only`). See section 4.6 for why;
-  this is the one limit this design proposes on top of the maintainer decision (open question Q2).
+- **local-access**: the property names a local file, directory or executable, or makes the engine
+  read other environment variables or local files. It is settable through the HTTP API like every
+  other property (maintainer decision D2, section 9); the flag only marks it for the exposure
+  warning in section 4.6, the Properties wiki page and `GET /properties` metadata
+  (`"local_access": true`), so operators can see which writes amount to running things as the
+  engine's user.
 
 ### 1.4 Rows
 
@@ -121,7 +124,7 @@ target's largest object, capped at 8 GiB). Types: `bool`, `uint` (unsigned integ
 
 | Property | Env | Type (unit) | Default | Validation | Apply | Flags |
 | --- | --- | --- | --- | --- | --- | --- |
-| `engine.data_dir` | `OUTPACE_DATA_DIR` | path | platform data dir + `outpace`; image `/var/lib/outpace`; service `%ProgramData%\outpace` | created at startup; must not equal or sit inside `store.cache.dir` | restart | startup-only |
+| `engine.data_dir` | `OUTPACE_DATA_DIR` | path | platform data dir + `outpace`; image `/var/lib/outpace`; service `%ProgramData%\outpace` | created at startup; must not equal or sit inside `store.cache.dir` | restart | local-access |
 | `engine.max_sessions` | `OUTPACE_MAX_SESSIONS` | uint (sources) | `0` (unlimited) | non-negative integer | live (now: next admission; running sessions are never evicted) | |
 
 `engine.data_dir` is `restart`: it holds `identity.seed` (loaded into the `Arc<Identity>` every
@@ -198,7 +201,7 @@ already redacts it.
 | `stream.hls.history.total_bytes` | `OUTPACE_HISTORY_TOTAL_BYTES` | uint (bytes) | `268435456` | `>= max_bytes`; `<=` pool limit | live (now: next reservation; history above a lowered limit ages out normally) | |
 | `stream.audio.hls_normalize` | `OUTPACE_HLS_AUDIO_NORMALIZE` | bool | `false` | FFmpeg preflight must pass when turned on | live (new sessions) | |
 | `stream.audio.live_normalize` | `OUTPACE_LIVE_AUDIO_NORMALIZE` | bool | `false` | as above | live (new sessions) | |
-| `stream.audio.ffmpeg_path` | `OUTPACE_FFMPEG_PATH` | path | `ffmpeg` | non-empty when normalization is on; preflight | live (new sessions) | startup-only |
+| `stream.audio.ffmpeg_path` | `OUTPACE_FFMPEG_PATH` | path | `ffmpeg` | non-empty when normalization is on; preflight | live (new sessions) | local-access |
 | `stream.origin_hls.managed` | `OUTPACE_MANAGED_HLS` | bool | `false` | strict boolean | live (new resolutions; relay viewers already playing continue) | |
 | `stream.origin_hls.as_ts` | `OUTPACE_HLS_AS_TS` | bool | `false` | strict boolean | live (new requests) | |
 
@@ -242,15 +245,16 @@ the design moves those numbers into atomics owned by the `SeedRegistry`.
 | `store.seed.max_bytes` | `OUTPACE_SEED_STORE_BYTES` | uint (bytes) | `134217728` | in memory mode `<=` pool limit | live (new stores, including broadcasts admitted later) | |
 | `store.seed.retention_secs` | `OUTPACE_SEED_RETENTION_SECS` | uint (s) | `45` | `0` keeps the byte bound only | live (new stores) | |
 | `store.seed.ttl_secs` | `OUTPACE_SEED_TTL_SECS` | uint (s) | `300` | `0` disables the reaper | live (now: next sweep) | |
-| `store.cache.type` | `OUTPACE_CACHE_TYPE` | enum `memory`, `disk` | `memory` | one of the two | reload (`runtime`) | |
-| `store.cache.dir` | `OUTPACE_CACHE_DIR` | path | `<data_dir>/cache` | must not equal or contain the data dir, nor sit in `<data_dir>/descriptors` or `<data_dir>/resolver-relay`; must be empty or carry the dedicated-cache sentinel (it is wiped) | reload (`runtime`) | startup-only |
+| `store.cache.type` | `OUTPACE_CACHE_TYPE` | enum `memory`, `disk` | `memory` | one of the two | restart | |
+| `store.cache.dir` | `OUTPACE_CACHE_DIR` | path | `<data_dir>/cache` | must not equal or contain the data dir, nor sit in `<data_dir>/descriptors` or `<data_dir>/resolver-relay`; must be empty or carry the dedicated-cache sentinel (it is wiped) | restart | local-access |
 | `store.vod_disk_reserve_bytes` | `OUTPACE_VOD_DISK_RESERVE_BYTES` | uint (bytes) | `268435456` | u64 | live (new VOD starts) | |
 
-`store.cache.*` is `reload` with the `runtime` unit, the heaviest one: the backend and directory
-are captured by `AceProvider::with_cache` and by `BroadcastRegistry::with_persist_and_options`
-at construction, and the startup wipe of the cache root (`remove_dir_all` after the sentinel
-check) is only safe while no store has files in it. Changing either therefore means draining
-every store, which means stopping every session (section 5.3).
+`store.cache.*` is `restart` (maintainer decision D4, section 9): the backend and directory are
+captured by `AceProvider::with_cache` and by `BroadcastRegistry::with_persist_and_options` at
+construction, and the startup wipe of the cache root (`remove_dir_all` after the sentinel check)
+is only safe while no store has files in it. Applying a change in place would mean draining every
+store and stopping every session, so a change is stored, reported as pending and applied at the
+next process start.
 
 #### discovery
 
@@ -263,7 +267,7 @@ every store, which means stopping every session (section 5.3).
 | `discovery.bep9_content_id_fallback` | `OUTPACE_BEP9_CONTENT_ID_FALLBACK` | bool | `false` | strict boolean | live (new resolutions) | |
 | `discovery.catalog_hosts` | `OUTPACE_CATALOG_HOSTS` | list\<string\> (`host[:port]`) | the built-in hosts | at most 8; port `8081` when omitted; never contacted in private mode | live (now: next lookup) | |
 | `discovery.descriptor_fallback_entries` | `OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES` | uint (descriptors) | `64` | `0` to `512`; `0` disables | live (now: next write prunes past the new bound) | |
-| `discovery.resolvers` | `OUTPACE_RESOLVERS` | list\<string\> (resolver specs) | `[]` | at most 4; `https://` or `file:///` with options `token-file=`, `token-env=`, `trust=`, `attesters=`, `signer=` | live (new lookups; per-resolver caches restart empty) | secret, startup-only |
+| `discovery.resolvers` | `OUTPACE_RESOLVERS` | list\<string\> (resolver specs) | `[]` | at most 4; `https://` or `file:///` with options `token-file=`, `token-env=`, `trust=`, `attesters=`, `signer=` | live (new lookups; per-resolver caches restart empty) | secret, local-access |
 | `discovery.resolver_attesters` | `OUTPACE_RESOLVER_ATTESTERS` | list\<string\> (64-hex ed25519 keys) | `[]` | needs a resolver or an imported bundle | live (new lookups) | |
 
 Two of these are `live` only after a small refactor, listed in the plan:
@@ -271,7 +275,7 @@ Two of these are `live` only after a small refactor, listed in the plan:
 `std::env::var` at each use (`TrackerPolicy::from_env`, `allow_non_global_transport`), and
 `OUTPACE_CATALOG_HOSTS` is installed into `ace_swarm::catalog_hosts::INSTALLED`, a `OnceLock`.
 Both become reads of a swappable cell (section 6) on paths that run once per announce, fetch or
-catalog request. `discovery.resolvers` is `startup-only` because `token-env=` makes the engine
+catalog request. `discovery.resolvers` is `local-access` because `token-env=` makes the engine
 read an arbitrary environment variable and send it to a URL the caller chose, and `token-file=`
 and `file:///` read arbitrary local files (section 4.6).
 
@@ -281,10 +285,10 @@ and `file:///` read arbitrary local files (section 4.6).
 | --- | --- | --- | --- | --- | --- | --- |
 | `relay.bind` | `OUTPACE_RESOLVER_BIND` | addr, optional | unset (relay off) | a non-loopback address needs tokens | reload (`relay`) | |
 | `relay.tokens` | `OUTPACE_RESOLVER_TOKENS` | list\<string\> | `[]` | each a valid bearer token | reload (`relay`) | secret |
-| `relay.tokens_file` | `OUTPACE_RESOLVER_TOKENS_FILE` | path, optional | unset | one token per line, `#` comments | reload (`relay`) | startup-only |
+| `relay.tokens_file` | `OUTPACE_RESOLVER_TOKENS_FILE` | path, optional | unset | one token per line, `#` comments | reload (`relay`) | local-access |
 | `relay.rate_per_minute` | `OUTPACE_RESOLVER_RATE` | uint (names per minute per token) | `120` | `32` to `100000` | reload (`relay`) | |
 | `relay.cache_entries` | `OUTPACE_RESOLVER_CACHE_ENTRIES` | uint (entries) | `1024` | `0` to `16384` | reload (`relay`) | |
-| `relay.attestation_key_file` | `OUTPACE_RESOLVER_ATTESTATION_KEY_FILE` | path, optional | unset | private to the daemon user; 64-hex ed25519 seed | reload (`relay`) | startup-only |
+| `relay.attestation_key_file` | `OUTPACE_RESOLVER_ATTESTATION_KEY_FILE` | path, optional | unset | private to the daemon user; 64-hex ed25519 seed | reload (`relay`) | local-access |
 
 `relay.*` is `reload`: `RelaySettings` is consumed by `Relay::new` / `Relay::with_dht` in
 `build_runtime` and the relay's own listener is bound and served in `serve_http_inner`. Rebuilding
@@ -296,7 +300,7 @@ the relay touches nothing else (playback shares only the `Arc<Resolvers>`).
 | --- | --- | --- | --- | --- | --- | --- |
 | `broadcast.ingest.rtmp.bind` | `OUTPACE_RTMP_BIND` | addr | `127.0.0.1:1935`; image `0.0.0.0:1935` | numeric IP and port | reload (`rtmp`) | |
 | `broadcast.ingest.srt.bind` | `OUTPACE_SRT_BIND` | addr, optional | unset (off) | needs the `srt` build feature and `passphrase_file` | reload (`srt`) | |
-| `broadcast.ingest.srt.passphrase_file` | `OUTPACE_SRT_PASSPHRASE_FILE` | path, optional | unset | non-empty; required with `bind` | reload (`srt`) | startup-only |
+| `broadcast.ingest.srt.passphrase_file` | `OUTPACE_SRT_PASSPHRASE_FILE` | path, optional | unset | non-empty; required with `bind` | reload (`srt`) | local-access |
 | `broadcast.ingest.srt.latency_ms` | `OUTPACE_SRT_LATENCY_MS` | uint (ms) | `120` | `20` to `2000` | reload (`srt`) | |
 | `broadcast.ingest.srt.max_connections` | `OUTPACE_SRT_MAX_CONNECTIONS` | uint (connections) | `4` | `1` to `16` | reload (`srt`) | |
 | `broadcast.sources` | `OUTPACE_BROADCAST_SOURCES` | map (name to source) | `{}` | at most 64 names, 256 KiB, URLs up to 8192 bytes, no unknown fields | reload (`broadcast_sources`) | secret |
@@ -324,7 +328,7 @@ at admission (`configure_key_names`, profile lookup).
 | `proxy.url` | `OUTPACE_PROXY` | string (`socks5://[user:password@]host:port`) | unset | valid SOCKS5 URL | restart | secret |
 | `proxy.mode` | `OUTPACE_PROXY_MODE` | enum `off`, `on`, `fallback` | `off` | `on`/`fallback` need `proxy.url`; `on` conflicts with inbound and port mapping | restart | |
 | `private.peers` | `OUTPACE_PRIVATE_PEERS` | list\<addr\> (IPv4) | unset (public mode) | at most 256 endpoints, 8192 bytes; conflicts with explicit public settings | restart | |
-| `private.descriptors` | `OUTPACE_PRIVATE_DESCRIPTORS` | map (alias to path) | unset | at most 64 aliases, 64 KiB, descriptor files up to 1 MiB | restart | startup-only |
+| `private.descriptors` | `OUTPACE_PRIVATE_DESCRIPTORS` | map (alias to path) | unset | at most 64 aliases, 64 KiB, descriptor files up to 1 MiB | restart | local-access |
 | `diagnostics.metrics.enabled` | `OUTPACE_METRICS` | bool | `false` | strict boolean | live (now: `/metrics` answers `404` while off) | |
 | `diagnostics.seed_debug` | `OUTPACE_SEED_DEBUG` | bool (env: set with any value) | `false` | none | live (new seeding sessions) | |
 
@@ -428,7 +432,7 @@ a redacting `Debug`).
 - **Defaults**: `GET /properties/defaults` applies the same redaction to both its `default` and
   `image` fields. The built-in defaults of secrets are all unset today, but an image defaults file
   could set one (for example `relay.tokens`), and that value must not be readable either.
-- **Writes**: allowed (write-only) unless the property is also startup-only.
+- **Writes**: allowed (write-only).
 - **Logs**: a change is logged as `[props] set <path> from api (secret)` with no value. Non-secret
   changes log old and new values. Validation errors never echo the supplied value (native API
   rule).
@@ -657,7 +661,7 @@ cross-origin page cannot read the response), matching every other `GET` route.
 
 Processing, all under one writer lock:
 
-1. Parse and type-check every entry. Unknown paths, wrong types, `startup-only` paths: collect
+1. Parse and type-check every entry. Unknown paths, wrong types: collect
    all errors, apply nothing.
 2. Build the candidate configuration: current layers plus the changed `api` layer, merged.
 3. Validate the whole candidate with the same validators as startup, plus the live preflights the
@@ -745,7 +749,6 @@ and its properties stay pending, so the operator can correct them and reload aga
 | --- | --- | --- |
 | `400` | `invalid_json`, `invalid_request` | Malformed body or shape (unknown top-level key, `set` not an object). |
 | `403` | `cross_origin` | Cross-site browser request (4.6). |
-| `403` | `property_read_only` | A `startup-only` path in `set` or `unset`; `errors` lists the paths. |
 | `404` | `unknown_property` | Unknown path or prefix; `errors` lists them. |
 | `409` | `revision_conflict` | `if_revision` is stale. |
 | `409` | `reload_in_progress` | A write, save or reload while a reload runs. |
@@ -754,7 +757,6 @@ and its properties stay pending, so the operator can correct them and reload aga
 | `415` | `unsupported_media_type` | A body without `Content-Type: application/json`. |
 | `422` | `validation_failed` | Type or rule failure; `errors` lists `{"path", "code", "message"}`. |
 | `500` | `config_write_failed`, `reload_failed` | Save I/O failure; unit failure (4.4). |
-| `503` | `engine_degraded` | Stream routes while the engine is degraded (5.4). Property routes keep working. |
 
 `validation_failed` example: `{"error": {"code": "validation_failed", "errors": [{"path":
 "stream.hls.startup_segments", "code": "out_of_range", "message": "must be <= stream.hls.window_segments"}]}}`.
@@ -782,15 +784,19 @@ Properties page, on Configuration and on Security notes:
 > every limit and buffer. Keep `OUTPACE_BIND` on loopback, or put the API behind a reverse proxy
 > with authentication, unless every host that can reach it is trusted.
 
-The `startup-only` flag (1.3) is the one limit this design adds. Without it, the same unauthenticated
-caller could also make the engine **execute** any local binary (`stream.audio.ffmpeg_path`), wipe
-or fill a directory of its choosing (`store.cache.dir`, `engine.data_dir`), read local files
-(`*_file` properties, `file:///` resolver bundles, `private.descriptors`) or send any environment
-variable's value to a URL it controls (`token-env=` in `discovery.resolvers`). Those turn
-"reconfigure the engine" into "run things as the engine's user and read its secrets", which is a
-different class of exposure from the one the maintainer accepted. These properties stay settable
-from the config file, env and CLI, so nothing an operator does today is lost. Open question Q2
-asks the maintainer to confirm this limit.
+The maintainer decided (D2, section 9) that the API refuses nothing beyond the cross-origin and
+content-type checks above. The warning therefore continues, for the properties flagged
+`local-access` (1.3):
+
+> The same caller can also make the engine **execute** any local binary
+> (`stream.audio.ffmpeg_path`), wipe or fill a directory of its choosing (`store.cache.dir`,
+> `engine.data_dir`, applied at the next restart), read local files (`*_file` properties,
+> `file:///` resolver bundles, `private.descriptors`) and send any environment variable's value to
+> a URL it controls (`token-env=` in `discovery.resolvers`). An API that anyone untrusted can
+> reach is equivalent to a shell as the engine's user.
+
+`GET /properties` marks those properties with `"local_access": true`, and every write to one is
+logged as `[props] set <path> from api (local-access)` so it shows up in an audit of the log.
 
 ## 5. Hot reload architecture
 
@@ -868,17 +874,15 @@ owning its sockets and its tasks (a `RuntimeTasks` per unit, the struct that exi
 | `relay` | `relay.*` | The `Relay` and its listener. | Unaffected. |
 | `support` | `support.sources` | Diff by name: start new, stop removed, restart changed declarations. | Unchanged declarations and real viewers are untouched. |
 | `broadcast_sources` | `broadcast.sources` | Diff by name, through the `PUT`/`DELETE /broadcast/<name>/source` paths. | Unchanged sources keep running; broadcast identities are never deleted by a reload. |
-| `runtime` | `store.cache.type`, `store.cache.dir` | Provider, stream manager, seed registry, broadcast registry and their tasks. | **All sessions stop** (viewers get end-of-stream and players reconnect); broadcasts are stopped with their normal shutdown (identities persisted) and re-admitted from persistence with the new store backend; ingest publishers must reconnect. Listeners are kept and switched to the new state. |
 
 What always survives a reload: the process, the node identity (`Arc<Identity>`), the DHT node
 id, process-global installs (proxy, identity, catalog-host and engine-profile cells), the
 `PropertyStore` and its revision, and the HTTP listener unless `http.bind` itself changed.
 
-Order: `runtime` first (it is the only one that stops sessions, and later units then start on the
-new state), then `relay`, `support`, `broadcast_sources`, `srt`, `rtmp`, `peer`, and `http` last,
+Order: `relay`, `support`, `broadcast_sources`, `srt`, `rtmp`, `peer`, and `http` last,
 so the HTTP response reports every other unit's outcome before the API address can change.
 
-So that `runtime` can swap state under kept listeners, the HTTP server serves a router taken from
+So that a unit can replace the state routes use under a kept listener, the HTTP server serves a router taken from
 a `watch::Receiver<Router>` per new connection (one `borrow()` per connection), and the RTMP, SRT
 and peer listeners reach the broadcast and seed registries through handles that the unit replaces.
 
@@ -896,17 +900,9 @@ it. Where the kernel refuses the overlap, the unit fails with `bind_failed` and 
 keeps running; the operator saves the value and restarts. There is no break-before-make path for
 any listener, so a bind failure can never leave the engine without its HTTP API.
 
-**Runtime unit.** `prepare` runs the startup checks for the new configuration
-(`preflight_disk_cache_paths`, the dedicated-cache sentinel, the memory budget) before anything
-stops. `commit` then stops sessions and broadcasts and constructs the new state. Construction can
-still fail late (for example a disk error while creating the cache directory). Then:
-
-1. rebuild with the previous configuration (same steps that worked at startup);
-2. if that also fails, enter **degraded mode**: the HTTP listener and the property and engine
-   routes stay up, stream, VOD and broadcast routes answer `503 engine_degraded`, `/healthz`
-   answers `503 degraded` so a container or service supervisor restarts the process (which then
-   starts from file, env and CLI, without the unsaved API change), and `/engine` reports the
-   failure. A later `PATCH` plus `POST /engine/reload` can recover without a restart.
+**No session-stopping unit.** The cache backend and directory are restart-only (D4), so no reload
+unit stops sessions or rebuilds the provider, and there is no degraded mode: a unit's `prepare`
+failure leaves everything as it was.
 
 **Concurrency.** Reload holds the writer lock for its whole duration; writes and saves during a
 reload get `409 reload_in_progress`. Reads never block on the writer.
@@ -1044,7 +1040,7 @@ the same PR, and states its performance impact.
    redaction, `/engine` `properties` object. Native API doc.
 4. **Write path for already-live state.** `PropertyStore` with writer lock, revision,
    configured/effective, pending reporting; `PATCH /properties` with atomic validation,
-   `dry_run`, `if_revision`, cross-origin and content-type guard, startup-only refusal. Wire the
+   `dry_run`, `if_revision`, cross-origin and content-type guard, `local_access` metadata. Wire the
    `http_guards` scope (Host guard, media CORS, route gates for compat, search, cast, metrics,
    origin HLS) and `engine.max_sessions`. Every other property is accepted as pending. Wiki:
    Properties (API part and exposure warning), Security notes.
@@ -1061,8 +1057,7 @@ the same PR, and states its performance impact.
    `prepare`/`commit`, `POST /engine/reload` with `reread_file`, units `http`, `rtmp`, `srt`,
    `peer`, `relay`; router-by-watch; `<data_dir>/http-addr` for the healthcheck; `SIGHUP`. Measure the router swap.
 10. **Declaration units.** `support` and `broadcast_sources` diff-based reload.
-11. **Runtime unit and degraded mode.** `store.cache.*` reload with rollback and degraded mode;
-    `/healthz` degraded answer. Wiki: Properties (reload part), Storage.
+11. *(Dropped by D4: no runtime unit and no degraded mode.)*
 12. **Generated reference.** `outpace config schema --format markdown` output committed to
     `docs/configuration.md`, `check_reference.py` drift and path checks, `Configuration.md`
     rewrite of "How settings are applied". (Can land any time after step 1; it is listed last so
@@ -1071,16 +1066,15 @@ the same PR, and states its performance impact.
 Steps 5, 6 and 7 are independent of each other after step 4. Restart-class properties need no
 step of their own: they are accepted as pending from step 4 and saved from step 8.
 
-## 9. Open questions for the maintainer
+## 9. Maintainer decisions (2026-12-07)
 
-- **Q1. Scope names.** This design uses `stream.hls.*` and `stream.recovery.*` because HLS
-  packaging and live recovery serve all streams, not only broadcasts (1.1). Keep, or rename to
-  the `broadcast.` spelling from the epic?
-- **Q2. Startup-only properties.** Confirm that properties naming local files, directories or
-  executables, or making the engine read arbitrary env vars or files, are not settable through
-  the unauthenticated API (4.6). Everything else, including every network exposure setting, is.
-- **Q3. API layer above env.** Confirm that an API change wins over env and CLI until restart
-  (3.1), rather than being refused for env-set properties.
-- **Q4. Runtime unit.** Changing the cache backend or directory stops every session. Is that
-  acceptable as a reload, or should `store.cache.*` be `restart` to keep reloads non-disruptive?
-- **Q5. SIGHUP.** Include it (step 9), or keep reload API-only?
+- **D1. Scope names.** `stream.hls.*` and `stream.recovery.*` as proposed: HLS packaging and live
+  recovery serve all streams, not only broadcasts (1.1).
+- **D2. No API refusals.** Every property is settable through the API; properties that name local
+  files, directories or executables, or read arbitrary env vars or files, are flagged
+  `local-access` for the exposure warning and metadata only (1.3, 4.6). There is no
+  `property_read_only` error.
+- **D3. API layer above env.** An API change wins over env and CLI until restart (3.1).
+- **D4. Cache settings are restart-only.** `store.cache.type` and `store.cache.dir` are `restart`,
+  so a reload never stops every session (1.4); there is no `runtime` reload unit.
+- **D5. SIGHUP.** Kept as a reload trigger alongside `POST /engine/reload` (step 9).
