@@ -581,6 +581,14 @@ impl SeedRegistry {
         )
     }
 
+    /// Media bytes served under any of `keys` (see [`ServeCoordinator::uploaded_total`]).
+    pub fn uploaded_total(&self, keys: &[[u8; 20]]) -> u64 {
+        self.coordinators(keys)
+            .iter()
+            .map(|coordinator| coordinator.uploaded_total())
+            .fold(0, u64::saturating_add)
+    }
+
     /// How many inbound peers are served under any of `keys`.
     pub fn served_count(&self, keys: &[[u8; 20]]) -> usize {
         self.coordinators(keys)

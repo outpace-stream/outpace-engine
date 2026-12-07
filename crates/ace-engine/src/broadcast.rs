@@ -101,6 +101,7 @@ pub struct BroadcastSummary {
     pub catalog: CatalogStatus,
     pub catalog_content_id: Option<[u8; 20]>,
     pub key_name: Option<String>,
+    pub traffic: Arc<BroadcastTraffic>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -345,6 +346,47 @@ impl BroadcastCursor {
     }
 }
 
+/// A broadcast's traffic since it was loaded (#744): media bytes accepted from producers, and
+/// rate meters for its ingest and its upload to peers. Uploaded bytes live in the seed
+/// registry's coordinators, which the caller sums; this only measures them.
+#[derive(Debug, Default)]
+pub struct BroadcastTraffic {
+    ingested: AtomicU64,
+    meters: StdMutex<(ace_swarm::traffic::RateMeter, ace_swarm::traffic::RateMeter)>,
+}
+
+/// One read of a [`BroadcastTraffic`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrafficReading {
+    pub ingested: u64,
+    pub ingest_rate: Option<u64>,
+    pub uploaded: u64,
+    pub upload_rate: Option<u64>,
+}
+
+impl BroadcastTraffic {
+    /// Count bytes a producer pushed. Called once per `push_bytes`, not per piece.
+    pub fn add_ingested(&self, bytes: usize) {
+        self.ingested.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Read the counters and advance both rate meters. `uploaded` reports the bytes served so far;
+    /// it is called, and the clock and ingest counter read, under the meters' lock, so a reader
+    /// that paused never replaces a newer sample with an older observation.
+    pub fn read(&self, uploaded: impl FnOnce() -> u64) -> TrafficReading {
+        let mut meters = self.meters.lock().unwrap();
+        let now = std::time::Instant::now();
+        let ingested = self.ingested.load(Ordering::Relaxed);
+        let uploaded = uploaded();
+        TrafficReading {
+            ingested,
+            ingest_rate: meters.0.read(now, ingested),
+            uploaded,
+            upload_rate: meters.1.read(now, uploaded),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Broadcast {
     pub infohash: [u8; 20],
@@ -355,6 +397,7 @@ pub struct Broadcast {
     pub store: Arc<Mutex<PieceStore>>,
     pub auth: Arc<LiveSourceAuth>,
     pub cursor: Arc<BroadcastCursor>,
+    pub traffic: Arc<BroadcastTraffic>,
 }
 
 pub(crate) struct ProducerAuthority {
@@ -860,6 +903,7 @@ impl BroadcastRegistry {
                     source,
                     catalog,
                     catalog_content_id,
+                    traffic: broadcast.traffic.clone(),
                 })
             })
             .collect()
@@ -2472,6 +2516,7 @@ fn initialize(
             store,
             auth: Arc::new(auth),
             cursor,
+            traffic: Arc::default(),
         },
         lease,
     ))
