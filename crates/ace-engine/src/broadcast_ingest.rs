@@ -138,6 +138,7 @@ impl BroadcastIngest {
 
     pub async fn push_bytes(&mut self, bytes: &[u8]) -> Result<IngestProgress, IngestError> {
         self.check()?;
+        self.broadcast.traffic.add_ingested(bytes.len());
         let mut progress = IngestProgress::default();
         for slice in bytes.chunks(64 * 1024) {
             self.check()?;
@@ -333,6 +334,11 @@ mod tests {
         let mut ingest = producer.open_ingest().unwrap();
         ingest.push_bytes(&ts_packets(400)).await.unwrap();
         ingest.finish().await.unwrap();
+        assert_eq!(
+            broadcast.traffic.read(0).ingested,
+            400 * 188,
+            "every pushed byte is counted as ingested (#744)"
+        );
         let store = broadcast.store.lock().await;
         assert!(
             store.chunk(0, 0).is_some(),
@@ -365,6 +371,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod ingest_bench;
 #[cfg(test)]
 mod tests_options51;
 #[cfg(test)]

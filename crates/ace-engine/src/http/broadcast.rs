@@ -23,7 +23,8 @@ pub(super) async fn broadcast_transport(
 
 /// `GET /broadcasts`: every broadcast, ordered by name, with the identity fields
 /// `PUT /broadcast/{name}` answers plus its state, active ingest kind, pull source status
-/// (as redacted as `GET /broadcast/{name}/source`: no URL) and catalog registration.
+/// (as redacted as `GET /broadcast/{name}/source`: no URL), catalog registration, and its traffic:
+/// served peers, bytes ingested and uploaded, and their rates.
 pub(super) async fn broadcast_list(State(s): State<AppState>) -> Response {
     let Some(bs) = &s.broadcasts else {
         return broadcast_error_code(StatusCode::NOT_FOUND, "broadcasts_disabled");
@@ -33,6 +34,8 @@ pub(super) async fn broadcast_list(State(s): State<AppState>) -> Response {
         .list()
         .into_iter()
         .map(|b| {
+            let keys = [b.infohash, b.content_id];
+            let traffic = b.traffic.read(bs.seed_registry.uploaded_total(&keys));
             json!({
                 "name": b.name,
                 "content_id": infohash_hex(&b.content_id),
@@ -43,7 +46,11 @@ pub(super) async fn broadcast_list(State(s): State<AppState>) -> Response {
                 "ingest": b.ingest.map(|kind| kind.code()),
                 "source": b.source,
                 "catalog": b.catalog.code(),
-                "peers": bs.seed_registry.served_count(&[b.infohash, b.content_id]),
+                "peers": bs.seed_registry.served_count(&keys),
+                "ingested": traffic.ingested,
+                "ingest_rate": traffic.ingest_rate,
+                "uploaded": traffic.uploaded,
+                "upload_rate": traffic.upload_rate,
             })
         })
         .collect();
