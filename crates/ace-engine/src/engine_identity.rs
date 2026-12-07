@@ -100,7 +100,7 @@ fn device_id_io(error: std::io::Error) -> Box<dyn std::error::Error> {
 }
 
 fn optional_var(name: &str) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    match std::env::var(name) {
+    match ace_swarm::config_env::var(name) {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => Err(format!("invalid {name}").into()),

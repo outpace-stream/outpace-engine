@@ -39,7 +39,7 @@ jobs:
         run: cargo clippy --locked -p ace-engine --all-targets -- -D warnings
 
       - name: Unit tests (Windows service)
-        run: cargo test --locked -p ace-engine --lib win_service
+        run: cargo test --locked -p ace-engine --lib win_
 
       - name: Build release binary
         run: cargo build --locked --release -p ace-engine --bin outpace
@@ -98,6 +98,39 @@ jobs:
             $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier])
             if ($sid -eq $users) { throw 'BUILTIN\Users can access the data dir' }
           }
+          # A config file named by OUTPACE_CONFIG is read when only trusted accounts can change
+          # it: the bind it sets is served.
+          $svcKey = 'HKLM\SYSTEM\CurrentControlSet\Services\outpace'
+          $confDir = 'C:\outpace-ci'
+          New-Item -ItemType Directory -Force $confDir | Out-Null
+          $conf = Join-Path $confDir 'outpace.toml'
+          Set-Content -Path $conf -Value '[http]', 'bind = "127.0.0.1:16880"' -Encoding ascii
+          icacls $conf /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' 'NT SERVICE\outpace:R' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'icacls grant failed' }
+          icacls $conf /setowner '*S-1-5-32-544' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'icacls setowner failed' }
+          reg add $svcKey /v Environment /t REG_MULTI_SZ `
+            /d "OUTPACE_CONFIG=$conf\0OUTPACE_RTMP_BIND=127.0.0.1:16879\0OUTPACE_ENABLE_INBOUND=0\0OUTPACE_ENABLE_SEEDING=0" /f | Out-Null
+          sc.exe start outpace | Out-Null
+          $healthy = $false
+          foreach ($i in 1..60) {
+            curl.exe --fail --silent --max-time 2 http://127.0.0.1:16880/healthz 2>$null
+            if ($LASTEXITCODE -eq 0) { $healthy = $true; break }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $healthy) { sc.exe query outpace; Get-Content $log -Tail 20; throw 'service ignored a trusted OUTPACE_CONFIG file' }
+          sc.exe stop outpace | Out-Null
+          foreach ($i in 1..40) {
+            if ((Get-Service outpace).Status -eq 'Stopped') { break }
+            Start-Sleep -Seconds 1
+          }
+          if ((Get-Service outpace).Status -ne 'Stopped') { throw 'service did not stop' }
+          reg add $svcKey /v Environment /t REG_MULTI_SZ `
+            /d "OUTPACE_BIND=127.0.0.1:16878\0OUTPACE_RTMP_BIND=127.0.0.1:16879\0OUTPACE_ENABLE_INBOUND=0\0OUTPACE_ENABLE_SEEDING=0" /f | Out-Null
+          # From here on every start is meant to fail: keep the restart actions from racing
+          # the next scenario.
+          sc.exe failureflag outpace 0 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'failureflag off failed' }
           # With the HTTP port taken, the service must never report Running.
           $blocker = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 16878)
           $blocker.Start()
@@ -107,6 +140,52 @@ jobs:
             Start-Sleep -Milliseconds 250
           }
           $blocker.Stop()
+          # A refused start must stop the service and record why, naming the refused file, in
+          # the Application event log and the log file.
+          function Assert-Refused([string]$environment, [string]$what, [string]$needle) {
+            reg add $svcKey /v Environment /t REG_MULTI_SZ /d $environment /f | Out-Null
+            $before = if (Test-Path $log) { @(Get-Content $log).Count } else { 0 }
+            $since = (Get-Date).AddSeconds(-1)
+            sc.exe start outpace | Out-Null
+            $stopped = $false
+            foreach ($i in 1..120) {
+              $state = (Get-Service outpace).Status
+              if ($state -eq 'Running') { throw "service started with $what" }
+              if ($state -eq 'Stopped') { $stopped = $true; break }
+              Start-Sleep -Milliseconds 250
+            }
+            if (-not $stopped) { sc.exe query outpace; throw "service did not stop with $what" }
+            $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $since } -ErrorAction SilentlyContinue |
+              Where-Object ProviderName -eq 'outpace' | ForEach-Object { $_.Properties.Value -join ' ' })
+            $events
+            if (-not ($events | Where-Object { $_.Contains($needle) })) { throw "no event names $needle for $what" }
+            $lines = @(Get-Content $log | Select-Object -Skip $before)
+            $lines
+            if (-not ($lines | Where-Object { $_.Contains($needle) })) { throw "log does not name $needle for $what" }
+          }
+          $rest = 'OUTPACE_RTMP_BIND=127.0.0.1:16879\0OUTPACE_ENABLE_INBOUND=0\0OUTPACE_ENABLE_SEEDING=0'
+          sc.exe stop outpace | Out-Null
+          foreach ($i in 1..40) {
+            if ((Get-Service outpace).Status -eq 'Stopped') { break }
+            Start-Sleep -Seconds 1
+          }
+          if ((Get-Service outpace).Status -ne 'Stopped') { throw 'service did not stop' }
+          # A named config file other users may change.
+          icacls $conf /grant '*S-1-5-32-545:M' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'icacls grant Users failed' }
+          Assert-Refused "OUTPACE_CONFIG=$conf\0$rest" 'a config file Users can change' $conf
+          curl.exe --fail --silent --max-time 2 http://127.0.0.1:16880/healthz 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'service served a config file Users can change' }
+          # A named config file that is missing, instead of running on defaults.
+          $missing = Join-Path $confDir 'missing.toml'
+          Assert-Refused "OUTPACE_CONFIG=$missing\0$rest" 'a missing named config file' $missing
+          # The fallback config file in the private directory, re-permissioned for Users.
+          $fallback = Join-Path $env:ProgramData 'outpace\outpace.toml'
+          Set-Content -Path $fallback -Value '[http]', 'bind = "127.0.0.1:16880"' -Encoding ascii
+          icacls $fallback /grant '*S-1-5-32-545:M' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'icacls grant Users on the fallback failed' }
+          Assert-Refused "OUTPACE_BIND=127.0.0.1:16878\0$rest" 'a fallback config file Users can change' $fallback
+          Remove-Item -Force $fallback
           & $exe service uninstall
           if ($LASTEXITCODE -ne 0) { throw 'uninstall failed' }
           if (Get-Service outpace -ErrorAction SilentlyContinue) { throw 'service still registered' }

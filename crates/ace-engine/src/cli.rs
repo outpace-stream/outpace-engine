@@ -14,6 +14,55 @@ use clap::{Args, Parser, Subcommand};
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
+    #[command(flatten)]
+    pub sources: SourceArgs,
+}
+
+/// Where properties come from (see the Properties wiki page). Accepted before or after any
+/// subcommand.
+#[derive(Debug, Clone, Default, Args)]
+pub struct SourceArgs {
+    /// Engine config file (TOML). Defaults to OUTPACE_CONFIG, else
+    /// <config dir>/outpace/outpace.toml. A missing file is an empty layer.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<std::path::PathBuf>,
+    /// Read no config file.
+    #[arg(long, global = true)]
+    pub no_config: bool,
+    /// Set a property for this run, above the environment and the config file (repeatable):
+    /// --set stream.hls.window_segments=10
+    #[arg(long = "set", global = true, value_name = "PATH=VALUE")]
+    pub set: Vec<String>,
+}
+
+impl SourceArgs {
+    /// The loader options these flags select.
+    pub fn options(&self) -> Result<crate::props::layers::Options, String> {
+        use crate::props::layers::{ConfigChoice, Options};
+        let config = match (&self.config, self.no_config) {
+            (Some(_), true) => return Err("--config and --no-config cannot be combined".into()),
+            (Some(path), false) => ConfigChoice::Path(path.clone()),
+            (None, true) => ConfigChoice::Disabled,
+            (None, false) => ConfigChoice::Auto,
+        };
+        Ok(Options::new(config, self.set.clone()))
+    }
+
+    /// `outpace service` takes none of these flags: the Service Control Manager starts
+    /// `service run` with no arguments, so a flag given to `install` would not reach it, and the
+    /// service chooses its config file itself (see the Deployment wiki page).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn reject_for_service(&self) -> Result<(), String> {
+        if self.config.is_none() && !self.no_config && self.set.is_empty() {
+            return Ok(());
+        }
+        Err(
+            "--config, --no-config and --set do not apply to `outpace service`; the service \
+             reads OUTPACE_CONFIG from its Environment registry value, else \
+             %ProgramData%\\outpace\\outpace.toml"
+                .into(),
+        )
+    }
 }
 
 impl Cli {
@@ -30,8 +79,14 @@ impl Cli {
         if args.len() == 1 {
             args.push("serve".into());
         }
-
-        Self::parse_from(args)
+        // `outpace --config PATH` alone still means `serve`.
+        match Self::try_parse_from(&args) {
+            Err(error) if error.kind() == clap::error::ErrorKind::MissingSubcommand => {
+                args.push("serve".into());
+                Self::parse_from(args)
+            }
+            parsed => parsed.unwrap_or_else(|error| error.exit()),
+        }
     }
 }
 
@@ -48,6 +103,10 @@ pub enum Command {
     /// Export or import descriptor bundles, to share resolved descriptors offline.
     #[command(subcommand)]
     Descriptors(DescriptorsCommand),
+    /// Inspect the engine's properties: effective values and their sources, validation, and
+    /// the property schema. Starts nothing and uses no network.
+    #[command(subcommand)]
+    Config(ConfigCommand),
     /// Install, remove, or run outpace as a Windows service.
     #[cfg(windows)]
     #[command(subcommand)]
@@ -91,9 +150,38 @@ pub struct ImportArgs {
     pub force: bool,
 }
 
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Print each property's effective value and the layer it comes from (default, image,
+    /// file, env:<NAME>, cli). Secret values are never printed.
+    Show(ConfigShowArgs),
+    /// Validate the defaults file, the config file, the environment and --set as `serve`
+    /// would, then exit: 0 when valid, 1 with the error otherwise.
+    Check,
+    /// Print the property registry.
+    Schema(ConfigSchemaArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigShowArgs {
+    /// Only properties under this dotted prefix (repeatable).
+    #[arg(long)]
+    pub prefix: Vec<String>,
+    /// Also list every layer that sets each property.
+    #[arg(long)]
+    pub layers: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigSchemaArgs {
+    #[arg(long, value_parser = ["json", "markdown"], default_value = "json")]
+    pub format: String,
+}
+
 #[derive(Debug, Args)]
 pub struct HealthcheckArgs {
-    /// Address of the HTTP API to probe. Defaults to OUTPACE_BIND (a wildcard bind is probed on
+    /// Address of the HTTP API to probe. Defaults to http.bind from the startup layers
+    /// (defaults file, config file, OUTPACE_BIND, --set; a wildcard bind is probed on
     /// loopback), else 127.0.0.1:6878.
     #[arg(long)]
     pub addr: Option<std::net::SocketAddr>,
@@ -246,7 +334,19 @@ impl PlaybackTarget {
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    match Cli::parse_cli().command {
+    let cli = Cli::parse_cli();
+    // The schema needs no layers, and the Windows service reads its own.
+    let layers = match &cli.command {
+        Command::Config(ConfigCommand::Schema(_)) => None,
+        #[cfg(windows)]
+        Command::Service(_) => {
+            cli.sources.reject_for_service()?;
+            None
+        }
+        _ => Some(load_layers(&cli.sources)?),
+    };
+    match cli.command {
+        Command::Config(command) => run_config(command, layers.unwrap_or_default()),
         Command::Serve(_) => run_serve().await,
         Command::Broadcast(args) => run_broadcast(args).await,
         Command::Play(args) => run_play(args).await,
@@ -259,6 +359,39 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ServiceCommand::Run => crate::win_service::run(),
         }),
     }
+}
+
+/// Read the startup layers and install them for every later `OUTPACE_*` read.
+fn load_layers(
+    sources: &SourceArgs,
+) -> Result<crate::props::layers::Layers, Box<dyn std::error::Error>> {
+    let layers = crate::props::layers::load(&sources.options()?)?;
+    layers.install();
+    Ok(layers)
+}
+
+fn run_config(
+    command: ConfigCommand,
+    layers: crate::props::layers::Layers,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::props::report;
+    use std::io::Write;
+    let text = match command {
+        ConfigCommand::Show(args) => {
+            let props = report::select(&args.prefix)?;
+            report::show(&layers, &props, args.layers)
+        }
+        ConfigCommand::Check => {
+            crate::runtime::config_from_env()?;
+            format!("outpace config: valid ({})\n", layers.summary())
+        }
+        ConfigCommand::Schema(args) => match args.format.as_str() {
+            "markdown" => report::schema_markdown(),
+            _ => report::schema_json(),
+        },
+    };
+    std::io::stdout().lock().write_all(text.as_bytes())?;
+    Ok(())
 }
 
 pub(crate) fn run_descriptors(
@@ -401,7 +534,8 @@ pub(crate) fn run_descriptors(
 }
 
 fn run_healthcheck(args: HealthcheckArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let bind_env = crate::runtime::strict_env("OUTPACE_BIND")?;
+    // Through the startup layers, so a bind set in the config or defaults file is found.
+    let bind_env = crate::runtime::strict_env(crate::props::HTTP_BIND.env)?;
     let addr = crate::healthcheck::target(
         args.addr,
         bind_env.as_deref(),
@@ -430,6 +564,7 @@ async fn run_serve() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn serve_from_env() -> Result<(), Box<dyn std::error::Error>> {
     let config = crate::runtime::config_from_env()?;
+    crate::props::layers::log_installed();
     let peers = crate::runtime::bootstrap_peers_from_env();
     let runtime = crate::runtime::build_runtime(config, peers).await?;
     crate::runtime::serve_http(runtime).await
@@ -480,6 +615,7 @@ async fn run_broadcast(args: BroadcastArgs) -> Result<(), Box<dyn std::error::Er
         key_label,
     } = args;
     let mut config = broadcast_config(crate::runtime::config_from_env()?)?;
+    crate::props::layers::log_installed();
     if key_name || key_label.is_some() {
         crate::cli::apply_key_name_flags(&mut config, &name, key_label)?;
     }

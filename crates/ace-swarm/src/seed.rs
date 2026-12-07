@@ -59,7 +59,7 @@ impl SeederSession {
         peer_ip: [u8; 4],
         coordinator: Option<Arc<ServeCoordinator>>,
     ) -> Result<()> {
-        let debug = std::env::var_os("OUTPACE_SEED_DEBUG").is_some();
+        let debug = crate::config_env::var_os("OUTPACE_SEED_DEBUG").is_some();
         // Advertise our identity + current live window using the profile observed from an
         // official local source node (note 32). SeederSession backs the standalone inbound
         // listener (S2) today; S1's reciprocal path retains its own connection loop.

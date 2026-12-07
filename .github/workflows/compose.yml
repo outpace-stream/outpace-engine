@@ -8,6 +8,7 @@ on:
       - compose.yml
       - Dockerfile
       - .dockerignore
+      - packaging/docker/**
       - rust-toolchain.toml
       - Cargo.lock
       - Cargo.toml
@@ -20,6 +21,7 @@ on:
       - compose.yml
       - Dockerfile
       - .dockerignore
+      - packaging/docker/**
       - rust-toolchain.toml
       - Cargo.lock
       - Cargo.toml
@@ -60,6 +62,20 @@ jobs:
 
       - name: Build local image
         run: docker buildx build --platform "${{ matrix.platform }}" --load --tag local/outpace:compose-smoke .
+
+      # The image's binds and data directory come from its defaults file, which the
+      # environment and a config file on the volume can both override.
+      - name: Verify image defaults
+        run: |
+          set -eu
+          show=$(docker run --rm local/outpace:compose-smoke config show --prefix http.bind --prefix broadcast.ingest.rtmp.bind --prefix engine.data_dir)
+          echo "$show"
+          echo "$show" | grep -Fx 'http.bind = "0.0.0.0:6878"  # image'
+          echo "$show" | grep -Fx 'broadcast.ingest.rtmp.bind = "0.0.0.0:1935"  # image'
+          echo "$show" | grep -Fx 'engine.data_dir = "/var/lib/outpace"  # image'
+          docker run --rm local/outpace:compose-smoke config check
+          docker run --rm --env OUTPACE_BIND=127.0.0.1:7000 local/outpace:compose-smoke config show --prefix http.bind \
+            | grep -Fx 'http.bind = "127.0.0.1:7000"  # env:OUTPACE_BIND'
 
       - name: Start and verify service
         env:

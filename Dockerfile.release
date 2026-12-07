@@ -3,6 +3,11 @@
 # Two final stages share the verified binary: `runtime` (Debian, the default tags) and
 # `minimal` (scratch, the -minimal tags). The binary stages are scratch so they never pull a
 # per-platform base image.
+#
+# Releases that read OUTPACE_DEFAULTS_FILE (`outpace config` exists) get the binds and data
+# directory from image-defaults.toml, so a config file on the volume can override them.
+# Older releases are built from the `runtime-env` and `minimal-env` stages, which set them as
+# OUTPACE_* variables as before.
 FROM scratch AS binary-amd64
 COPY amd64/outpace /outpace
 FROM scratch AS binary-arm64
@@ -26,15 +31,12 @@ RUN mkdir -p /rootfs/etc /rootfs/var/lib/outpace /rootfs/tmp \
 
 # The static musl binary needs nothing else: TLS roots are compiled in (webpki-root-certs).
 # No shell, no package manager and no curl; use `outpace healthcheck` for health checks.
-FROM scratch AS minimal
+FROM scratch AS minimal-base
 LABEL org.opencontainers.image.source="https://github.com/outpace-stream/outpace-engine" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later"
 COPY --from=minimal-rootfs /rootfs/ /
 COPY --from=binary /outpace /usr/local/bin/outpace
 COPY LICENSE /usr/share/doc/outpace/LICENSE
-ENV OUTPACE_BIND=0.0.0.0:6878 \
-    OUTPACE_RTMP_BIND=0.0.0.0:1935 \
-    OUTPACE_DATA_DIR=/var/lib/outpace
 EXPOSE 6878/tcp 1935/tcp 8621/tcp
 VOLUME ["/var/lib/outpace"]
 USER 10001:10001
@@ -43,7 +45,17 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=6 \
 ENTRYPOINT ["/usr/local/bin/outpace"]
 CMD ["serve"]
 
-FROM debian:bookworm-slim AS runtime
+FROM minimal-base AS minimal-env
+ENV OUTPACE_BIND=0.0.0.0:6878 \
+    OUTPACE_RTMP_BIND=0.0.0.0:1935 \
+    OUTPACE_DATA_DIR=/var/lib/outpace
+
+FROM minimal-base AS minimal
+COPY image-defaults.toml /usr/share/outpace/image-defaults.toml
+ENV OUTPACE_DEFAULTS_FILE=/usr/share/outpace/image-defaults.toml \
+    OUTPACE_CONFIG=/var/lib/outpace/outpace.toml
+
+FROM debian:bookworm-slim AS runtime-base
 LABEL org.opencontainers.image.source="https://github.com/outpace-stream/outpace-engine" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later"
 RUN apt-get update \
@@ -55,11 +67,19 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=binary /outpace /usr/local/bin/outpace
 COPY LICENSE /usr/share/doc/outpace/LICENSE
-ENV OUTPACE_BIND=0.0.0.0:6878 \
-    OUTPACE_RTMP_BIND=0.0.0.0:1935 \
-    OUTPACE_DATA_DIR=/var/lib/outpace
 EXPOSE 6878/tcp 1935/tcp 8621/tcp
 VOLUME ["/var/lib/outpace"]
 USER outpace
 ENTRYPOINT ["outpace"]
 CMD ["serve"]
+
+FROM runtime-base AS runtime-env
+ENV OUTPACE_BIND=0.0.0.0:6878 \
+    OUTPACE_RTMP_BIND=0.0.0.0:1935 \
+    OUTPACE_DATA_DIR=/var/lib/outpace
+
+# The default (last) stage.
+FROM runtime-base AS runtime
+COPY image-defaults.toml /usr/share/outpace/image-defaults.toml
+ENV OUTPACE_DEFAULTS_FILE=/usr/share/outpace/image-defaults.toml \
+    OUTPACE_CONFIG=/var/lib/outpace/outpace.toml

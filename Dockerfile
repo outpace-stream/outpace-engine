@@ -44,10 +44,12 @@ RUN apt-get update \
 
 COPY --from=builder /src/target/release/outpace /usr/local/bin/outpace
 COPY LICENSE /usr/share/doc/outpace/LICENSE
+COPY packaging/docker/image-defaults.toml /usr/share/outpace/image-defaults.toml
 
-ENV OUTPACE_BIND=0.0.0.0:6878 \
-    OUTPACE_RTMP_BIND=0.0.0.0:1935 \
-    OUTPACE_DATA_DIR=/var/lib/outpace
+# The image's binds and data directory live in a defaults file, below the config file on the
+# data volume and below the environment, so either can override them.
+ENV OUTPACE_DEFAULTS_FILE=/usr/share/outpace/image-defaults.toml \
+    OUTPACE_CONFIG=/var/lib/outpace/outpace.toml
 
 EXPOSE 6878/tcp 1935/tcp 8621/tcp
 VOLUME ["/var/lib/outpace"]

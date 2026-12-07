@@ -55,7 +55,7 @@ fn registry_env_names_equal_the_variables_the_source_reads() {
         let is_registry = path.ends_with("ace-engine/src/props.rs");
         for literal in string_literals(&source) {
             for name in env_names_in(&literal) {
-                if test_only(&name) {
+                if test_only(&name) || layers::SOURCE_SELECTORS.contains(&name.as_str()) {
                     continue;
                 }
                 if !is_registry {

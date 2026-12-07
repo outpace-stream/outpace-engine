@@ -133,7 +133,7 @@ impl RelaySettings {
     /// empty. Diagnostics never show a token or the key.
     pub fn from_env() -> Result<Option<Self>, String> {
         Self::parse_with(
-            &|name| std::env::var_os(name),
+            &|name| ace_swarm::config_env::var_os(name),
             &|path| std::fs::read_to_string(path).ok(),
             &file_mode,
         )

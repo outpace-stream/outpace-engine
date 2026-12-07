@@ -25,6 +25,7 @@ pub use ace_log::alog;
 
 pub mod catalog_hosts;
 pub mod catalog_register;
+pub mod config_env;
 pub mod dht;
 pub mod discover;
 pub mod engine_http;
