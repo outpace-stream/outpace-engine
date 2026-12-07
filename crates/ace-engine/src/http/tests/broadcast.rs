@@ -917,6 +917,37 @@ async fn traffic744_lists_ingested_and_uploaded_bytes() {
 }
 
 #[tokio::test]
+async fn traffic745_counts_broadcasts_and_keeps_them_after_delete() {
+    let st = broadcast_state();
+    let bs = st.broadcasts.clone().unwrap();
+    let traffic = Arc::new(crate::traffic::EngineTraffic::default());
+    traffic.attach(bs.seed_registry.clone(), Some(&bs.registry));
+    bs.registry.set_traffic(traffic.clone());
+    let no_sessions = std::iter::empty::<&crate::session::StreamSession>;
+    let b = bs.mint("traffic745").await.unwrap();
+    b.traffic.add_ingested(9_400);
+    let coordinator = bs.seed_registry.coordinator_for(&b.content_id, 4).unwrap();
+    let (peer, _rx) = coordinator.join();
+    let sent = coordinator.track(peer, [192, 0, 2, 30]);
+    sent.fetch_add(1_000, std::sync::atomic::Ordering::Relaxed);
+    let report = traffic.read(no_sessions());
+    assert_eq!(report.broadcast.downloaded, 9_400);
+    assert_eq!(report.broadcast.uploaded, 1_000);
+    assert_eq!(report.played.uploaded, 0);
+    // More traffic, then the broadcast is deleted: its last bytes fold in once.
+    b.traffic.add_ingested(600);
+    sent.fetch_add(500, std::sync::atomic::Ordering::Relaxed);
+    bs.registry.delete("traffic745").await.unwrap();
+    let report = traffic.read(no_sessions());
+    assert_eq!(report.broadcast.downloaded, 10_000);
+    assert_eq!(report.broadcast.uploaded, 1_500);
+    assert_eq!(report.total.uploaded, 1_500);
+    b.traffic.add_ingested(1);
+    assert_eq!(traffic.read(no_sessions()).broadcast.downloaded, 10_000);
+    bs.registry.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn uptime749_reports_producer_attach_time_and_restarts_on_reconnect() {
     let st = broadcast_state();
     let bs = st.broadcasts.clone().unwrap();

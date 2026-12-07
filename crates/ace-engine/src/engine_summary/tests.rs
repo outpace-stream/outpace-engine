@@ -46,6 +46,13 @@ async fn reports_version_sessions_and_default_features() {
     assert_eq!(body["sessions"]["viewers"], 0);
     assert_eq!(body["sessions"]["occupied_sessions"], 0);
     assert!(body["sessions"]["max_sessions"].is_null());
+    let idle = json!({
+        "downloaded": 0, "download_rate": null, "uploaded": 0, "upload_rate": null,
+    });
+    assert_eq!(
+        body["traffic"],
+        json!({ "played": idle, "seeding": idle, "broadcast": idle, "total": idle })
+    );
 
     let features = &body["features"];
     assert_eq!(features["compat"], true);

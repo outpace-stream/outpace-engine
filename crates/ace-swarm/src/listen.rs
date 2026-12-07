@@ -557,7 +557,7 @@ impl SeedRegistry {
 
     /// The coordinators serving any of `keys`, without duplicates. A broadcast is served under
     /// both its infohash and its content id, and each key has its own coordinator.
-    fn coordinators(&self, keys: &[[u8; 20]]) -> Vec<Arc<ServeCoordinator>> {
+    pub fn coordinators(&self, keys: &[[u8; 20]]) -> Vec<Arc<ServeCoordinator>> {
         let map = self.stores.lock().unwrap();
         let mut out: Vec<Arc<ServeCoordinator>> = Vec::new();
         for key in keys {
@@ -587,6 +587,22 @@ impl SeedRegistry {
             .iter()
             .map(|coordinator| coordinator.uploaded_total())
             .fold(0, u64::saturating_add)
+    }
+
+    /// The serve coordinator of each of `keys`, in order, for entries a live session leases
+    /// (not a broadcast's), taking the registry lock once. `None` where the key is not served,
+    /// is a broadcast's, or has no coordinator yet (no inbound peer arrived). The engine's
+    /// traffic totals (#745) read these to count inbound uploads once per coordinator, however
+    /// many sessions share it.
+    pub fn leech_coordinators(&self, keys: &[[u8; 20]]) -> Vec<Option<Arc<ServeCoordinator>>> {
+        let map = self.stores.lock().unwrap();
+        keys.iter()
+            .map(|key| {
+                map.get(key)
+                    .filter(|entry| entry.kind == OwnerKind::Leech)
+                    .and_then(|entry| entry.coordinator.clone())
+            })
+            .collect()
     }
 
     /// How many inbound peers are served under any of `keys`.
@@ -1169,6 +1185,30 @@ mod tests {
         let evicted = reg.reap(std::time::Duration::from_secs(0));
         assert_eq!(evicted, 1, "idle ownerless leech entry is reaped");
         assert!(!reg.serves(&ih));
+    }
+
+    #[test]
+    fn leech_coordinators_skip_broadcasts_and_unserved_keys() {
+        let reg = SeedRegistry::new();
+        let leech = [1u8; 20];
+        let bcast_ih = [2u8; 20];
+        let bcast_cid = [3u8; 20];
+        let _leech_lease = reg.lease_store(leech, || PieceStore::new(4, 4, 1024)).1;
+        let _bcast_lease = reg
+            .lease_broadcast(bcast_ih, bcast_cid, vec![9], || PieceStore::new(4, 4, 1024))
+            .1;
+        // No inbound peer yet: no coordinator.
+        assert!(reg.leech_coordinators(&[leech])[0].is_none());
+        let coordinator = reg.coordinator_for(&leech, 4).unwrap();
+        reg.coordinator_for(&bcast_ih, 4).unwrap();
+        let found = reg.leech_coordinators(&[leech, bcast_ih, [9u8; 20], leech]);
+        assert!(Arc::ptr_eq(found[0].as_ref().unwrap(), &coordinator));
+        assert!(
+            found[1].is_none(),
+            "a broadcast's coordinator is not a leech's"
+        );
+        assert!(found[2].is_none(), "unserved");
+        assert!(Arc::ptr_eq(found[3].as_ref().unwrap(), &coordinator));
     }
 
     #[test]

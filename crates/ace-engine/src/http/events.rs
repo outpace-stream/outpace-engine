@@ -717,6 +717,7 @@ async fn build_tick(manager: &StreamManager, wanted: &[Arc<StreamKey>]) -> Tick 
         ));
     }
     let (occupied, max) = manager.admission_status();
+    let traffic = manager.traffic().await;
     let engine = json!({
         "active_sessions": sessions.len(),
         "viewers": viewers,
@@ -725,6 +726,7 @@ async fn build_tick(manager: &StreamManager, wanted: &[Arc<StreamKey>]) -> Tick 
         "peers": peers,
         "download_bps": down,
         "upload_bps": up,
+        "traffic": traffic.to_json(),
     });
     let mut details = Vec::with_capacity(wanted.len());
     for key in wanted {
