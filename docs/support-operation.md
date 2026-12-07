@@ -34,7 +34,11 @@ management network; these routes add no authentication layer or exposure default
 
 - `GET /support` lists declaration name, desired epoch, observed state, static reason,
   attempt count, emitted-source byte snapshot, retry delay and whether a transition is pending.
-  It omits selectors and provider diagnostic text. An unconfigured daemon returns an empty list.
+  A running declaration also reports its traffic, read on request: `uploaded` bytes (to
+  upstream peers and from the seed listener), `download_rate` and `upload_rate` in bytes per
+  second, `peers` (upstream peers connected) and `peers_served`; these are `null` while it is
+  not running. It omits selectors and provider diagnostic text. An unconfigured daemon returns
+  an empty list.
 - `POST /support/relay/stop` disables that declaration's support ownership.
 - `POST /support/relay/start` enables it, or restarts a terminal error when safe.
 

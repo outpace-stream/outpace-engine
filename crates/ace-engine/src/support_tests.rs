@@ -39,7 +39,7 @@ async fn setup(permanent: bool) -> (Arc<SupportService>, Arc<StreamManager>, Arc
     registry.register(provider.clone());
     let manager = StreamManager::with_session_limit(registry, 1);
     let sources = SupportSources::parse(Some(r#"{"synthetic":"local:synthetic"}"#)).unwrap();
-    let service = SupportService::spawn(manager.clone(), &sources)
+    let service = SupportService::spawn(manager.clone(), &sources, Default::default())
         .await
         .unwrap();
     (service, manager, provider)
@@ -152,7 +152,7 @@ async fn zero_viewer_source_is_owned_through_stop_restart_and_concurrent_shutdow
     registry.register(provider.clone());
     let manager = StreamManager::with_session_limit(registry, 1);
     let sources = SupportSources::parse(Some(r#"{"synthetic":"local:synthetic"}"#)).unwrap();
-    let service = SupportService::spawn(manager.clone(), &sources)
+    let service = SupportService::spawn(manager.clone(), &sources, Default::default())
         .await
         .unwrap();
     assert!(settle(&service, SupportState::Running, 1).await);
@@ -211,7 +211,7 @@ async fn supervisor_panic_is_visible_terminal_and_shutdown_is_not_success() {
     registry.register(Arc::new(PanicStatsProvider(active.clone())));
     let manager = StreamManager::with_session_limit(registry, 1);
     let sources = SupportSources::parse(Some(r#"{"synthetic":"local:synthetic"}"#)).unwrap();
-    let service = SupportService::spawn(manager.clone(), &sources)
+    let service = SupportService::spawn(manager.clone(), &sources, Default::default())
         .await
         .unwrap();
     assert!(settle(&service, SupportState::Running, 1).await);
@@ -280,7 +280,7 @@ async fn progress_case(progress_steps: u64) {
     registry.register(provider.clone());
     let manager = StreamManager::with_session_limit(registry, 1);
     let sources = SupportSources::parse(Some(r#"{"synthetic":"local:synthetic"}"#)).unwrap();
-    let service = SupportService::spawn(manager.clone(), &sources)
+    let service = SupportService::spawn(manager.clone(), &sources, Default::default())
         .await
         .unwrap();
     assert!(settle(&service, SupportState::Retrying, 1).await);
@@ -402,7 +402,7 @@ async fn cancelled_shutdown_waiter_preserves_pending_open_and_paused_source_clea
     registry.register(Arc::new(PausedProvider(state.clone())));
     let manager = StreamManager::with_session_limit(registry, 1);
     let sources = SupportSources::parse(Some(r#"{"synthetic":"local:synthetic"}"#)).unwrap();
-    let service = SupportService::spawn(manager.clone(), &sources)
+    let service = SupportService::spawn(manager.clone(), &sources, Default::default())
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(1), state.opening.notified())
@@ -495,7 +495,7 @@ async fn source_cleanup_fault_cannot_retry_or_explicitly_restart() {
     registry.register(provider.clone());
     let manager = StreamManager::with_session_limit(registry, 1);
     let sources = SupportSources::parse(Some(r#"{"synthetic":"local:synthetic"}"#)).unwrap();
-    let service = SupportService::spawn(manager.clone(), &sources)
+    let service = SupportService::spawn(manager.clone(), &sources, Default::default())
         .await
         .unwrap();
     assert!(settle(&service, SupportState::Running, 1).await);
@@ -526,7 +526,7 @@ async fn duplicate_declarations_viewer_and_hls_share_one_source_at_capacity() {
     let sources =
         SupportSources::parse(Some(r#"{"one":"local:synthetic","two":"local:synthetic"}"#))
             .unwrap();
-    let service = SupportService::spawn(manager.clone(), &sources)
+    let service = SupportService::spawn(manager.clone(), &sources, Default::default())
         .await
         .unwrap();
     let mut ready = false;
@@ -611,7 +611,7 @@ async fn confirmed_eof_recovers_autonomously_with_old_viewer_retained() {
     registry.register(provider.clone());
     let manager = StreamManager::with_session_limit(registry, 1);
     let sources = SupportSources::parse(Some(r#"{"synthetic":"local:synthetic"}"#)).unwrap();
-    let service = SupportService::spawn(manager.clone(), &sources)
+    let service = SupportService::spawn(manager.clone(), &sources, Default::default())
         .await
         .unwrap();
     assert!(settle(&service, SupportState::Running, 1).await);
@@ -693,9 +693,11 @@ async fn registration_failure_rolls_back_before_any_worker_or_source_starts() {
     let manager = StreamManager::with_session_limit(registry, 1);
     let sources =
         SupportSources::parse(Some(r#"{"one":"local:first","two":"local:reject"}"#)).unwrap();
-    assert!(SupportService::spawn(manager.clone(), &sources)
-        .await
-        .is_err());
+    assert!(
+        SupportService::spawn(manager.clone(), &sources, Default::default())
+            .await
+            .is_err()
+    );
     let mut controls = Vec::new();
     for _ in 0..8 {
         controls.push(
@@ -753,7 +755,7 @@ async fn stale_permanent_error_does_not_disable_newer_service_start() {
     registry.register(provider.clone());
     let manager = StreamManager::with_session_limit(registry, 1);
     let sources = SupportSources::parse(Some(r#"{"synthetic":"local:synthetic"}"#)).unwrap();
-    let service = SupportService::spawn(manager.clone(), &sources)
+    let service = SupportService::spawn(manager.clone(), &sources, Default::default())
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(1), provider.entered.notified())

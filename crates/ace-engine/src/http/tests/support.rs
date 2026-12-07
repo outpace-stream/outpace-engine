@@ -28,7 +28,7 @@ async fn configured() -> (axum::Router, Arc<SupportService>, Arc<StreamManager>)
         r#"{"synthetic":"https://example.invalid/descriptor?token=private-value"}"#,
     ))
     .unwrap();
-    let service = SupportService::spawn(manager.clone(), &sources)
+    let service = SupportService::spawn(manager.clone(), &sources, Default::default())
         .await
         .unwrap();
     let mut state = state();
@@ -202,6 +202,109 @@ async fn native_support_rejects_body_bytes_empty_frame_floods_and_stalled_bodies
             initial,
             "rejected body changed desired state"
         );
+    }
+    assert!(service.shutdown().await);
+    assert!(manager.shutdown().await);
+}
+/// A running live source whose pieces are stored under a seed-registry key (#746).
+const SEED_KEY: [u8; 20] = [7; 20];
+struct Counted;
+impl crate::provider::StatsReader for Counted {
+    fn snapshot(&self) -> SourceStats {
+        SourceStats {
+            peers: 3,
+            downloaded: 9_000,
+            uploaded: 1_000,
+            download_rate: 500,
+            upload_rate: 40,
+            peers_served: 2,
+            ..Default::default()
+        }
+    }
+    fn seed_key(&self) -> Option<[u8; 20]> {
+        Some(SEED_KEY)
+    }
+}
+struct Live;
+#[async_trait]
+impl TsSource for Live {
+    async fn next(&mut self) -> Option<Bytes> {
+        std::future::pending().await
+    }
+    fn stats(&self) -> SourceStats {
+        crate::provider::StatsReader::snapshot(&Counted)
+    }
+    fn stats_handle(&self) -> Option<crate::provider::StatsHandle> {
+        Some(Arc::new(Counted))
+    }
+}
+struct LiveProvider;
+#[async_trait]
+impl StreamProvider for LiveProvider {
+    fn network(&self) -> &'static str {
+        "ace"
+    }
+    async fn open(&self, _: &str) -> Result<Box<dyn TsSource>, ProviderError> {
+        Ok(Box::new(Live))
+    }
+}
+async fn support_until(app: &axum::Router, state: &str) -> serde_json::Value {
+    for _ in 0..500 {
+        let listed = json(send_get(app, "/support").await).await;
+        if listed[0]["state"] == state && listed[0]["transition_pending"] == false {
+            return listed[0].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("support source never reached {state}");
+}
+#[tokio::test]
+async fn native_support_reports_traffic_of_running_sources_only() {
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(LiveProvider));
+    let manager = StreamManager::with_session_limit(registry, 1);
+    let seeds = ace_swarm::listen::SeedRegistry::new();
+    // The seed listener served 2,048 bytes from the session's store, one peer still connected.
+    let (_store, _lease) =
+        seeds.lease_store(SEED_KEY, || ace_swarm::store::PieceStore::new(4, 4, 1024));
+    let coordinator = seeds.coordinator_for(&SEED_KEY, 4).unwrap();
+    let (peer, _rx) = coordinator.join();
+    coordinator
+        .track(peer, [192, 0, 2, 30])
+        .fetch_add(2_048, Ordering::Relaxed);
+    let sources = SupportSources::parse(Some(
+        r#"{"synthetic":"https://example.invalid/descriptor?token=private-value"}"#,
+    ))
+    .unwrap();
+    let service = SupportService::spawn(manager.clone(), &sources, seeds)
+        .await
+        .unwrap();
+    let mut state = state();
+    state.manager = manager.clone();
+    state.networks = vec!["ace".into()];
+    let app = router_with_support(state, Some(service.clone()));
+
+    let running = support_until(&app, "running").await;
+    assert_eq!(running["downloaded"], 9_000);
+    assert_eq!(running["uploaded"], 3_048);
+    assert_eq!(running["download_rate"], 500);
+    // The seed listener's share is a baseline on the first read.
+    assert_eq!(running["upload_rate"], 40);
+    assert_eq!(running["peers"], 3);
+    assert_eq!(running["peers_served"], 3);
+    let encoded = running.to_string();
+    assert!(!encoded.contains("example.invalid") && !encoded.contains("private-value"));
+
+    service.stop("synthetic").await.unwrap();
+    let stopped = support_until(&app, "stopped").await;
+    for field in [
+        "uploaded",
+        "download_rate",
+        "upload_rate",
+        "peers",
+        "peers_served",
+    ] {
+        assert_eq!(stopped[field], serde_json::Value::Null, "{field}");
     }
     assert!(service.shutdown().await);
     assert!(manager.shutdown().await);

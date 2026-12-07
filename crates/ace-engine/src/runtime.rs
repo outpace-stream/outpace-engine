@@ -1569,6 +1569,7 @@ async fn serve_http_inner(
                 crate::support::SupportService::spawn(
                     state.manager.clone(),
                     &config.support_sources,
+                    seed_registry.clone(),
                 )
                 .await
                 .map_err(|_| std::io::Error::other("support startup failed"))?,

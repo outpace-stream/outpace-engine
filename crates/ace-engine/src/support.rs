@@ -3,9 +3,11 @@ use crate::start_failure::StartFailureKind;
 use crate::{
     manager::{CleanupTracker, StreamManager, WorkerControl},
     provider::ProviderError,
+    session::StreamSession,
     support_config::SupportSources,
     support_control::{SupportControl, SupportIntent},
 };
+use ace_swarm::{listen::SeedRegistry, traffic::RateMeter};
 use futures::FutureExt;
 use serde::Serialize;
 use std::time::Duration;
@@ -13,7 +15,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, Weak,
     },
 };
 use tokio::sync::{watch, Mutex};
@@ -37,14 +39,45 @@ pub struct SupportStatus {
     pub downloaded: u64,
     pub retry_ms: u64,
     pub transition_pending: bool,
+    /// Traffic of the running session (#746), read by [`SupportService::report`]; `None` (JSON
+    /// `null`) while the source is not running and in [`SupportService::status`].
+    #[serde(flatten)]
+    pub traffic: SupportTraffic,
+}
+/// One running support source's traffic (#746). Every field is `None` while it is not running.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SupportTraffic {
+    /// Media bytes the session uploaded to its upstream peers, plus the bytes the seed listener
+    /// served from its piece store to inbound peers (as `uploaded` on `GET /broadcasts`).
+    pub uploaded: Option<u64>,
+    /// Bytes per second downloaded, the session's own measurement (`download_bps` / 8 on
+    /// `GET /streams/.../status`).
+    pub download_rate: Option<u64>,
+    /// Bytes per second uploaded: the session's own upload rate plus the seed listener's,
+    /// sampled when read (see [`ace_swarm::traffic::RateMeter`]; the first read counts the
+    /// listener's share as 0).
+    pub upload_rate: Option<u64>,
+    /// Upstream peers connected.
+    pub peers: Option<u32>,
+    /// Peers the session served at least one chunk to, plus inbound peers connected to the
+    /// seed listener for its pieces.
+    pub peers_served: Option<u64>,
+}
+/// The running session a support worker holds, observed without extending its lifetime.
+struct LiveSession {
+    session: Weak<StreamSession>,
+    /// The seed listener's upload rate for this run; a new run starts a new meter.
+    seed_upload: RateMeter,
 }
 struct Entry {
     control: Arc<SupportControl>,
     status: watch::Sender<SupportStatus>,
     cleanup_failed: AtomicBool,
+    live: StdMutex<Option<LiveSession>>,
 }
 pub struct SupportService {
     manager: Arc<StreamManager>,
+    seed_registry: SeedRegistry,
     entries: BTreeMap<String, Arc<Entry>>,
     workers: StdMutex<Vec<WorkerControl>>,
     cleanup: CleanupTracker,
@@ -56,6 +89,7 @@ impl SupportService {
     pub async fn spawn(
         manager: Arc<StreamManager>,
         sources: &SupportSources,
+        seed_registry: SeedRegistry,
     ) -> Result<Arc<Self>, ProviderError> {
         let mut entries = BTreeMap::new();
         for (name, id) in sources.iter() {
@@ -69,6 +103,7 @@ impl SupportService {
                 downloaded: 0,
                 retry_ms: 0,
                 transition_pending: false,
+                traffic: SupportTraffic::default(),
             });
             entries.insert(
                 name.into(),
@@ -76,11 +111,13 @@ impl SupportService {
                     control,
                     status,
                     cleanup_failed: AtomicBool::new(false),
+                    live: StdMutex::new(None),
                 }),
             );
         }
         let service = Arc::new(Self {
             manager,
+            seed_registry,
             entries,
             workers: StdMutex::new(Vec::new()),
             cleanup: CleanupTracker::default(),
@@ -149,6 +186,51 @@ impl SupportService {
                 status
             })
             .collect()
+    }
+    /// [`Self::status`] with each running source's traffic (#746), read on demand: no
+    /// background sampling beyond the worker's existing health check.
+    pub async fn report(&self) -> Vec<SupportStatus> {
+        let mut statuses = self.status();
+        for (status, entry) in statuses.iter_mut().zip(self.entries.values()) {
+            if status.state != SupportState::Running {
+                continue;
+            }
+            let Some(session) = entry
+                .live
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|live| live.session.upgrade())
+            else {
+                continue;
+            };
+            let stats = session.stats().await;
+            let keys: Vec<[u8; 20]> = session.seed_key().into_iter().collect();
+            let mut live = entry.live.lock().unwrap();
+            // The run ended while its statistics were read.
+            let Some(live) = live
+                .as_mut()
+                .filter(|live| std::ptr::eq(live.session.as_ptr(), Arc::as_ptr(&session)))
+            else {
+                continue;
+            };
+            let seeded = self.seed_registry.uploaded_total(&keys);
+            let seed_rate = live
+                .seed_upload
+                .read(std::time::Instant::now(), seeded)
+                .unwrap_or(0);
+            status.downloaded = stats.downloaded;
+            status.traffic = SupportTraffic {
+                uploaded: Some(stats.uploaded.saturating_add(seeded)),
+                download_rate: Some(stats.download_rate),
+                upload_rate: Some(stats.upload_rate.saturating_add(seed_rate)),
+                peers: Some(stats.peers),
+                peers_served: Some(
+                    u64::from(stats.peers_served) + self.seed_registry.served_count(&keys) as u64,
+                ),
+            };
+        }
+        statuses
     }
     pub async fn stop(&self, name: &str) -> Result<SupportIntent, ProviderError> {
         let _admission = self.admission.lock().await;
@@ -354,6 +436,10 @@ async fn run(
             }
             Ok(pin) => {
                 let session = pin.session().clone();
+                *entry.live.lock().unwrap() = Some(LiveSession {
+                    session: Arc::downgrade(&session),
+                    seed_upload: RateMeter::new(),
+                });
                 let mut completion = session.completion_receiver();
                 publish(
                     &entry,
@@ -395,6 +481,7 @@ async fn run(
                         }
                     }
                 }
+                entry.live.lock().unwrap().take();
                 let unconfirmed = !*completion.borrow() && completion.has_changed().is_err();
                 if manager
                     .release_support(&entry.control.key.0, &entry.control.key.1, pin)
