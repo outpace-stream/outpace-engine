@@ -84,6 +84,8 @@ pub(crate) struct LiveMetrics {
     /// The pool's piece window, built by the pool actor only when a reader asks (#705).
     piece_window: PieceWindowCell,
     measured: Mutex<Measurement>,
+    /// The infohash the session leases its seed store under, set once by the provider.
+    seed_key: std::sync::OnceLock<[u8; 20]>,
 }
 impl LiveMetrics {
     pub(crate) fn new(
@@ -112,7 +114,12 @@ impl LiveMetrics {
             peer_table: PeerTable::new(),
             piece_window: PieceWindowCell::new(),
             measured,
+            seed_key: std::sync::OnceLock::new(),
         })
+    }
+    /// Record the seed-registry key the session's pieces are stored under (#746).
+    pub(crate) fn set_seed_key(&self, key: [u8; 20]) {
+        let _ = self.seed_key.set(key);
     }
     pub(crate) fn publish_position(&self, position: Option<LivePositionStats>, buffer_ms: u64) {
         let mut measured = self.measured.lock().unwrap();
@@ -297,6 +304,10 @@ impl StatsReader for LiveMetrics {
     fn piece_window(&self) -> Option<PieceWindowCell> {
         Some(self.piece_window.clone())
     }
+
+    fn seed_key(&self) -> Option<[u8; 20]> {
+        self.seed_key.get().copied()
+    }
 }
 
 pub(crate) struct MetricsSampler {
@@ -340,6 +351,21 @@ pub(crate) fn spawn_sampler(metrics: Arc<LiveMetrics>) -> MetricsSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seed_key_is_reported_once_set_and_kept() {
+        let metrics = LiveMetrics::new(
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU32::new(0)),
+        );
+        assert_eq!(metrics.seed_key(), None);
+        metrics.set_seed_key([1; 20]);
+        metrics.set_seed_key([2; 20]);
+        assert_eq!(metrics.seed_key(), Some([1; 20]));
+    }
 
     #[tokio::test]
     async fn sampler_shutdown_joins_and_is_idempotent() {

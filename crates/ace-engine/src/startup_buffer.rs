@@ -361,6 +361,9 @@ impl StatsReader for StartupStatsReader {
     fn piece_window(&self) -> Option<ace_swarm::live_session::PieceWindowCell> {
         self.inner.as_ref().and_then(|inner| inner.piece_window())
     }
+    fn seed_key(&self) -> Option<[u8; 20]> {
+        self.inner.as_ref().and_then(|inner| inner.seed_key())
+    }
     fn log_counters(&self) -> (u32, u64) {
         match &self.inner {
             Some(inner) => inner.log_counters(),
