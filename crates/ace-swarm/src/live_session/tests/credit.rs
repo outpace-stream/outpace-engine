@@ -331,6 +331,7 @@ impl SignedResumePool {
                 seed: &self.seed,
                 store: &self.store,
                 continuity: &mut self.continuity,
+                initial_connects: None,
                 refill_candidates: vec![],
                 known_refill_peers: vec![],
                 discovery: completed_discovery(|_| async { Vec::new() }),

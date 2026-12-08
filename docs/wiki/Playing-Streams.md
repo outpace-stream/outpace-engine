@@ -53,6 +53,10 @@ In a query string (the compatibility API) the `/` can stay as it is. Labels are 
 Opening any of these starts the stream, or joins it if it's already running. Every viewer of one
 source shares a single download.
 
+When playback starts with one usable peer, Outpace can prefetch from it while holding
+output for up to one second. Connections already in progress can finish during that
+time and confirm the live position or supply a fresher starting window.
+
 ```bash
 vlc "http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567"
 mpv "http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567.m3u8"

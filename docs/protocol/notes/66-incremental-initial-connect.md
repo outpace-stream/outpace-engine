@@ -16,15 +16,22 @@ existing attempts. Pending attempts plus connected candidates stay within the
 configured initial parallel limit. Eligible ordering still uses exploration
 history and learned-source priority. More-explored candidates wait while the
 current cohort has pending attempts; new less-explored candidates can join spare
-slots. Selection may still cancel pending attempts after its grace period.
+slots.
 Each address is attempted once per selection round, and actual failures preserve
 cooldown history. Repeated discovery does not reset history or restart attempts.
 
 The first usable handshake starts the existing 250-ms selection grace. Later
 updates cannot reset that deadline. Window preference and active-pool truncation
 remain in place. Dropping the source cancels the selection future and its owned
-connection set, and drops the owned discovery worker. The active-pool refill
-policy, exposed configuration and defaults are unchanged.
+connection set, and drops the owned discovery worker.
+
+With a single provisional upstream on a fresh start, selection hands its pending
+dials to the active pool (#733). Each keeps its original connection timeout and
+reserves a slot in the pool's connection budget. Its result can provide a second
+live window during the existing one-second startup decision. The pool cancels and
+joins any remaining initial dials when the decision ends or playback closes.
+Reconnect selection and starts that already selected multiple upstreams cancel the
+unused dials at the selection boundary.
 
 ## Offline evidence
 

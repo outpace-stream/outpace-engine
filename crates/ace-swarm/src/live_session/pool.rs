@@ -322,6 +322,7 @@ impl<'a> FollowPoolFixture<'a> {
                 seed: self.seed,
                 store: self.store,
                 continuity: self.continuity.unwrap_or(&mut continuity),
+                initial_connects: None,
                 refill_candidates: self.refill_candidates,
                 known_refill_peers: self.known_refill_peers,
                 discovery: self.discovery,
@@ -350,6 +351,7 @@ pub(super) struct PoolContext<'a> {
     pub(super) seed: &'a SeedConfig,
     pub(super) store: &'a Arc<tokio::sync::Mutex<PieceStore>>,
     pub(super) continuity: &'a mut Option<Continuity>,
+    pub(super) initial_connects: Option<InitialConnects>,
     pub(super) refill_candidates: Vec<SocketAddrV4>,
     pub(super) known_refill_peers: Vec<SocketAddrV4>,
     pub(super) discovery: PeerDiscovery,
@@ -396,6 +398,7 @@ pub(super) async fn follow_peer_pool_with_discovery(
         seed,
         store,
         continuity,
+        mut initial_connects,
         refill_candidates,
         known_refill_peers,
         discovery,
@@ -417,6 +420,9 @@ pub(super) async fn follow_peer_pool_with_discovery(
         || u64::from(chunks_per_piece) != info.piece_length / info.chunk_length
     {
         crate::alog!("[ace] invalid live pool piece geometry");
+        if let Some(connects) = &mut initial_connects {
+            connects.tasks.shutdown().await;
+        }
         return FollowEnd::ConsumerGone;
     }
     debug_assert!(!upstreams.is_empty());
@@ -470,6 +476,9 @@ pub(super) async fn follow_peer_pool_with_discovery(
         Ok(capacities) => capacities,
         Err(err) => {
             crate::alog!("[ace] invalid live recovery configuration: {err}");
+            if let Some(connects) = &mut initial_connects {
+                connects.tasks.shutdown().await;
+            }
             return FollowEnd::ConsumerGone;
         }
     };
@@ -492,7 +501,11 @@ pub(super) async fn follow_peer_pool_with_discovery(
     let inbound = inbound::PoolInbound::new(inbound);
     let learned_connects: tokio::task::JoinSet<(SocketAddrV4, Option<PeerConnectFailure>, bool)> =
         tokio::task::JoinSet::new();
-    let learned_pending = HashSet::new();
+    // The original dials reserve the same slots as pending and queued refills.
+    let learned_pending = initial_connects
+        .iter()
+        .flat_map(|connects| connects.pending.values().map(|&(addr, _)| addr))
+        .collect::<HashSet<_>>();
     if !seed.peer_policy.is_private() && discovery_run.is_none() && !refill_candidates.is_empty() {
         *discovery_run = Some(DiscoveryRun::start(
             &discovery,
@@ -516,6 +529,9 @@ pub(super) async fn follow_peer_pool_with_discovery(
         let activated = tokio::select! {
             biased;
             _ = tx.closed() => {
+                if let Some(connects) = &mut initial_connects {
+                    connects.tasks.shutdown().await;
+                }
                 pool_support::shutdown_peer_pool(&mut peers, continuity).await;
                 return FollowEnd::ConsumerGone;
             }
@@ -553,7 +569,7 @@ pub(super) async fn follow_peer_pool_with_discovery(
         let newly_lost = advance_pool_requests(&mut peers, continuity, chunks_per_piece).await;
         record_pool_losses(candidates, &mut loss_count, newly_lost);
     }
-    if peers.is_empty() && !continuity.has_delivery_work() {
+    if peers.is_empty() && initial_connects.is_none() && !continuity.has_delivery_work() {
         return FollowEnd::PeerLost(loss_count);
     }
     // One background pass when this pool is below its cap and every known candidate
@@ -604,6 +620,7 @@ pub(super) async fn follow_peer_pool_with_discovery(
         next_peer_id,
         loss_count,
         peers,
+        initial_connects,
         learned_pending,
         learned_connects,
         inbound,
