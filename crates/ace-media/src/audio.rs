@@ -410,6 +410,8 @@ pub struct LiveAudioSelection {
     preference: AudioPreference,
     /// The PID the current PMT's native selection kept, if any.
     selected: Option<u16>,
+    /// Selected ADTS PID when every elementary stream in the source PMT is audio.
+    adts_access_pid: Option<u16>,
     /// PAT/PMT evidence that disables native selection (several programs, unsupported PSI).
     /// Kept apart from the stricter normalization `layout`, which other packets (scrambling,
     /// reserved PMT PIDs) can mark unsupported without telling native selection anything.
@@ -481,6 +483,23 @@ impl LiveAudioSelection {
         self.pcr
     }
 
+    /// A clean MPEG audio PES start on the selected ADTS PID of a confirmed audio-only program.
+    pub fn is_adts_access_point(&self, packet: &[u8; N]) -> bool {
+        let Some(pid) = self.adts_access_pid else {
+            return false;
+        };
+        if packet[0] != 0x47
+            || packet[1] & 0xc0 != 0x40
+            || packet[3] & 0xc0 != 0
+            || ts_pid(packet) != pid
+        {
+            return false;
+        }
+        ts_payload_offset(packet)
+            .and_then(|offset| packet.get(offset..offset + 4))
+            .is_some_and(|prefix| matches!(prefix, [0, 0, 1, 0xc0..=0xdf]))
+    }
+
     pub fn tables(&self) -> impl Iterator<Item = &[u8; N]> {
         self.pat.iter().chain(self.pmt.iter())
     }
@@ -494,6 +513,7 @@ impl LiveAudioSelection {
         self.effective = None;
         self.rewrite = false;
         self.selected = None;
+        self.adts_access_pid = None;
         changed
     }
 
@@ -671,6 +691,17 @@ impl LiveAudioSelection {
             self.decide_layout(s, &entries)
         };
         let selected = native_selection(&entries, s, self.preference);
+        // Unknown stream types may carry video. Only enable audio access when the source
+        // PMT positively identifies every elementary stream as audio.
+        self.adts_access_pid = selected.filter(|&pid| {
+            !conflicting
+                && (0x20..0x1fff).contains(&pid)
+                && pid != ts_pid(packet)
+                && entries.iter().all(|entry| entry.3.is_some())
+                && entries
+                    .iter()
+                    .any(|entry| entry.2 == pid && entry.3 == Some(AudioCodec::AdtsAac))
+        });
         let removed: Vec<_> = entries
             .iter()
             .filter(|e| selected.is_some() && e.3.is_some() && Some(e.2) != selected)

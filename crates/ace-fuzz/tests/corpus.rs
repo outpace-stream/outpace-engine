@@ -31,6 +31,8 @@ fn replay_committed_synthetic_inputs() {
 
 #[test]
 fn positive_controls_reach_accepted_paths() {
+    use ace_media::audio::LiveAudioSelection;
+    use ace_media::mpegts::TS_PACKET_LEN;
     use ace_wire::bencode::Bencode;
     use ace_wire::message::PeerMessage;
     let metadata = include_bytes!("../corpus/metadata/single-piece");
@@ -52,4 +54,12 @@ fn positive_controls_reach_accepted_paths() {
     let ts = include_bytes!("../corpus/media_resync/aligned-packets");
     let output = ace_media::mpegts::TsResync::new().push(ts);
     assert!(!output.is_empty() && ace_media::mpegts::is_aligned(&output));
+    let mut audio = LiveAudioSelection::default();
+    let aac_ts = include_bytes!("../corpus/media_resync/aac-only");
+    assert!(aac_ts.as_chunks::<TS_PACKET_LEN>().0.iter().any(|&packet| {
+        audio
+            .observe(packet)
+            .packet
+            .is_some_and(|packet| audio.is_adts_access_point(&packet))
+    }));
 }

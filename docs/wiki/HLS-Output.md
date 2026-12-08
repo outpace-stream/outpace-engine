@@ -23,12 +23,12 @@ that is being shut down still counts until it has stopped.
 ## How segments are made
 
 - Segments target `OUTPACE_HLS_SEGMENT_DURATION_MS` (default 5 seconds) on the stream's own
-  clock, and cut on the **next keyframe** after that. H.264 and HEVC keyframes are detected.
-  Segments are therefore usually a little longer than the target, and each one starts where a
-  player can begin decoding.
+  clock. Video streams open at a video access point and normally cut on the next keyframe
+  after the target. Native HLS also plays AAC-only swarms with ADTS audio and recurring PAT,
+  PMT and PCR. Those segments open and normally cut at AAC PES boundaries.
 - A segment can never exceed `OUTPACE_HLS_SEGMENT_PACKETS` 188-byte packets (default 65536,
-  about 12.3 MB). This is a memory safety limit. A stream that hits it gets a forced cut that
-  doesn't start on a keyframe. Raise the limit only for very high bitrates, such as 4K HEVC.
+  about 12.3 MB). This is a memory safety limit. A forced cut can start a continuation between
+  access points. Raise the limit only for very high bitrates, such as 4K HEVC.
 - Streams without usable timing are cut by packet count instead.
 - The playlist keeps the last `OUTPACE_HLS_WINDOW_SEGMENTS` (default 8) segments. Older segments
   return `404`. Worst-case memory per packager is about (window + 1) × the segment ceiling. Each
