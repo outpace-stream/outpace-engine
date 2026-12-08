@@ -216,6 +216,22 @@ impl Swarm {
             .to_vec()
     }
 
+    /// Bytes of `peer`'s late copy that the pool did not publish again.
+    async fn late_copy_rejected(&mut self, peer: usize, piece: &SignedPiece) -> u64 {
+        let first = piece.authentic_chunk(0);
+        let second = piece.authentic_chunk(1);
+        let bytes = (first.len() + second.len()) as u64;
+        self.send(peer, 0, first);
+        self.send(peer, 1, second);
+        match tokio::time::timeout(Duration::from_millis(200), self.rx.recv()).await {
+            Err(_) | Ok(None) => bytes,
+            Ok(Some(output)) => panic!(
+                "late blocks were published again ({} bytes)",
+                output.bytes.len()
+            ),
+        }
+    }
+
     fn signature_rejects(&self) -> usize {
         self.observer
             .snapshot()
@@ -243,7 +259,7 @@ impl Swarm {
     }
 
     /// Assemble piece 7 from two peers: the first assigned peer sends a corrupt chunk 0
-    /// and goes silent, then the request-timeout retry on the other peer completes the
+    /// and goes silent, then the backup request on the other peer completes the
     /// piece with chunk 1. Returns the peer the solo refetch was assigned to.
     async fn mixed_source_reject(&mut self, piece: &SignedPiece) -> usize {
         let first = self.next_request().await;
@@ -316,10 +332,20 @@ async fn single_source_bad_piece_disconnects_and_avoids_that_peer() {
 }
 
 #[tokio::test]
-async fn mixed_source_bad_piece_penalises_nobody() {
+async fn mixed_source_bad_piece_from_an_idle_hedge_penalises_nobody() {
     let piece = SignedPiece::new();
-    let mut swarm = Swarm::start(&piece, 2, policy()).await;
-    let owner = swarm.mixed_source_reject(&piece).await;
+    let policy = LiveRecoveryConfig {
+        request_timeout_ms: 1500,
+        request_check_interval_ms: 1500,
+        ..policy()
+    };
+    let mut swarm = Swarm::start(&piece, 2, policy).await;
+    let owner = tokio::time::timeout(
+        Duration::from_millis(1250),
+        swarm.mixed_source_reject(&piece),
+    )
+    .await
+    .expect("the idle pool must hedge before its regular request check");
     swarm.send(owner, 0, piece.authentic_chunk(0));
     swarm.send(owner, 1, piece.authentic_chunk(1));
     assert_eq!(swarm.output().await, piece.payload[..564]);
@@ -412,4 +438,110 @@ async fn departing_former_owner_leaves_the_solo_piece_with_its_new_owner() {
     assert_eq!(swarm.signature_rejects(), 1);
     let (_, closed) = swarm.finish().await;
     assert!(closed.is_empty(), "no peer is disconnected: {closed:?}");
+}
+
+/// One slow owner, and a second peer that can answer the cursor. The pool's own
+/// half-timeout wake issues the backup. Deadlines use `std::time::Instant`, so this
+/// runs on the wall clock: a paused Tokio timer would fire while that instant still
+/// showed the request as younger than 750 ms.
+#[tokio::test]
+#[ignore = "wall-clock pool measurement of the cursor hedge; run explicitly in release mode"]
+async fn live_cursor_hedge_measurement() {
+    const ROUNDS: u64 = 4;
+    const SLOW_ANSWER_MS: u64 = 1_400;
+    const FAST_ANSWER_MS: u64 = 50;
+    const STARTUP_MS: u64 = 30_000;
+    const PIECE_MEDIA_MS: u64 = 500;
+    let without = measure_actor_gap(false, ROUNDS, SLOW_ANSWER_MS, FAST_ANSWER_MS).await;
+    let with = measure_actor_gap(true, ROUNDS, SLOW_ANSWER_MS, FAST_ANSWER_MS).await;
+    let without_model = modeled_playback_gap(without.output_gap_ms, STARTUP_MS, PIECE_MEDIA_MS);
+    let with_model = modeled_playback_gap(with.output_gap_ms, STARTUP_MS, PIECE_MEDIA_MS);
+    println!(
+        "hedge=false rounds={ROUNDS} slow_answer_ms={SLOW_ANSWER_MS} measured_output_gap_ms={} duplicate_payload_bytes={} startup_ms={STARTUP_MS} modeled_playback_gap_ms={without_model}",
+        without.output_gap_ms, without.duplicate_bytes
+    );
+    println!(
+        "hedge=true rounds={ROUNDS} slow_answer_ms={SLOW_ANSWER_MS} fast_answer_ms={FAST_ANSWER_MS} measured_backup_request_ms={} measured_output_gap_ms={} duplicate_payload_bytes={} startup_ms={STARTUP_MS} modeled_playback_gap_ms={with_model}",
+        with.backup_request_ms, with.output_gap_ms, with.duplicate_bytes
+    );
+}
+
+struct ActorGap {
+    backup_request_ms: u64,
+    output_gap_ms: u64,
+    duplicate_bytes: u64,
+}
+
+async fn measure_actor_gap(
+    hedge: bool,
+    rounds: u64,
+    slow_answer_ms: u64,
+    fast_answer_ms: u64,
+) -> ActorGap {
+    let piece = SignedPiece::new();
+    let policy = LiveRecoveryConfig {
+        max_active_upstreams: if hedge { 2 } else { 1 },
+        max_piece_advance: 1,
+        request_timeout_ms: 1500,
+        request_check_interval_ms: 1500,
+        ..default_live_recovery()
+    };
+    let mut backup_request_ms = 0;
+    let mut output_gap_ms = 0;
+    let mut duplicate_bytes = 0;
+    for _ in 0..rounds {
+        let mut swarm = Swarm::start(&piece, if hedge { 2 } else { 1 }, policy).await;
+        let owner = swarm.next_request().await;
+        let started = Instant::now();
+        let answer = if hedge {
+            let backup = swarm.next_request().await;
+            assert_ne!(backup, owner, "the idle pool must ask the other peer");
+            let waited = started.elapsed().as_millis() as u64;
+            assert!(
+                (700..1_000).contains(&waited),
+                "backup request was not the half-timeout wake: {waited} ms"
+            );
+            backup_request_ms = backup_request_ms.max(waited);
+            tokio::time::sleep(Duration::from_millis(fast_answer_ms)).await;
+            backup
+        } else {
+            tokio::time::sleep(Duration::from_millis(slow_answer_ms)).await;
+            owner
+        };
+        swarm.send(answer, 0, piece.authentic_chunk(0));
+        swarm.send(answer, 1, piece.authentic_chunk(1));
+        let _ = swarm.output().await;
+        let gap = started.elapsed().as_millis() as u64;
+        if hedge {
+            assert!(
+                (700..1_100).contains(&gap),
+                "hedged output gap was not the measured wake plus the fast answer: {gap} ms"
+            );
+            duplicate_bytes += swarm.late_copy_rejected(owner, &piece).await;
+        } else {
+            assert!(
+                (slow_answer_ms..1_600).contains(&gap),
+                "single-owner output gap was not the slow answer: {gap} ms"
+            );
+        }
+        output_gap_ms = output_gap_ms.max(gap);
+        swarm.finish().await;
+    }
+    ActorGap {
+        backup_request_ms,
+        output_gap_ms,
+        duplicate_bytes,
+    }
+}
+
+/// Replays one measured output gap for 100 rounds against a 30 s buffer that gains
+/// one second of media per round. The gap itself is the actor measurement above.
+fn modeled_playback_gap(gap_ms: u64, startup_ms: u64, piece_media_ms: u64) -> u64 {
+    let mut buffer_ms = startup_ms;
+    let mut playback_gap_ms = 0;
+    for _ in 0..100 {
+        playback_gap_ms += gap_ms.saturating_sub(buffer_ms);
+        buffer_ms = buffer_ms.saturating_sub(gap_ms) + 2 * piece_media_ms;
+    }
+    playback_gap_ms
 }

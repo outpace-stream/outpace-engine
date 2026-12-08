@@ -247,9 +247,9 @@ have been tuned against real swarms.
 
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
-| `OUTPACE_REQUEST_TIMEOUT_MS`<br>`stream.recovery.request_timeout_ms` | `1500` | ms, at least 1, below the stale timeout | all | How long to wait for one piece before asking another peer. Raising it turns a short hiccup into a visible gap. |
+| `OUTPACE_REQUEST_TIMEOUT_MS`<br>`stream.recovery.request_timeout_ms` | `1500` | ms, at least 1, below the stale timeout | all | How long to wait before retrying an outstanding piece. The next needed piece can get one backup request at half this timeout. |
 | `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS`<br>`stream.recovery.stale_upstream_timeout_ms` | `12000` | ms, at least 1 | all | No progress from any peer for this long rebuilds the peer pool. Don't lower it much: discovery needs this margin. |
-| `OUTPACE_REQUEST_CHECK_INTERVAL_MS`<br>`stream.recovery.request_check_interval_ms` | `1000` | ms, at least 1, no more than the request timeout | all | How often outstanding requests are checked. |
+| `OUTPACE_REQUEST_CHECK_INTERVAL_MS`<br>`stream.recovery.request_check_interval_ms` | `1000` | ms, at least 1, no more than the request timeout | all | How often to wake an idle pool to check outstanding requests. The pool also wakes for the next piece’s backup deadline. |
 | `OUTPACE_MAX_ACTIVE_UPSTREAMS`<br>`stream.recovery.max_active_upstreams` | `4` | 1–256 | all | Peers one stream downloads from at the same time. From v1.5.0, a full pool can probe a candidate while keeping its current peers. A candidate that can serve the next piece, advertises a fresher window and has unchoked Outpace can replace a lagging upstream. See [stalls and gaps](Troubleshooting#stalls-and-gaps-during-playback). |
 | `OUTPACE_MAX_PARALLEL_CONNECT`<br>`stream.recovery.max_parallel_connect` | `12` | 1–1024 | all | Transport slots used to find upstreams, including pending dials and connections awaiting admission. A full-pool probe uses one of these slots. |
 | `OUTPACE_MAX_PIECE_ADVANCE`<br>`stream.recovery.max_piece_advance` | `256` | 1–16384 | all | Pieces scheduled in one forward step. |
