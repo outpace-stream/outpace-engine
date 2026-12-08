@@ -3100,3 +3100,80 @@ async fn pool_panic_joins_real_peer_before_propagating() {
     assert_eq!(active_at_panic, 0, "pool panic bypassed owned peer cleanup");
     assert_eq!(probe.active.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn full_failed_discovery_table_dials_a_later_healthy_endpoint() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(healthy) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut session = PeerSession::new(stream);
+        session.accept_handshake([0; 20], |_| true).await.unwrap();
+        session
+            .send_extended_handshake(&OutgoingExtendedHandshake {
+                ace_metadata_version: 1,
+                ut_metadata_id: 2,
+                mi: Some(live_pos(7, 8)),
+                node: NodeFields::default(),
+                peer_ip: None,
+                metadata_size: None,
+            })
+            .await
+            .unwrap();
+        while session.read_message().await.is_ok() {}
+    });
+    let mut candidates = SessionCandidates::default();
+    let failed_at = Instant::now();
+    // Keep the failures ineligible for the whole dial. `attempting` extends retry
+    // without turning the entry into an explicit cooldown or a signature rejection.
+    let hold = failed_at + Duration::from_secs(3600);
+    for index in 0..super::reconnect::MAX_CANDIDATES {
+        let failed = SocketAddrV4::new(
+            std::net::Ipv4Addr::new(10, 1, (index >> 8) as u8, index as u8),
+            6881,
+        );
+        candidates.learn(failed, CandidateKind::Discovered);
+        candidates.failed(failed, failed_at);
+        candidates.attempting(failed, hold);
+    }
+    assert_eq!(candidates.all().len(), super::reconnect::MAX_CANDIDATES);
+    assert!(candidates.eligible(Instant::now()).is_empty());
+
+    let discovery = completed_discovery(move |_| async move { vec![healthy] });
+    let mut discovery = Some(DiscoveryRun::start(&discovery, DiscoveryOptions::default()));
+    let returned =
+        tokio::time::timeout(Duration::from_secs(1), next_discovery_peer(&mut discovery))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(returned, healthy);
+    candidates.learn(returned, CandidateKind::Discovered);
+    assert_eq!(candidates.all().len(), super::reconnect::MAX_CANDIDATES);
+    assert_eq!(candidates.eligible(Instant::now()), vec![healthy]);
+
+    let pool = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_pool(
+            [0; 20],
+            &mut candidates,
+            LiveRecoveryConfig {
+                max_parallel_connect: 1,
+                ..default_live_recovery()
+            },
+            &mut discovery,
+            None,
+        ),
+    )
+    .await
+    .expect("healthy endpoint must be dialed from a full failed table");
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool[0].addr, healthy);
+    assert_eq!(candidates.all().len(), super::reconnect::MAX_CANDIDATES);
+    drop(pool);
+    if let Some(mut run) = discovery.take() {
+        run.shutdown().await;
+    }
+    server.await.unwrap();
+}
