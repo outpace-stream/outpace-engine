@@ -408,19 +408,29 @@ async fn assemble_piece<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<Bytes, Failure> {
     let len = info.piece_size(piece) as usize;
     let mut buffer = PieceBuffer::new(len);
+    // `sent` is the high water of bytes ever requested. `next` is the cursor
+    // the pipeline fills from. A choke rewinds `next` over blocks the peer
+    // dropped; `sent` stays put so a late block from before the choke is kept.
     let mut sent = 0usize;
+    let mut next = 0usize;
     let mut outstanding = Vec::<(usize, usize)>::with_capacity(REQUESTS);
     let mut deadline = Instant::now() + timeouts.block_progress;
     loop {
         let unchoked = state.lock().unwrap().unchoked;
         if unchoked {
-            while outstanding.len() < REQUESTS && sent < len {
-                let length = (info.chunk_length as usize).min(len - sent);
+            while outstanding.len() < REQUESTS && next < len {
+                let length = (info.chunk_length as usize).min(len - next);
+                // Only the post-choke refill walks backward. The steady-state
+                // cursor never sits behind `sent`, so this is a single compare.
+                if next < sent && length > 0 && buffer.covers(next, next + length) {
+                    next += length;
+                    continue;
+                }
                 write(
                     session,
                     &PeerMessage::Request {
                         index: piece as u32,
-                        begin: sent as u32,
+                        begin: next as u32,
                         length: length as u32,
                     },
                     timeouts
@@ -428,8 +438,9 @@ async fn assemble_piece<S: AsyncRead + AsyncWrite + Unpin>(
                         .min(deadline.saturating_duration_since(Instant::now())),
                 )
                 .await?;
-                outstanding.push((sent, sent + length));
-                sent += length;
+                outstanding.push((next, next + length));
+                next += length;
+                sent = sent.max(next);
             }
         }
         let message = tokio::time::timeout_at(deadline, session.read_message())
@@ -459,6 +470,19 @@ async fn assemble_piece<S: AsyncRead + AsyncWrite + Unpin>(
                 if progress {
                     deadline = Instant::now() + timeouts.block_progress;
                 }
+            }
+            // Standard peers discard queued requests on choke. Drop the
+            // unreceived range and rewind so the following unchoke sends it again.
+            PeerMessage::Choke => {
+                state
+                    .lock()
+                    .unwrap()
+                    .control(&message, info.piece_count())?;
+                outstanding.retain(|&(start, end)| !buffer.covers(start, end));
+                if let Some(&(start, _)) = outstanding.first() {
+                    next = start;
+                }
+                outstanding.clear();
             }
             _ => state
                 .lock()
