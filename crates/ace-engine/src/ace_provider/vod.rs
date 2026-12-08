@@ -207,6 +207,9 @@ impl VodContent for AceVodContent {
                 prefix.len(),
                 peers.len()
             );
+            // An empty first search is not a failed cached list. The next range
+            // read tries again. Rediscovery below runs only after a nonempty list
+            // was unable to supply a piece.
             if peers.is_empty() {
                 return Err(ProviderError::NoPeers("no VOD peers discovered".into()));
             }

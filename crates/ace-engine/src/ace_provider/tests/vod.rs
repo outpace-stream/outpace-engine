@@ -621,6 +621,47 @@ async fn open_range_rediscovers_when_cached_seeder_goes_away() {
 }
 
 #[tokio::test]
+async fn empty_swarm_discovers_once_for_one_range() {
+    let (_content, info) = make_vod_content(16, 16, 32);
+    let registry = SeedRegistry::new();
+    let store = registry.lease_store(info.infohash, || PieceStore::new(16, 16, 128));
+    let vod = AceVodContent {
+        peer_policy: Default::default(),
+        info: Arc::new(info),
+        bootstrap_peers: Vec::new(),
+        announce_peer_port: tokio::sync::watch::channel(None).1,
+        store,
+        peers: Arc::new(tokio::sync::Mutex::new(None)),
+        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        no_space: Default::default(),
+        file_preflight: None,
+    };
+    let discoveries = Arc::new(AtomicU64::new(0));
+    let counted = discoveries.clone();
+    let discover = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Vec::<SocketAddrV4>::new()
+    });
+
+    let opened = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::super::vod::VOD_DISCOVERY.scope(discover, vod.open_range(0, 15)),
+    )
+    .await
+    .expect("an empty swarm must not wait on a second discovery");
+    match opened {
+        Err(ProviderError::NoPeers(_)) => {}
+        Err(error) => panic!("unexpected error: {error:?}"),
+        Ok(_) => panic!("an empty swarm has no peers for the range"),
+    }
+    assert_eq!(
+        discoveries.load(Ordering::SeqCst),
+        1,
+        "an empty first discovery is retried on the next range, not inside this one"
+    );
+}
+
+#[tokio::test]
 async fn cancelling_multi_peer_range_is_followed_by_correct_overlapping_range() {
     let (content, info) = make_vod_content(16, 16, 32);
     let mut seeders = vec![
