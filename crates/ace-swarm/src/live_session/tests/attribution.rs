@@ -243,7 +243,7 @@ impl Swarm {
     }
 
     /// Assemble piece 7 from two peers: the first assigned peer sends a corrupt chunk 0
-    /// and goes silent, then the request-timeout retry on the other peer completes the
+    /// and goes silent, then the backup request on the other peer completes the
     /// piece with chunk 1. Returns the peer the solo refetch was assigned to.
     async fn mixed_source_reject(&mut self, piece: &SignedPiece) -> usize {
         let first = self.next_request().await;
@@ -316,10 +316,20 @@ async fn single_source_bad_piece_disconnects_and_avoids_that_peer() {
 }
 
 #[tokio::test]
-async fn mixed_source_bad_piece_penalises_nobody() {
+async fn mixed_source_bad_piece_from_an_idle_hedge_penalises_nobody() {
     let piece = SignedPiece::new();
-    let mut swarm = Swarm::start(&piece, 2, policy()).await;
-    let owner = swarm.mixed_source_reject(&piece).await;
+    let policy = LiveRecoveryConfig {
+        request_timeout_ms: 1500,
+        request_check_interval_ms: 1500,
+        ..policy()
+    };
+    let mut swarm = Swarm::start(&piece, 2, policy).await;
+    let owner = tokio::time::timeout(
+        Duration::from_millis(1250),
+        swarm.mixed_source_reject(&piece),
+    )
+    .await
+    .expect("the idle pool must hedge before its regular request check");
     swarm.send(owner, 0, piece.authentic_chunk(0));
     swarm.send(owner, 1, piece.authentic_chunk(1));
     assert_eq!(swarm.output().await, piece.payload[..564]);

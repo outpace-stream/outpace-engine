@@ -607,7 +607,57 @@ pub(super) fn take_ready_with_stats(
     ready
 }
 
-/// Periodic self-heal for the request pipeline (runs on each pool loop tick): re-requeue any
+/// Spend one spare request slot on the cursor without restarting its timeout.
+fn hedge_cursor_request(
+    peers: &BTreeMap<u64, PeerRuntime>,
+    continuity: &mut Continuity,
+    chunks_per_piece: u16,
+    now: EffectiveInstant,
+) {
+    if peers.len() < 2 {
+        return;
+    }
+    let Some((piece, started)) = continuity.cursor_hedge_request() else {
+        return;
+    };
+    let elapsed = now.duration_since(started);
+    let timeout = continuity.live_recovery.request_timeout();
+    if elapsed < timeout / 2 || elapsed >= timeout {
+        return;
+    }
+    let Some(id) = continuity.active_peers.backup_peer(
+        piece,
+        &continuity.scheduler,
+        continuity.request_head(),
+        |id| {
+            peers
+                .get(&id)
+                .is_some_and(|peer| !peer.commands.is_closed() && peer.commands.capacity() > 0)
+        },
+    ) else {
+        return;
+    };
+    if !continuity
+        .active_peers
+        .claim(id, piece, &mut continuity.scheduler)
+    {
+        return;
+    }
+    if peers[&id]
+        .commands
+        .try_send(PeerCommand::RequestPiece {
+            piece,
+            chunks_per_piece,
+        })
+        .is_ok()
+    {
+        continuity.hedged_cursor = Some(piece);
+    } else {
+        continuity.active_peers.cancel_assignment(id, piece);
+    }
+}
+
+/// Periodic self-heal for the request pipeline (runs on each pool loop tick): requeue any
 /// piece outstanding past the configured request timeout and skip a piece evicted from every
 /// upstream window, then re-issue requests. A timed-out piece is only requeued in the *scheduler* (its
 /// original peer keeps the in-flight slot), so [`ActivePeers::assign`] steers the retry to a
@@ -624,20 +674,22 @@ pub(super) async fn retransmit_stalled_requests(
         return Vec::new();
     }
     let mut changed = false;
+    let now = continuity.output_clock.now(now);
     let head = continuity.head;
-    if let Some(target) = continuity.skip_far_behind_live(continuity.output_clock.now(now)) {
+    if let Some(target) = continuity.skip_far_behind_live(now) {
         crate::alog!(
             "[ace] cursor fell too far behind live edge {head}; re-syncing forward to piece {target}"
         );
         changed = true;
     }
-    if let Some(floor) = continuity.skip_evicted_gap(continuity.output_clock.now(now)) {
+    if let Some(floor) = continuity.skip_evicted_gap(now) {
         crate::alog!(
             "[ace] next needed piece evicted from all upstream windows; skipping ahead to {floor}"
         );
         changed = true;
     }
-    let timed_out = continuity.timed_out_requests(continuity.output_clock.now(now));
+    hedge_cursor_request(peers, continuity, chunks_per_piece, now);
+    let timed_out = continuity.timed_out_requests(now);
     if !timed_out.is_empty() {
         let request_timeout = continuity.live_recovery.request_timeout();
         crate::alog!(
@@ -654,7 +706,7 @@ pub(super) async fn retransmit_stalled_requests(
         }
         changed = true;
     }
-    let silent = continuity.release_silent_solo(continuity.output_clock.now(now));
+    let silent = continuity.release_silent_solo(now);
     if !silent.is_empty() {
         crate::alog!(
             "[ace] handing over {} solo piece(s) whose peer stayed silent > {:?} (from {})",
@@ -752,6 +804,12 @@ pub(super) fn retire_peer_runtime(
             && !continuity.solo.owned_by(piece, peer_id, peer.addr)
         {
             continue;
+        }
+        if continuity.hedged_cursor == Some(piece) {
+            if continuity.active_peers.piece_in_flight(piece) {
+                continue;
+            }
+            continuity.requested_at.remove(&piece);
         }
         continuity.scheduler.on_drop(piece);
     }

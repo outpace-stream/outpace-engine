@@ -2540,6 +2540,172 @@ fn test_pool_peer(addr: SocketAddrV4) -> (PeerRuntime, mpsc::Receiver<PeerComman
 }
 
 #[tokio::test]
+async fn half_timeout_hedges_only_the_cursor_and_never_a_solo_owner() {
+    let policy = LiveRecoveryConfig {
+        max_piece_advance: 4,
+        ..default_live_recovery()
+    };
+    for departed in [Some(1), Some(2), None] {
+        let solo = departed.is_none();
+        let (mut c, _) = Continuity::fresh(&info(), 7, 9, 2, policy);
+        let (mut peers, mut commands) = (BTreeMap::new(), Vec::new());
+        for (id, edge) in [(1, 7), (2, 8), (3, 9)] {
+            let addr = SocketAddrV4::new([127, 0, 0, 1].into(), id as u16);
+            let (peer, rx) = test_pool_peer(addr);
+            peers.insert(id, peer);
+            commands.push(rx);
+            c.register_active_peer(id, addr, live_pos(7, edge));
+            c.set_peer_unchoked(id, true);
+        }
+        if solo {
+            assert!(c.solo.mark(7));
+        }
+        advance_pool_requests(&mut peers, &mut c, 32).await;
+        // Equal spare capacity gives each earlier piece to the narrower window.
+        for (piece, rx) in (7..=9).zip(&mut commands) {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(PeerCommand::RequestPiece { piece: got, .. }) if got == piece
+            ));
+        }
+        let started = c.requested_at[&7];
+        for elapsed in [749, 750, 751] {
+            let now = (started + Duration::from_millis(elapsed)).0;
+            retransmit_stalled_requests(&mut peers, &mut c, 32, now).await;
+            if elapsed == 750 && !solo {
+                assert!(matches!(
+                    commands[1].try_recv(),
+                    Ok(PeerCommand::RequestPiece { piece: 7, .. })
+                ));
+            }
+            assert!(commands.iter_mut().all(|rx| rx.try_recv().is_err()));
+        }
+        assert_eq!(c.requested_at[&7], started);
+        assert_eq!(c.active_peers.in_flight_peers(7), if solo { 1 } else { 2 });
+        if let Some(departed) = departed {
+            // Keep the surviving owner's request and deadline in either loss order.
+            assert!(retire_peer_runtime(departed, &mut peers, &mut c).is_some());
+            assert!(matches!(
+                commands[departed as usize - 1].try_recv(),
+                Ok(PeerCommand::Stop)
+            ));
+            advance_pool_requests(&mut peers, &mut c, 32).await;
+            retransmit_stalled_requests(
+                &mut peers,
+                &mut c,
+                32,
+                (started + Duration::from_millis(1499)).0,
+            )
+            .await;
+            if departed == 2 {
+                // The backup also owned piece 8, which does need a new request.
+                assert!(matches!(
+                    commands[2].try_recv(),
+                    Ok(PeerCommand::RequestPiece { piece: 8, .. })
+                ));
+            }
+            assert!(commands.iter_mut().all(|rx| rx.try_recv().is_err()));
+            assert_eq!(c.active_peers.in_flight_peers(7), 1);
+            assert!(c.active_peers.has_in_flight(3 - departed, 7));
+            assert_eq!(c.requested_at[&7], started);
+        }
+        shutdown_peer_runtimes(&mut peers).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "bounded synthetic slow upstream comparison; run explicitly in release mode"]
+async fn live_cursor_hedge_measurement() {
+    measure_cursor_output(false).await;
+    measure_cursor_output(true).await;
+}
+
+async fn measure_cursor_output(hedge: bool) {
+    const ROUNDS: u64 = 100;
+    const CHUNK: usize = 16 * 1024;
+    const STARTUP_MS: u64 = 30_000;
+    const PIECE_MEDIA_MS: u64 = 500;
+    let stream = StreamInfo {
+        piece_length: (2 * CHUNK) as u64,
+        chunk_length: CHUNK as u64,
+        ..info()
+    };
+    let policy = default_live_recovery();
+    let (mut c, _) = Continuity::fresh(&stream, 0, 1, 1, policy);
+    let slow = "127.0.0.1:1".parse().unwrap();
+    let fast = "127.0.0.2:1".parse().unwrap();
+    let (slow_peer, mut slow_commands) = test_pool_peer(slow);
+    let (fast_peer, mut fast_commands) = test_pool_peer(fast);
+    let mut peers = BTreeMap::from([(1, slow_peer), (2, fast_peer)]);
+    c.register_active_peer(1, slow, live_pos(0, 0));
+    c.register_active_peer(2, fast, live_pos(0, 1));
+    c.set_peer_unchoked(1, true);
+    c.set_peer_unchoked(2, true);
+    let payload = vec![0x47; CHUNK];
+    let deliver = |c: &mut Continuity, piece| {
+        let mut duplicate_bytes = 0;
+        for chunk in 0..2 {
+            let outcome = c
+                .reasm
+                .add_live_chunk(piece, chunk, CHUNK as u64, [0; 8], &payload)
+                .unwrap();
+            if outcome.contributed {
+                c.note_chunk(piece, chunk, 2);
+            } else {
+                duplicate_bytes += CHUNK;
+            }
+        }
+        duplicate_bytes
+    };
+    let mut buffer_ms = STARTUP_MS;
+    let mut playback_gap_ms = 0;
+    let mut longest_output_gap_ms = 0;
+    let mut duplicate_bytes = 0;
+    for next in (0..2 * ROUNDS).step_by(2) {
+        c.head = next + 1;
+        c.update_peer_window(1, next, next);
+        c.update_peer_window(2, next, next + 1);
+        advance_pool_requests(&mut peers, &mut c, 2).await;
+        assert!(matches!(slow_commands.try_recv(),
+            Ok(PeerCommand::RequestPiece { piece, .. }) if piece == next));
+        assert!(matches!(fast_commands.try_recv(),
+            Ok(PeerCommand::RequestPiece { piece, .. }) if piece == next + 1));
+
+        // Each round begins just after the previous burst of contiguous output. The
+        // wider peer delivers the later piece in 50 ms, while the narrow peer needs
+        // 1400 ms. A second request, if issued at 750 ms, takes 50 ms to answer.
+        assert_eq!(deliver(&mut c, next + 1), 0);
+        assert!(c.reasm.take_ready_piece().is_none());
+        let gap_ms: u64 = if hedge {
+            let tick = (c.requested_at[&next] + Duration::from_millis(750)).0;
+            retransmit_stalled_requests(&mut peers, &mut c, 2, tick).await;
+            assert!(matches!(fast_commands.try_recv(),
+                Ok(PeerCommand::RequestPiece { piece, .. }) if piece == next));
+            assert_eq!(deliver(&mut c, next), 0);
+            duplicate_bytes += deliver(&mut c, next);
+            800
+        } else {
+            // The full-timeout scheduler receives the piece before it can retry.
+            assert_eq!(deliver(&mut c, next), 0);
+            1400
+        };
+        assert_eq!(c.reasm.take_ready_piece().unwrap().index, next);
+        assert_eq!(c.reasm.take_ready_piece().unwrap().index, next + 1);
+        assert!(c.reasm.take_ready_piece().is_none());
+        assert!(slow_commands.try_recv().is_err() && fast_commands.try_recv().is_err());
+
+        // A paced consumer starts with 30 seconds available and gains 1 second per burst.
+        playback_gap_ms += gap_ms.saturating_sub(buffer_ms);
+        buffer_ms = buffer_ms.saturating_sub(gap_ms) + 2 * PIECE_MEDIA_MS;
+        longest_output_gap_ms = longest_output_gap_ms.max(gap_ms);
+    }
+    shutdown_peer_runtimes(&mut peers).await;
+    println!(
+        "hedge={hedge} rounds={ROUNDS} startup_ms={STARTUP_MS} longest_contiguous_output_gap_ms={longest_output_gap_ms} modeled_playback_gap_ms={playback_gap_ms} duplicate_payload_bytes={duplicate_bytes}"
+    );
+}
+
+#[tokio::test]
 async fn timed_out_piece_retries_when_all_peer_slots_are_full() {
     let policy = LiveRecoveryConfig {
         max_piece_advance: 1,
