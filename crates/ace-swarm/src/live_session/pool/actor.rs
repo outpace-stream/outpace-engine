@@ -2,6 +2,8 @@ use super::*;
 #[cfg(test)]
 mod activation_tests;
 #[cfg(test)]
+mod choke_tests;
+#[cfg(test)]
 mod delivery_tests;
 #[cfg(test)]
 mod drain_tests;
@@ -1016,7 +1018,24 @@ impl PoolActor<'_> {
                 made_activity = true;
             }
             PeerMessage::Choke => {
+                // Queued requests are dropped. Free pieces this peer alone held so
+                // another unchoked peer can fetch them now, not at the request
+                // timeout (#764). A #561 solo piece stays reserved for its owner.
                 self.continuity.set_peer_unchoked(peer_id, false);
+                if self.continuity.release_choked_requests(peer_id, addr) {
+                    crate::alog!(
+                        "[ace] {addr}: CHOKE -> rescheduling in-flight pieces from {}",
+                        self.continuity.reasm.next_needed(),
+                        addr = self.seed.peer_policy.log_endpoint(addr)
+                    );
+                    let newly_lost = advance_pool_requests(
+                        &mut self.peers,
+                        self.continuity,
+                        self.chunks_per_piece,
+                    )
+                    .await;
+                    record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
+                }
             }
             PeerMessage::Have(p) => {
                 let old_head = self.continuity.request_head();

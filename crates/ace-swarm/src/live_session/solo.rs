@@ -135,6 +135,14 @@ impl SoloPieces {
             .is_some_and(|owner| owner.is_some_and(|owner| owner.is(peer_id, addr)))
     }
 
+    /// Owned pieces and the peer id that must deliver every remaining chunk.
+    pub(super) fn owned_peers(&self) -> Vec<(u64, u64)> {
+        self.pieces
+            .iter()
+            .filter_map(|(piece, owner)| owner.as_ref().map(|owner| (*piece, owner.peer_id)))
+            .collect()
+    }
+
     /// The piece verified: it leaves solo mode.
     pub(super) fn complete(&mut self, piece: u64) {
         self.pieces.retain(|(p, _)| *p != piece);
