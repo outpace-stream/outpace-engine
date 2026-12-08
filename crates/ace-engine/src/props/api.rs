@@ -546,6 +546,7 @@ fn meta_json(prop: &Prop, default: &(JsonValue, Option<&'static str>)) -> JsonVa
         meta.insert("aliases".into(), json!(prop.aliases));
     }
     apply_fields(prop, &mut meta, "reload_unit");
+    meta.insert("applies".into(), super::store::applies(prop).into());
     meta.insert("secret".into(), prop.flags.secret().into());
     meta.insert("local_access".into(), prop.flags.local_access().into());
     // Every property is settable through the API (maintainer decision D2).

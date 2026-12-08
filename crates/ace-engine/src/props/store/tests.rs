@@ -137,6 +137,23 @@ async fn get_json(app: GuardedApp, uri: &str) -> JsonValue {
 }
 
 #[test]
+fn applies_reports_now_for_exactly_the_wired_properties() {
+    let now: Vec<&str> = super::super::PROPS
+        .iter()
+        .filter(|prop| applies(prop) == "now")
+        .map(|prop| prop.path)
+        .collect();
+    let wired: Vec<&str> = WIRED.iter().map(|prop| prop.path).collect();
+    assert_eq!(now.len(), wired.len());
+    for path in &wired {
+        assert!(now.contains(path), "{path} is wired but does not apply now");
+    }
+    for prop in super::super::PROPS {
+        assert!(matches!(applies(prop), "now" | "restart"), "{}", prop.path);
+    }
+}
+
+#[test]
 fn wired_properties_are_live_and_applied() {
     let dir = TestDir::new("props-wired");
     for prop in WIRED {

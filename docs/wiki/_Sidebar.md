@@ -7,6 +7,7 @@
 - [Installation](Installation)
 - [Configuration](Configuration)
 - [Properties](Properties)
+- [Property Reference](Property-Reference)
 - [Environment Variables](Environment-Variables)
 - [Command Line](Command-Line)
 

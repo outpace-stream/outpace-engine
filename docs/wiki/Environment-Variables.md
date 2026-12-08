@@ -8,9 +8,13 @@ change it. See [Command Line](Command-Line) for commands and flags.
 the [config file](Properties#the-config-file) and `--set` can set too. A variable outranks the
 config file and the image defaults file, and `--set` outranks the variable; see
 [where a value comes from](Properties#where-a-value-comes-from). `OUTPACE_CONFIG` and
-`OUTPACE_DEFAULTS_FILE` set no property: they choose those files.
+`OUTPACE_DEFAULTS_FILE` set no property: they choose those files. The
+[Property Reference](Property-Reference) lists every property with its type and default.
 
-Restart the daemon after any change. Booleans accept exactly `1`, `true`, `0` or `false`.
+Restart the daemon after any change to a variable. (edge) The same settings can also be changed
+over HTTP while the daemon runs; a few apply at once and the rest at the next start. See
+[Properties](Properties#changing-properties-over-http) and the
+[Property Reference](Property-Reference). Booleans accept exactly `1`, `true`, `0` or `false`.
 Variables marked "exact `1`" turn on only for the string `1`. **Avail.** says where a variable
 is available: **all** means every release (v1.0.0 and later); **1.1.0**, **1.2.0**, **1.3.0**,
 **1.4.0** and **1.5.0** mean that release and later (also in `edge` and builds from `main`); **edge** means

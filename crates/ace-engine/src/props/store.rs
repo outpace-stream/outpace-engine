@@ -56,6 +56,18 @@ fn is_wired(prop: &Prop) -> bool {
     WIRED.iter().any(|wired| wired.path == prop.path)
 }
 
+/// How a change to `prop` applies in this build, derived from [`WIRED`]: `"now"` for a
+/// property a `PATCH /properties` applies to the running engine, `"restart"` for one whose
+/// change stays pending until the next start. The registry's `apply` class is the planned
+/// behaviour; this is the current one.
+pub fn applies(prop: &Prop) -> &'static str {
+    if is_wired(prop) {
+        "now"
+    } else {
+        "restart"
+    }
+}
+
 /// Copy [`WIRED`] property `prop`'s field from `next` into `effective`. Only a property whose
 /// value changes is copied, so a field the running configuration set without any layer (an
 /// embedder's [`Config`]) is never reset to what the environment parses to.
