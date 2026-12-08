@@ -338,6 +338,7 @@ impl SignedResumePool {
                 peer_count: &Arc::new(AtomicU32::new(0)),
                 reachability: None,
                 discovery_run: &mut None,
+                underfilled_discovery_output: &mut None,
             },
         )
         .await

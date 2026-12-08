@@ -1484,3 +1484,65 @@ async fn underfilled_pool_admits_a_discovered_backup_while_playback_continues() 
 async fn private_underfilled_pool_does_not_search_for_a_backup() {
     underfilled_pool_discovery(true).await;
 }
+
+#[tokio::test]
+async fn rebuilt_underfilled_pool_does_not_search_again_without_new_output() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = v4(listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut session = PeerSession::new(stream);
+                let _ = session.send(&PeerMessage::Unchoke).await;
+                while session.read_message().await.is_ok() {}
+            });
+        }
+    });
+    let (info, seed) = fixture(2);
+    let calls = Arc::new(AtomicU32::new(0));
+    let mut last = None;
+    let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(752, 752, 4096)));
+    for _ in 0..2 {
+        let calls = calls.clone();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut candidates = SessionCandidates::default();
+        let pool = FollowPoolFixture::new(&info, 1, &tx, &seed, &store)
+            .candidates(&mut candidates)
+            .underfilled_discovery_output(&mut last)
+            .discovery(completed_discovery(move |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Vec::new() })
+            }))
+            .run(vec![ConnectedUpstream {
+                session: PeerSession::new(client),
+                addr,
+                window: window(7, 8),
+                unchoked: false,
+                yourip: None,
+                client: Default::default(),
+            }]);
+        tokio::pin!(pool);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                biased;
+                _ = &mut pool => break,
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = rx.recv() => {}
+            }
+        }
+        drop(rx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pool).await;
+    }
+    server.abort();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "a rebuild with no new media must not start another discovery pass"
+    );
+    assert_eq!(last, Some(0));
+}

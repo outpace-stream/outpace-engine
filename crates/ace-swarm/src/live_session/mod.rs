@@ -422,6 +422,7 @@ async fn follow_live_session_inner(
     }
     let mut continuity: Option<Continuity> = None;
     let mut last_sparse_rediscovery_output = 0;
+    let mut last_underfilled_discovery_output = None;
     // One owned discovery attempt can finish while learned candidates are retried.
     // Acquire the leech producer lease once for the whole session. `store` is created here and
     // reused across every reconnect (preserving buffered pieces, exactly like the old idempotent
@@ -594,6 +595,7 @@ async fn follow_live_session_inner(
                 peer_count: &peer_count,
                 reachability: reachability.as_ref(),
                 discovery_run: rediscovery,
+                underfilled_discovery_output: &mut last_underfilled_discovery_output,
             },
         )
         .await;

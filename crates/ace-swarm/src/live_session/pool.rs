@@ -206,6 +206,7 @@ pub(super) struct FollowPoolFixture<'a> {
     candidates: Option<&'a mut SessionCandidates>,
     peer_count: Option<&'a Arc<AtomicU32>>,
     reachability: Option<&'a Arc<ReachabilityMonitor>>,
+    underfilled_discovery_output: Option<&'a mut Option<u64>>,
 }
 
 #[cfg(test)]
@@ -234,6 +235,7 @@ impl<'a> FollowPoolFixture<'a> {
             candidates: None,
             peer_count: None,
             reachability: None,
+            underfilled_discovery_output: None,
         }
     }
 
@@ -292,8 +294,14 @@ impl<'a> FollowPoolFixture<'a> {
         self
     }
 
+    pub(super) fn underfilled_discovery_output(mut self, slot: &'a mut Option<u64>) -> Self {
+        self.underfilled_discovery_output = Some(slot);
+        self
+    }
+
     /// Follows `upstreams` with this fixture's inputs and no discovery run.
-    pub(super) async fn run(self, upstreams: Vec<ConnectedUpstream>) -> FollowEnd {
+    pub(super) async fn run(mut self, upstreams: Vec<ConnectedUpstream>) -> FollowEnd {
+        let mut fallback_underfilled = None;
         let identity = Identity::generate();
         let downloaded = Arc::new(AtomicU64::new(0));
         let uploaded = Arc::new(AtomicU64::new(0));
@@ -321,6 +329,10 @@ impl<'a> FollowPoolFixture<'a> {
                 peer_count: self.peer_count.unwrap_or(&peer_count),
                 reachability: self.reachability,
                 discovery_run: &mut None,
+                underfilled_discovery_output: self
+                    .underfilled_discovery_output
+                    .take()
+                    .unwrap_or(&mut fallback_underfilled),
             },
         )
         .await
@@ -345,6 +357,17 @@ pub(super) struct PoolContext<'a> {
     pub(super) peer_count: &'a Arc<AtomicU32>,
     pub(super) reachability: Option<&'a Arc<ReachabilityMonitor>>,
     pub(super) discovery_run: &'a mut Option<DiscoveryRun>,
+    /// Output already covered by an under-filled discovery pass. `None` means this
+    /// session has not started one. Another pass waits for media past this value, so a
+    /// rebuild that delivers nothing does not search again.
+    pub(super) underfilled_discovery_output: &'a mut Option<u64>,
+}
+
+/// Whether an under-filled pool may start its one background discovery pass.
+/// The first pass is allowed before any media. A later pass waits until output
+/// has moved past the pass already started.
+pub(super) fn underfilled_discovery_due(output: u64, last: Option<u64>) -> bool {
+    last.is_none_or(|seen| output > seen)
 }
 
 fn has_untouched_candidate(
@@ -380,6 +403,7 @@ pub(super) async fn follow_peer_pool_with_discovery(
         peer_count,
         reachability,
         discovery_run,
+        underfilled_discovery_output,
     } = context;
     let _stats_guard = LiveStatsGuard(seed.metrics.clone());
     // Custom/internal entries must obey the same existing live geometry limits.
@@ -532,15 +556,20 @@ pub(super) async fn follow_peer_pool_with_discovery(
     if peers.is_empty() && !continuity.has_delivery_work() {
         return FollowEnd::PeerLost(loss_count);
     }
-    // One background pass when this pool is already playing below its cap and every
-    // known candidate is active or cooling. The run keeps the short background budget,
-    // and this pool does not start another when that pass finishes.
+    // One background pass when this pool is below its cap and every known candidate
+    // is active or cooling. The first pass may start before any media. A rebuild
+    // starts another only after output moves past the pass already recorded, so a
+    // pool that keeps dropping without delivering does not search on every rebuild.
+    // The run keeps the short background budget.
+    let output = continuity.emitted;
     if !peers.is_empty()
         && !seed.peer_policy.is_private()
         && discovery_run.is_none()
         && peers.len() < seed.live_recovery.max_active_upstreams
         && !has_untouched_candidate(candidates, &peers)
+        && underfilled_discovery_due(output, *underfilled_discovery_output)
     {
+        *underfilled_discovery_output = Some(output);
         let options = background_discovery_options();
         crate::alog!(
             "[ace] underfilled-pool discovery: active={} cap={} target={} dht_budget={:?}",
@@ -601,4 +630,17 @@ pub(super) async fn follow_peer_pool_with_discovery(
     }
     .run()
     .await
+}
+
+#[cfg(test)]
+mod underfilled_discovery_tests {
+    use super::underfilled_discovery_due;
+
+    #[test]
+    fn another_pass_waits_for_new_output() {
+        assert!(underfilled_discovery_due(0, None));
+        assert!(!underfilled_discovery_due(0, Some(0)));
+        assert!(!underfilled_discovery_due(3, Some(3)));
+        assert!(underfilled_discovery_due(4, Some(3)));
+    }
 }
