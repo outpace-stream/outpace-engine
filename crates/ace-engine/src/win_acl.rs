@@ -42,11 +42,11 @@ use windows_sys::Win32::Security::{
     PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, WELL_KNOWN_SID_TYPE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
-    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
-    WRITE_OWNER,
+    CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    CREATE_NEW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_EXISTING,
+    READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 
@@ -182,6 +182,72 @@ impl Sid {
 pub fn data_dir_sddl(service_sid: &str, owner_admins: bool) -> String {
     let owner = if owner_admins { "O:BA" } else { "" };
     format!("{owner}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;{MODIFY:#x};;;{service_sid})")
+}
+
+/// SDDL for a file the service writes (its config file): the data directory's entries,
+/// protected and without inheritance flags. The owner is the creating account.
+pub fn private_file_sddl(service_sid: &str) -> String {
+    format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;{MODIFY:#x};;;{service_sid})")
+}
+
+/// SDDL for a file the engine writes outside the service: protected, full control for its
+/// owner (the user running the engine), SYSTEM and Administrators only.
+pub const USER_PRIVATE_FILE_SDDL: &str = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
+
+/// Create the new file `path` (it must not exist) with [`private_file_sddl`] for
+/// `service_account`, open for writing.
+pub fn create_private_file(path: &Path, service_account: &str) -> Result<std::fs::File, Error> {
+    let service = Sid::account(service_account)?;
+    create_file_with_sddl(path, &private_file_sddl(&service.to_sddl()?))
+}
+
+/// Create the new file `path` (it must not exist) with the security descriptor `sddl`, open
+/// for writing.
+pub fn create_file_with_sddl(path: &Path, sddl: &str) -> Result<std::fs::File, Error> {
+    use std::os::windows::io::FromRawHandle;
+    let sddl = wide(OsStr::new(sddl));
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `sddl` is NUL-terminated; on success `descriptor` is LocalAlloc'd and freed below.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "build security descriptor: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let wide_path = wide(path.as_os_str());
+    // SAFETY: `wide_path` is NUL-terminated and `attributes` points at a valid descriptor; a
+    // valid handle is owned by the File below.
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    let error = std::io::Error::last_os_error();
+    unsafe { LocalFree(descriptor as _) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(format!("create {}: {error}", path.display()));
+    }
+    // SAFETY: `handle` is a valid file handle owned from here on.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle as _) })
 }
 
 /// Create `dir` with the private security descriptor, or check an existing one, and return a
@@ -562,6 +628,16 @@ mod tests {
             "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;S-1-5-80-1-2-3-4-5)"
         );
         assert!(data_dir_sddl("S-1-5-80-9", false).starts_with("D:P("));
+    }
+
+    #[test]
+    fn private_file_sddl_is_protected_and_not_inherited_further() {
+        assert_eq!(
+            private_file_sddl("S-1-5-80-1-2-3-4-5"),
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;S-1-5-80-1-2-3-4-5)"
+        );
+        assert!(USER_PRIVATE_FILE_SDDL.starts_with("D:P("));
+        assert!(!USER_PRIVATE_FILE_SDDL.contains("WD") && !USER_PRIVATE_FILE_SDDL.contains("BU"));
     }
 
     #[test]

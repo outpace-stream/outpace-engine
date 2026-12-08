@@ -58,9 +58,9 @@ flate2 = "1"
 sha2 = "0.11"
 # Bounded DLNA device-description and SOAP parsing (already linked through ace-swarm).
 roxmltree = "0.21"
-# The engine config file (#757). Parsing only: no `display`, no serde. Same version as the
-# lockfile already carries for a build-time dependency; new in the binary.
-toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+# The engine config file (#757). `display` writes it back for `POST /properties/save` (#763);
+# no serde. Same version as the lockfile already carries for a build-time dependency.
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 
 # `allocator-jemalloc` (see main.rs). It does not link on 32-bit musl, MSVC or current Android
 # NDKs; enabling it there is a build error, not a silent fallback. The default

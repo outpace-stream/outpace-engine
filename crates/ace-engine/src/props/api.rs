@@ -15,6 +15,7 @@
 
 use super::layers::{api_setting, display_json, env_toml, Layers, Setting, Source};
 use super::report::{default_json, matches_prefix, unit_name};
+use super::store::save::{Mode, SaveError, SaveRequest};
 use super::store::{PatchError, PatchRequest, PropertyStore};
 use super::{by_path, Apply, DefaultValue, Effect, Prop, Type, Value, PROPS};
 use crate::config::Config;
@@ -23,7 +24,7 @@ use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value as JsonValue};
 use std::collections::{BTreeMap, HashSet};
@@ -32,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// Largest `PATCH /properties` body.
+/// Largest `PATCH /properties` or `POST /properties/save` body.
 pub const MAX_PATCH_BODY: usize = 512 * 1024;
 
 /// Most prefixes one `GET /properties` or `GET /properties/defaults` accepts.
@@ -106,7 +107,15 @@ impl Snapshot {
         config: &Config,
         env: &dyn Fn(&str) -> Option<OsString>,
     ) -> Self {
-        Self::build_state(layers, config, config, env, 0, BTreeMap::new())
+        Self::build_state(
+            layers,
+            config,
+            config,
+            env,
+            0,
+            BTreeMap::new(),
+            &BTreeMap::new(),
+        )
     }
 
     /// A snapshot with no entries, replaced before anything reads it.
@@ -123,7 +132,8 @@ impl Snapshot {
     /// `effective` the one the engine runs, and `pending` the `pending` entry of every property
     /// that has one. A pending property reads its configured value; every other property reads
     /// the running one, so a field an embedder set in the running `Config` without any layer
-    /// keeps reading back after a write that leaves it alone.
+    /// keeps reading back after a write that leaves it alone. `saved` holds the API-layer
+    /// value each property was last saved with (`POST /properties/save`).
     pub(super) fn build_state(
         layers: &Layers,
         configured: &Config,
@@ -131,6 +141,7 @@ impl Snapshot {
         env: &dyn Fn(&str) -> Option<OsString>,
         revision: u64,
         mut pending: BTreeMap<&'static str, JsonValue>,
+        saved: &BTreeMap<&'static str, Option<OsString>>,
     ) -> Self {
         let defaults = Config::default();
         let config_file = layers.file.as_ref().map(|file| ConfigFile {
@@ -148,7 +159,7 @@ impl Snapshot {
                 } else {
                     configured
                 };
-                Entry::build(prop, layers, config, &defaults, env, pending)
+                Entry::build(prop, layers, config, &defaults, env, pending, saved)
             })
             .collect();
         Snapshot {
@@ -196,6 +207,7 @@ impl Entry {
         defaults: &Config,
         env: &dyn Fn(&str) -> Option<OsString>,
         pending: JsonValue,
+        saved: &BTreeMap<&'static str, Option<OsString>>,
     ) -> Self {
         let source = layers.source_with(prop, &|name| env(name).is_some());
         let secret = prop.flags.secret();
@@ -228,6 +240,9 @@ impl Entry {
             base.insert("value".into(), value);
         }
         base.insert("source".into(), source.to_string().into());
+        if source == Source::Api {
+            base.insert("saved".into(), is_saved(prop, layers, saved).into());
+        }
         base.insert("pending".into(), pending);
 
         // A secret's `default` and `image` take the redacted read shape, so a client can tell
@@ -277,6 +292,27 @@ impl Entry {
             entry.insert("layers".into(), self.layers.clone());
         }
         entry
+    }
+}
+
+/// Whether `prop`'s API-layer value is in the config file. A non-secret is saved when the file
+/// holds the same value. A secret is saved only when this process saved that value and no
+/// write has changed it since: comparing it with the file would tell a caller whether a value
+/// they set matches the one the operator wrote.
+fn is_saved(
+    prop: &Prop,
+    layers: &Layers,
+    saved: &BTreeMap<&'static str, Option<OsString>>,
+) -> bool {
+    let Some(api) = layers.api.get(prop.path) else {
+        return false;
+    };
+    if prop.flags.secret() {
+        saved.get(prop.path) == Some(&api.raw)
+    } else {
+        layers
+            .value(prop, Source::File)
+            .is_some_and(|file| file.raw == api.raw)
     }
 }
 
@@ -543,10 +579,11 @@ pub fn mount(app: Router, snapshot: Snapshot) -> Router {
     routes(app, Reads::Fixed(Arc::new(snapshot)))
 }
 
-/// Add the read routes and `PATCH /properties` over `store` to `app`, mounted like
-/// [`mount`].
+/// Add the read routes, `PATCH /properties` and `POST /properties/save` over `store` to
+/// `app`, mounted like [`mount`].
 pub fn mount_store(app: Router, store: Arc<PropertyStore>) -> Router {
-    routes(app, Reads::Store(store))
+    let reads = Reads::Store(store);
+    routes(app, reads.clone()).route("/properties/save", post(save).with_state(reads))
 }
 
 fn routes(app: Router, reads: Reads) -> Router {
@@ -741,37 +778,66 @@ fn is_json(headers: &HeaderMap) -> bool {
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
 }
 
-/// `PATCH /properties` (design section 4.3). Checked in order: a cross-site browser request
-/// is `403 cross_origin`, any browser request (one with `Origin`) while the Host guard is off
-/// (`http.allowed_hosts` contains `*`) `403 host_guard_off`, a body that is not JSON `415`, an oversized one `413`, malformed JSON or shape
-/// `400`, unknown paths `404`, wrong types `422`; then the store validates the candidate.
-async fn patch(State(reads): State<Reads>, headers: HeaderMap, body: Body) -> Response {
-    let Reads::Store(store) = reads else {
-        return StatusCode::METHOD_NOT_ALLOWED.into_response();
-    };
-    if crate::http::cross_site(&headers) {
-        return error(StatusCode::FORBIDDEN, "cross_origin");
+/// The checks every write route runs first (design section 4.6), in order: a cross-site
+/// browser request is `403 cross_origin`, any browser request (one with `Origin`) while the
+/// Host guard is off (`http.allowed_hosts` contains `*`) `403 host_guard_off`, a body that is
+/// not JSON `415`, an oversized one `413`, malformed JSON `400`. With `optional`, an empty
+/// body is accepted without a content type and reads as `None`.
+async fn write_body(
+    store: &PropertyStore,
+    headers: &HeaderMap,
+    body: Body,
+    optional: bool,
+) -> Result<Option<JsonValue>, Box<Response>> {
+    if crate::http::cross_site(headers) {
+        return Err(Box::new(error(StatusCode::FORBIDDEN, "cross_origin")));
     }
     // A DNS-rebinding page is same-origin with the API (its `Origin` names the `Host` it
     // sends), so only the Host guard stops it. With the guard off, no browser write is safe.
     if headers.contains_key(header::ORIGIN) && store.effective().allowed_hosts.allows_any() {
-        return error(StatusCode::FORBIDDEN, "host_guard_off");
+        return Err(Box::new(error(StatusCode::FORBIDDEN, "host_guard_off")));
     }
-    if !is_json(&headers) {
-        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+    let unsupported = || error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+    if !optional && !is_json(headers) {
+        return Err(Box::new(unsupported()));
     }
     let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
     if declared.is_some_and(|length| length > MAX_PATCH_BODY as u64) {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
+        return Err(Box::new(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body_too_large",
+        )));
     }
     let Ok(bytes) = axum::body::to_bytes(body, MAX_PATCH_BODY).await else {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
+        return Err(Box::new(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body_too_large",
+        )));
     };
+    if optional && bytes.is_empty() {
+        return Ok(None);
+    }
+    if !is_json(headers) {
+        return Err(Box::new(unsupported()));
+    }
     let Ok(value) = serde_json::from_slice::<JsonValue>(&bytes) else {
-        return error(StatusCode::BAD_REQUEST, "invalid_json");
+        return Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_json")));
+    };
+    Ok(Some(value))
+}
+
+/// `PATCH /properties` (design section 4.3). After [`write_body`], a malformed shape is `400`,
+/// unknown paths `404`, wrong types `422`; then the store validates the candidate.
+async fn patch(State(reads): State<Reads>, headers: HeaderMap, body: Body) -> Response {
+    let Reads::Store(store) = reads else {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    };
+    let value = match write_body(&store, &headers, body, false).await {
+        Ok(value) => value.unwrap_or_default(),
+        Err(response) => return *response,
     };
     let request = match patch_request(value) {
         Ok(request) => request,
@@ -856,6 +922,102 @@ fn patch_request(value: JsonValue) -> Result<PatchRequest, Box<Response>> {
         return Err(Box::new(validation_failed(errors)));
     }
     request.unset = unset
+        .iter()
+        .map(|path| by_path(path).expect("checked above"))
+        .collect();
+    Ok(request)
+}
+
+/// `POST /properties/save` (design sections 3.4 and 4.4). The body is optional; after
+/// [`write_body`], a malformed shape is `400` and unknown paths `404`.
+async fn save(State(reads): State<Reads>, headers: HeaderMap, body: Body) -> Response {
+    let Reads::Store(store) = reads else {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    };
+    let value = match write_body(&store, &headers, body, true).await {
+        Ok(value) => value.unwrap_or_else(|| JsonValue::Object(Map::new())),
+        Err(response) => return *response,
+    };
+    let request = match save_request(value) {
+        Ok(request) => request,
+        Err(response) => return *response,
+    };
+    match store.save(request).await {
+        Ok(outcome) => (StatusCode::OK, Json(outcome.to_json())).into_response(),
+        Err(SaveError::Disabled) => error(StatusCode::CONFLICT, "config_file_disabled"),
+        Err(SaveError::Changed) => error(StatusCode::CONFLICT, "config_file_changed"),
+        Err(SaveError::FileInvalid(message)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": { "code": "config_file_invalid", "message": message } })),
+        )
+            .into_response(),
+        Err(SaveError::Validation(errors)) => validation_failed(errors),
+        Err(SaveError::WriteFailed) => {
+            error(StatusCode::INTERNAL_SERVER_ERROR, "config_write_failed")
+        }
+        Err(SaveError::SyncFailed(outcome)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(outcome.sync_failed_json()),
+        )
+            .into_response(),
+        Err(SaveError::Internal) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+/// Parse a `POST /properties/save` body: `mode`, `paths` (paths or prefixes), `remove`
+/// (property paths) and `force`. No error repeats a value.
+fn save_request(value: JsonValue) -> Result<SaveRequest, Box<Response>> {
+    let invalid = || Box::new(error(StatusCode::BAD_REQUEST, "invalid_request"));
+    let JsonValue::Object(body) = value else {
+        return Err(invalid());
+    };
+    let strings = |value: JsonValue| -> Result<Vec<String>, Box<Response>> {
+        let JsonValue::Array(items) = value else {
+            return Err(invalid());
+        };
+        let mut out: Vec<String> = Vec::with_capacity(items.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(items.len());
+        for item in items {
+            let JsonValue::String(text) = item else {
+                return Err(invalid());
+            };
+            if seen.insert(text.clone()) {
+                out.push(text);
+            }
+        }
+        Ok(out)
+    };
+    let mut request = SaveRequest::default();
+    let mut remove = Vec::new();
+    for (key, value) in body {
+        match (key.as_str(), value) {
+            ("mode", JsonValue::String(mode)) => {
+                request.mode = match mode.as_str() {
+                    "overrides" => Mode::Overrides,
+                    "effective" => Mode::Effective,
+                    _ => return Err(invalid()),
+                }
+            }
+            ("paths", value) => request.paths = strings(value)?,
+            ("remove", value) => remove = strings(value)?,
+            ("force", JsonValue::Bool(force)) => request.force = force,
+            _ => return Err(invalid()),
+        }
+    }
+    if request.paths.len() > PROPS.len() {
+        return Err(invalid());
+    }
+    let unknown: Vec<String> = request
+        .paths
+        .iter()
+        .filter(|prefix| !PROPS.iter().any(|prop| matches_prefix(prop.path, prefix)))
+        .chain(remove.iter().filter(|path| by_path(path).is_none()))
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        return Err(Box::new(unknown_property(&unknown)));
+    }
+    request.remove = remove
         .iter()
         .map(|path| by_path(path).expect("checked above"))
         .collect();

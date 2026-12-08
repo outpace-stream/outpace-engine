@@ -43,7 +43,7 @@ TUF-AX6000), downloads the matching release, checks it against `SHA256SUMS`, and
 | `/usr/bin/outpace` | the engine |
 | `/etc/init.d/outpace` | procd service with automatic restart |
 | `/etc/config/outpace` | settings (UCI) |
-| `/etc/outpace/` | node identity, kept across `sysupgrade` |
+| `/etc/outpace/` | node identity and the [engine config file](Properties) `outpace.toml`, kept across `sysupgrade` |
 
 It also creates an unprivileged `outpace` user and leaves the service disabled.
 

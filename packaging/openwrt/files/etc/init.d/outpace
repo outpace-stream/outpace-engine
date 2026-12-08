@@ -18,7 +18,7 @@ append_setting() {
 }
 
 start_service() {
-	local enabled data_dir
+	local enabled data_dir config_file
 	config_load outpace
 	config_get_bool enabled main enabled 0
 	[ "$enabled" = 1 ] || {
@@ -29,10 +29,14 @@ start_service() {
 	mkdir -p "$data_dir"
 	chown outpace:outpace "$data_dir" 2>/dev/null
 	chmod 0700 "$data_dir"
+	# procd keeps root's HOME when it drops to the outpace user, so the default
+	# ~/.config/outpace/outpace.toml would be unreadable under /root. Keep the engine config
+	# file next to the node identity instead, where the service can read and save it.
+	config_get config_file main config_file "$data_dir/outpace.toml"
 
 	procd_open_instance
 	procd_set_param command "$PROG" serve
-	procd_set_param env OUTPACE_DATA_DIR="$data_dir"
+	procd_set_param env OUTPACE_DATA_DIR="$data_dir" OUTPACE_CONFIG="$config_file"
 	append_setting bind OUTPACE_BIND
 	append_setting rtmp_bind OUTPACE_RTMP_BIND
 	append_setting cache_type OUTPACE_CACHE_TYPE
