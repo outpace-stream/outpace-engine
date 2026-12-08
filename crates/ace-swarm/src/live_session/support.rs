@@ -1,5 +1,13 @@
 use super::*;
 
+/// The 8-byte live eviction frame carries `min_piece + 1` in its second word.
+pub(super) fn read_trailing_edge(payload: &[u8]) -> Option<u64> {
+    let &[_, _, _, _, a, b, c, d] = payload else {
+        return None;
+    };
+    Some(u64::from(u32::from_be_bytes([a, b, c, d])).saturating_sub(1))
+}
+
 /// Read the bounded head from a supported live-window (`myinfo`) update.
 pub(super) fn read_window_max(payload: &[u8]) -> Option<u64> {
     let w = LiveWindow::from_myinfo_payload(payload)?;
