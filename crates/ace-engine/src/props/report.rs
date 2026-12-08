@@ -255,7 +255,8 @@ pub fn schema_markdown() -> String {
         .collect();
         let _ = writeln!(
             out,
-            "| `{}` | {env} | {} | {default} | {} | {} | {} | {} |",
+            // A code span, so `list<string>` shows as text instead of being read as an HTML tag.
+            "| `{}` | {env} | `{}` | {default} | {} | {} | {} | {} |",
             prop.path,
             ty.replace('|', "\\|"),
             super::store::applies(prop),

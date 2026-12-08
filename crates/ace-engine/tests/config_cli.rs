@@ -371,7 +371,7 @@ fn schema_lists_every_property() {
     assert!(ok);
     assert!(
         markdown.contains(
-            "| `http.bind` | `OUTPACE_BIND` | addr | `\"127.0.0.1:6878\"` | restart | reload (http) |"
+            "| `http.bind` | `OUTPACE_BIND` | `addr` | `\"127.0.0.1:6878\"` | restart | reload (http) |"
         ),
         "{markdown}"
     );
