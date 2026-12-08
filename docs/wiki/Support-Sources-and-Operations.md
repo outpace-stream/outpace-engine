@@ -85,7 +85,7 @@ None of these start a stream. Use them for monitoring, never a playback URL.
 | `GET /origin-hls/status` | Managed-relay state: `{"enabled":...,"active_sessions":...}`. | all |
 | `GET /support` | Support-source states. | all |
 | `GET /network-policy` | Public or private peer mode and allowlist size. The `proxy` object (from 1.2.0) shows the [outbound proxy](Outbound-Proxy) mode and current path. | all |
-| `GET /debug/memstats` | Allocator counters (live heap, resident) on 64-bit Linux and macOS builds. | all |
+| `GET /debug/memstats` | The memory `allocator` the build links and its counters: live heap and resident bytes on jemalloc builds (the 64-bit Linux, FreeBSD and macOS release binaries), none on mimalloc or the system allocator. See [Installation](Installation#memory-allocator). | all |
 | `GET /metrics` | Prometheus text metrics. Only when `OUTPACE_METRICS=1` (or, from edge, `diagnostics.metrics.enabled` set with `PATCH /properties`), otherwise `404`. | all |
 | `GET /server/api?method=get_status` | `dl` or `idle`, plus `active_sessions`, `occupied_sessions` and `max_sessions`. Needs compat on. | all |
 | `GET /server/api?method=get_version` | Outpace version. Needs compat on. | all |
@@ -172,7 +172,7 @@ The counters above are examples; the config values are the defaults.
 | `version` | Outpace version, as in `outpace --version`. |
 | `build` | Target `os` and `arch`, whether it is a `debug` build, whether SRT support was compiled in, and the memory `allocator`. |
 | `uptime_seconds` | Seconds since the HTTP API started. |
-| `memory` | Allocator counters in bytes, as in `/debug/memstats`. Only `allocator` (`system`) on builds without jemalloc; a counter that could not be read is `null`. |
+| `memory` | Allocator counters in bytes, as in `/debug/memstats`: `allocated`, `active`, `resident`, `retained` and `mapped` on `jemalloc`; only `allocator` on `mimalloc` and `system`. A counter that could not be read is `null`. |
 | `networks` | Provider networks, as in `/networks`. |
 | `sessions` | `active_sessions` (running streams), `viewers` (their subscribers), `occupied_sessions` and `max_sessions` (`null` is unlimited), as in `/streams`. |
 | `features` | `true` when a feature is on and its routes or listeners are running. A dashboard can hide the section of any feature that is `false`. `hls_as_ts` needs compat on; `search`, `inbound`, `adopt_inbound`, `port_mapping` and `broadcast_catalog_register` are `false` in [private peer mode](Private-Peer-Mode). `port_mapping` is also `false` with the `none` backend. `broadcast_key_names` is `true` when key names are enabled globally or by any broadcast profile, and `false` in private peer mode. `timeshift` means HLS history is recorded; the compat timeshift routes additionally need compat on. |
@@ -249,7 +249,7 @@ summed for each provider network, and HTTP series use the route template (for ex
 | --- | --- | --- |
 | `outpace_build_info{version}` | gauge | Always `1`, labelled with the running version. |
 | `outpace_uptime_seconds` | gauge | Seconds since the HTTP server started. |
-| `outpace_allocator_bytes{kind}` | gauge | jemalloc `allocated`, `active`, `resident`, `retained`, `mapped`. Absent on builds without jemalloc. |
+| `outpace_allocator_bytes{kind}` | gauge | jemalloc `allocated`, `active`, `resident`, `retained`, `mapped`. Absent on mimalloc and system-allocator builds. |
 | `outpace_admission_occupied` | gauge | Admitted sources, including pending opens. |
 | `outpace_admission_limit` | gauge | `OUTPACE_MAX_SESSIONS`. Absent when unlimited. |
 | `outpace_sessions{network}` | gauge | Active stream sessions. |

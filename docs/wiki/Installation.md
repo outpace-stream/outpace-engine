@@ -438,6 +438,28 @@ Windows builds link the MSVC C runtime statically through `.cargo/config.toml`, 
 binaries. Setting `RUSTFLAGS` replaces that setting, so include `-C target-feature=+crt-static`
 in it if you set it, or `outpace.exe` will need the Visual C++ Redistributable.
 
+### Memory allocator
+
+The memory allocator is chosen when Outpace is built. A plain `cargo build` uses Rust's default,
+the system allocator (glibc, musl, or the Windows heap). Two optional features replace it:
+
+| Feature | Allocator | Notes |
+| --- | --- | --- |
+| `allocator-jemalloc` | jemalloc | Returns freed memory after a stream ends: on Linux and FreeBSD a background thread purges idle pages after about a second. Builds on 64-bit targets except Windows (MSVC) and Android. |
+| `allocator-mimalloc` | mimalloc v3 | Purges idle pages about a second after they are freed, on the next allocator activity. Builds on every target Outpace ships. |
+
+Enable at most one. The release binaries, packages and container images use jemalloc on 64-bit
+Linux, FreeBSD and macOS and the system allocator elsewhere. `tools/release/allocator-features.sh`
+prints the matching flag for a target, so this builds the same way as a release:
+
+```bash
+cargo build --release --locked -p ace-engine --bin outpace $(sh tools/release/allocator-features.sh)
+```
+
+With glibc's allocator, resident memory tends to stay near its playback peak after streams end.
+[`GET /debug/memstats`](Support-Sources-and-Operations) and `/engine` report which allocator a
+binary uses.
+
 To build the container image yourself:
 
 ```bash

@@ -97,7 +97,8 @@ Pushing the tag runs `.github/workflows/release.yml`. Its metadata job rejects a
 does not match `v<cargo_version>`, so artifact names and image tags agree with Cargo. It:
 
 - builds ten required archives using the `dist` profile: Linux musl x86_64, ARM64, ARMv7,
-  ARMv6 hard-float and RISC-V 64; FreeBSD x86_64; macOS Intel/Apple silicon; Windows x86_64/ARM64;
+  ARMv6 hard-float and RISC-V 64; FreeBSD x86_64; macOS Intel/Apple silicon; Windows x86_64/ARM64,
+  each with the allocator feature `tools/release/allocator-features.sh` selects for its target;
 - packages Unix `.tar.gz` and Windows `.zip` archives, plus six `.deb`/`.rpm` packages for
   Linux x86_64, ARM64 and ARMv7;
 - creates `SHA256SUMS` for those required archives/packages and attests their build provenance;

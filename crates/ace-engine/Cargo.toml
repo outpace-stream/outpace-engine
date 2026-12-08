@@ -71,7 +71,8 @@ toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 tikv-jemallocator = { version = "0.7", optional = true }
 tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
 # `allocator-mimalloc`: mimalloc v3 (the crate's default major). `libmimalloc-sys` is named directly
-# for `mi_process_info`, which the allocator counters read; `extended` exposes it.
+# for `mi_is_in_heap_region`, which main.rs's test uses to prove the global allocator is mimalloc;
+# `extended` exposes it.
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"], optional = true }
 

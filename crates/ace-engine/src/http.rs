@@ -376,8 +376,8 @@ pub(crate) enum RegistrationRefused {
 /// `GET /debug/memstats` — diagnostic heap counters from the allocator this build links (see
 /// [`crate::allocator`]). On jemalloc, live-heap `allocated` vs `resident`/`retained` separates a
 /// real leak (`allocated` grows without bound) from allocator retention (`resident - allocated`
-/// grows). mimalloc reports its committed bytes; the system allocator reports no counters, and
-/// process RSS is still observable via `/proc`.
+/// grows). mimalloc and the system allocator report no counters; process RSS is still observable
+/// via `/proc`.
 async fn debug_memstats() -> Response {
     let counters = crate::allocator::counters();
     let mut body = json!({ "allocator": crate::allocator::NAME });

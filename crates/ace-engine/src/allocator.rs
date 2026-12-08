@@ -24,8 +24,7 @@ pub(crate) struct Counters {
     pub values: Vec<(&'static str, Option<u64>)>,
 }
 
-/// The counters `GET /debug/memstats`, `GET /engine` and `/metrics` report. Empty for the
-/// system allocator, which exposes none.
+/// The counters `GET /debug/memstats`, `GET /engine` and `/metrics` report.
 #[cfg(feature = "allocator-jemalloc")]
 pub(crate) fn counters() -> Counters {
     use tikv_jemalloc_ctl::{epoch, stats};
@@ -43,36 +42,10 @@ pub(crate) fn counters() -> Counters {
     }
 }
 
-/// mimalloc keeps its detailed statistics only in `MI_STAT` builds; the OS-level commit counters
-/// are always tracked. Its own `current_rss` is the commit figure on Linux, so it is not
-/// reported as a separate resident count.
-#[cfg(all(feature = "allocator-mimalloc", not(feature = "allocator-jemalloc")))]
-pub(crate) fn counters() -> Counters {
-    let (mut committed, mut peak_committed) = (0usize, 0usize);
-    // SAFETY: `mi_process_info` accepts null for every output it should skip and writes plain
-    // `size_t` values through the others, which point at live locals.
-    unsafe {
-        libmimalloc_sys::mi_process_info(
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut committed,
-            &mut peak_committed,
-            std::ptr::null_mut(),
-        );
-    }
-    Counters {
-        epoch_error: None,
-        values: vec![
-            ("committed", Some(committed as u64)),
-            ("peak_committed", Some(peak_committed as u64)),
-        ],
-    }
-}
-
-#[cfg(not(any(feature = "allocator-jemalloc", feature = "allocator-mimalloc")))]
+/// The system allocator exposes no counters, and neither does mimalloc usefully: its detailed
+/// statistics need an `MI_STAT` build, and its OS-level `committed` figure counts whole arenas as
+/// committed on Linux, where it overcommits (256 MiB with RSS near 70 MiB in a live soak).
+#[cfg(not(feature = "allocator-jemalloc"))]
 pub(crate) fn counters() -> Counters {
     Counters {
         epoch_error: None,
