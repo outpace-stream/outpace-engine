@@ -209,7 +209,7 @@ async fn open_range_downloads_each_covering_piece_at_most_once() {
     let store = registry.lease_store(info.infohash, || PieceStore::new(16, 16, 128));
     let vod = AceVodContent {
         peer_policy: Default::default(),
-        info,
+        info: Arc::new(info),
         bootstrap_peers: vec![addr],
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
@@ -247,7 +247,7 @@ async fn open_range_reuses_cached_pieces_larger_than_one_request() {
     });
     let vod = AceVodContent {
         peer_policy: Default::default(),
-        info,
+        info: Arc::new(info),
         bootstrap_peers: vec![addr],
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
@@ -300,7 +300,7 @@ async fn open_range_spanning_a_new_piece_downloads_only_the_missing_suffix() {
     let store = registry.lease_store(info.infohash, || PieceStore::new(16, 16, 128));
     let vod = AceVodContent {
         peer_policy: Default::default(),
-        info,
+        info: Arc::new(info),
         bootstrap_peers: vec![addr],
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
@@ -326,7 +326,7 @@ async fn downloaded_vod_piece_is_served_to_an_inbound_bittorrent_peer() {
     let store = registry.lease_store(info.infohash, || PieceStore::new(16, 8, 128));
     let vod = AceVodContent {
         peer_policy: Default::default(),
-        info: info.clone(),
+        info: Arc::new(info.clone()),
         bootstrap_peers: vec![upstream],
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
@@ -393,7 +393,7 @@ async fn cancelled_range_finishes_background_transaction_before_overlap_download
     let range_lock = Arc::new(tokio::sync::Mutex::new(()));
     let vod = AceVodContent {
         peer_policy: Default::default(),
-        info,
+        info: Arc::new(info),
         bootstrap_peers: vec![upstream],
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
@@ -560,6 +560,67 @@ async fn next_scripted_request(seeders: &mut [ScriptedSeeder]) -> (usize, Script
 }
 
 #[tokio::test]
+async fn open_range_rediscovers_when_cached_seeder_goes_away() {
+    let (content, info) = make_vod_content(16, 16, 64);
+    let mut first = spawn_scripted_vod_seeder(info.clone()).await;
+    let replacement_bytes = Arc::new(AtomicU64::new(0));
+    let replacement =
+        spawn_counting_vod_seeder(content.clone(), info.clone(), replacement_bytes.clone()).await;
+    let registry = SeedRegistry::new();
+    let store = registry.lease_store(info.infohash, || PieceStore::new(16, 16, 128));
+    let vod = AceVodContent {
+        peer_policy: Default::default(),
+        info: Arc::new(info),
+        bootstrap_peers: Vec::new(),
+        announce_peer_port: tokio::sync::watch::channel(None).1,
+        store,
+        peers: Arc::new(tokio::sync::Mutex::new(None)),
+        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        no_space: Default::default(),
+        file_preflight: None,
+    };
+    let first_addr = first.addr;
+    let discoveries = AtomicU64::new(0);
+    let discover = Arc::new(move || match discoveries.fetch_add(1, Ordering::SeqCst) {
+        0 => vec![first_addr],
+        1 => vec![replacement],
+        _ => panic!("a range must not repeatedly rediscover peers"),
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        super::super::vod::VOD_DISCOVERY.scope(discover, async {
+            for index in 0..2 {
+                let start = index * 16;
+                let source = vod.open_range(start, start + 15).await.unwrap();
+                let request = first.requests.recv().await.unwrap();
+                assert_eq!(u64::from(request.index), index);
+                let piece = &content[start as usize..start as usize + 16];
+                request.reply.send(piece.to_vec()).unwrap();
+                assert_eq!(read_all(source).await, piece);
+            }
+            assert_eq!(replacement_bytes.load(Ordering::SeqCst), 0);
+            first.stop().await;
+
+            // Both the previously verified pieces and the uncached seek target must arrive.
+            let source = vod.open_range(8, 39).await.unwrap();
+            assert_eq!(read_all(source).await, content[8..40]);
+            assert_eq!(replacement_bytes.load(Ordering::SeqCst), 16);
+
+            let cached = vod.open_range(0, 47).await.unwrap();
+            assert_eq!(read_all(cached).await, content[..48]);
+            assert_eq!(replacement_bytes.load(Ordering::SeqCst), 16);
+
+            let uncached = vod.open_range(48, 63).await.unwrap();
+            assert_eq!(read_all(uncached).await, content[48..]);
+            assert_eq!(replacement_bytes.load(Ordering::SeqCst), 32);
+        }),
+    )
+    .await
+    .expect("the range must recover from the replacement seeder");
+}
+
+#[tokio::test]
 async fn cancelling_multi_peer_range_is_followed_by_correct_overlapping_range() {
     let (content, info) = make_vod_content(16, 16, 32);
     let mut seeders = vec![
@@ -572,7 +633,7 @@ async fn cancelling_multi_peer_range_is_followed_by_correct_overlapping_range() 
     let range_lock = Arc::new(tokio::sync::Mutex::new(()));
     let vod = Arc::new(AceVodContent {
         peer_policy: Default::default(),
-        info: info.clone(),
+        info: Arc::new(info.clone()),
         bootstrap_peers: seeders.iter().map(|s| s.addr).collect(),
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
@@ -657,7 +718,7 @@ async fn out_of_order_and_corrupt_upstream_never_reseed_unverified_bytes() {
     let shared_store = store.0.clone();
     let vod = AceVodContent {
         peer_policy: Default::default(),
-        info: info.clone(),
+        info: Arc::new(info.clone()),
         bootstrap_peers: seeders.iter().map(|s| s.addr).collect(),
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
@@ -809,7 +870,7 @@ async fn full_disk_mid_download_ends_the_range_with_no_space() {
     std::os::unix::fs::symlink("/dev/full", dir.join("0.piece")).unwrap();
     let vod = AceVodContent {
         peer_policy: Default::default(),
-        info,
+        info: Arc::new(info),
         bootstrap_peers: vec![addr],
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
@@ -857,7 +918,7 @@ async fn vod_native_serving_measurement() {
     let store = registry.lease_store(info.infohash, || PieceStore::new(PIECE, CHUNK, 2 * TOTAL));
     let vod = AceVodContent {
         peer_policy: Default::default(),
-        info,
+        info: Arc::new(info),
         bootstrap_peers: vec![addr],
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
@@ -946,7 +1007,7 @@ fn multi_file_handle(info: VodInfo, addr: SocketAddrV4) -> AceVodContent {
     });
     AceVodContent {
         peer_policy: Default::default(),
-        info,
+        info: Arc::new(info),
         bootstrap_peers: vec![addr],
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
@@ -1108,7 +1169,7 @@ async fn vod_selected_file_serving_measurement() {
     let make_handle = |info: VodInfo| AceVodContent {
         peer_policy: Default::default(),
         store: registry.lease_store(info.infohash, || PieceStore::new(PIECE, CHUNK, 2 * TOTAL)),
-        info,
+        info: Arc::new(info),
         bootstrap_peers: vec![addr],
         announce_peer_port: tokio::sync::watch::channel(None).1,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
