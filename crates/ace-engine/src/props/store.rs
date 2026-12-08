@@ -250,6 +250,7 @@ impl State {
         self.snapshot = Arc::new(Snapshot::build_state(
             &self.layers,
             &self.configured,
+            &self.effective,
             &|name| env(name),
             self.revision,
             pending,

@@ -106,7 +106,7 @@ impl Snapshot {
         config: &Config,
         env: &dyn Fn(&str) -> Option<OsString>,
     ) -> Self {
-        Self::build_state(layers, config, env, 0, BTreeMap::new())
+        Self::build_state(layers, config, config, env, 0, BTreeMap::new())
     }
 
     /// A snapshot with no entries, replaced before anything reads it.
@@ -119,11 +119,15 @@ impl Snapshot {
         }
     }
 
-    /// The snapshot of revision `revision`: `config` is the configured configuration, and
-    /// `pending` the `pending` entry of every property that has one.
+    /// The snapshot of revision `revision`: `configured` is the configured configuration,
+    /// `effective` the one the engine runs, and `pending` the `pending` entry of every property
+    /// that has one. A pending property reads its configured value; every other property reads
+    /// the running one, so a field an embedder set in the running `Config` without any layer
+    /// keeps reading back after a write that leaves it alone.
     pub(super) fn build_state(
         layers: &Layers,
-        config: &Config,
+        configured: &Config,
+        effective: &Config,
         env: &dyn Fn(&str) -> Option<OsString>,
         revision: u64,
         mut pending: BTreeMap<&'static str, JsonValue>,
@@ -139,6 +143,11 @@ impl Snapshot {
             .iter()
             .map(|prop| {
                 let pending = pending.remove(prop.path).unwrap_or(JsonValue::Null);
+                let config = if pending.is_null() {
+                    effective
+                } else {
+                    configured
+                };
                 Entry::build(prop, layers, config, &defaults, env, pending)
             })
             .collect();

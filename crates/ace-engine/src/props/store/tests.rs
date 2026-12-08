@@ -923,6 +923,10 @@ async fn a_live_write_keeps_running_values_it_does_not_change() {
         "{}",
         read["pending"]
     );
+    // The cap still reads back as the one the engine runs.
+    let cap = &read["properties"]["engine.max_sessions"];
+    assert_eq!(cap["value"], 5, "{cap}");
+    assert_eq!(cap["pending"], JsonValue::Null, "{cap}");
     // An explicit cap write still applies.
     let (status, body) = patch(fx.app(), json!({"set": {"engine.max_sessions": 2}})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
