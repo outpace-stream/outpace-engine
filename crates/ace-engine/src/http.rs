@@ -439,7 +439,9 @@ pub fn router_with_services(
 /// routes are registered whenever their service exists, and [`guards::GuardedApp`], which must
 /// then serve the router, answers an empty `404` for them while their gate in
 /// [`guards::HttpGuards`] is closed, so a `PATCH /properties` opens or closes them for the
-/// next request. Without it, a route is registered only when `state` enables it.
+/// next request. The compat gate covers only the routes that start playback and the service
+/// API: lease routes stay reachable and validate their token, so closing it cuts no viewer.
+/// Without it, a route is registered only when `state` enables it.
 pub fn router_with_gates(
     state: AppState,
     support_service: Option<Arc<crate::support::SupportService>>,

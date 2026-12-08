@@ -21,14 +21,14 @@ pub(super) type CompatLease = (
     Arc<std::sync::atomic::AtomicU64>,
 );
 
-/// Stream an origin as one TS body when HLS-as-TS is enabled. `None` leaves the caller's
-/// handoff or relay unchanged.
+/// Stream an origin as one TS body through `service`, which the caller selected once for this
+/// request ([`AppState::hls_as_ts_for_new`], or the lease's own admission), so turning
+/// `stream.origin_hls.as_ts` off between that choice and this call never changes it.
 pub(super) async fn origin_ts_direct(
-    s: &AppState,
+    service: &Arc<crate::hls_as_ts::HlsAsTs>,
     url: &str,
     lease: Option<CompatLease>,
-) -> Option<Response> {
-    let service = s.hls_as_ts_for_new()?;
+) -> Response {
     let opened = match lease {
         Some((cancel, expires_at, downloaded)) => {
             let deadline = tokio::time::Instant::from_std(expires_at);
@@ -42,10 +42,10 @@ pub(super) async fn origin_ts_direct(
             service.open(url, cancel, None, None).await
         }
     };
-    Some(match opened {
+    match opened {
         Ok(stream) => ts_response(stream),
         Err(error) => origin_hls_error(error),
-    })
+    }
 }
 
 /// JSON getstream for an origin: a `/ace/hlsts/{token}` lease with stat and command stubs.

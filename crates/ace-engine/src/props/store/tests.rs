@@ -22,6 +22,12 @@ struct Fixture {
 /// A store over a fixed environment (never the process one) with its data directory in a
 /// fresh temporary directory, publishing to a guards channel and a manager.
 fn fixture(extra: &[(&'static str, &str)]) -> Fixture {
+    fixture_with(extra, |_| {})
+}
+
+/// [`fixture`], with `adjust` changing the running configuration the store starts from, as an
+/// embedder's [`Config`] can without any layer.
+fn fixture_with(extra: &[(&'static str, &str)], adjust: impl FnOnce(&mut Config)) -> Fixture {
     let dir = TestDir::new("props-store");
     let mut vars: BTreeMap<String, OsString> =
         BTreeMap::from([("OUTPACE_DATA_DIR".to_owned(), dir.as_os_str().to_owned())]);
@@ -29,7 +35,8 @@ fn fixture(extra: &[(&'static str, &str)]) -> Fixture {
         vars.insert((*name).to_owned(), OsString::from(value));
     }
     let env: Env = Arc::new(move |name| vars.get(name).cloned());
-    let config = check(&raws(&Layers::default(), &env)).expect("valid test configuration");
+    let mut config = check(&raws(&Layers::default(), &env)).expect("valid test configuration");
+    adjust(&mut config);
     let (guards_tx, guards) = watch::channel(Arc::new(HttpGuards::from_config(&config)));
     let manager = crate::manager::StreamManager::new(crate::provider::ProviderRegistry::new());
     let sessions = Arc::new(crate::http::AceSessionStore::default());
@@ -157,7 +164,9 @@ fn wired_properties_are_live_and_applied() {
     }
     let next = check(&raw).expect("valid wired values");
     let mut effective = Config::default();
-    apply_wired(&mut effective, &next);
+    for prop in WIRED {
+        apply_wired(&mut effective, &next, prop);
+    }
     for (prop, _) in values {
         assert_ne!(
             (prop.get)(&effective),
@@ -828,4 +837,112 @@ fn secrets_from_every_layer_are_scrubbed_from_messages() {
         == fx.store.state().configured_raw[index_of(&super::super::ENGINE_DATA_DIR)]
             .as_ref()
             .unwrap()));
+}
+
+#[tokio::test]
+async fn pending_reports_the_running_value_and_derived_changes() {
+    let fx = fixture(&[]);
+    let running_cache = fx.store.effective().cache_dir.display().to_string();
+    let other = TestDir::new("props-other-data");
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {"http.bind": "0.0.0.0:6878", "engine.data_dir": other.to_str().unwrap()}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // No layer set `http.bind` at startup: the running default is reported, not "".
+    let bind = get_json(fx.app(), "/properties/http.bind").await;
+    assert_eq!(bind["pending"]["effective"], "127.0.0.1:6878", "{bind}");
+    // `store.cache.dir` is derived from the data directory: its configured value moved with
+    // it while the engine still uses the old one.
+    let cache = get_json(fx.app(), "/properties/store.cache.dir").await;
+    assert_ne!(cache["value"], running_cache.as_str(), "{cache}");
+    assert_eq!(
+        cache["pending"]["effective"],
+        running_cache.as_str(),
+        "{cache}"
+    );
+    let read = get_json(fx.app(), "/properties?prefix=store.cache.dir").await;
+    assert_eq!(
+        read["pending"]["restart"],
+        json!(["engine.data_dir", "http.bind", "store.cache.dir"])
+    );
+}
+
+#[tokio::test]
+async fn a_live_write_keeps_running_values_it_does_not_change() {
+    // An embedder's cap, set in `Config` without any layer or variable.
+    let fx = fixture_with(&[], |config| config.max_sessions = 5);
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {"diagnostics.metrics.enabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(fx.store.effective().metrics);
+    assert_eq!(fx.store.effective().max_sessions, 5);
+    assert_eq!(fx.manager.admission_status().1, Some(5));
+    // Nothing is pending: the cap the engine runs is not a change, and no derived value moved.
+    let read = get_json(fx.app(), "/properties").await;
+    assert_eq!(
+        read["pending"],
+        json!({"reload": [], "restart": []}),
+        "{}",
+        read["pending"]
+    );
+    // An explicit cap write still applies.
+    let (status, body) = patch(fx.app(), json!({"set": {"engine.max_sessions": 2}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fx.manager.admission_status().1, Some(2));
+}
+
+#[tokio::test]
+async fn unsigned_integers_reach_the_property_parser() {
+    let fx = fixture(&[]);
+    // Above `i64::MAX`: a `usize` on a 64-bit build, as `--set` accepts it.
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {"engine.max_sessions": 9_223_372_036_854_775_808_u64}}),
+    )
+    .await;
+    if cfg!(target_pointer_width = "64") {
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            fx.store.effective().max_sessions as u64,
+            9_223_372_036_854_775_808
+        );
+    } else {
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            body["error"]["errors"][0]["code"], "invalid_value",
+            "{body}"
+        );
+    }
+    // Past `u64::MAX`, a fraction, a negative number and a string are still type errors.
+    for value in [
+        serde_json::from_str::<JsonValue>("18446744073709551616").unwrap(),
+        json!(1.5),
+        json!(-1),
+        json!("4"),
+    ] {
+        let (status, body) = patch(fx.app(), json!({"set": {"engine.max_sessions": value}})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}: {body}");
+        assert_eq!(
+            body["error"]["errors"][0]["code"], "invalid_type",
+            "{value}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn repeated_unset_paths_are_reported_once_in_order() {
+    let fx = fixture(&[]);
+    let mut unset: Vec<String> = (0..20_000).map(|n| format!("no.such.path{n}")).collect();
+    unset.insert(1, "no.such.path0".to_owned());
+    let (status, body) = patch(fx.app(), json!({"unset": unset})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let errors = body["error"]["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 20_000);
+    assert_eq!(errors[0]["path"], "no.such.path0");
+    assert_eq!(errors[1]["path"], "no.such.path1");
 }

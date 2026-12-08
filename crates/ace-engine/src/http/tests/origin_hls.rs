@@ -953,3 +953,32 @@ async fn an_as_ts_lease_outlives_its_switch_while_new_ones_are_refused() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn a_late_resolved_ts_lease_stays_ts_after_its_switch_is_turned_off() {
+    let (origin, server) = ts_origin().await;
+    let (mut state, _) = origin_state_for(&origin, false);
+    let service = enable_ts(&mut state, loopback());
+    let started = json(get(&state, &format!("/ace/getstream?id={CID}&format=json")).await).await;
+    let playback = local_path(&started["response"]["playback_url"]);
+    let first = get(&state, &playback).await;
+    assert_ts_response(&first);
+    let mut first = first.into_body().into_data_stream();
+    read_ts(&mut first, TS_SEGMENT_BYTES).await;
+
+    // `stream.origin_hls.as_ts` turned off: reopening the lease still serves TS, and does not
+    // revoke the lease under the viewer already playing.
+    service.set_accepting(false);
+    let second = get(&state, &playback).await;
+    assert_ts_response(&second);
+    let mut second = second.into_body().into_data_stream();
+    read_ts(&mut second, TS_SEGMENT_BYTES).await;
+    read_ts(&mut first, TS_SEGMENT_BYTES).await;
+    assert_eq!(state.ace_sessions.active_count(), 1, "the lease is kept");
+
+    // A lease minted after the switch was turned off is handed off as HLS, as before.
+    let started = json(get(&state, &format!("/ace/getstream?id={CID}&format=json")).await).await;
+    let response = get(&state, &local_path(&started["response"]["playback_url"])).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    server.abort();
+}

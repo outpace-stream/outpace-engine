@@ -282,28 +282,30 @@ objects follow changes that took effect.
 ## Changing properties over HTTP
 
 > **Warning: anyone who can reach the HTTP API can reconfigure the engine.** There is no
-> password or token. Anyone who can reach the HTTP API can change every property. That includes
-> `http.bind` (expose the API on all interfaces), `http.allowed_hosts` (`*` turns off the
-> DNS-rebinding guard), `peer.inbound.enabled` and `peer.port_mapping.enabled` (open a port on
-> your router), `broadcast.sources_allow_non_global` together with `broadcast.sources` (make the
-> engine fetch from your private network), `discovery.*_allow_non_global`,
-> `broadcast.catalog_register` (publish your broadcasts to the public catalog, irreversibly), and
-> every limit and buffer. Keep `OUTPACE_BIND` on loopback, or put the API behind a reverse proxy
+> password or token. Keep `OUTPACE_BIND` on loopback, or put the API behind a reverse proxy
 > with authentication, unless every host that can reach it is trusted.
 >
-> The same caller can also make the engine **execute** any local binary
-> (`stream.audio.ffmpeg_path`), wipe or fill a directory of its choosing (`store.cache.dir`,
-> `engine.data_dir`, applied at the next restart), read local files (`*_file` properties,
-> `file:///` resolver bundles, `private.descriptors`) and send any environment variable's value to
-> a URL it controls (`token-env=` in `discovery.resolvers`). An API that anyone untrusted can
-> reach is equivalent to a shell as the engine's user. These properties have
-> `"local_access": true` in `GET /properties?meta=true`, and every change to one is logged as
-> `[props] set <path> from api (local-access)`. Checking a request runs the same file and
-> directory checks as startup on the paths it names, so a dry run or a refused request can still
-> tell the caller whether a local file exists: those are logged too, as
-> `[props] dry run from api checked local-access <paths>` or
+> In this version a change reaches the running engine only for the properties listed under
+> "What takes effect at once" below. Through them a caller can turn off the DNS-rebinding guard
+> (`http.allowed_hosts` set to `*`, or `http.host_check`), add media CORS origins, lift or lower
+> the session cap, and switch the compat, search, cast and metrics routes and the origin-HLS
+> relay on or off. Every other property, including `http.bind`, the peer, broadcast and
+> discovery settings, `stream.audio.ffmpeg_path`, `engine.data_dir` and `store.cache.dir`, is
+> only stored and reported as pending: nothing applies it, and a restart discards it.
+>
+> Checking a request does touch this host. It runs the same file and directory checks as
+> startup on the paths the request names (`*_file` properties, resolver `token-file=` and
+> `file:///` bundles, `private.descriptors`), so even a dry run or a refused request can tell
+> the caller whether a local file exists or is readable. These properties have
+> `"local_access": true` in `GET /properties?meta=true`. Every change to one is logged as
+> `[props] set <path> from api (local-access)`, and a dry run or refused request that checked one
+> as `[props] dry run from api checked local-access <paths>` or
 > `[props] refused write from api checked local-access <paths>`. The log names properties,
 > never values.
+>
+> A later version that applies pending changes will widen what a caller can do, up to running a
+> local binary (`stream.audio.ffmpeg_path`) and choosing the directories the engine writes and
+> wipes. Restrict access now rather than then.
 
 (edge) `PATCH /properties` sets and unsets properties in the `api` layer, which wins over every
 other layer, including the environment and `--set`, until the daemon restarts.
@@ -347,7 +349,7 @@ These properties apply as soon as `PATCH` returns:
 | `engine.max_sessions` | Admission of new sources. Lowering it below the running number stops none of them. |
 | `http.allowed_hosts`, `http.host_check` | The `Host` check of the next request. |
 | `http.media_cors_origins` | The media CORS headers of the next request. |
-| `compat.enabled` | The AceStream-compatible routes (`/ace/*`, `/server/api`): off, they answer `404`. |
+| `compat.enabled` | New AceStream-compatible playback (`/ace/getstream`, `/ace/manifest.m3u8`) and `/server/api`: off, they answer `404`. Playback, playlist, segment, stat and stop requests of a session started before keep working, so turning it off cuts no viewer. |
 | `compat.ts_startup_timeout_ms` | Later direct TS requests. |
 | `compat.search.enabled` | `GET /search` (never in private peer mode). |
 | `cast.enabled` | The `/cast/*` routes. Off, they answer `404`, except `POST /cast/targets/{target}/stop`, so a cast that is already playing can still be stopped. |

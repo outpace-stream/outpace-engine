@@ -22,7 +22,7 @@
 
 use super::api::{apply_fields, Snapshot};
 use super::layers::{raw_value, Layers, Setting, Source};
-use super::{Prop, PROPS};
+use super::{DefaultValue, Prop, PROPS};
 use crate::config::Config;
 use crate::http::guards::HttpGuards;
 use ace_swarm::config_env::{self, Overlay};
@@ -56,19 +56,35 @@ fn is_wired(prop: &Prop) -> bool {
     WIRED.iter().any(|wired| wired.path == prop.path)
 }
 
-/// Copy every [`WIRED`] property's field from `next` into `effective`.
-fn apply_wired(effective: &mut Config, next: &Config) {
-    effective.max_sessions = next.max_sessions;
-    effective.allowed_hosts = next.allowed_hosts.clone();
-    effective.host_check = next.host_check;
-    effective.media_cors_origins = next.media_cors_origins.clone();
-    effective.experimental_ace_compat = next.experimental_ace_compat;
-    effective.ace_ts_startup_timeout_ms = next.ace_ts_startup_timeout_ms;
-    effective.acestream_services = next.acestream_services.clone();
-    effective.managed_hls = next.managed_hls;
-    effective.hls_as_ts = next.hls_as_ts;
-    effective.enable_cast = next.enable_cast;
-    effective.metrics = next.metrics;
+/// Copy [`WIRED`] property `prop`'s field from `next` into `effective`. Only a property whose
+/// value changes is copied, so a field the running configuration set without any layer (an
+/// embedder's [`Config`]) is never reset to what the environment parses to.
+fn apply_wired(effective: &mut Config, next: &Config, prop: &Prop) {
+    use super::*;
+    match prop.path {
+        path if path == ENGINE_MAX_SESSIONS.path => effective.max_sessions = next.max_sessions,
+        path if path == HTTP_ALLOWED_HOSTS.path => {
+            effective.allowed_hosts = next.allowed_hosts.clone()
+        }
+        path if path == HTTP_HOST_CHECK.path => effective.host_check = next.host_check,
+        path if path == HTTP_MEDIA_CORS_ORIGINS.path => {
+            effective.media_cors_origins = next.media_cors_origins.clone()
+        }
+        path if path == COMPAT_ENABLED.path => {
+            effective.experimental_ace_compat = next.experimental_ace_compat
+        }
+        path if path == COMPAT_TS_STARTUP_TIMEOUT_MS.path => {
+            effective.ace_ts_startup_timeout_ms = next.ace_ts_startup_timeout_ms
+        }
+        path if path == COMPAT_SEARCH_ENABLED.path => {
+            effective.acestream_services = next.acestream_services.clone()
+        }
+        path if path == STREAM_ORIGIN_HLS_MANAGED.path => effective.managed_hls = next.managed_hls,
+        path if path == STREAM_ORIGIN_HLS_AS_TS.path => effective.hls_as_ts = next.hls_as_ts,
+        path if path == CAST_ENABLED.path => effective.enable_cast = next.enable_cast,
+        path if path == DIAGNOSTICS_METRICS_ENABLED.path => effective.metrics = next.metrics,
+        path => unreachable!("{path} is not wired"),
+    }
 }
 
 /// What the store publishes wired changes to. A missing target is skipped (tests).
@@ -182,9 +198,15 @@ pub struct Current {
 impl State {
     fn pending(&self, index: usize) -> bool {
         let prop = PROPS[index];
-        // A secret set through the API is pending whatever its value, so the pending lists
-        // never tell whether a guess matched the running secret.
+        // A derived default (`store.cache.dir` under a changed `engine.data_dir`) can differ
+        // in the resolved configurations while no layer sets it. Only those are compared
+        // resolved: a field an embedder set in the running `Config` without any layer is not
+        // a pending change. A secret set through the API is pending whatever its value, so the
+        // pending lists never tell whether a guess matched the running secret.
         self.configured_raw[index] != self.effective_raw[index]
+            || (matches!(prop.default, DefaultValue::Derived(_))
+                && self.configured_raw[index].is_none()
+                && (prop.get)(&self.configured) != (prop.get)(&self.effective))
             || (prop.flags.secret() && !is_wired(prop) && self.layers.api.contains_key(prop.path))
     }
 
@@ -212,7 +234,7 @@ impl State {
         } else {
             entry.insert(
                 "effective".into(),
-                super::api::env_json(prop, self.effective_raw[index].clone()),
+                super::api::running_json(prop, self.effective_raw[index].clone(), &self.effective),
             );
         }
         Some(JsonValue::Object(entry))
@@ -404,12 +426,17 @@ impl PropertyStore {
         let effective = next.effective.clone();
         let revision = next.revision;
         let blocked = next.blocked.clone();
-        *self
-            .state
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner()) = Arc::new(next);
-        if publish {
-            self.targets.publish(&effective);
+        {
+            // Publish under the state lock: a reader that sees this revision also sees the
+            // engine running it (an admission after `GET /properties` uses the new cap).
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            *state = Arc::new(next);
+            if publish {
+                self.targets.publish(&effective);
+            }
         }
         log_commit(revision, &changed, &pending, &blocked);
         Ok(PatchOutcome {
@@ -529,7 +556,11 @@ fn evaluate(
     let (effective_raw, effective) = match applied {
         Some((raw, next)) => {
             let mut effective = (*current.effective).clone();
-            apply_wired(&mut effective, &next);
+            for (index, prop) in PROPS.iter().enumerate() {
+                if is_wired(prop) && raw[index] != current.effective_raw[index] {
+                    apply_wired(&mut effective, &next, prop);
+                }
+            }
             (raw, Arc::new(effective))
         }
         None => (current.effective_raw.clone(), current.effective.clone()),

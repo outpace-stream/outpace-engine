@@ -451,19 +451,31 @@ pub fn raw_value(
 /// rules: typed values only (a string is never read as a number), no empty list, and a map is
 /// an object. `Err` says what the property expects and never repeats the value.
 pub fn api_setting(prop: &Prop, value: &serde_json::Value) -> Result<Setting, &'static str> {
-    let mut text = String::new();
-    if !json_to_toml(value, &mut text) {
-        return Err(expected(prop));
-    }
-    let document = toml_edit::Document::parse(format!("v = {text}")).map_err(|_| expected(prop))?;
-    let item = document.as_table().get("v").ok_or_else(|| expected(prop))?;
-    let (raw, display) = convert(prop, item).map_err(|expected| {
-        if expected == EMPTY_LIST {
-            "a non-empty array (empty list; unset the property to use the next layer)"
-        } else {
-            expected
+    let (raw, display) = match (prop.ty, value) {
+        // A TOML integer is signed, so a JSON one above `i64::MAX` would not survive the trip:
+        // a non-negative JSON integer goes to the environment form directly, and the
+        // property's own parser decides whether it is in range, as for `--set`.
+        (Type::Uint, serde_json::Value::Number(number)) if number.is_u64() => {
+            let text = number.to_string();
+            (Some(OsString::from(&text)), text)
         }
-    })?;
+        _ => {
+            let mut text = String::new();
+            if !json_to_toml(value, &mut text) {
+                return Err(expected(prop));
+            }
+            let document =
+                toml_edit::Document::parse(format!("v = {text}")).map_err(|_| expected(prop))?;
+            let item = document.as_table().get("v").ok_or_else(|| expected(prop))?;
+            convert(prop, item).map_err(|expected| {
+                if expected == EMPTY_LIST {
+                    "a non-empty array (empty list; unset the property to use the next layer)"
+                } else {
+                    expected
+                }
+            })?
+        }
+    };
     Ok(Setting {
         raw,
         display: if prop.flags.secret() {

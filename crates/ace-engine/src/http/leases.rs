@@ -745,6 +745,16 @@ impl AceSessionStore {
         Some(counter)
     }
 
+    /// Whether lease `token` was already admitted as HLS-as-TS ([`Self::serve_origin`]).
+    pub(super) fn serves_origin_ts(&self, playback_id: &str, token: &str) -> bool {
+        self.leases
+            .lock()
+            .unwrap()
+            .get(token)
+            .filter(|lease| lease.playback_id == playback_id)
+            .is_some_and(|lease| matches!(lease.warm, WarmState::Origin(Some(_))))
+    }
+
     /// Playback opened with its own subscription: release the warm hold, if any.
     pub(super) fn release_warm(&self, playback_id: &str, token: &str) {
         let mut leases = self.leases.lock().unwrap();

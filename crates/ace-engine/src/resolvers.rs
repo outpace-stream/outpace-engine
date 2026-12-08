@@ -164,7 +164,7 @@ impl ResolverSettings {
         Self::parse(
             read("OUTPACE_RESOLVERS")?.as_deref(),
             read("OUTPACE_RESOLVER_ATTESTERS")?.as_deref(),
-            &|path| std::fs::read_to_string(path).ok(),
+            &|path| read_secret_file(std::path::Path::new(path), TOKEN_FILE_LIMIT),
             &|name| std::env::var(name).ok(),
         )
     }
@@ -1246,6 +1246,35 @@ impl Resolver {
             vouch,
         }
     }
+}
+
+/// The most a `token-file` can usefully hold: the longest token, then a CRLF.
+const TOKEN_FILE_LIMIT: u64 = *api::TOKEN_LENGTH.end() as u64 + 2;
+
+/// Read a secret file named by a setting: a regular file of at most `limit` bytes, else `None`
+/// (a cut file could pass as a shorter secret). `PATCH /properties` validates
+/// settings on a running engine, under the writer lock, so a path replaced by a FIFO with no
+/// writer, a device or an endless stream must not stall it: on Unix the file is opened
+/// non-blocking and checked before anything is read.
+pub(crate) fn read_secret_file(path: &std::path::Path, limit: u64) -> Option<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 #[cfg(test)]

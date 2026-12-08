@@ -39,8 +39,10 @@ pub(super) async fn ace_getstream(
                 &selection.public_id,
                 selection.content_id.as_deref(),
             )
+        } else if let Some(service) = s.hls_as_ts_for_new() {
+            Some(origin_ts_direct(service, &origin.manifest_url, None).await)
         } else {
-            origin_ts_direct(&s, &origin.manifest_url, None).await
+            None
         };
         if let Some(response) = ts {
             return response;
@@ -120,8 +122,8 @@ pub(super) async fn ace_getstream(
         Err(ProviderError::CapacityExhausted) => super::streams::capacity_error(),
         Err(ProviderError::DirectHls(origin)) => {
             drop(direct_lease);
-            match origin_ts_direct(&s, &origin.manifest_url, None).await {
-                Some(response) => response,
+            match s.hls_as_ts_for_new() {
+                Some(service) => origin_ts_direct(service, &origin.manifest_url, None).await,
                 None => resolved_origin_redirect(&s, &origin.manifest_url, "/").await,
             }
         }
@@ -592,18 +594,22 @@ pub(super) async fn ace_playback(
                 ProviderError::CapacityExhausted => return super::streams::capacity_error(),
                 ProviderError::DirectHls(origin) => {
                     // Opt-in HLS-as-TS keeps the lease: its stat reports the origin as
-                    // playable, and its stop command or expiry ends this body.
-                    if s.hls_as_ts_for_new().is_some() {
+                    // playable, and its stop command or expiry ends this body. A lease already
+                    // served as TS stays TS after `stream.origin_hls.as_ts` is turned off, so
+                    // reopening it never revokes it and cuts the viewer already playing.
+                    let service = s.hls_as_ts.as_ref().filter(|service| {
+                        service.accepting() || s.ace_sessions.serves_origin_ts(&id, &token)
+                    });
+                    if let Some(service) = service {
                         let Some(downloaded) = s.ace_sessions.serve_origin(&id, &token) else {
                             return StatusCode::NOT_FOUND.into_response();
                         };
                         return origin_ts_direct(
-                            &s,
+                            service,
                             &origin.manifest_url,
                             Some((cancel, expires_at, downloaded)),
                         )
-                        .await
-                        .expect("HLS-as-TS is enabled");
+                        .await;
                     }
                     // Late resolution found an origin: this lease never owned a local source.
                     if !s.ace_sessions.revoke(&id, &token) {

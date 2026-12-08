@@ -11,10 +11,10 @@ The HTTP API has **no authentication**, and some of its routes change state:
 - creating and deleting broadcasts;
 - attaching pull sources;
 - starting and stopping support sources;
-- (edge) changing any setting with `PATCH /properties`: anyone who can reach the API can, for
-  example, open it on all interfaces, turn off the `Host` check, open a router port, make the
-  engine fetch from your private network or run a local binary of their choosing. See the
-  warning on [Properties](Properties#changing-properties-over-http).
+- (edge) changing settings with `PATCH /properties`: anyone who can reach the API can, for
+  example, turn off the `Host` check, lift the session cap or switch routes on and off, and
+  probe whether local files exist. Other changes are stored but not applied in this version.
+  See the warning on [Properties](Properties#changing-properties-over-http).
 
 So:
 

@@ -54,13 +54,19 @@ pub type GuardsRx = watch::Receiver<Arc<HttpGuards>>;
 /// The gate `path` sits behind, `None` for an ungated route. Matched on the raw path, as the
 /// router matches it, so a gated path is exactly a path one of the gated routes can match:
 ///
-/// - `compat.enabled`: `/ace/*` (including `/ace/hlsts/*`), `/server/api` and
-///   `/webui/api/service`;
+/// - `compat.enabled`: the routes that admit new playback, `/ace/getstream` and
+///   `/ace/manifest.m3u8`, and the service API, `/server/api` and `/webui/api/service`. The
+///   lease routes (playback, playlists, segments, stat and stop under `/ace/*`) stay open: each
+///   validates its token, so a lease admitted before the switch was turned off keeps playing
+///   and no new one can be minted;
 /// - `compat.search.enabled`: `/search`;
 /// - `cast.enabled`: `/cast/*`, except `POST /cast/targets/{target}/stop`, so a cast started
 ///   before the switch was turned off can still be stopped.
 fn route_gate(method: &Method, path: &str) -> Option<fn(&HttpGuards) -> bool> {
-    if path.starts_with("/ace/") || path == "/server/api" || path == "/webui/api/service" {
+    if matches!(
+        path,
+        "/ace/getstream" | "/ace/manifest.m3u8" | "/server/api" | "/webui/api/service"
+    ) {
         Some(|guards| guards.compat)
     } else if path == "/search" {
         Some(|guards| guards.search)
@@ -305,8 +311,7 @@ mod tests {
         let all_closed = guards(false, false, false);
         for path in [
             "/ace/getstream",
-            "/ace/c/session/1.ts",
-            "/ace/hlsts/token",
+            "/ace/manifest.m3u8",
             "/server/api",
             "/webui/api/service",
             "/search",
@@ -322,6 +327,13 @@ mod tests {
         assert!(!open(Method::POST, "/cast/targets/a/b/stop", &all_closed));
         for path in [
             "/streams/ace/x.m3u8",
+            // Lease routes: their handlers refuse an unknown token.
+            "/ace/c/session/1.ts",
+            "/ace/r/id/token",
+            "/ace/m/id/token.m3u8",
+            "/ace/stat/id/token",
+            "/ace/cmd/id/token",
+            "/ace/hlsts/token",
             "/ace",
             "/acex/getstream",
             "/server/api/x",

@@ -157,3 +157,45 @@ async fn metrics_counting_stops_and_resumes() {
     let (_, text) = call(&app, "GET", "/metrics").await;
     assert_eq!(healthz_count(&text), 3, "{text}");
 }
+
+/// Closing the compat gate refuses new admissions only: a lease minted before keeps reaching
+/// its handlers, which still validate the token.
+#[tokio::test]
+async fn closing_compat_keeps_existing_leases_reachable() {
+    let (app, tx) = gated_app();
+    set(&tx, |guards| guards.compat = true);
+    let (status, body) = call(
+        &app,
+        "GET",
+        "/ace/getstream?format=json&infohash=0123456789abcdef0123456789abcdef01234567",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let stat = body["response"]["stat_url"]
+        .as_str()
+        .and_then(|url| url.strip_prefix("http://127.0.0.1:6878"))
+        .expect("a stat URL")
+        .to_owned();
+
+    set(&tx, |guards| guards.compat = false);
+    // New admissions answer the gate's empty 404...
+    for uri in [
+        "/ace/getstream?format=json&infohash=0123456789abcdef0123456789abcdef01234567",
+        "/ace/manifest.m3u8?infohash=0123456789abcdef0123456789abcdef01234567",
+    ] {
+        assert_eq!(
+            call(&app, "GET", uri).await,
+            (StatusCode::NOT_FOUND, String::new()),
+            "{uri}"
+        );
+    }
+    // ...while the minted lease still reaches its handler and is accepted.
+    let (status, body) = call(&app, "GET", &stat).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let polled: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(polled["error"].is_null(), "{polled}");
+    // An unknown lease is still refused, by the handler.
+    let (_, body) = call(&app, "GET", "/ace/stat/x/unknown").await;
+    assert!(body.contains("invalid or expired"), "{body}");
+}

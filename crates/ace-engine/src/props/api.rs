@@ -26,7 +26,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Map, Value as JsonValue};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -321,6 +321,19 @@ fn setting_json(prop: &Prop, setting: &Setting) -> JsonValue {
         prop,
         display_json(&setting.display).unwrap_or(JsonValue::Null),
     )
+}
+
+/// The value `config` runs `prop` with: `raw`, its environment form, when a layer or variable
+/// sets it, else the value stored in `config` (a derived default such as `http.bind` or
+/// `store.cache.dir`), else the built-in default.
+pub(super) fn running_json(prop: &Prop, raw: Option<OsString>, config: &Config) -> JsonValue {
+    if raw.is_some() {
+        return env_json(prop, raw);
+    }
+    match (prop.get)(config) {
+        value @ (Value::Bool(_) | Value::Uint(_) | Value::Text(_)) => scalar_json(&value),
+        _ => default_value(prop, &Config::default()).0,
+    }
 }
 
 /// An environment value, read the way the engine reads it (as `outpace config show` does).
@@ -626,13 +639,12 @@ fn flag(value: &str) -> Option<bool> {
 /// `404 unknown_property` with an `errors` entry per unknown path or prefix, in request order.
 /// A path is repeated only when it looks like one, so a value pasted by mistake is never echoed.
 fn unknown_property(paths: &[String]) -> Response {
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(paths.len());
     let mut errors = Vec::new();
     for path in paths {
-        if seen.contains(&path.as_str()) {
+        if !seen.insert(path.as_str()) {
             continue;
         }
-        seen.push(path);
         errors.push(if looks_like_path(path) {
             json!({ "path": path, "code": "unknown_property" })
         } else {
@@ -789,11 +801,13 @@ fn patch_request(value: JsonValue) -> Result<PatchRequest, Box<Response>> {
         match (key.as_str(), value) {
             ("set", JsonValue::Object(entries)) => set = entries,
             ("unset", JsonValue::Array(paths)) => {
+                // First occurrence of each path, in request order, in linear time.
+                let mut seen: HashSet<String> = HashSet::with_capacity(paths.len());
                 for path in paths {
                     let JsonValue::String(path) = path else {
                         return Err(invalid());
                     };
-                    if !unset.contains(&path) {
+                    if seen.insert(path.clone()) {
                         unset.push(path);
                     }
                 }
