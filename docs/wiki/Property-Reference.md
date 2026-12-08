@@ -14,8 +14,10 @@ Columns:
 - **Type** and **Default**: the value type (with its unit) and the built-in default. Secrets
   never show a value.
 - **Applies**: how a change applies in this version. `now` means a `PATCH /properties` change
-  takes effect when the request returns (unless it is held behind a pending change it depends
-  on, see [Pending changes](Properties#pending-changes)). `restart` means the change is kept as
+  takes effect when the request returns, unless it is held: behind a pending change it depends
+  on, or by the running configuration itself (an embedded engine in private peer mode holds
+  `compat.search.enabled`). The `PATCH` response and `pending` say what actually happened; see
+  [Pending changes](Properties#pending-changes). `restart` means the change is kept as
   pending and the engine uses it from the next start, if it was saved or is set in the config
   file, the environment or `--set`. `GET /properties?meta=true` and `outpace config schema`
   report the same value as `applies`.

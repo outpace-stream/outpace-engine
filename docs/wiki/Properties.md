@@ -250,9 +250,9 @@ Query parameters:
   `reload_unit`, `applies` (what a change does in this version: `now` if it
   [takes effect at once](#what-takes-effect-at-once), `restart` if it stays
   [pending](#pending-changes) until the next start), `secret`, `local_access`, `api_writable`
-  and `doc`. `outpace config schema` reports the same metadata; the
-  [Property Reference](Property-Reference) is a summary of it (type, default, `applies`, planned
-  apply, the `secret` and `local-access` flags and the description).
+  and `doc`. `outpace config schema` reports the same fields except `api_writable` (every
+  property is writable); the [Property Reference](Property-Reference) is a summary (type,
+  default, `applies`, planned apply, the `secret` and `local-access` flags and the description).
 - `layers=true`: add `layers`, every layer that sets the property, lowest first, so the last one
   is the layer `source` names (an `api` value is last). A file value has its `line`. When both a variable and its
   deprecated alias are set, the alias comes first because the variable wins. This answers "why is my file setting ignored": a later layer shadows it.
@@ -391,7 +391,10 @@ held because of one listed above it, even though it would work on its own.
 
 A change from the table can also be held when no other property is pending, because the running
 configuration itself rules it out: an embedder's private peer mode holds `compat.search.enabled`.
-Such an entry has no `blocked_by`, since there is no pending property to name.
+Such an entry usually has no `blocked_by`, since there is no pending property to name.
+`blocked_by` is worked out from the configured values, not from an embedder's private
+configuration, so in that case it can also name another pending property that is not the
+actual cause.
 
 A pending entry for a property whose `apply` class is `reload` also has `unit`, the part of
 the engine a later version will reload for it.
