@@ -170,6 +170,7 @@ pub struct PropertyStore {
     state: RwLock<Arc<State>>,
     env: Env,
     targets: Targets,
+    file_io: save::FileIo,
 }
 
 /// One committed revision.
@@ -186,6 +187,9 @@ struct State {
     snapshot: Arc<Snapshot>,
     /// Each held wired property and the pending properties it waits for ([`blockers`]).
     blocked: BTreeMap<&'static str, Vec<&'static str>>,
+    /// The API-layer value each property was last saved with ([`save`]). Cleared by any
+    /// write to the property, so a secret reads `saved` only for a value this process saved.
+    saved: BTreeMap<&'static str, Option<OsString>>,
 }
 
 /// One consistent view of a committed revision.
@@ -254,6 +258,7 @@ impl State {
             &|name| env(name),
             self.revision,
             pending,
+            &self.saved,
         ));
     }
 }
@@ -275,6 +280,17 @@ impl PropertyStore {
     /// A store over `layers` (whose API layer should be empty), the running `config`, the
     /// environment `env` and the publish `targets`.
     pub fn new(layers: Layers, config: Config, env: Env, targets: Targets) -> Arc<Self> {
+        Self::with_file_io(layers, config, env, targets, save::FileIo::default())
+    }
+
+    /// [`Self::new`] with the filesystem steps of a save replaced (tests inject failures).
+    pub(crate) fn with_file_io(
+        layers: Layers,
+        config: Config,
+        env: Env,
+        targets: Targets,
+        file_io: save::FileIo,
+    ) -> Arc<Self> {
         let raw = raws(&layers, &env);
         let config = Arc::new(config);
         let mut state = State {
@@ -286,6 +302,7 @@ impl PropertyStore {
             effective: config,
             snapshot: Arc::new(Snapshot::empty()),
             blocked: BTreeMap::new(),
+            saved: BTreeMap::new(),
         };
         state.build_snapshot(&env);
         Arc::new(Self {
@@ -293,6 +310,7 @@ impl PropertyStore {
             state: RwLock::new(Arc::new(state)),
             env,
             targets,
+            file_io,
         })
     }
 
@@ -422,6 +440,9 @@ impl PropertyStore {
         }
 
         next.revision = current.revision + 1;
+        for prop in &changed {
+            next.saved.remove(prop.path);
+        }
         next.build_snapshot(&self.env);
         let publish = !Arc::ptr_eq(&next.effective, &current.effective);
         let effective = next.effective.clone();
@@ -565,6 +586,7 @@ fn evaluate(
         effective,
         snapshot: current.snapshot.clone(),
         blocked,
+        saved: current.saved.clone(),
     })
 }
 
@@ -768,6 +790,8 @@ fn strip_assignments(message: &str) -> String {
     out.push_str(rest);
     out
 }
+
+pub mod save;
 
 #[cfg(test)]
 mod tests;

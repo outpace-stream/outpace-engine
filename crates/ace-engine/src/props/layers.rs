@@ -30,7 +30,7 @@ pub const SOURCE_SELECTORS: &[&str] = &[CONFIG_ENV, DEFAULTS_FILE_ENV];
 
 /// Largest config or defaults file read. The map-valued properties are bounded well below
 /// this (the largest, `broadcast.options`, at 256 KiB).
-const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The layer a property's effective value comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,13 +82,27 @@ pub struct FileLayer {
     pub stamp: Option<FileStamp>,
 }
 
-/// A config file's length and modification time when it was read. The modification time is
-/// taken from the open file before reading and the length from the bytes parsed, so an edit
-/// made while the file is read shows as a change rather than being missed.
+/// A config file's length, modification time and content hash when it was read. The
+/// modification time is taken from the open file before reading and the length and hash from
+/// the bytes parsed, so an edit made while the file is read shows as a change rather than
+/// being missed. `POST /properties/save` compares the hash with the file on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStamp {
     pub len: u64,
     pub modified: Option<std::time::SystemTime>,
+    pub sha256: [u8; 32],
+}
+
+impl FileStamp {
+    /// The stamp of `bytes`, with no modification time.
+    pub fn of(bytes: &[u8]) -> Self {
+        use sha2::Digest as _;
+        FileStamp {
+            len: bytes.len() as u64,
+            modified: None,
+            sha256: sha2::Sha256::digest(bytes).into(),
+        }
+    }
 }
 
 /// Which config file to read.
@@ -698,7 +712,7 @@ pub fn layer_from_reader(
             path.display()
         )));
     }
-    let len = bytes.len() as u64;
+    let stamp = FileStamp::of(&bytes);
     let text = String::from_utf8(bytes)
         .map_err(|_| LoadError(format!("{what} {} is not valid UTF-8", path.display())))?;
     let values = parse_toml(&text)
@@ -707,10 +721,7 @@ pub fn layer_from_reader(
         path: path.to_owned(),
         exists: true,
         values,
-        stamp: Some(FileStamp {
-            len,
-            modified: None,
-        }),
+        stamp: Some(stamp),
     })
 }
 

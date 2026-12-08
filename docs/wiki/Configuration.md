@@ -20,8 +20,9 @@ line. This page lists every setting the daemon reads, by its variable; the
   (`docker compose up -d --wait`); a plain `docker compose restart` keeps the old environment.
   (edge) `PATCH /properties` changes a few settings while the daemon runs (the `Host` check,
   media CORS, the compat, search, cast and metrics routes, managed HLS origins and
-  `OUTPACE_MAX_SESSIONS`) and keeps every other change until the next start; it doesn't save
-  anything. See [Properties](Properties#changing-properties-over-http).
+  `OUTPACE_MAX_SESSIONS`) and keeps every other change until the next start.
+  `POST /properties/save` writes those changes to the config file, so they apply after a
+  restart too. See [Properties](Properties#changing-properties-over-http).
 - **Strict validation.** A malformed value or an impossible combination stops the daemon before
   it opens any listener, with a message naming the setting. A typo never silently turns a
   feature off. The config file follows the same rules, and an unknown key in it is an error
@@ -66,8 +67,9 @@ These settings decide what the daemon exposes to the network. Change them delibe
 > search, cast and metrics routes are served and whether the origin-HLS relay accepts new
 > requests (the full list is under
 > [What takes effect at once](Properties#what-takes-effect-at-once)), and probe whether local
-> files exist. Changes to any other property are stored but not applied.
-> Later versions will apply more of them, up to running a local binary. Keep `OUTPACE_BIND`
+> files exist. Changes to any other property are stored but not applied, until the caller saves
+> them with `POST /properties/save`: the next start then applies them, which can mean running
+> a local binary (`stream.audio.ffmpeg_path`) or changing where the engine writes. Keep `OUTPACE_BIND`
 > on loopback, or put the API behind a reverse proxy with authentication, unless every host
 > that can reach it is trusted. Web pages on other origins can't send these changes while the
 > `Host` check is on. A DNS-rebinding page counts as the API's own origin, so the `Host` check
