@@ -347,6 +347,17 @@ pub(super) struct PoolContext<'a> {
     pub(super) discovery_run: &'a mut Option<DiscoveryRun>,
 }
 
+fn has_untouched_candidate(
+    candidates: &SessionCandidates,
+    peers: &BTreeMap<u64, PeerRuntime>,
+) -> bool {
+    let now = Instant::now();
+    candidates
+        .eligible(now)
+        .iter()
+        .any(|addr| peers.values().all(|peer| peer.addr != *addr))
+}
+
 pub(super) async fn follow_peer_pool_with_discovery(
     upstreams: Vec<ConnectedUpstream>,
     context: PoolContext<'_>,
@@ -520,6 +531,25 @@ pub(super) async fn follow_peer_pool_with_discovery(
     }
     if peers.is_empty() && !continuity.has_delivery_work() {
         return FollowEnd::PeerLost(loss_count);
+    }
+    // One background pass when this pool is already playing below its cap and every
+    // known candidate is active or cooling. The run keeps the short background budget,
+    // and this pool does not start another when that pass finishes.
+    if !peers.is_empty()
+        && !seed.peer_policy.is_private()
+        && discovery_run.is_none()
+        && peers.len() < seed.live_recovery.max_active_upstreams
+        && !has_untouched_candidate(candidates, &peers)
+    {
+        let options = background_discovery_options();
+        crate::alog!(
+            "[ace] underfilled-pool discovery: active={} cap={} target={} dht_budget={:?}",
+            peers.len(),
+            seed.live_recovery.max_active_upstreams,
+            options.peer_target,
+            options.dht_budget
+        );
+        *discovery_run = Some(DiscoveryRun::start(&discovery, options));
     }
     peer_count.store(peers.len() as u32, Ordering::Relaxed);
 

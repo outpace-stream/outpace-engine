@@ -256,6 +256,11 @@ After a public stream has delivered media, a sole stale upstream can trigger a f
 pass during the rebuild once any earlier pass has finished and the upstream is the only known
 candidate on retry cooldown. Another such pass requires new media output.
 
+A public pool that is still playing below `OUTPACE_MAX_ACTIVE_UPSTREAMS`, with no untouched
+candidate left to dial, starts one background discovery pass to fill a spare slot. That pass
+uses the short background target and DHT budget, and it does not repeat while the same pool
+keeps playing. Private peer mode does not search.
+
 ## HLS
 
 See [HLS Output](HLS-Output) for how these interact.
