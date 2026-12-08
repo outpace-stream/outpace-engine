@@ -713,6 +713,37 @@ impl Continuity {
         self.active_peers.set_unchoked(id, unchoked);
     }
 
+    /// `peer_id` sent Choke and will drop the requests it has not answered (#764).
+    ///
+    /// Pieces only that peer held return to the free set, so another unchoked peer can
+    /// take them without waiting out the request timeout. A piece still held by someone
+    /// else, and a stale slot on a former #561 owner, stay with the peer who has them.
+    /// A piece this peer owns for a solo refetch stays reserved for that peer: handing
+    /// it to a second peer would mix bytes or hedge the refetch. Returns whether any
+    /// request slot was cleared, so the caller can schedule immediately.
+    pub(super) fn release_choked_requests(&mut self, peer_id: u64, addr: SocketAddrV4) -> bool {
+        let pieces = self.active_peers.drain_in_flight(peer_id);
+        if pieces.is_empty() {
+            return false;
+        }
+        let solo = !self.solo.is_empty();
+        for piece in pieces {
+            let owned_here = solo && self.solo.owned_by(piece, peer_id, addr);
+            let owned_elsewhere = solo && self.solo.owned(piece) && !owned_here;
+            if owned_elsewhere || self.active_peers.piece_in_flight(piece) {
+                continue;
+            }
+            self.requested_at.remove(&piece);
+            if owned_here {
+                // Stay in `scheduler.requested` with no in-flight holder. The owner
+                // can be asked again after Unchoke; nobody else can take the piece.
+                continue;
+            }
+            self.scheduler.on_drop(piece);
+        }
+        true
+    }
+
     pub(super) fn update_peer_window(&mut self, id: u64, min_piece: u64, max_piece: u64) {
         self.active_peers.update_window(id, min_piece, max_piece);
     }
