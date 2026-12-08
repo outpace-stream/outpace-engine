@@ -626,7 +626,7 @@ async fn closed_peer_waits_for_synthetic_terminal_without_clearing_other_state()
     .await
     .is_ok();
     continuity.head = 4;
-    update_runtime_window(&mut peers, &mut continuity, 1, 4);
+    update_runtime_window(&mut peers, &mut continuity, 1, 0, 4);
     let admission_losses = advance_pool_requests(&mut peers, &mut continuity, 2).await;
     let retained_at_zero_credit = peers.contains_key(&1)
         && a_commands.is_closed()

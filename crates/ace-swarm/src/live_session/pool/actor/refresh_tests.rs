@@ -1287,6 +1287,83 @@ async fn the_last_outbound_upstream_stays_when_only_an_adopted_inbound_peer_cove
 }
 
 #[tokio::test]
+async fn trailing_edge_updates_steer_cursor_requests_and_allow_an_evicted_gap_skip() {
+    let mut f = Fixture::new(100, 99, &[(80, 100), (80, 100), (80, 100)]);
+    f.choke(&[3]);
+    let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    let mut requests = [1, 2].map(|id| {
+        let (commands, requests) = mpsc::channel(64);
+        actor.peers.get_mut(&id).unwrap().commands = commands;
+        requests
+    });
+    let trailing_edge = |next: u32| PeerMessage::Unknown {
+        id: 10,
+        payload: [[0; 4], next.to_be_bytes()].concat(),
+    };
+
+    actor.on_message(1, addr(1), trailing_edge(102)).await;
+    assert_eq!(
+        (actor.peers[&1].min_piece, actor.peers[&1].max_piece),
+        (101, 101)
+    );
+    assert_eq!(actor.continuity.trusted_head(), 100);
+    actor.on_message(1, addr(1), trailing_edge(100)).await;
+    actor
+        .on_message(
+            2,
+            addr(2),
+            PeerMessage::Unknown {
+                id: 10,
+                payload: 102_u32.to_be_bytes().to_vec(),
+            },
+        )
+        .await;
+    assert_eq!(actor.peers[&1].min_piece, 101);
+    assert_eq!(actor.peers[&2].min_piece, 80);
+
+    advance_pool_requests(&mut actor.peers, actor.continuity, actor.chunks_per_piece).await;
+    let take_pieces = |rx: &mut mpsc::Receiver<PeerCommand>| {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|command| match command {
+                PeerCommand::RequestPiece { piece, .. } => Some(piece),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(take_pieces(&mut requests[0]), [101]);
+    assert!(take_pieces(&mut requests[1]).contains(&99));
+
+    let since = actor.continuity.next_needed_since;
+    let timed_out = since + actor.live_recovery.request_timeout();
+    assert_eq!(actor.continuity.skip_evicted_gap(timed_out), None);
+    for (payload, min_piece) in [
+        (b"d2:mid9:max_piecei100e9:min_piecei101eee".as_slice(), 80),
+        (b"d2:mid9:max_piecei100e9:min_piecei100eee".as_slice(), 100),
+        (b"d2:mid9:max_piecei100e9:min_piecei90eee".as_slice(), 100),
+    ] {
+        actor
+            .on_message(
+                2,
+                addr(2),
+                PeerMessage::Extended {
+                    ext_id: 0,
+                    payload: payload.to_vec(),
+                },
+            )
+            .await;
+        assert_eq!(
+            (actor.peers[&2].min_piece, actor.peers[&2].max_piece),
+            (min_piece, 100)
+        );
+    }
+    assert_eq!(actor.continuity.skip_evicted_gap(since), None);
+    assert_eq!(actor.continuity.skip_evicted_gap(timed_out), Some(100));
+    assert_eq!(actor.continuity.reasm.next_needed(), 100);
+    assert_eq!(actor.peers.len(), 3);
+    shutdown_peer_runtimes(&mut actor.peers).await;
+}
+
+#[tokio::test]
 async fn one_peer_claiming_a_far_head_cannot_get_the_others_replaced() {
     // The far claim is the highest edge; the corroborated head is the second-highest, so
     // the honest upstreams at 100 are not lagging (#560).
