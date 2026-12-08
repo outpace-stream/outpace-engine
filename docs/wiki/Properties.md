@@ -288,8 +288,8 @@ objects follow changes that took effect.
 > In this version a change reaches the running engine only for the properties listed under
 > "What takes effect at once" below. Through them a caller can turn off the DNS-rebinding guard
 > (`http.allowed_hosts` set to `*`, or `http.host_check`), add media CORS origins, lift or lower
-> the session cap, and switch the compat, search, cast and metrics routes and the origin-HLS
-> relay on or off. Every other property, including `http.bind`, the peer, broadcast and
+> the session cap, change the direct TS startup timeout, and switch the compat, search, cast
+> and metrics routes and the origin-HLS relay on or off. Every other property, including `http.bind`, the peer, broadcast and
 > discovery settings, `stream.audio.ffmpeg_path`, `engine.data_dir` and `store.cache.dir`, is
 > only stored and reported as pending: nothing applies it, and a restart discards it.
 >
@@ -402,8 +402,14 @@ own host name at the engine, so the browser treats the API as the page's own ori
 checks pass. Only the `Host` check stops it, because the request carries the attacker's host
 name. So while `http.allowed_hosts` contains `*` (the `Host` check is off), `PATCH /properties`
 refuses every request that has an `Origin` header with `403 host_guard_off`. Native clients
-such as curl send no `Origin` and aren't affected. None of this replaces the warning above: it
-only stops web pages, not someone who can reach the API directly.
+such as curl send no `Origin` and aren't affected. The default `Host` check answers
+single-label and local-suffix names (`.local`, `.lan`, `.internal`, `.home.arpa`,
+`.localdomain`) without an `http.allowed_hosts` entry, so a hostile local DNS resolver, such
+as one on public Wi-Fi or a compromised router, can rebind a name like `outpace.lan` to the
+engine and pass the `Host` check too. On a network whose DNS you don't trust, set
+`http.host_check` to `strict` (`OUTPACE_HOST_CHECK=strict`, see
+[Strict mode](Configuration#strict-mode)). None of this replaces the warning above: it only
+stops web pages, not someone who can reach the API directly.
 
 ## Property names
 

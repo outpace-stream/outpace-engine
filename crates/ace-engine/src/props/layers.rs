@@ -863,6 +863,14 @@ fn convert(prop: &Prop, item: &Item) -> Result<(Option<OsString>, String), &'sta
 /// A [`Setting::display`] (or [`env_toml`]) value as JSON, for the HTTP API. `None` for the
 /// `(set)` placeholder of a secret and for text that is not one TOML value.
 pub fn display_json(display: &str) -> Option<serde_json::Value> {
+    // A TOML integer is signed, so an unsigned one above `i64::MAX` (an `engine.max_sessions`
+    // set through the API or `--set`) would not parse below. Bare digits are only ever an
+    // integer: strings are quoted and a secret reads `(set)`.
+    if !display.is_empty() && display.bytes().all(|byte| byte.is_ascii_digit()) {
+        if let Ok(number) = display.parse::<u64>() {
+            return Some(number.into());
+        }
+    }
     let document = toml_edit::Document::parse(format!("v = {display}")).ok()?;
     to_json(document.as_table().get("v")?)
 }

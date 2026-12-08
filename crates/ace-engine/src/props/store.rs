@@ -548,21 +548,10 @@ fn evaluate(
     let applied = if next_raw == current.effective_raw {
         None
     } else {
-        match check(&next_raw) {
-            Ok(next) => Some((next_raw, next)),
-            Err(_) => apply_each(&configured_raw, current),
-        }
+        runnable(next_raw, current).or_else(|| apply_each(&configured_raw, current))
     };
     let (effective_raw, effective) = match applied {
-        Some((raw, next)) => {
-            let mut effective = (*current.effective).clone();
-            for (index, prop) in PROPS.iter().enumerate() {
-                if is_wired(prop) && raw[index] != current.effective_raw[index] {
-                    apply_wired(&mut effective, &next, prop);
-                }
-            }
-            (raw, Arc::new(effective))
-        }
+        Some((raw, effective)) => (raw, Arc::new(effective)),
         None => (current.effective_raw.clone(), current.effective.clone()),
     };
     let blocked = blockers(&configured_raw, &effective_raw);
@@ -673,21 +662,42 @@ fn apply_each(
     configured_raw: &[Option<OsString>],
     current: &State,
 ) -> Option<(Vec<Option<OsString>>, Config)> {
-    let mut raw = current.effective_raw.clone();
-    let mut accepted = None;
+    let mut accepted: Option<(Vec<Option<OsString>>, Config)> = None;
     for prop in WIRED {
         let index = index_of(prop);
+        let raw = accepted
+            .as_ref()
+            .map_or(&current.effective_raw, |(raw, _)| raw);
         if raw[index] == configured_raw[index] {
             continue;
         }
         let mut trial = raw.clone();
         trial[index] = configured_raw[index].clone();
-        if let Ok(next) = check(&trial) {
-            raw = trial;
+        if let Some(next) = runnable(trial, current) {
             accepted = Some(next);
         }
     }
-    accepted.map(|next| (raw, next))
+    accepted
+}
+
+/// The configuration the engine would run with the wired values of `raw`: the running
+/// configuration with each wired field `raw` changes copied in. `None` unless `raw` passes the
+/// startup checks and the result passes the checks startup runs on a whole [`Config`]
+/// ([`crate::runtime::validate_live_fields`]). The second matters when the running `Config`
+/// differs from what the environment parses to, as an embedder's private-mode one does.
+fn runnable(
+    raw: Vec<Option<OsString>>,
+    current: &State,
+) -> Option<(Vec<Option<OsString>>, Config)> {
+    let next = check(&raw).ok()?;
+    let mut effective = (*current.effective).clone();
+    for (index, prop) in PROPS.iter().enumerate() {
+        if is_wired(prop) && raw[index] != current.effective_raw[index] {
+            apply_wired(&mut effective, &next, prop);
+        }
+    }
+    crate::runtime::validate_live_fields(&effective).ok()?;
+    Some((raw, effective))
 }
 
 /// A startup error as a `validation_failed` entry: the properties it names, and its message

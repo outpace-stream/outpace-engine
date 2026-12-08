@@ -682,6 +682,39 @@ async fn live_changes_wait_for_the_pending_values_they_need() {
 }
 
 #[tokio::test]
+async fn a_live_change_the_running_config_rejects_is_held() {
+    // An embedder runs a private-mode `Config` that no layer or variable describes. Search
+    // conflicts with private mode, as `build_runtime` checks, so turning it on is valid as
+    // configured (the layers describe a public engine) but cannot run: it is held, not applied.
+    let fx = fixture_with(&[], |config| {
+        config.peer_policy =
+            ace_swarm::peer_policy::PeerPolicy::from_private_peers(Some("192.0.2.10:8621"))
+                .unwrap();
+    });
+    let (status, body) = patch(fx.app(), json!({"set": {"compat.search.enabled": true}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"], json!([]), "{body}");
+    assert_eq!(
+        body["pending"][0]["path"], "compat.search.enabled",
+        "{body}"
+    );
+    assert!(!fx.store.effective().acestream_services.enabled);
+    assert!(!fx.guards.borrow().search);
+    let read = get_json(fx.app(), "/properties/compat.search.enabled").await;
+    assert_eq!(read["pending"]["needs"], "restart", "{read}");
+    // Another live change in the same write still applies.
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {"compat.search.enabled": true, "engine.max_sessions": 3}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"][0]["path"], "engine.max_sessions", "{body}");
+    assert_eq!(fx.manager.admission_status().1, Some(3));
+    assert!(!fx.guards.borrow().search);
+}
+
+#[tokio::test]
 async fn compound_settings_are_validated_with_the_candidate() {
     let fx = fixture(&[]);
     let (status, body) = patch(
@@ -910,6 +943,20 @@ async fn unsigned_integers_reach_the_property_parser() {
         assert_eq!(
             fx.store.effective().max_sessions as u64,
             9_223_372_036_854_775_808
+        );
+        // It reads back as the number that was set, not `null`.
+        let read = get_json(fx.app(), "/properties/engine.max_sessions?layers=true").await;
+        assert_eq!(read["source"], "api");
+        assert_eq!(
+            read["value"],
+            json!(9_223_372_036_854_775_808_u64),
+            "{read}"
+        );
+        let layers = read["layers"].as_array().unwrap();
+        assert_eq!(
+            layers.last().unwrap()["value"],
+            json!(9_223_372_036_854_775_808_u64),
+            "{read}"
         );
     } else {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");

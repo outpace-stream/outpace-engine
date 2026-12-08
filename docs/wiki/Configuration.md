@@ -62,15 +62,21 @@ These settings decide what the daemon exposes to the network. Change them delibe
 
 > **Warning:** the HTTP API has no authentication, and (edge) anyone who can reach it can
 > change settings with `PATCH /properties`. In this version that can turn off the `Host`
-> check, change media CORS, the session cap and which compat, search, cast and metrics routes
-> are served, and probe whether local files exist; other changes are stored but not applied.
+> check, change media CORS, the session cap, the direct TS startup timeout, which compat,
+> search, cast and metrics routes are served and whether the origin-HLS relay accepts new
+> requests (the full list is under
+> [What takes effect at once](Properties#what-takes-effect-at-once)), and probe whether local
+> files exist. Changes to any other property are stored but not applied.
 > Later versions will apply more of them, up to running a local binary. Keep `OUTPACE_BIND`
 > on loopback, or put the API behind a reverse proxy with authentication, unless every host
-> that can reach it is trusted. Web pages on other origins can't send these changes while the `Host` check is on. A
-> DNS-rebinding page counts as the API's own origin, so the `Host` check is what stops it: with
-> `http.allowed_hosts` set to `*`, `PATCH /properties` refuses every browser request (one with
-> an `Origin` header) instead. See [Properties](Properties#changing-properties-over-http) for
-> the full list.
+> that can reach it is trusted. Web pages on other origins can't send these changes while the
+> `Host` check is on. A DNS-rebinding page counts as the API's own origin, so the `Host` check
+> is what stops it: with `http.allowed_hosts` set to `*`, `PATCH /properties` refuses every
+> browser request (one with an `Origin` header) instead. The default `Host` check still answers
+> single-label and local-suffix names such as `outpace.lan`, which a hostile local resolver can
+> rebind to the engine like a public name, so on a network whose DNS you don't trust set
+> `OUTPACE_HOST_CHECK=strict` (see [Strict mode](#strict-mode)). See
+> [Properties](Properties#changing-properties-over-http) for the full list.
 
 The image binds HTTP and RTMP to `0.0.0.0` *inside the container* so that published ports work.
 It sets these in its image defaults file, so the environment or a config file on the data

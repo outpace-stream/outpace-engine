@@ -973,13 +973,22 @@ fn ace_provider_with_resolvers(
         .with_live_recovery(config.live_recovery)
 }
 
+/// The checks [`build_runtime`] runs on a [`Config`] that read a property `PATCH /properties`
+/// applies to the running engine, against the rest of that `Config`. The property store runs
+/// them on the configuration it would publish, so a change the running `Config` (an
+/// embedder's included) could not start with is held instead of applied.
+pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
+    config
+        .acestream_services
+        .validate(config.peer_policy.is_private())?;
+    Ok(())
+}
+
 pub async fn build_runtime(
     mut config: Config,
     bootstrap_peers: Vec<SocketAddrV4>,
 ) -> Result<EngineRuntime, Box<dyn std::error::Error>> {
-    config
-        .acestream_services
-        .validate(config.peer_policy.is_private())?;
+    validate_live_fields(&config)?;
     crate::engine_identity::validate(&config.acestream_identity)?;
     let srt_config = config.srt.prepare(cfg!(feature = "srt"))?;
     config.support_sources.validate(&config)?;
