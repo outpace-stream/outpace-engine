@@ -2,7 +2,7 @@
 //! The same functions replay committed seeds under `cargo test` and run under libFuzzer
 //! from `fuzz/` (see `docs/testing/fuzzing.md`).
 
-use ace_media::mpegts::{self, SelectedPcrClock, TsResync, TS_PACKET_LEN};
+use ace_media::mpegts::{self, KeyframeGate, SelectedPcrClock, TsResync, TS_PACKET_LEN};
 use ace_wire::bencode::Bencode;
 use ace_wire::handshake::{Handshake, HandshakeProtocol};
 use ace_wire::message::PeerMessage;
@@ -183,6 +183,19 @@ fn resync(data: &[u8], chunk_size: usize) -> Vec<u8> {
     output
 }
 
+fn gate(data: &[u8], chunk_size: usize) -> Vec<u8> {
+    let mut gate = KeyframeGate::with_max_scan_packets(8);
+    let mut output = Vec::new();
+    for piece in data.chunks(chunk_size) {
+        let bytes = gate.push(piece);
+        assert!(bytes.is_empty() || mpegts::is_aligned(&bytes));
+        output.extend(bytes);
+    }
+    // At most one PAT/PMT prefix is inserted by an untitled gate.
+    assert!(output.len() <= data.len() + 2 * TS_PACKET_LEN);
+    output
+}
+
 pub fn media_resync(data: &[u8]) {
     if data.len() > MAX_INPUT {
         return;
@@ -203,6 +216,7 @@ pub fn media_resync(data: &[u8]) {
         assert!(elapsed.as_secs() < (1 << 32) / 90_000 + 1);
     }
     if !whole.is_empty() {
+        assert_eq!(gate(&whole, MAX_INPUT), gate(&whole, chunk_size));
         let parts = ace_media::hls::segment(&whole, 1 + chunk_size % 16).unwrap();
         assert!(parts.iter().all(|part| mpegts::is_aligned(part)));
         assert_eq!(parts.concat(), whole);

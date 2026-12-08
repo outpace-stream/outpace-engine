@@ -311,6 +311,8 @@ pub struct VideoAccessPointState {
     pmt_pid: Option<u16>,
     video_pid: Option<u16>,
     video_codec: Option<VideoCodec>,
+    audio_only_pid: Option<u16>,
+    audio_pat_valid: bool,
     cached_pat: Option<Vec<u8>>,
     cached_pmt: Option<Vec<u8>>,
     service_name: Option<String>,
@@ -334,8 +336,7 @@ impl VideoAccessPointState {
         }
     }
 
-    /// Enable packet-local MPEG-2 picture access detection. Legacy/raw gates retain their
-    /// previous H.264/HEVC-only policy unless their owner explicitly opts in.
+    /// Enable packet-local MPEG-2 picture access detection. Raw gates enable this by default.
     pub fn enable_mpeg2(&mut self) {
         self.allow_mpeg2 = true;
     }
@@ -410,7 +411,10 @@ impl VideoAccessPointState {
                 self.cached_pmt = None;
                 self.video_pid = None;
                 self.video_codec = None;
+                self.audio_only_pid = None;
             }
+            self.audio_pat_valid =
+                self.audio_only_pid.is_some() && crate::audio::complete_pat(packet);
             self.program_number = program;
             self.pmt_pid = pmt_pid;
         }
@@ -421,7 +425,24 @@ impl VideoAccessPointState {
             self.cached_pmt = Some(packet.to_vec());
             self.video_pid = video.map(|(pid, _)| pid);
             self.video_codec = video.map(|(_, codec)| codec);
+            self.audio_only_pid = if video.is_none() {
+                self.program_number
+                    .and_then(|program| crate::audio::audio_only_pmt_pid(packet, program))
+            } else {
+                None
+            };
+            self.audio_pat_valid = self.audio_only_pid.is_some()
+                && self
+                    .cached_pat
+                    .as_deref()
+                    .is_some_and(crate::audio::complete_pat);
         }
+    }
+
+    fn starts_audio_pes(&self, packet: &[u8]) -> bool {
+        self.audio_pat_valid
+            && self.audio_only_pid == Some(ts_pid(packet))
+            && audio_pes_start(packet)
     }
 
     pub fn table_prefix(&self) -> Option<Vec<u8>> {
@@ -447,17 +468,13 @@ impl VideoAccessPointState {
     }
 }
 
-/// Per-client gate that drops a stream's opening packets until a candidate video access point.
-/// RAI and packet-local NAL detection are heuristics: without parsing the complete access unit
-/// and its dependencies, they do not guarantee an independently decodable picture.
+/// Per-client gate that drops opening packets until a video access point or the first PES
+/// start on the selected audio PID of an audio-only program.
 ///
-/// Feed it sync-locked, 188-aligned TS packets (e.g. [`TsResync`] output). Until it locks it
-/// emits nothing; on the first random-access point it emits the most-recent PAT and PMT
-/// followed by the keyframe packet, then passes everything through. A titled gate repeats its
-/// synthesized table prefix at later video access points and filters upstream SDT; an untitled
-/// gate remains byte-for-byte passthrough after lock. If no keyframe is found within
-/// `max_scan_packets`, it gives up gating and passes through (better imperfect video than a
-/// starved client).
+/// Feed it sync-locked, 188-aligned TS packets (e.g. [`TsResync`] output). At lock it emits the
+/// most recent PAT and PMT followed by the access packet, then passes media through. A titled
+/// gate repeats its synthesized table prefix at later video access points and filters upstream
+/// SDT. If the gate reaches `max_scan_packets` before an access point, it passes media through.
 pub struct KeyframeGate {
     buf: Vec<u8>,
     locked: bool,
@@ -472,7 +489,7 @@ pub struct KeyframeGate {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateResume {
-    /// A video PUSI with RAI or a packet-local IDR/IRAP NAL; not a decodability guarantee.
+    /// A candidate video access point or a PES start in a validated audio-only program.
     AccessPoint,
     /// Explicit bounded passthrough fallback, without an observed access point.
     ScanBudget,
@@ -512,38 +529,34 @@ impl KeyframeGate {
     /// Like [`new`](Self::new) but with an explicit safety budget (packets scanned before
     /// falling back to passthrough when no keyframe is found).
     pub fn with_max_scan_packets(max_scan_packets: usize) -> Self {
-        KeyframeGate {
-            buf: Vec::new(),
-            locked: false,
-            access: VideoAccessPointState::new(),
-            scanned: 0,
-            max_scan_packets,
-            filter_sdt: false,
-            next_sdt_counter: 0,
-            mark_discontinuity: false,
-        }
+        Self::with_access(VideoAccessPointState::new(), max_scan_packets)
     }
 
     /// Like [`new`](Self::new) but injects a synthesized SDT `service_name` at keyframe lock and
     /// later video access points. Drops upstream SDT (PID 0x0011) packets from the post-lock
     /// passthrough, so the injected title is the only SDT the client sees.
     pub fn with_service_name(raw: Option<String>) -> Self {
-        let access = VideoAccessPointState::with_service_name(raw);
-        let filter_sdt = access.has_service_name();
-        KeyframeGate {
+        Self::with_access(
+            VideoAccessPointState::with_service_name(raw),
+            DEFAULT_MAX_SCAN_PACKETS,
+        )
+    }
+
+    fn with_access(mut access: VideoAccessPointState, max_scan_packets: usize) -> Self {
+        access.enable_mpeg2();
+        Self {
             buf: Vec::new(),
             locked: false,
+            filter_sdt: access.has_service_name(),
             access,
             scanned: 0,
-            max_scan_packets: DEFAULT_MAX_SCAN_PACKETS,
-            filter_sdt,
+            max_scan_packets,
             next_sdt_counter: 0,
             mark_discontinuity: false,
         }
     }
 
-    /// Opt into packet-local MPEG-2 access detection for a validated source.
-    /// Existing raw consumers retain their H.264/HEVC policy.
+    /// Enable packet-local MPEG-2 access detection, which is on by default for this gate.
     pub fn enable_mpeg2(&mut self) {
         self.access.enable_mpeg2();
     }
@@ -561,7 +574,7 @@ impl KeyframeGate {
         self.access.audio_language = Some(language);
     }
 
-    /// Re-arm the gate (drop its buffer and re-require a keyframe) while preserving its
+    /// Re-arm the gate (drop its buffer and wait for an access point) while preserving its
     /// configured title, so a mid-stream reset keeps injecting/filtering the SDT.
     pub fn reset(&mut self) {
         self.buf.clear();
@@ -571,7 +584,7 @@ impl KeyframeGate {
         self.mark_discontinuity = false;
     }
 
-    /// Re-arm after known media loss and mark the first resumed video access point so MPEG-TS
+    /// Re-arm after known media loss and mark the first resumed access point so MPEG-TS
     /// decoders reset continuity/timestamp state at the same boundary.
     pub fn reset_for_discontinuity(&mut self) {
         self.reset();
@@ -579,7 +592,7 @@ impl KeyframeGate {
     }
 
     /// Re-arm after byte loss within the same stream, retaining only complete learned tables
-    /// and video metadata. Partial input and the scan budget belong to the lost region.
+    /// and stream metadata. Partial input and the scan budget belong to the lost region.
     /// For an unrelated stream or unknown table changes during subscriber lag, use the fresh
     /// [`Self::reset_for_discontinuity`] instead.
     pub fn rearm_for_discontinuity(&mut self) {
@@ -629,20 +642,17 @@ impl KeyframeGate {
                 continue;
             }
             self.scanned += 1;
-            if self.access.observe_mut(pkt) {
-                // Lock on the keyframe: hand the player the tables, then the keyframe.
+            if self.access.observe_mut(pkt) || self.access.starts_audio_pes(pkt) {
+                // Hand the player the tables before the starting media packet.
                 append_gate_tables(&self.access, &mut self.next_sdt_counter, &mut out);
                 append_resumed_packet(&mut self.mark_discontinuity, None, pkt, &mut out);
                 self.locked = true;
                 resumed = Some(GateResume::AccessPoint);
             } else if self.scanned >= self.max_scan_packets {
-                // Safety fallback: never found a keyframe; passthrough from here.
-                // The discontinuity indicator is PID-specific. Prefer the video PID learned
-                // from the PMT; if tables never arrived, marking the triggering PID is an
-                // explicit best effort because no decoder-visible video PID is known.
+                // Prefer a known media PID for the PID-specific discontinuity indicator.
                 append_resumed_packet(
                     &mut self.mark_discontinuity,
-                    self.access.video_pid,
+                    self.access.video_pid.or(self.access.audio_only_pid),
                     pkt,
                     &mut out,
                 );
@@ -755,6 +765,25 @@ pub(crate) fn ts_payload_offset(pkt: &[u8]) -> Option<usize> {
         _ => return None,            // 0b10 adaptation-only / 0b00 reserved
     };
     (start < TS_PACKET_LEN).then_some(start)
+}
+
+/// A complete audio PES header at the start of the TS payload.
+fn audio_pes_start(packet: &[u8]) -> bool {
+    if packet[0] != TS_SYNC || packet[1] & 0x80 != 0 || !ts_pusi(packet) || packet[3] & 0xc0 != 0 {
+        return false;
+    }
+    let Some(offset) = ts_payload_offset(packet) else {
+        return false;
+    };
+    let [0, 0, 1, 0xbd | 0xc0..=0xdf | 0xfd, hi, lo, flags, _, header_len, rest @ ..] =
+        &packet[offset..]
+    else {
+        return false;
+    };
+    let header_len = *header_len as usize;
+    flags & 0xc0 == 0x80
+        && header_len <= rest.len()
+        && 3 + header_len <= u16::from_be_bytes([*hi, *lo]) as usize
 }
 
 /// Candidate access point: video PES start (PUSI) with random_access_indicator or a
@@ -990,7 +1019,7 @@ enum VideoCodec {
 }
 
 /// Parse a PMT packet, returning the elementary PID and codec of the first recognized video
-/// stream: H.264 (`stream_type 0x1B`) or HEVC (`0x24`).
+/// stream: H.264 (`0x1b`), HEVC (`0x24`), or MPEG-2 (`0x02`) when enabled.
 fn parse_pmt_video(
     pkt: &[u8],
     program: Option<u16>,
@@ -1650,27 +1679,109 @@ mod tests {
     }
 
     #[test]
-    fn keyframe_gate_mpeg2_is_opt_in_and_survives_discontinuity_reset() {
-        let input = [
-            pat(PMT_PID),
-            pmt_codec(PMT_PID, VIDEO_PID, 0x02),
-            mpeg2_packet(&mpeg2_picture_pes(1, 0)),
+    fn keyframe_gate_mpeg2_waits_for_i_picture_at_start_and_after_reset() {
+        let input = include_bytes!("../../../tests/vectors/media/mpeg2-keyframes.ts");
+        let mid_gop = &input[8 * TS_PACKET_LEN..17 * TS_PACKET_LEN];
+        let i_picture = &input[17 * TS_PACKET_LEN..18 * TS_PACKET_LEN];
+        assert!(!ts_random_access_indicator(i_picture));
+
+        let mut gate = KeyframeGate::new();
+        assert!(gate.push(mid_gop).is_empty());
+        let report = gate.push_report(i_picture);
+        assert_eq!(report.resumed, Some(GateResume::AccessPoint));
+        assert_eq!(report.bytes.len(), 3 * TS_PACKET_LEN);
+        assert!(report.bytes.ends_with(i_picture));
+
+        gate.reset_for_discontinuity();
+        assert!(gate.push(mid_gop).is_empty());
+        let report = gate.push_report(i_picture);
+        assert_eq!(report.resumed, Some(GateResume::AccessPoint));
+        let picture = report.bytes.as_chunks::<TS_PACKET_LEN>().0[2];
+        assert!(ts_timing(&picture).discontinuity);
+    }
+
+    fn audio_only_packets() -> [Vec<u8>; 4] {
+        [
+            valid_pat(PMT_PID),
+            with_valid_psi_crc(pmt_codec(PMT_PID, VIDEO_PID, 0x0f)),
+            ts(VIDEO_PID, true, true, &[0, 0, 1, 0xc0, 0, 4, 0x80, 0, 0, 0]),
+            ts(VIDEO_PID, false, false, &[0xff; 16]),
         ]
-        .concat();
-        let mut raw = KeyframeGate::new();
-        assert!(raw.push(&input).is_empty());
-        let mut enabled = KeyframeGate::new();
-        enabled.enable_mpeg2();
-        assert_eq!(enabled.push(&input), input);
-        enabled.reset_for_discontinuity();
-        let recovered = enabled.push(&input);
-        assert!(enabled.is_locked());
-        assert!(!recovered.is_empty());
-        assert!(recovered.ends_with(&mpeg2_packet(&mpeg2_picture_pes(1, 0))));
-        assert!(
-            raw.push(&input).is_empty(),
-            "opt-in does not mutate another raw gate"
+    }
+
+    #[test]
+    fn keyframe_gate_audio_only_starts_on_audio_pes_with_tables() {
+        let [pat, pmt, first_audio, rest] = &audio_only_packets();
+        let tables = [pat.as_slice(), pmt.as_slice()].concat();
+        let mut gate = KeyframeGate::with_service_name(Some("Synthetic".into()));
+
+        assert!(gate.push(&tables).is_empty());
+        assert!(gate.push(rest).is_empty());
+        let mut false_start = rest.clone();
+        false_start[1] |= 0x40; // PUSI without a PES header.
+        assert!(gate.push(&false_start).is_empty());
+        let mut wrong_pid = first_audio.clone();
+        wrong_pid[2] ^= 1;
+        assert!(gate.push(&wrong_pid).is_empty());
+        let first = gate.push_report(first_audio);
+        assert_eq!(first.resumed, Some(GateResume::AccessPoint));
+        assert!(gate.is_locked());
+        assert_eq!(first.forwarded.len(), 1);
+        assert_eq!(first.forwarded[0], 0..TS_PACKET_LEN);
+        assert!(first.bytes.starts_with(&tables));
+        assert!(first.bytes.ends_with(first_audio));
+        assert_eq!(
+            read_sdt_service_name(&first.bytes).as_deref(),
+            Some("Synthetic")
         );
+        assert_eq!(gate.push(rest), rest.as_slice());
+
+        gate.rearm_for_discontinuity();
+        assert!(gate.push(&rest[..TS_PACKET_LEN]).is_empty());
+        let resumed = gate.push(first_audio);
+        let audio_packet = resumed.as_chunks::<TS_PACKET_LEN>().0[3];
+        assert_eq!(ts_pid(&audio_packet), 0x0100);
+        assert!(ts_timing(&audio_packet).discontinuity);
+
+        gate.reset_for_discontinuity();
+        assert!(gate.push(first_audio).is_empty());
+        assert!(gate.push(&tables).is_empty());
+        assert!(!gate.push(first_audio).is_empty());
+    }
+
+    #[test]
+    fn keyframe_gate_does_not_infer_audio_only_from_unvalidated_or_mixed_tables() {
+        let [pat, pmt, audio, _] = &audio_only_packets();
+        let (start, crc) = current_psi_section(pmt, 0x02, 13).unwrap();
+
+        let (_, pat_crc) = current_psi_section(pat, 0x00, 9).unwrap();
+        let mut bad_pat = pat.clone();
+        bad_pat[pat_crc] ^= 1;
+        let mut bad_pmt = pmt.clone();
+        bad_pmt[crc] ^= 1;
+        let mut multi_section = pmt.to_vec();
+        multi_section[start + 7] = 1;
+        let multi_section = with_valid_psi_crc(multi_section);
+        let mut mixed = pmt.to_vec();
+        mixed[start + 2] += 5;
+        // Add an elementary stream with a video type the access-point detector doesn't handle.
+        mixed[crc..crc + 5].copy_from_slice(&[0x01, 0xe1, 0x01, 0xf0, 0]);
+        let mixed = with_valid_psi_crc(mixed);
+        for (pat, pmt) in [
+            (bad_pat.as_slice(), pmt.as_slice()),
+            (pat.as_slice(), bad_pmt.as_slice()),
+            (pat.as_slice(), &multi_section),
+            (pat.as_slice(), &mixed),
+        ] {
+            let mut gate = KeyframeGate::with_max_scan_packets(4);
+            assert!(gate.push(pat).is_empty());
+            assert!(gate.push(pmt).is_empty());
+            assert!(gate.push(audio).is_empty());
+            assert_eq!(
+                gate.push_report(audio).resumed,
+                Some(GateResume::ScanBudget)
+            );
+        }
     }
 
     #[test]

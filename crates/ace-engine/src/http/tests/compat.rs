@@ -1209,7 +1209,10 @@ impl StreamProvider for PendingStartProvider {
         if self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
             self.release.notified().await;
         }
-        Ok(Box::new(FixtureSource { pos: 0 }))
+        Ok(Box::new(FixtureSource {
+            bytes: Bytes::from_static(FIXTURE),
+            pos: 0,
+        }))
     }
 }
 
