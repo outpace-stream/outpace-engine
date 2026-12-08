@@ -81,6 +81,10 @@ url = "https://origin.example/live.ts"
      [Windows service](Deployment#windows-service) `%ProgramData%\outpace\outpace.toml`.
 
 The container image sets `OUTPACE_CONFIG=/var/lib/outpace/outpace.toml`, on the data volume.
+The [OpenWrt service](OpenWrt-Router) sets it to `/etc/outpace/outpace.toml` (the UCI
+`config_file` option, next to the data directory). The `.deb`/`.rpm` systemd service runs as
+the `outpace` user, whose home is `/var/lib/outpace`, so its default is
+`/var/lib/outpace/.config/outpace/outpace.toml`.
 
 A missing file is not an error: it just sets nothing. The exception is the
 [Windows service](Deployment#windows-service), which refuses to start when the file
