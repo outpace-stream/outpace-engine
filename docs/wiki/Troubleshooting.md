@@ -123,6 +123,12 @@ most players retry on their own.
 
 ## Stalls and gaps during playback
 
+When the next piece needed for playback is still missing after half the request timeout
+(750 ms by default), Outpace can ask one other peer. The backup needs free request and
+command slots and must advertise that piece. Both peers can send blocks until the piece
+completes, so this can use extra bandwidth for that piece. A solo signature refetch uses
+only its assigned peer.
+
 Check the stream's `/status` while it stalls:
 
 - `stalled: true` (with `idle_ms` climbing): the server itself has sent no media for 10 seconds

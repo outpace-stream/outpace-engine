@@ -293,6 +293,9 @@ impl PoolActor<'_> {
             // Wake at least every configured request-check interval for credit
             // admission and retransmit checks, even while no peer sends anything.
             let mut wait = self.live_recovery.request_check_interval();
+            if self.peers.len() > 1 {
+                wait = wait.min(self.continuity.cursor_hedge_wait(now).unwrap_or(wait));
+            }
             if let OutputBudget::Remaining(remaining) = budget {
                 wait = wait.min(remaining);
             }
