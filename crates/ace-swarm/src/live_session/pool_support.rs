@@ -329,6 +329,44 @@ pub(super) fn stale_gossip_job_with_policy(
     })
 }
 
+/// A #561 piece whose owner is not currently fetching it. Ask that owner again
+/// once they are unchoked; otherwise keep the piece reserved so the scheduler
+/// cannot hedge it onto a second peer (#764).
+fn reissue_solo_to_owner(
+    continuity: &mut Continuity,
+    queue_slots: &mut BTreeMap<u64, usize>,
+    head: u64,
+) -> Vec<crate::scheduler::PeerAssignment> {
+    let next = continuity.reasm.next_needed();
+    let owned = continuity.solo.owned_peers();
+    let mut out = Vec::new();
+    for (piece, owner) in owned {
+        if piece < next || piece > head || continuity.scheduler.is_completed(piece) {
+            continue;
+        }
+        if continuity.active_peers.has_in_flight(owner, piece) {
+            continue;
+        }
+        let room = queue_slots.get(&owner).is_some_and(|slots| *slots > 0);
+        if room
+            && continuity
+                .active_peers
+                .claim(owner, piece, &mut continuity.scheduler)
+        {
+            if let Some(slots) = queue_slots.get_mut(&owner) {
+                *slots -= 1;
+            }
+            out.push(crate::scheduler::PeerAssignment {
+                peer_id: owner,
+                piece,
+            });
+        } else if !continuity.scheduler.is_requested(piece) {
+            continuity.scheduler.hold_request(piece);
+        }
+    }
+    out
+}
+
 pub(super) async fn advance_pool_requests(
     peers: &mut BTreeMap<u64, PeerRuntime>,
     continuity: &mut Continuity,
@@ -342,7 +380,7 @@ pub(super) async fn advance_pool_requests(
     continuity.skip_far_behind_live(continuity.output_clock.now(Instant::now()));
     // Only this actor produces commands; workers can only release these slots.
     // Keep snapshot, selection and enqueue free of awaits.
-    let queue_slots = peers
+    let mut queue_slots = peers
         .iter()
         .map(|(&id, peer)| {
             let slots = if peer.commands.is_closed() {
@@ -352,14 +390,29 @@ pub(super) async fn advance_pool_requests(
             };
             (id, slots)
         })
-        .collect();
+        .collect::<BTreeMap<_, _>>();
     let request_head = continuity.request_head();
-    let assignments = continuity.active_peers.assign_with_queue_slots(
-        &mut continuity.scheduler,
-        continuity.reasm.next_needed(),
-        request_head,
-        &queue_slots,
-    );
+    let next_needed = continuity.reasm.next_needed();
+    // The tracker is empty on the normal path, so scheduling stays the single assign
+    // below. A parked #561 piece is reissued only to its owner, once that owner is
+    // unchoked (#764).
+    let assignments = if continuity.solo.is_empty() {
+        continuity.active_peers.assign_with_queue_slots(
+            &mut continuity.scheduler,
+            next_needed,
+            request_head,
+            &queue_slots,
+        )
+    } else {
+        let mut issued = reissue_solo_to_owner(continuity, &mut queue_slots, request_head);
+        issued.extend(continuity.active_peers.assign_with_queue_slots(
+            &mut continuity.scheduler,
+            next_needed,
+            request_head,
+            &queue_slots,
+        ));
+        issued
+    };
     let now = continuity.output_clock.now(Instant::now());
     let mut failed = HashSet::new();
     for assignment in assignments {
@@ -405,6 +458,10 @@ pub(super) async fn advance_pool_requests(
                 .active_peers
                 .cancel_assignment(assignment.peer_id, assignment.piece);
             continuity.scheduler.on_drop(assignment.piece);
+            // The unsent request must not free a #561 piece for a second peer.
+            if !continuity.solo.is_empty() && continuity.solo.owned(assignment.piece) {
+                continuity.scheduler.hold_request(assignment.piece);
+            }
         }
     }
     // Loss accounting/removal belongs to the pool's terminal event branch.
