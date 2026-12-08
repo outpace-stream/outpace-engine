@@ -41,7 +41,7 @@ jobs:
           target: ${{ env.TARGET }}
 
       - name: Build release binary
-        run: cargo build --locked --release -p ace-engine --bin outpace --target "$TARGET"
+        run: cargo build --locked --release -p ace-engine --bin outpace --target "$TARGET" $(sh tools/release/allocator-features.sh "$TARGET")
 
       - name: Install nfpm
         run: echo "$(packaging/linux/install-nfpm.sh "$RUNNER_TEMP/nfpm")" >> "$GITHUB_PATH"

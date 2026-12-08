@@ -49,6 +49,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # The default build links the system allocator; each allocator feature has its own code.
+      - name: Clippy (allocator features)
+        run: |
+          for features in allocator-jemalloc allocator-mimalloc; do
+            cargo clippy -p ace-engine --all-targets --locked --features "$features" -- -D warnings
+          done
+
       - name: DHT comparison formatting
         run: cargo fmt --manifest-path tools/dhtcompare/Cargo.toml --check
 
@@ -100,6 +107,7 @@ jobs:
 
   # Release builds ship Apple binaries, whose jemalloc uses prefixed symbols and no purge
   # thread. Only a native macOS run proves the exported allocator configuration is applied.
+  # Every allocator feature is exercised, including the system default.
   allocator-macos:
     name: Allocator (macOS)
     runs-on: macos-26
@@ -117,7 +125,10 @@ jobs:
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Allocator configuration and startup
-        run: cargo test -p ace-engine --locked --bin outpace --test allocator_startup
+        run: |
+          for features in "" allocator-jemalloc allocator-mimalloc; do
+            cargo test -p ace-engine --locked --bin outpace --test allocator_startup ${features:+--features "$features"}
+          done
 
   abcompare:
     name: A/B harness test

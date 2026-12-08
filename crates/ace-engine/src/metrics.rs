@@ -238,36 +238,18 @@ async fn metrics(State(state): State<MetricsState>) -> Response {
     }
 }
 
-#[cfg(all(
-    not(target_env = "msvc"),
-    not(target_os = "android"),
-    target_pointer_width = "64"
-))]
+/// Allocator counters for `/metrics`. An unreadable counter, or every counter after a failed
+/// jemalloc stats refresh, is omitted rather than reported as a misleading zero.
 pub(crate) fn allocator_stats() -> Vec<(&'static str, u64)> {
-    use tikv_jemalloc_ctl::{epoch, stats};
-    if epoch::advance().is_err() {
+    let counters = crate::allocator::counters();
+    if counters.epoch_error.is_some() {
         return Vec::new();
     }
-    // A failed read is omitted rather than reported as a misleading zero.
-    [
-        ("allocated", stats::allocated::read()),
-        ("active", stats::active::read()),
-        ("resident", stats::resident::read()),
-        ("retained", stats::retained::read()),
-        ("mapped", stats::mapped::read()),
-    ]
-    .into_iter()
-    .filter_map(|(kind, value)| value.ok().map(|v| (kind, v as u64)))
-    .collect()
-}
-
-#[cfg(not(all(
-    not(target_env = "msvc"),
-    not(target_os = "android"),
-    target_pointer_width = "64"
-)))]
-pub(crate) fn allocator_stats() -> Vec<(&'static str, u64)> {
-    Vec::new()
+    counters
+        .values
+        .into_iter()
+        .filter_map(|(kind, value)| value.map(|v| (kind, v)))
+        .collect()
 }
 
 struct Snapshot {
@@ -339,7 +321,7 @@ fn render(s: &Snapshot) -> String {
             &mut out,
             "outpace_allocator_bytes",
             "gauge",
-            "jemalloc allocator statistics by kind.",
+            "Global allocator statistics by kind; the kinds depend on the allocator.",
         );
         for (kind, value) in &s.memory {
             let _ = writeln!(out, "outpace_allocator_bytes{{kind=\"{kind}\"}} {value}");

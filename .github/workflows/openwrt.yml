@@ -45,7 +45,7 @@ jobs:
           target: ${{ env.TARGET }}
 
       - name: Build static binary
-        run: cargo build --locked --release -p ace-engine --bin outpace --target "$TARGET"
+        run: cargo build --locked --release -p ace-engine --bin outpace --target "$TARGET" $(sh tools/release/allocator-features.sh "$TARGET")
 
       - name: Run the service under procd
         run: packaging/openwrt/test-openwrt.sh "target/$TARGET/release/outpace"
