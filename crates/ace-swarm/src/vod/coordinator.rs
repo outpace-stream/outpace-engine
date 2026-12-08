@@ -127,7 +127,7 @@ pub(super) async fn download_vod_pieces_with_policy(
 }
 
 pub(super) async fn download_with_network_policy(
-    info: VodInfo,
+    info: impl Into<Arc<VodInfo>>,
     peers: Vec<SocketAddrV4>,
     tx: mpsc::Sender<Bytes>,
     range: std::ops::Range<u64>,
@@ -138,6 +138,7 @@ pub(super) async fn download_with_network_policy(
         concurrency,
         peer_policy,
     } = options;
+    let info = info.into();
     let first = range.start;
     let end = range.end.min(info.piece_count());
     if first >= end {
@@ -152,7 +153,6 @@ pub(super) async fn download_with_network_policy(
     if supplied > 0 && peers.is_empty() {
         return Err(VodError::PeerPolicyDenied);
     }
-    let info = Arc::new(info);
     let notify = Arc::new(Notify::new());
     let (results, mut completions) = mpsc::channel::<Completion>(4);
     let mut tasks = JoinSet::new();
