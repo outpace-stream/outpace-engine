@@ -205,6 +205,7 @@ impl Continuity {
                 #[cfg(test)]
                 contribution_observer: None,
                 requested_at: HashMap::new(),
+                hedged_cursor: None,
                 next_needed_since: EffectiveInstant(now),
                 head: max_piece,
                 advertised_head: max_piece,
@@ -456,6 +457,25 @@ impl Continuity {
         if self.startup_prefetch && self.output_ceiling.is_none() {
             self.skip_far_behind_live(self.output_clock.now(Instant::now()));
         }
+    }
+
+    pub(super) fn cursor_hedge_request(&self) -> Option<(u64, EffectiveInstant)> {
+        let piece = self.reasm.next_needed();
+        if self.hedged_cursor == Some(piece) || (!self.solo.is_empty() && self.solo.owned(piece)) {
+            return None;
+        }
+        self.requested_at
+            .get(&piece)
+            .map(|&started| (piece, started))
+    }
+
+    /// Wake at the half-timeout even when no peer is sending. After the deadline
+    /// the regular wake or a peer event can retry admission if no slot was free.
+    pub(super) fn cursor_hedge_wait(&self, now: Instant) -> Option<Duration> {
+        let (_, started) = self.cursor_hedge_request()?;
+        let deadline = started + self.live_recovery.request_timeout() / 2;
+        let remaining = deadline.duration_since(self.output_clock.now(now));
+        (!remaining.is_zero() && !self.playback_hold()).then_some(remaining)
     }
 
     /// Pieces still outstanding past the configured request timeout — candidates to re-request.

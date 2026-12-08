@@ -64,6 +64,15 @@ struct ActivePeer {
     in_flight: BTreeSet<u64>,
 }
 
+impl ActivePeer {
+    fn has_request_room(&self, piece: u64, max_in_flight: usize) -> bool {
+        self.unchoked
+            && self.min_piece <= piece
+            && piece <= self.max_piece
+            && self.in_flight.len() < max_in_flight
+    }
+}
+
 /// Pure active-peer state paired with [`Scheduler`]. It tracks each peer's current
 /// advertised window, choke state, and pieces assigned to that peer, while the scheduler
 /// keeps global "already requested" ownership.
@@ -427,9 +436,43 @@ impl ActivePeers {
             .any(|peer| peer.in_flight.contains(&piece))
     }
 
-    /// Give `piece` to `id` when that peer is unchoked, covers it, and has a free slot.
-    /// Records the scheduler request. The caller has already decided this peer is the
-    /// only one allowed to fetch it.
+    /// Find a backup for a piece with exactly one outstanding request. Select
+    /// among covering peers with free in-flight and command slots in one scan.
+    pub(crate) fn backup_peer(
+        &self,
+        piece: u64,
+        scheduler: &Scheduler,
+        head: u64,
+        has_queue_room: impl Fn(u64) -> bool,
+    ) -> Option<u64> {
+        if !scheduler.is_requested(piece) {
+            return None;
+        }
+        let mut has_owner = false;
+        let mut best = None;
+        for (&id, peer) in &self.peers {
+            if peer.in_flight.contains(&piece) {
+                if has_owner {
+                    return None;
+                }
+                has_owner = true;
+            } else if peer.has_request_room(piece, scheduler.max_in_flight) && has_queue_room(id) {
+                // Minimise load, then the window end. Exact ties favour the last view.
+                let rank = (
+                    peer.in_flight.len(),
+                    peer.max_piece.min(head),
+                    std::cmp::Reverse(id),
+                );
+                if best.is_none_or(|current| rank < current) {
+                    best = Some(rank);
+                }
+            }
+        }
+        best.filter(|_| has_owner).map(|(_, _, id)| id.0)
+    }
+
+    /// Give `piece` to `id` when that peer can request it and has a free slot.
+    /// Records the scheduler request.
     pub(crate) fn claim(&mut self, id: u64, piece: u64, scheduler: &mut Scheduler) -> bool {
         if scheduler.is_completed(piece) {
             return false;
@@ -437,11 +480,7 @@ impl ActivePeers {
         let Some(peer) = self.peers.get_mut(&id) else {
             return false;
         };
-        if !peer.unchoked
-            || piece < peer.min_piece
-            || piece > peer.max_piece
-            || peer.in_flight.contains(&piece)
-            || peer.in_flight.len() >= scheduler.max_in_flight
+        if !peer.has_request_room(piece, scheduler.max_in_flight) || peer.in_flight.contains(&piece)
         {
             return false;
         }
