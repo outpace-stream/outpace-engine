@@ -137,6 +137,12 @@ Check the stream's `/status` while it stalls:
   upstream went stale, any earlier discovery pass had finished, and the same peer is the only
   known candidate. Outpace starts one discovery pass during that peer's retry cooldown so a
   new peer can resume playback sooner.
+- `underfilled-pool discovery` marks a public pool below its active cap with no untouched
+  candidate left to dial. Outpace starts one background discovery pass, using the short
+  background target and DHT budget. Another pass waits until the stream has delivered more
+  media, so a rebuild that adds no output does not search again. A peer it finds can fill a
+  spare slot. Private peer mode does not do this. The pass is not started when a peer drops
+  partway through a pool that is already running.
 - `lagging upstream ... replaced after unchoked probe` marks a successful swap in a full pool.
   Outpace keeps its current upstreams while checking candidates one at a time. It uses
   the fresher connection once the candidate has unchoked Outpace and its window covers
@@ -170,6 +176,7 @@ Matching log lines:
 [ace] ...: lagging upstream window max=... (next needed ..., corroborated head ...); replaced after unchoked probe with window max=...
 [ace] rebuilding upstream pool: reason=PoolStale ...
 [ace] sole-upstream rediscovery: target=... dht_budget=...
+[ace] underfilled-pool discovery: active=... cap=... target=... dht_budget=...
 [ace] next needed piece evicted from all upstream windows; skipping ahead to ...
 [ace] cursor fell too far behind live edge ...; re-syncing forward to piece ...
 [ace] ...: solo fetch of piece ... failed source signature; disconnecting and avoiding it for 120s
