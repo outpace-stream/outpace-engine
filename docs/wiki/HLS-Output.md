@@ -125,8 +125,10 @@ With both on, only the shared conversion runs. VOD is never converted, whichever
 - The first ADTS AAC track passes through. Without ADTS AAC, Outpace chooses the first
   AC-3 or MPEG audio track, then falls back to the first E-AC-3 or LATM-AAC track in PMT order.
 - Private PES without an audio descriptor, such as DVB subtitles and teletext, can accompany
-  supported audio or video-only streams. When FFmpeg converts audio, it maps the selected
-  video and audio PIDs.
+  supported audio or video-only streams. A private PES with an audio descriptor this
+  conversion does not decode, such as DVB AAC, Opus, AC-4 or DTS-HD, is left out when a
+  supported track is present and rejects normalization when it is the only audio. When
+  FFmpeg converts audio, it maps the selected video and audio PIDs.
 - Video is copied, never re-encoded.
 - Video-only streams start no converter.
 - Everyone watching a source gets the same converted audio. There is no per-viewer track or

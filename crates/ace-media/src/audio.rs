@@ -259,12 +259,15 @@ struct DescriptorCodecs {
     // Native selection historically uses the first recognized signal.
     first: Option<AudioCodec>,
     invalid_for_normalization: bool,
+    /// A private stream carried an audio descriptor this selector does not decode.
+    unrecognized_audio: bool,
 }
 
 /// Validate once, retaining the native first match and evidence of invalid audio signaling.
 fn descriptors(mut bytes: &[u8]) -> Option<DescriptorCodecs> {
     let mut codec = None;
     let mut invalid_for_normalization = false;
+    let mut unrecognized_audio = false;
     while !bytes.is_empty() {
         let len = *bytes.get(1)? as usize;
         let body = bytes.get(2..2 + len)?;
@@ -286,8 +289,18 @@ fn descriptors(mut bytes: &[u8]) -> Option<DescriptorCodecs> {
                 b"AC-3" => Some(AudioCodec::Ac3),
                 b"EAC3" => Some(AudioCodec::Eac3),
                 b"DTS1" | b"DTS2" | b"DTS3" => Some(AudioCodec::Dts),
+                b"Opus" | b"AC-4" | b"DTSH" | b"DTS-" => {
+                    unrecognized_audio = true;
+                    None
+                }
                 _ => None,
             },
+            // DVB AAC (0x7c) and extension descriptors (0x7f, including AC-4 and
+            // DTS-HD/UHD) name audio this selector does not decode.
+            0x7c | 0x7f => {
+                unrecognized_audio = true;
+                None
+            }
             0x05 | 0x6a | 0x7a | 0x7b => {
                 invalid_for_normalization = true;
                 None
@@ -303,6 +316,7 @@ fn descriptors(mut bytes: &[u8]) -> Option<DescriptorCodecs> {
     Some(DescriptorCodecs {
         first: codec,
         invalid_for_normalization,
+        unrecognized_audio,
     })
 }
 
@@ -645,6 +659,7 @@ impl LiveAudioSelection {
         let mut invalid_audio = descriptors(s.get(12..begin).ok_or(Invalid)?)
             .ok_or(Invalid)?
             .invalid_for_normalization;
+        let mut unrecognized_private_audio = false;
         let mut pos = begin;
         let mut entries = Vec::new();
         while pos < end {
@@ -660,6 +675,7 @@ impl LiveAudioSelection {
             let codec = audio_codec(h[0], &s[pos + 5..next]).ok_or(Invalid)?;
             invalid_audio |= codec.invalid_for_normalization;
             let es_pid = pid(&h[1..]);
+            unrecognized_private_audio |= h[0] == 0x06 && codec.unrecognized_audio;
             if entries.iter().any(|(_, _, p, _)| *p == es_pid) {
                 return Err(Unsupported);
             }
@@ -669,7 +685,7 @@ impl LiveAudioSelection {
         self.layout = if invalid_audio {
             LayoutDecision::Unsupported
         } else {
-            self.decide_layout(s, &entries)
+            self.decide_layout(s, &entries, unrecognized_private_audio)
         };
         let selected = native_selection(&entries, s, self.preference);
         let removed: Vec<_> = entries
@@ -725,6 +741,7 @@ impl LiveAudioSelection {
         &self,
         s: &[u8],
         entries: &[(usize, usize, u16, Option<AudioCodec>)],
+        unrecognized_private_audio: bool,
     ) -> LayoutDecision {
         use LayoutDecision::*;
         let (Some((program_id, pmt_pid)), Some(transport_stream_id)) =
@@ -775,7 +792,9 @@ impl LiveAudioSelection {
         let Some((video_pid, video_type)) = video else {
             return Unsupported;
         };
-        if has_dts && audio.is_none() {
+        // DTS and private audio we cannot decode are skipped when a supported
+        // track remains, and reject the program when they are the only audio.
+        if audio.is_none() && (has_dts || unrecognized_private_audio) {
             return Unsupported;
         }
         let mut semantic_identity = Vec::with_capacity(s.len() + 4);
@@ -1335,6 +1354,46 @@ mod tests {
             panic!("video with an unmarked private PID should be supported");
         };
         assert_eq!(layout.audio, None);
+        let language = [0x0a, 4, b'e', b'n', b'g', 0];
+        let LayoutDecision::Supported(layout) =
+            normalization_policy_layout(&[(0x1b, 257, &[]), (0x06, 258, &language)])
+        else {
+            panic!("a language descriptor is not an audio descriptor");
+        };
+        assert_eq!(layout.audio, None);
+    }
+
+    #[test]
+    fn normalization_policy_rejects_unrecognized_private_audio_when_it_is_the_only_track() {
+        let cases: &[(&str, &[u8])] = &[
+            ("DVB AAC", &[0x7c, 2, 0x40, 0x15]),
+            ("Opus registration", &[0x05, 4, b'O', b'p', b'u', b's']),
+            ("extension audio", &[0x7f, 2, 0x15, 0x00]),
+        ];
+        for (label, desc) in cases {
+            assert_eq!(
+                normalization_policy_layout(&[(0x1b, 257, &[]), (0x06, 258, desc)]),
+                LayoutDecision::Unsupported,
+                "{label} must not be treated as video-only"
+            );
+        }
+    }
+
+    #[test]
+    fn normalization_policy_skips_unrecognized_private_audio_beside_a_supported_track() {
+        let opus = [0x05, 4, b'O', b'p', b'u', b's'];
+        let LayoutDecision::Supported(layout) =
+            normalization_policy_layout(&[(0x1b, 257, &[]), (0x0f, 258, &[]), (0x06, 259, &opus)])
+        else {
+            panic!("Opus beside ADTS AAC should stay supported");
+        };
+        assert_eq!(
+            layout.audio,
+            Some(SelectedAudio {
+                pid: 258,
+                codec: AudioCodec::AdtsAac
+            })
+        );
     }
 
     #[test]
