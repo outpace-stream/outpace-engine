@@ -10,3 +10,5 @@ tests
 tools/*
 !tools/swarmtest
 !tools/bouncecast
+# The Dockerfile asks this script which allocator feature to build with.
+!tools/release/allocator-features.sh
