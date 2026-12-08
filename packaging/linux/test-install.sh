@@ -43,7 +43,9 @@ test "$(stat -c '%a %U %G' /etc/outpace/outpace.env)" = "640 root outpace"
 # What systemd would do: StateDirectory creates /var/lib/outpace for the service user.
 install -d -o outpace -g outpace -m 0700 /var/lib/outpace
 cp "$here/../../tools/ci/smoke_daemon.sh" /tmp/smoke_daemon.sh
-setpriv --reuid=outpace --regid=outpace --init-groups \
+# --reset-env sets HOME to the service user's home, as systemd's User= does. Keeping root's HOME
+# makes the daemon look for its default config file under /root, which it cannot read.
+setpriv --reuid=outpace --regid=outpace --init-groups --reset-env \
 	sh -c 'set -a; . /etc/outpace/outpace.env; set +a; sh /tmp/smoke_daemon.sh /usr/bin/outpace'
 
 remove

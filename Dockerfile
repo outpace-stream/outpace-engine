@@ -27,7 +27,7 @@ COPY crates ./crates
 # `-p ace-engine` build below still only compiles the engine, not the tools.
 COPY tools ./tools
 
-RUN cargo build --locked --release -p ace-engine --bin outpace
+RUN cargo build --locked --release -p ace-engine --bin outpace $(sh tools/release/allocator-features.sh)
 
 FROM debian:bookworm-slim AS runtime
 

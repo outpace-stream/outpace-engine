@@ -80,7 +80,7 @@ jobs:
 
       - name: Build release binary
         shell: bash
-        run: cargo build --locked --release -p ace-engine --bin outpace --target "${{ matrix.target }}"
+        run: cargo build --locked --release -p ace-engine --bin outpace --target "${{ matrix.target }}" $(sh tools/release/allocator-features.sh "${{ matrix.target }}")
 
       - name: Check Windows runtime imports
         if: contains(matrix.target, 'windows')
