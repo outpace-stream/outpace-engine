@@ -21,7 +21,7 @@ const CONTENT_ID_SLOTS: usize = MAX_SOURCES + 2;
 mod sources;
 
 /// This daemon's own broadcasts: self-minted transports.
-const BROADCAST: SourceId = SourceId("broadcast");
+pub(super) const BROADCAST: SourceId = SourceId("broadcast");
 /// Operator-installed `local:` descriptors.
 const LOCAL: SourceId = SourceId("local");
 /// A caller-supplied transport URL.

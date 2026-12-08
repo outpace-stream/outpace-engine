@@ -1091,6 +1091,12 @@ pub async fn build_runtime(
     if ace || config.relay.is_some() {
         resolvers.log_configuration();
     }
+    let broadcast_registry = BroadcastRegistry::with_persist_and_options(
+        &config.data_dir,
+        config.cache_type,
+        config.cache_dir.clone(),
+        config.broadcast_options.clone(),
+    )?;
     let mut key_lookup = None;
     if config.networks.iter().any(|n| n == "ace") {
         let provider = AceProvider::new(identity.clone(), config.peer_listen.port())
@@ -1101,6 +1107,7 @@ pub async fn build_runtime(
             .with_local_descriptors(local_descriptors.clone())
             .with_bootstrap_peers(bootstrap_peers)
             .with_seed_registry(seed_registry.clone())
+            .with_broadcast_registry(broadcast_registry.clone())
             .with_seed_store_bytes(config.seed_store_bytes)
             .with_seed_store_retention(std::time::Duration::from_secs(config.seed_retention_secs))
             .with_cache(config.cache_type, config.cache_dir.clone())
@@ -1152,12 +1159,7 @@ pub async fn build_runtime(
     manager.spawn_reaper();
     let broadcasts = BroadcastState {
         peer_policy: config.peer_policy.clone(),
-        registry: BroadcastRegistry::with_persist_and_options(
-            &config.data_dir,
-            config.cache_type,
-            config.cache_dir.clone(),
-            config.broadcast_options.clone(),
-        )?,
+        registry: broadcast_registry,
         seed_registry: seed_registry.clone(),
         // Process trackers select fresh identities only. Resumed announcements use the
         // validated transport's own list, including an empty list.

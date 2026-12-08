@@ -1,6 +1,6 @@
 //! Session-authorized finite/live MPEG-TS signing and publication.
 
-use crate::broadcast::{Broadcast, BroadcastError, ProducerAuthority};
+use crate::broadcast::{Broadcast, BroadcastError, ProducerAuthority, PublishedPiece};
 use ace_wire::live_codec::piece_header_from_unix_seconds;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -224,6 +224,12 @@ impl BroadcastIngest {
                 let mut publication = publication;
                 let mut current_header = None;
                 let mut pieces = 0;
+                // The chunker is rebased after every signed piece, so this batch contains
+                // at most one piece. Its final chunk also gives the exact size on finite EOF.
+                let published = outputs.last().map(|last| PublishedPiece {
+                    index: last.piece,
+                    wire_len: last.begin as usize + last.data.len(),
+                });
                 for out in outputs {
                     check_publication(&broadcast, &attempt, &cancel)?;
                     broadcast.cursor.consume(out.piece).await?;
@@ -255,6 +261,9 @@ impl BroadcastIngest {
                     if completes_piece { pieces += 1; }
                 }
                 let _publication = publication;
+                if let Some(piece) = published {
+                    broadcast.cursor.published.send_replace(Some(piece));
+                }
                 if checkpoint {
                     check_publication(&broadcast, &attempt, &cancel)?;
                     broadcast.cursor.checkpoint().await?;

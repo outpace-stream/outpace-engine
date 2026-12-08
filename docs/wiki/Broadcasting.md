@@ -376,10 +376,18 @@ ever reaches the largest sequence number (publishing then stops). An unknown bro
 
 | From | How |
 | --- | --- |
-| The same daemon | `http://127.0.0.1:6878/streams/ace/<content_id>`. It resolves locally, with no catalog lookup. |
+| The same daemon | `http://127.0.0.1:6878/streams/ace/<content_id>` or `http://127.0.0.1:6878/streams/ace/ih:<infohash>`. |
 | A stock AceStream client or any Outpace daemon | The catalog `acestream://` link, once the broadcast is [registered](#registering-with-the-acestream-catalog). `outpace broadcast` prints it when the id is already saved; otherwise it appears in the log, in the raw-HTTP `PUT` response and in the `POST /broadcast/<name>/register` response. |
 | Another Outpace daemon | Set `OUTPACE_BEP9_CONTENT_ID_FALLBACK=1` on that daemon and play the content id, or play the descriptor URL below. |
 | Any client that takes a transport-file URL | `http://<host>:6878/broadcast/<name>` serves the descriptor. |
+
+For the same daemon, use the broadcast's descriptor content id or swarm infohash. Append
+`.ts` for MPEG-TS or `.m3u8` for HLS. With [AceStream HTTP compatibility](Engine-Camouflage)
+enabled, `/ace/getstream?content_id=<content_id>` and `/ace/getstream?infohash=<infohash>` work too.
+The daemon reads media from its own broadcast store as soon as the producer publishes it.
+Local playback works while announcements are still propagating and when inbound peer listening
+is disabled, including behind routers without NAT hairpin support. Deleting the broadcast ends
+its local playback sessions.
 
 The descriptor-hash `acestream://` link that Outpace prints (labelled Outpace-only when a
 catalog link is printed too) uses the descriptor's own hash as its content id. Other Outpace

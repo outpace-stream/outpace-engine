@@ -17,8 +17,8 @@ Examples use `http://127.0.0.1:6878` and the placeholder id
 
 | Input | Native form | Notes |
 | --- | --- | --- |
-| Content id (40 hex characters) | `/streams/ace/<id>` or `/streams/ace/cid:<id>` | The usual AceStream id. Resolved through the AceStream catalog. A live id that played before also starts from its [saved descriptor](Configuration#last-known-good-descriptors) when the catalog can't be reached. An entry that names the broadcaster's local engine plays the swarm it points to; see [Local engine aliases](Managed-HLS-Origins#local-engine-aliases). |
-| Infohash | `/streams/ace/ih:<infohash>` | A swarm hash. Plays only if Outpace can find a verified descriptor for it (its own broadcasts, ones seen before, or the catalog). Otherwise `422`. |
+| Content id (40 hex characters) | `/streams/ace/<id>` or `/streams/ace/cid:<id>` | The daemon's own [broadcasts](Broadcasting#watching-a-broadcast) play directly from its store. For catalog ids, a live id that played before also starts from its [saved descriptor](Configuration#last-known-good-descriptors) when the catalog can't be reached. An entry that names the broadcaster's local engine plays the swarm it points to. See [Local engine aliases](Managed-HLS-Origins#local-engine-aliases). |
+| Infohash | `/streams/ace/ih:<infohash>` | A swarm hash. The daemon's own broadcasts play directly from its store. For other broadcasts, the daemon needs a verified descriptor it has seen before or can resolve through the catalog. Otherwise `422`. |
 | Transport file (`.acelive` / `.torrent` URL) | via the compat `url=` selector or `outpace play <url>` | Fetched over HTTP(S) with a 1 MiB limit, no redirects, and private addresses refused. |
 | Magnet (`magnet:?xt=urn:btih:...`) | via compat `magnet=` or `outpace play` | Reduced to its infohash, then treated like an infohash. BitTorrent v2 magnets aren't supported. |
 | Local descriptor | `/streams/ace/local%3A<alias>` | [Private Peer Mode](Private-Peer-Mode) only. |

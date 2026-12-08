@@ -1,6 +1,9 @@
 use super::*;
 use ace_swarm::live_session::{follow_live, LiveCounters, LiveSeedOptions, LiveSessionInputs};
 
+mod broadcast;
+pub(super) use broadcast::BroadcastSource;
+
 const INITIAL_DISCOVERY_BUDGET: Duration = Duration::from_secs(10);
 const EMPTY_DISCOVERY_RETRY_GAP: Duration = Duration::from_secs(1);
 /// `OUTPACE_PROXY_MODE=fallback`: how long a direct start may have candidates but no connected
