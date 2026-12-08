@@ -488,6 +488,124 @@ async fn duplicate_bytes_and_choke_chatter_do_not_extend_progress_deadline() {
     );
 }
 
+#[tokio::test]
+async fn choke_then_unchoke_rerequests_unreceived_blocks_and_finishes_piece() {
+    const CHUNK: usize = 16;
+    const BLOCKS: usize = 4;
+    let length = (CHUNK * BLOCKS) as u64;
+    let (content, info) = vod_content([0x71; 20], length, CHUNK as u64, length);
+    let (client, server) = duplex(4096);
+    let mut session = PeerSession::new(client);
+    let state = Mutex::new(Availability {
+        unchoked: true,
+        bits: None,
+    });
+    let task_info = info.clone();
+    let fetch = tokio::spawn(async move {
+        fetch_piece(
+            &mut session,
+            &task_info,
+            0,
+            &state,
+            VodTimeouts {
+                connect: Duration::from_secs(2),
+                handshake: Duration::from_secs(2),
+                unchoke: Duration::from_secs(2),
+                block_progress: super::super::VOD_BLOCK_PROGRESS_TIMEOUT,
+                write: Duration::from_secs(2),
+            },
+        )
+        .await
+    });
+
+    let mut peer = PeerSession::new(server);
+    let mut initial = Vec::new();
+    for _ in 0..BLOCKS {
+        let PeerMessage::Request {
+            index,
+            begin,
+            length,
+        } = peer.read_message().await.unwrap()
+        else {
+            panic!("client should pipeline one request per block");
+        };
+        assert_eq!(index, 0);
+        assert_eq!(length as usize, CHUNK);
+        initial.push(begin);
+    }
+    assert_eq!(initial, [0, 16, 32, 48], "the piece is pipelined in order");
+
+    // Cover the first block, then choke. Queued requests for the rest are dropped.
+    peer.send(&PeerMessage::Piece {
+        index: 0,
+        begin: 0,
+        block: content[..CHUNK].to_vec(),
+    })
+    .await
+    .unwrap();
+    peer.send(&PeerMessage::Choke).await.unwrap();
+    // Covered bytes and one late in-flight block must not fail this peer.
+    peer.send(&PeerMessage::Piece {
+        index: 0,
+        begin: 0,
+        block: content[..CHUNK].to_vec(),
+    })
+    .await
+    .unwrap();
+    peer.send(&PeerMessage::Piece {
+        index: 0,
+        begin: CHUNK as u32,
+        block: content[CHUNK..CHUNK * 2].to_vec(),
+    })
+    .await
+    .unwrap();
+    peer.send(&PeerMessage::Unchoke).await.unwrap();
+
+    let mut rerequested = Vec::new();
+    while rerequested.len() < 2 {
+        let message = tokio::time::timeout(Duration::from_secs(2), peer.read_message())
+            .await
+            .expect("unchoke re-requests dropped blocks before the 15s progress timeout")
+            .unwrap();
+        let PeerMessage::Request {
+            index,
+            begin,
+            length,
+        } = message
+        else {
+            panic!("unchoke should re-request uncovered blocks");
+        };
+        assert_eq!(index, 0);
+        assert_eq!(length as usize, CHUNK);
+        rerequested.push(begin);
+    }
+    assert_eq!(
+        rerequested,
+        [32, 48],
+        "covered blocks stay in the buffer; only the dropped range is sent again"
+    );
+
+    for begin in rerequested {
+        let start = begin as usize;
+        peer.send(&PeerMessage::Piece {
+            index: 0,
+            begin,
+            block: content[start..start + CHUNK].to_vec(),
+        })
+        .await
+        .unwrap();
+    }
+
+    let joined = tokio::time::timeout(Duration::from_secs(2), fetch)
+        .await
+        .expect("the same peer finishes the piece without stalling")
+        .expect("assembly task should not panic");
+    match joined {
+        Ok(bytes) => assert_eq!(bytes.as_ref(), content.as_slice()),
+        Err(_) => panic!("the same peer should SHA-1-verify the piece"),
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn fetch_piece_absolute_deadline_stops_unique_byte_dribble_at_120_seconds() {
     let (content, info) = vod_content([0x6b; 20], 13, 13, 13);

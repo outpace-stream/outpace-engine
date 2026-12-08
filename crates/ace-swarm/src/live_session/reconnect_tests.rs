@@ -576,35 +576,40 @@ async fn learned_source_recovers_after_outage(disconnect: bool, pex: bool, full_
         result.is_ok(),
         "learned source must reconnect and resume after silence beyond stale timeout"
     );
-    let expected_discovery_calls = if full_pool && !disconnect { 1 } else { 0 };
+    // A full pool rediscovers once, after the sole stale teardown. An under-filled
+    // pool starts one bounded backup search each time it is admitted with no
+    // untouched candidate: the initial relay, then the rebuilt source.
+    let expected_discovery_calls = if full_pool { u32::from(!disconnect) } else { 2 };
     assert_eq!(
         discovery_calls.load(Ordering::Relaxed),
         expected_discovery_calls,
-        "discovery follows learned-source progress and stale teardown when the sole eligible relay is stale"
+        "full pools rediscover once after a sole stale teardown; under-filled pools search once per admitted pool"
     );
-    let discovery_evidence = discovery_evidence.lock().unwrap();
-    assert_eq!(discovery_evidence.len(), expected_discovery_calls as usize);
-    for (index, (source_count, media_bytes, recovery_events)) in
-        discovery_evidence.iter().enumerate()
-    {
-        eprintln!(
-            "rediscovery evidence: call={} source_connections={} output_bytes={} recovery_events={recovery_events:?}",
-            index + 1,
-            source_count,
-            media_bytes
-        );
-        assert!(
-            *source_count > 0,
-            "rediscovery must follow a learned-source connection"
-        );
-        assert!(
-            *media_bytes > 0,
-            "rediscovery must follow actual first output"
-        );
-        assert!(
-            recovery_events.contains(&RecoveryEvent::StaleTeardown),
-            "rediscovery must follow the observed stale teardown"
-        );
+    if full_pool {
+        let discovery_evidence = discovery_evidence.lock().unwrap();
+        assert_eq!(discovery_evidence.len(), expected_discovery_calls as usize);
+        for (index, (source_count, media_bytes, recovery_events)) in
+            discovery_evidence.iter().enumerate()
+        {
+            eprintln!(
+                "rediscovery evidence: call={} source_connections={} output_bytes={} recovery_events={recovery_events:?}",
+                index + 1,
+                source_count,
+                media_bytes
+            );
+            assert!(
+                *source_count > 0,
+                "rediscovery must follow a learned-source connection"
+            );
+            assert!(
+                *media_bytes > 0,
+                "rediscovery must follow actual first output"
+            );
+            assert!(
+                recovery_events.contains(&RecoveryEvent::StaleTeardown),
+                "rediscovery must follow the observed stale teardown"
+            );
+        }
     }
     assert_eq!(
         source_connections_at_announcement.load(Ordering::Relaxed),
@@ -1141,9 +1146,6 @@ async fn active_source_loss_enters_cooldown_before_another_announcement() {
         )));
         let end = FollowPoolFixture::new(&info, 1, &tx, &seed, &store)
             .known_refill_peers(vec![relay_addr, source_addr])
-            .discovery(completed_discovery(|_| {
-                Box::pin(async { panic!("no discovery required") })
-            }))
             .candidates(&mut candidates)
             .run(vec![
                 ConnectedUpstream {
