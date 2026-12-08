@@ -36,7 +36,7 @@ const DISPLAY_NAME: &str = "Outpace streaming engine";
 const DESCRIPTION: &str = "Streams and broadcasts public Acestream content (outpace serve).";
 /// Per-service virtual account: unprivileged, and unlike `LocalService` not shared with
 /// other services, so the data directory ACL can name it alone.
-const SERVICE_ACCOUNT: &str = r"NT SERVICE\outpace";
+pub(crate) const SERVICE_ACCOUNT: &str = r"NT SERVICE\outpace";
 /// Longest graceful shutdown the SCM is told to wait for (mirrors `TimeoutStopSec=30`).
 const STOP_WAIT_HINT: Duration = Duration::from_secs(30);
 
@@ -140,6 +140,14 @@ fn service_main(_arguments: Vec<OsString>) {
 
 /// Set once stderr points at the log file, so a later failure is already logged there.
 static STDERR_REDIRECTED: AtomicBool = AtomicBool::new(false);
+
+/// Set once this process runs as the service, before it reads its settings.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process is the service: files it writes then get the private access list.
+pub(crate) fn is_running() -> bool {
+    RUNNING.load(Ordering::Acquire)
+}
 
 /// Record why the service failed where an operator can read it: always in the Application
 /// event log (source `outpace`), and in the log file. A failure before stderr points at the
@@ -252,6 +260,7 @@ fn serve(
     status: service_control_handler::ServiceStatusHandle,
     stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), BoxError> {
+    RUNNING.store(true, Ordering::Release);
     // Held until the service stops, like the data directory below: the private directory
     // the fallback config file is read from cannot be swapped out.
     let (layers, _config_dir) = service_layers(std::env::var_os("ProgramData").as_deref())?;

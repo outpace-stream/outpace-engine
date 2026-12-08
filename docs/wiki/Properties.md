@@ -15,8 +15,9 @@ properties in these places:
 
 The daemon reads the first four at startup. You can read every property over the HTTP API
 ([below](#reading-properties-over-http)) and change any of them there: some changes take effect
-at once, the others are kept and wait for the next start. Changes made over HTTP are not saved
-to the config file yet, so a restart drops them.
+at once, the others are kept and wait for the next start. A restart drops changes made over
+HTTP unless you save them to the config file with `POST /properties/save`
+([below](#saving-to-the-config-file)).
 
 ## Where a value comes from
 
@@ -29,7 +30,7 @@ From lowest to highest precedence:
 | Config file | `file` | The engine config file, below. |
 | Environment | `env:OUTPACE_X` | The `OUTPACE_*` variable for the property. |
 | Command line | `cli` | `--set path=value`. |
-| HTTP API | `api` | `PATCH /properties` since the daemon started. Not saved: a restart drops it. |
+| HTTP API | `api` | `PATCH /properties` since the daemon started. A restart drops it unless it was [saved](#saving-to-the-config-file). |
 
 The highest layer that sets a property wins, and each property is decided on its own. So an
 environment variable overrides the config file for that property only, and the file still
@@ -231,8 +232,11 @@ curl 'http://127.0.0.1:6878/properties?prefix=stream.hls,proxy.url'
 - `value` is the configured value. When the running engine still uses another one (a change
   that waits for a restart), the property's `pending` says so, with the running value as
   `effective` (see [below](#pending-changes)); otherwise `pending` is `null`.
-- `revision` counts the changes made over HTTP since the daemon started (`0` before the first
-  one). The top-level `pending` lists name every property with a pending change.
+- `revision` counts the changes made over HTTP since the daemon started, saves that changed the
+  config file included (`0` before the first one). The top-level `pending` lists name every
+  property with a pending change.
+- A property whose `source` is `api` also has `saved`: whether the config file holds that value
+  (see [Saving to the config file](#saving-to-the-config-file)).
 
 Query parameters:
 
@@ -291,7 +295,14 @@ objects follow changes that took effect.
 > the session cap, change the direct TS startup timeout, and switch the compat, search, cast
 > and metrics routes and the origin-HLS relay on or off. Every other property, including `http.bind`, the peer, broadcast and
 > discovery settings, `stream.audio.ffmpeg_path`, `engine.data_dir` and `store.cache.dir`, is
-> only stored and reported as pending: nothing applies it, and a restart discards it.
+> only stored and reported as pending: nothing applies it now, and a restart discards it unless
+> it was saved.
+>
+> **Saving makes every change reach the engine at the next start.** `POST /properties/save`
+> writes changes to the config file ([below](#saving-to-the-config-file)), so after a restart a
+> caller's `stream.audio.ffmpeg_path` runs that binary, and their `engine.data_dir` or
+> `store.cache.dir` becomes where the engine writes and wipes. In effect, a caller who can
+> reach the API and wait for a restart can run any local binary as the engine's user.
 >
 > Checking a request does touch this host. It runs the same file and directory checks as
 > startup on the paths the request names (`*_file` properties, resolver `token-file=` and
@@ -303,9 +314,8 @@ objects follow changes that took effect.
 > `[props] refused write from api checked local-access <paths>`. The log names properties,
 > never values.
 >
-> A later version that applies pending changes will widen what a caller can do, up to running a
-> local binary (`stream.audio.ffmpeg_path`) and choosing the directories the engine writes and
-> wipes. Restrict access now rather than then.
+> A later version that applies pending changes without a restart will let a caller do the same
+> at once. Restrict access now rather than then.
 
 (edge) `PATCH /properties` sets and unsets properties in the `api` layer, which wins over every
 other layer, including the environment and `--set`, until the daemon restarts.
@@ -377,8 +387,8 @@ held because of one listed above it, even though it would work on its own.
 A pending entry for a property whose `apply` class is `reload` also has `unit`, the part of
 the engine a later version will reload for it.
 
-Since changes are not saved yet, a restart applies only what the config file, the environment
-and `--set` say. Put a setting you want to keep there.
+A restart applies only what the config file, the environment and `--set` say. To keep a change
+made over HTTP, save it to the config file (next section).
 
 ### Errors
 
@@ -410,6 +420,124 @@ engine and pass the `Host` check too. On a network whose DNS you don't trust, se
 `http.host_check` to `strict` (`OUTPACE_HOST_CHECK=strict`, see
 [Strict mode](Configuration#strict-mode)). None of this replaces the warning above: it only
 stops web pages, not someone who can reach the API directly.
+
+## Saving to the config file
+
+(edge) `POST /properties/save` writes changes made over HTTP to the
+[config file](#which-file) the daemon read, so they also apply after a restart, unless the
+environment or `--set` still sets them (the response lists those under `shadowed`, see below).
+Saving changes nothing in the running engine: it applies nothing, and every property keeps its
+running value. A property set over HTTP also keeps its `api` source; a property whose value
+came only from the file, and that a save removes or a forced save finds changed, reports its new
+source and a [pending](#pending-changes) change until the restart.
+
+```bash
+curl -X POST http://127.0.0.1:6878/properties/save
+```
+
+```json
+{
+  "path": "/home/me/.config/outpace/outpace.toml",
+  "revision": 4,
+  "written": ["engine.max_sessions", "stream.hls.window_segments"],
+  "removed": [],
+  "skipped": [],
+  "shadowed": [{"path": "stream.hls.window_segments", "by": "env:OUTPACE_HLS_WINDOW_SEGMENTS"}]
+}
+```
+
+The body is optional. With one, send `Content-Type: application/json` and any of these keys:
+
+- `mode`: `overrides` (the default) writes every `api` value the file doesn't hold yet.
+  `effective` also writes the values that come from the environment, `--set` and the image
+  defaults file, which turns a running setup into a config file. Defaults you never set are
+  never written, so a later change of a built-in default still reaches you.
+- `paths`: save only these properties or prefixes, such as `["stream.hls", "engine.max_sessions"]`.
+- `remove`: property names to delete from the file. This is the only way a save deletes a key:
+  `unset` in `PATCH` only drops the `api` value, and the file value it was overriding is kept.
+  A removed property isn't also written, and its `api` value, if any, stays in effect until the
+  restart. The running engine keeps the old value too, so it shows as
+  [pending](#pending-changes).
+- `force`: `true` to save even though the file changed on disk since the daemon read it (see
+  below).
+
+The response lists the properties `written` and `removed`. `skipped` lists properties left out,
+with a `reason`, and `shadowed` lists written properties that the environment
+(`env:OUTPACE_X`) or `--set` (`cli`) still overrides. While the daemon runs, the `api` value
+wins, but after a restart the environment and `--set` win over the file again, so remove the
+variable or flag to let the saved value apply. A property set over HTTP reads
+`"saved": true` in `GET /properties` once the file holds its value, and a save in `overrides`
+mode skips it until it changes again. The flag compares with the file as the daemon last read or
+saved it, not with the disk: after you edit the file by hand it can still read `true` for a
+value you removed, until a forced save or a restart reads the file again (`config_file.changed_on_disk`
+shows the edit). With nothing to write or remove, the file isn't touched.
+
+How the file is written:
+
+- **Comments and layout are kept.** An existing key is updated in place, with its comment. A
+  new key goes at the end of the table for its group (`[stream.hls]`), and a missing table is
+  added at the end of the file. A removed key takes its comments with it. A map value, such as
+  `broadcast.sources`, is replaced as a whole.
+- **The write is atomic.** The new content goes to a temporary file in the same directory,
+  which is flushed to disk and then renamed over the old file, so a crash leaves either the old
+  file or the new one. The engine needs write access to the directory, not only to the file. A
+  file mounted on its own into a container (`-v ./outpace.toml:/var/lib/outpace/outpace.toml`)
+  can't be replaced this way; mount its directory instead, as the image does with
+  `/var/lib/outpace`. Missing directories are created, and on Linux, macOS and the BSDs the
+  folder holding each new one is flushed too, so a crash can't lose them.
+- **The file stays loadable.** A save that would make the file larger than 4 MiB, the most
+  startup reads, answers `422 config_file_invalid` and writes nothing.
+- **The file is private.** On Linux, macOS and the BSDs it is written with mode `0600`, and
+  missing parent directories are created with mode `0700`. The
+  [Windows service](Deployment#windows-service) writes it with the data directory's private
+  access list (SYSTEM and Administrators full control, the service modify), which its next
+  start accepts wherever `OUTPACE_CONFIG` points. Other Windows processes give it a protected
+  access list that only its owner, SYSTEM and Administrators are on, whatever its folder grants.
+- **A symbolic link stays a link.** The file it points to is updated. The Windows service never
+  follows a link.
+- **No config file, no save.** The first save creates a missing file, but with `--no-config`,
+  or when no config file path could be chosen, there is nowhere to write: the save answers
+  `409 config_file_disabled`. The daemon never chooses a path through the API.
+
+Secrets follow stricter rules. A secret is written only when it was set over HTTP. A secret
+from the environment, `--set` or the image defaults file is never copied into the file, in any
+mode, and is listed in `skipped` with the reason `secret_from_env`, `secret_from_cli` or
+`secret_from_image`. A secret set over HTTP reads `"saved": true` only for the value this daemon
+saved: setting it again, even to the same value, clears it, so the flag never confirms a guess.
+
+The engine refuses to save over changes it hasn't read. When it loads the file, it records the
+file's content, and before saving it reads the file again. If you edited the file by hand since
+then, the save answers `409 config_file_changed` and writes nothing. Restart the daemon to load
+your edit, or send `"force": true`, which edits the file as it is now and keeps your changes.
+The engine then holds what is in the file; changes it hasn't applied show as pending. A forced
+save does this even with nothing to write: it checks the file as it would a saved one and, if
+it is valid, takes it as read, so `GET /properties` shows its values and the next save isn't
+refused. A secret set over HTTP is written again by a forced save even if this daemon saved it
+before, since the file it saved it to was changed.
+
+This check is not a lock. An edit that lands in the moment between the check and the rename is
+replaced by the save: neither the rename on Linux, macOS and the BSDs nor the one on Windows can
+be made conditional, and editors don't honor advisory locks (many save by renaming a new file
+over the old one, too). Don't save over HTTP while you are editing the file by hand.
+
+A save also refuses to write a file that wouldn't start: the saved file must give a valid
+configuration both with the changes made over HTTP and on its own at the next start (file,
+environment and `--set`). Otherwise it answers `422 validation_failed` and writes nothing.
+
+Errors are JSON and never repeat a value:
+
+| Status | Code | When |
+| --- | --- | --- |
+| `400`, `403`, `404`, `413`, `415` | | As for `PATCH /properties` [above](#errors). A body is optional here, but one without `Content-Type: application/json` is `415`. |
+| `409` | `config_file_disabled` | The daemon runs without a config file. |
+| `409` | `config_file_changed` | The file changed on disk since the daemon read it, and `force` isn't set. |
+| `422` | `config_file_invalid` | With `force`, the file on disk is one startup would refuse; or the file isn't valid UTF-8, is over 4 MiB, or would be after the save. `message` says why. |
+| `422` | `validation_failed` | The saved file would give an invalid configuration; `errors` as for `PATCH`. |
+| `500` | `config_write_failed` | Writing failed, for example the directory isn't writable. The file is unchanged. |
+| `500` | `config_sync_failed` | The new file is in place, but the directory couldn't be flushed to disk, so a crash could still bring the old one back. The save counts as done and the response has the usual fields; save again to retry: the next save flushes the directory even when it has nothing left to write. |
+
+Each save that changes the file is logged as `[props] revision <n>: saved <path> (wrote ...;
+removed ...; <n> shadowed by env or --set)`, naming properties, never values.
 
 ## Property names
 
