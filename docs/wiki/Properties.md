@@ -389,6 +389,10 @@ property. When several changes from the table can't all apply together, they're 
 a time in the order of the table, and each one that still works is kept. So a change can be
 held because of one listed above it, even though it would work on its own.
 
+A change from the table can also be held when no other property is pending, because the running
+configuration itself rules it out: an embedder's private peer mode holds `compat.search.enabled`.
+Such an entry has no `blocked_by`, since there is no pending property to name.
+
 A pending entry for a property whose `apply` class is `reload` also has `unit`, the part of
 the engine a later version will reload for it.
 
