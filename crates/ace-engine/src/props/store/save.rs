@@ -1,10 +1,13 @@
 //! `POST /properties/save` (design section 3.4): write the API layer, and in `effective` mode
 //! the other non-default values, to the engine config file.
 //!
-//! A save runs under the store's writer lock, so it never interleaves with a write. It:
+//! A save runs under the store's writer lock, so it never interleaves with a write, and runs
+//! to its end once it holds the lock, even if its caller goes away. It:
 //!
 //! 1. re-reads the file and refuses with `config_file_changed` when its content is not what
-//!    the engine read (unless `force`, which edits what is on disk now);
+//!    the engine read (unless `force`, which edits what is on disk now, and with nothing to
+//!    write adopts it). This detects an edit made since the file was read; it is not a lock,
+//!    and an edit landing between the check and the rename is replaced;
 //! 2. decides what to write ([`plan`]): API values not saved yet, plus in `effective` mode the
 //!    values from the environment, `--set` and the image defaults. A secret is written only
 //!    when its source is the API (design section 2.4); any other secret is skipped;
@@ -13,7 +16,8 @@
 //!    holds and the one the next start would run (file, environment and `--set`, without the
 //!    API layer), so a save never writes a file the next start refuses;
 //! 5. writes it atomically ([`write_atomic`]): a private temporary file in the same
-//!    directory, `sync_all`, `rename`, then a directory sync.
+//!    directory, `sync_all`, `rename`, then a directory sync. A directory sync that failed is
+//!    retried by the next save, even one with nothing to write.
 //!
 //! Saving applies nothing and changes no effective value: only the store's file layer,
 //! configured values and `saved` markers change, and nothing is installed into the process
@@ -29,6 +33,7 @@ use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 /// What a save writes.
@@ -142,12 +147,24 @@ impl Default for FileIo {
     }
 }
 
+/// What the store's writer lock guards, besides ordering the writes themselves.
+#[derive(Default)]
+pub(crate) struct WriterState {
+    /// The directory of a file a save replaced but could not sync. The next save syncs it
+    /// even when it has nothing to write, so saving again is the recovery the error names.
+    unsynced_dir: Option<PathBuf>,
+}
+
 /// A finished save, ready to commit.
 struct Saved {
     outcome: SaveOutcome,
-    /// `None` when nothing was written.
+    /// `None` when the store keeps its view of the file.
     next: Option<Next>,
-    sync_failed: bool,
+    /// The file on disk was not what the engine read (a forced save): the `saved` markers
+    /// describe a file that is gone and are rebuilt from this save's writes alone.
+    changed: bool,
+    /// A directory whose sync failed, `None` when every sync this save ran succeeded.
+    unsynced_dir: Option<PathBuf>,
 }
 
 struct Next {
@@ -160,8 +177,24 @@ struct Next {
 
 impl PropertyStore {
     /// Write `request` to the config file (design section 3.4).
-    pub async fn save(&self, request: SaveRequest) -> Result<SaveOutcome, SaveError> {
-        let _writer = self.writer.lock().await;
+    ///
+    /// Once the writer lock is taken the save runs to its end in a task of its own, which
+    /// holds the lock through the file replacement and the commit. A caller that goes away
+    /// (a client that disconnects) then never leaves the file replaced while the store still
+    /// describes the old one, which the next save would refuse as an external edit.
+    pub async fn save(self: &Arc<Self>, request: SaveRequest) -> Result<SaveOutcome, SaveError> {
+        let writer = self.writer.clone().lock_owned().await;
+        let store = self.clone();
+        tokio::spawn(async move { store.save_locked(writer, request).await })
+            .await
+            .map_err(|_| SaveError::Internal)?
+    }
+
+    async fn save_locked(
+        &self,
+        mut writer: tokio::sync::OwnedMutexGuard<WriterState>,
+        request: SaveRequest,
+    ) -> Result<SaveOutcome, SaveError> {
         let current = self.state();
         let Some(file) = current.layers.file.clone() else {
             return Err(SaveError::Disabled);
@@ -170,9 +203,11 @@ impl PropertyStore {
         let io = self.file_io;
         let base = current.clone();
         let path = file.path.clone();
-        let result = tokio::task::spawn_blocking(move || run(&base, &file, &env, request, io))
-            .await
-            .map_err(|_| SaveError::Internal)?;
+        let unsynced = writer.unsynced_dir.clone();
+        let result =
+            tokio::task::spawn_blocking(move || run(&base, &file, &env, request, io, unsynced))
+                .await
+                .map_err(|_| SaveError::Internal)?;
         let mut saved = match result {
             Ok(saved) => saved,
             Err(error) => {
@@ -182,12 +217,20 @@ impl PropertyStore {
                 return Err(error);
             }
         };
+        writer.unsynced_dir = saved.unsynced_dir.clone();
         let Some(next) = saved.next else {
             saved.outcome.revision = current.revision;
+            if saved.unsynced_dir.is_some() {
+                return Err(SaveError::SyncFailed(Box::new(saved.outcome)));
+            }
             return Ok(saved.outcome);
         };
 
-        let mut markers = current.saved.clone();
+        let mut markers = if saved.changed {
+            BTreeMap::new()
+        } else {
+            current.saved.clone()
+        };
         for prop in &saved.outcome.removed {
             markers.remove(prop);
         }
@@ -220,7 +263,7 @@ impl PropertyStore {
             list_or_none(&outcome.removed),
             outcome.shadowed.len()
         );
-        if saved.sync_failed {
+        if saved.unsynced_dir.is_some() {
             crate::alog!(
                 "[props] {} was replaced but its directory could not be synced; save again",
                 path.display()
@@ -239,29 +282,32 @@ fn list_or_none(paths: &[&str]) -> String {
     }
 }
 
-/// The blocking part of a save: read, plan, edit, validate and write.
+/// The blocking part of a save: read, plan, edit, validate and write. `unsynced` is the
+/// directory an earlier save could not sync, synced again here.
 fn run(
     current: &State,
     file: &FileLayer,
     env: &Env,
     request: SaveRequest,
     io: FileIo,
+    unsynced: Option<PathBuf>,
 ) -> Result<Saved, SaveError> {
     let target = resolve_target(&file.path).map_err(|_| SaveError::WriteFailed)?;
     let disk = read_disk(&target)?;
-    let changed = match (&file.stamp, &disk) {
+    let disk_stamp = disk.as_ref().map(|(bytes, modified)| FileStamp {
+        modified: *modified,
+        ..FileStamp::of(bytes)
+    });
+    let changed = match (&file.stamp, &disk_stamp) {
         (None, None) => false,
-        (Some(stamp), Some(bytes)) => {
-            let now = FileStamp::of(bytes);
-            now.len != stamp.len || now.sha256 != stamp.sha256
-        }
+        (Some(stamp), Some(now)) => now.len != stamp.len || now.sha256 != stamp.sha256,
         _ => true,
     };
     if changed && !request.force {
         return Err(SaveError::Changed);
     }
     let text = match disk {
-        Some(bytes) => String::from_utf8(bytes)
+        Some((bytes, _)) => String::from_utf8(bytes)
             .map_err(|_| SaveError::FileInvalid("the config file is not valid UTF-8".into()))?,
         None => String::new(),
     };
@@ -276,7 +322,11 @@ fn run(
         layer.values = disk_values;
     }
 
-    let plan = plan(&layers, &current.saved, env, &request);
+    // Markers of a file that changed under the engine describe a file that is gone. Secrets
+    // are never compared with the file, so a forced save rewrites every selected API secret.
+    let no_markers = BTreeMap::new();
+    let markers = if changed { &no_markers } else { &current.saved };
+    let plan = plan(&layers, markers, env, &request);
     let present: Vec<&'static Prop> = request
         .remove
         .iter()
@@ -288,11 +338,13 @@ fn run(
         skipped: plan.skipped,
         ..SaveOutcome::default()
     };
-    if plan.writes.is_empty() && present.is_empty() {
+    let nothing = plan.writes.is_empty() && present.is_empty();
+    if nothing && !changed {
         return Ok(Saved {
             outcome,
             next: None,
-            sync_failed: false,
+            changed,
+            unsynced_dir: retry_sync(unsynced, None, io),
         });
     }
 
@@ -302,17 +354,44 @@ fn run(
         .map(|write| (write.prop.path, write.text.as_str()))
         .collect();
     let removes: Vec<&'static str> = present.iter().map(|prop| prop.path).collect();
-    let new_text = edit(&text, &writes, &removes).map_err(|_| SaveError::Internal)?;
-    let values = parse_toml(&new_text).map_err(|error| {
-        crate::alog!("[props] save: the edited config file does not parse: {error}");
-        SaveError::Internal
-    })?;
-    let bytes = new_text.into_bytes();
-    if let Some(layer) = &mut layers.file {
-        layer.values = values;
-        layer.exists = true;
-        layer.stamp = Some(FileStamp::of(&bytes));
-    }
+    let bytes = if nothing {
+        // A forced save with nothing to write still adopts the file as it is now, so reads
+        // report its values and the next save does not refuse it again.
+        if let Some(layer) = &mut layers.file {
+            layer.exists = disk_stamp.is_some();
+            layer.stamp = disk_stamp;
+        }
+        None
+    } else {
+        let new_text = edit(&text, &writes, &removes).map_err(|_| SaveError::Internal)?;
+        let values = parse_toml(&new_text).map_err(|error| {
+            crate::alog!("[props] save: the edited config file does not parse: {error}");
+            SaveError::Internal
+        })?;
+        // The edit must give startup exactly the values reported: each write with its value,
+        // each removal gone (whatever spelling of the key the file used).
+        let wrote = plan
+            .writes
+            .iter()
+            .all(|write| values.get(write.prop.path).map(|s| &s.raw) == Some(&write.raw));
+        if !wrote || removes.iter().any(|path| values.contains_key(path)) {
+            crate::alog!("[props] save: the edited config file does not hold the saved values");
+            return Err(SaveError::Internal);
+        }
+        let bytes = new_text.into_bytes();
+        let limit = crate::props::layers::MAX_FILE_BYTES;
+        if bytes.len() as u64 > limit {
+            return Err(SaveError::FileInvalid(format!(
+                "the saved config file would be larger than {limit} bytes"
+            )));
+        }
+        if let Some(layer) = &mut layers.file {
+            layer.values = values;
+            layer.exists = true;
+            layer.stamp = Some(FileStamp::of(&bytes));
+        }
+        Some(bytes)
+    };
 
     let configured_raw = raws(&layers, env);
     let scrub = scrub_values(&layers, env, current, &configured_raw, &[]);
@@ -323,29 +402,34 @@ fn run(
     check(&raws(&restart, env))
         .map_err(|error| SaveError::Validation(vec![error_json(&*error, &scrub)]))?;
 
-    let sync_failed = match write_atomic(&target, &bytes, io) {
-        Ok(()) => false,
-        Err(WriteError::Before(error)) => {
-            crate::alog!(
-                "[props] save: cannot write {}: {error}",
-                file.path.display()
-            );
-            return Err(SaveError::WriteFailed);
-        }
-        Err(WriteError::After(error)) => {
+    let mut unsynced_dir = None;
+    let mut written_dir = None;
+    if let Some(bytes) = &bytes {
+        let replaced = match write_atomic(&target, bytes, io) {
+            Ok(replaced) => replaced,
+            Err(error) => {
+                crate::alog!(
+                    "[props] save: cannot write {}: {error}",
+                    file.path.display()
+                );
+                return Err(SaveError::WriteFailed);
+            }
+        };
+        if let Err(error) = &replaced.synced {
             crate::alog!(
                 "[props] save: cannot sync the directory of {}: {error}",
                 file.path.display()
             );
-            true
+            unsynced_dir = Some(replaced.dir.clone());
         }
-    };
-    let modified = std::fs::metadata(&target)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok());
-    if let Some(stamp) = layers.file.as_mut().and_then(|layer| layer.stamp.as_mut()) {
-        stamp.modified = modified;
+        // The metadata of the file this save wrote, taken before the rename, so an edit made
+        // right after it is not recorded as the save's own.
+        if let Some(stamp) = layers.file.as_mut().and_then(|layer| layer.stamp.as_mut()) {
+            stamp.modified = replaced.modified;
+        }
+        written_dir = Some(replaced.dir);
     }
+    let unsynced_dir = unsynced_dir.or(retry_sync(unsynced, written_dir.as_deref(), io));
 
     outcome.written = writes.iter().map(|(path, _)| *path).collect();
     outcome.removed = removes;
@@ -363,8 +447,25 @@ fn run(
             configured,
             saved,
         }),
-        sync_failed,
+        changed,
+        unsynced_dir,
     })
+}
+
+/// Sync `unsynced`, the directory an earlier save could not sync, unless this save just synced
+/// it (`synced`). Returns it when the sync fails again.
+fn retry_sync(unsynced: Option<PathBuf>, synced: Option<&Path>, io: FileIo) -> Option<PathBuf> {
+    let dir = unsynced.filter(|dir| Some(dir.as_path()) != synced)?;
+    match (io.sync_dir)(&dir) {
+        Ok(()) => None,
+        Err(error) => {
+            crate::alog!(
+                "[props] save: cannot sync {} after an earlier save: {error}",
+                dir.display()
+            );
+            Some(dir)
+        }
+    }
 }
 
 /// The file a save replaces: the configured path, or what it links to, so a symbolic link
@@ -383,8 +484,12 @@ fn resolve_target(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// The file's bytes, `None` when it does not exist. Too large or unreadable is refused.
-fn read_disk(path: &Path) -> Result<Option<Vec<u8>>, SaveError> {
+/// A config file's bytes and modification time.
+type OnDisk = (Vec<u8>, Option<SystemTime>);
+
+/// The file's bytes and modification time (taken from the open file before reading, as
+/// startup does), `None` when it does not exist. Too large or unreadable is refused.
+fn read_disk(path: &Path) -> Result<Option<OnDisk>, SaveError> {
     use std::io::Read as _;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -394,6 +499,10 @@ fn read_disk(path: &Path) -> Result<Option<Vec<u8>>, SaveError> {
             return Err(SaveError::WriteFailed);
         }
     };
+    let modified = file
+        .metadata()
+        .ok()
+        .and_then(|metadata| metadata.modified().ok());
     let limit = crate::props::layers::MAX_FILE_BYTES;
     let mut bytes = Vec::new();
     file.take(limit + 1)
@@ -404,7 +513,7 @@ fn read_disk(path: &Path) -> Result<Option<Vec<u8>>, SaveError> {
             "the config file is larger than {limit} bytes"
         )));
     }
-    Ok(Some(bytes))
+    Ok(Some((bytes, modified)))
 }
 
 /// One property a save writes.
@@ -513,7 +622,10 @@ fn toml_value(prop: &Prop, raw: Option<&OsString>) -> Option<(String, Option<OsS
 }
 
 /// `text` with each `(path, TOML value)` of `writes` set and each path of `removes` deleted.
-/// An existing key keeps its place and comments; a new key goes at the end of the table of its
+/// A key is found however the file spells it, as startup reads it: under a `[table]` header,
+/// as a dotted key, in an inline table, or as a quoted key holding dots
+/// (`"engine.max_sessions" = 4`). An existing key keeps its place and comments, and any other
+/// spelling of the same property is deleted; a new key goes at the end of the table of its
 /// parent path, which is created at the end of the file when missing. A removed key takes its
 /// comments with it.
 pub(crate) fn edit(
@@ -524,14 +636,81 @@ pub(crate) fn edit(
     let mut document: DocumentMut = text.parse()?;
     let mut next_position = last_position(document.as_table()) + 1;
     for path in removes {
-        remove_path(document.as_table_mut(), path);
+        for chain in locate(document.as_table(), path) {
+            remove_chain(document.as_table_mut(), &chain);
+        }
     }
     for (path, value) in writes {
         let mut value: Value = value.parse()?;
         value.decor_mut().clear();
-        set_path(document.as_table_mut(), path, value, &mut next_position);
+        let mut found = locate(document.as_table(), path).into_iter();
+        match found.next() {
+            Some(first) => {
+                for other in found {
+                    remove_chain(document.as_table_mut(), &other);
+                }
+                let (key, parents) = first.split_last().expect("a chain has a key");
+                let table = table_at(document.as_table_mut(), parents).expect("just located");
+                put(table, key, value);
+            }
+            None => set_path(document.as_table_mut(), path, value, &mut next_position),
+        }
     }
     Ok(document.to_string())
+}
+
+/// The key chains (each key as the file holds it) that startup reads as property `path`. It
+/// walks the document as `layers::parse_toml` does: a key's path is its parents' keys and its
+/// own joined with dots, so a quoted key with a dot spans several segments.
+fn locate(root: &Table, path: &str) -> Vec<Vec<String>> {
+    fn walk(
+        table: &dyn TableLike,
+        prefix: &str,
+        path: &str,
+        chain: &mut Vec<String>,
+        found: &mut Vec<Vec<String>>,
+    ) {
+        for (key, item) in table.iter() {
+            let full = if prefix.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            chain.push(key.to_owned());
+            if full == path {
+                found.push(chain.clone());
+            } else if path
+                .strip_prefix(full.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+                && crate::props::by_path(&full).is_none()
+            {
+                if let Some(inner) = item.as_table_like() {
+                    walk(inner, &full, path, chain, found);
+                }
+            }
+            chain.pop();
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, "", path, &mut Vec::new(), &mut found);
+    found
+}
+
+/// The table reached from `root` through the keys `chain`.
+fn table_at<'a>(root: &'a mut Table, chain: &[String]) -> Option<&'a mut dyn TableLike> {
+    let mut current: &mut dyn TableLike = root;
+    for key in chain {
+        current = current.get_mut(key)?.as_table_like_mut()?;
+    }
+    Some(current)
+}
+
+/// Delete the key at the end of `chain`.
+fn remove_chain(root: &mut Table, chain: &[String]) {
+    let (key, parents) = chain.split_last().expect("a chain has a key");
+    if let Some(table) = table_at(root, parents) {
+        table.remove(key);
+    }
 }
 
 /// The highest table position in `table` and below.
@@ -596,7 +775,12 @@ fn set_path(root: &mut Table, path: &str, value: Value, next_position: &mut isiz
         current_style = style(item).expect("a table");
         current = item.as_table_like_mut().expect("a table");
     }
-    match current.get_mut(key) {
+    put(current, key, value);
+}
+
+/// Set `key` of `table` to `value`, keeping an existing key's place and comments.
+fn put(table: &mut dyn TableLike, key: &str, value: Value) {
+    match table.get_mut(key) {
         Some(Item::Value(old)) => {
             let mut value = value;
             *value.decor_mut() = old.decor().clone();
@@ -620,36 +804,27 @@ fn set_path(root: &mut Table, path: &str, value: Value, next_position: &mut isiz
         }
         Some(item) => *item = Item::Value(value),
         None => {
-            current.insert(key, Item::Value(value));
+            table.insert(key, Item::Value(value));
         }
     }
 }
 
-/// Delete `path` from the document; false when it is not there.
-fn remove_path(root: &mut Table, path: &str) -> bool {
-    let segments: Vec<&str> = path.split('.').collect();
-    let (key, parents) = segments.split_last().expect("a property path has a key");
-    let mut current: &mut dyn TableLike = root;
-    for segment in parents {
-        match current.get_mut(segment).and_then(Item::as_table_like_mut) {
-            Some(inner) => current = inner,
-            None => return false,
-        }
-    }
-    current.remove(key).is_some()
-}
-
-enum WriteError {
-    /// Before the rename: the target is unchanged and the temporary file removed.
-    Before(io::Error),
-    /// The rename succeeded; the directory sync failed.
-    After(io::Error),
+/// A replaced config file.
+struct Replaced {
+    /// Its directory.
+    dir: PathBuf,
+    /// Its modification time, read from the temporary file before the rename.
+    modified: Option<SystemTime>,
+    /// The directory sync after the rename. The file is replaced whatever this says.
+    synced: io::Result<()>,
 }
 
 /// Replace `target` with `bytes` atomically: a private temporary file `.<name>.<pid>.tmp` in
 /// the same directory, `sync_all`, `rename`, then a directory sync (as
-/// `write_acestream_device_id` does). Missing parent directories are created private.
-fn write_atomic(target: &Path, bytes: &[u8], io: FileIo) -> Result<(), WriteError> {
+/// `write_acestream_device_id` does). Missing parent directories are created private. An
+/// error means the rename did not happen: the target is unchanged and the temporary file
+/// removed.
+fn write_atomic(target: &Path, bytes: &[u8], io: FileIo) -> io::Result<Replaced> {
     let dir = match target.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
         _ => PathBuf::from("."),
@@ -660,21 +835,59 @@ fn write_atomic(target: &Path, bytes: &[u8], io: FileIo) -> Result<(), WriteErro
         .unwrap_or_else(|| "outpace.toml".to_owned());
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let result = (|| {
-        create_private_dirs(&dir)?;
+        create_dirs(&dir, io)?;
         // A leftover from a crashed save of a process with the same id.
         let _ = std::fs::remove_file(&tmp);
         let mut file = create_private(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        // A rename keeps the modification time.
+        let modified = file
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
         drop(file);
         verify_private(&tmp)?;
-        (io.rename)(&tmp, target)
+        (io.rename)(&tmp, target)?;
+        Ok(modified)
     })();
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(WriteError::Before(error));
+    match result {
+        Ok(modified) => Ok(Replaced {
+            synced: (io.sync_dir)(&dir),
+            dir,
+            modified,
+        }),
+        Err(error) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(error)
+        }
     }
-    (io.sync_dir)(&dir).map_err(WriteError::After)
+}
+
+/// Create `dir` and its missing parents, private. A directory's entry lives in its parent, so
+/// the parent of each new directory is synced too: a crash then cannot lose the directories
+/// holding a file the save reported written. `dir` itself is synced after the rename.
+fn create_dirs(dir: &Path, io: FileIo) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut probe = dir;
+    while std::fs::symlink_metadata(probe).is_err() {
+        missing.push(probe);
+        match probe.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+            _ => break,
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    create_private_dirs(dir)?;
+    for created in missing.iter().rev() {
+        match created.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => (io.sync_dir)(parent)?,
+            _ => (io.sync_dir)(Path::new("."))?,
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

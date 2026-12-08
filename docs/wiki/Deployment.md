@@ -273,7 +273,11 @@ sc.exe start outpace
     file by writing a new file next to it and renaming it, so the service account needs modify
     rights on the file's folder. `%ProgramData%\outpace` grants them; for a file
     `OUTPACE_CONFIG` names in a folder only administrators can write to, every save answers
-    `500 config_write_failed` and the file stays as it is. The saved file gets the data
+    `500 config_write_failed` and the file stays as it is. Replacing a file that already exists
+    also needs the right to delete it: `DELETE` on the file itself, or "Delete subfolders and
+    files" (`FILE_DELETE_CHILD`) on its folder. Folder Modify alone doesn't give either when the
+    file has its own protected access list, so grant the service `DELETE` on the config file
+    rather than widening its rights over the other files in the folder. The saved file gets the data
     directory's private access list, so the next start accepts it.
   - (edge) The service opens these files without letting anyone else write them, and
     Windows lets any account that can read a file hold it open the same way. So an ordinary

@@ -22,7 +22,9 @@ line. This page lists every setting the daemon reads, by its variable; the
   media CORS, the compat, search, cast and metrics routes, managed HLS origins and
   `OUTPACE_MAX_SESSIONS`) and keeps every other change until the next start.
   `POST /properties/save` writes those changes to the config file, so they apply after a
-  restart too. See [Properties](Properties#changing-properties-over-http).
+  restart too, unless an environment variable or `--set` still sets them: those win over the
+  file at the next start, and the save response lists them under `shadowed`. See
+  [Properties](Properties#changing-properties-over-http).
 - **Strict validation.** A malformed value or an impossible combination stops the daemon before
   it opens any listener, with a message naming the setting. A typo never silently turns a
   feature off. The config file follows the same rules, and an unknown key in it is an error

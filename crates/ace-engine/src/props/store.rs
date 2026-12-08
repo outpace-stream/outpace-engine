@@ -166,7 +166,8 @@ pub enum PatchError {
 }
 
 pub struct PropertyStore {
-    writer: tokio::sync::Mutex<()>,
+    /// Serializes writes and saves.
+    writer: Arc<tokio::sync::Mutex<save::WriterState>>,
     state: RwLock<Arc<State>>,
     env: Env,
     targets: Targets,
@@ -306,7 +307,7 @@ impl PropertyStore {
         };
         state.build_snapshot(&env);
         Arc::new(Self {
-            writer: tokio::sync::Mutex::new(()),
+            writer: Arc::default(),
             state: RwLock::new(Arc::new(state)),
             env,
             targets,

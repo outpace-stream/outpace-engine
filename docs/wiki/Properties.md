@@ -424,9 +424,12 @@ stops web pages, not someone who can reach the API directly.
 ## Saving to the config file
 
 (edge) `POST /properties/save` writes changes made over HTTP to the
-[config file](#which-file) the daemon read, so they also apply after a restart. Saving changes
-nothing in the running engine: it applies nothing, and every property keeps its value and
-source.
+[config file](#which-file) the daemon read, so they also apply after a restart, unless the
+environment or `--set` still sets them (the response lists those under `shadowed`, see below).
+Saving changes nothing in the running engine: it applies nothing, and every property keeps its
+running value. A property set over HTTP also keeps its `api` source; a property whose value
+came only from the file, and that a save removes or a forced save finds changed, reports its new
+source and a [pending](#pending-changes) change until the restart.
 
 ```bash
 curl -X POST http://127.0.0.1:6878/properties/save
@@ -464,7 +467,10 @@ with a `reason`, and `shadowed` lists written properties that the environment
 wins, but after a restart the environment and `--set` win over the file again, so remove the
 variable or flag to let the saved value apply. A property set over HTTP reads
 `"saved": true` in `GET /properties` once the file holds its value, and a save in `overrides`
-mode skips it until it changes again. With nothing to write or remove, the file isn't touched.
+mode skips it until it changes again. The flag compares with the file as the daemon last read or
+saved it, not with the disk: after you edit the file by hand it can still read `true` for a
+value you removed, until a forced save or a restart reads the file again (`config_file.changed_on_disk`
+shows the edit). With nothing to write or remove, the file isn't touched.
 
 How the file is written:
 
@@ -477,7 +483,10 @@ How the file is written:
   file or the new one. The engine needs write access to the directory, not only to the file. A
   file mounted on its own into a container (`-v ./outpace.toml:/var/lib/outpace/outpace.toml`)
   can't be replaced this way; mount its directory instead, as the image does with
-  `/var/lib/outpace`.
+  `/var/lib/outpace`. Missing directories are created, and on Linux, macOS and the BSDs the
+  folder holding each new one is flushed too, so a crash can't lose them.
+- **The file stays loadable.** A save that would make the file larger than 4 MiB, the most
+  startup reads, answers `422 config_file_invalid` and writes nothing.
 - **The file is private.** On Linux, macOS and the BSDs it is written with mode `0600`, and
   missing parent directories are created with mode `0700`. The
   [Windows service](Deployment#windows-service) writes it with the data directory's private
@@ -500,7 +509,16 @@ The engine refuses to save over changes it hasn't read. When it loads the file, 
 file's content, and before saving it reads the file again. If you edited the file by hand since
 then, the save answers `409 config_file_changed` and writes nothing. Restart the daemon to load
 your edit, or send `"force": true`, which edits the file as it is now and keeps your changes.
-The engine then holds what is in the file; changes it hasn't applied show as pending.
+The engine then holds what is in the file; changes it hasn't applied show as pending. A forced
+save does this even with nothing to write: it checks the file as it would a saved one and, if
+it is valid, takes it as read, so `GET /properties` shows its values and the next save isn't
+refused. A secret set over HTTP is written again by a forced save even if this daemon saved it
+before, since the file it saved it to was changed.
+
+This check is not a lock. An edit that lands in the moment between the check and the rename is
+replaced by the save: neither the rename on Linux, macOS and the BSDs nor the one on Windows can
+be made conditional, and editors don't honor advisory locks (many save by renaming a new file
+over the old one, too). Don't save over HTTP while you are editing the file by hand.
 
 A save also refuses to write a file that wouldn't start: the saved file must give a valid
 configuration both with the changes made over HTTP and on its own at the next start (file,
@@ -513,10 +531,10 @@ Errors are JSON and never repeat a value:
 | `400`, `403`, `404`, `413`, `415` | | As for `PATCH /properties` [above](#errors). A body is optional here, but one without `Content-Type: application/json` is `415`. |
 | `409` | `config_file_disabled` | The daemon runs without a config file. |
 | `409` | `config_file_changed` | The file changed on disk since the daemon read it, and `force` isn't set. |
-| `422` | `config_file_invalid` | With `force`, the file on disk is one startup would refuse; or the file isn't valid UTF-8 or is over 4 MiB. `message` says why. |
+| `422` | `config_file_invalid` | With `force`, the file on disk is one startup would refuse; or the file isn't valid UTF-8, is over 4 MiB, or would be after the save. `message` says why. |
 | `422` | `validation_failed` | The saved file would give an invalid configuration; `errors` as for `PATCH`. |
 | `500` | `config_write_failed` | Writing failed, for example the directory isn't writable. The file is unchanged. |
-| `500` | `config_sync_failed` | The new file is in place, but the directory couldn't be flushed to disk, so a crash could still bring the old one back. The save counts as done and the response has the usual fields; save again to retry. |
+| `500` | `config_sync_failed` | The new file is in place, but the directory couldn't be flushed to disk, so a crash could still bring the old one back. The save counts as done and the response has the usual fields; save again to retry: the next save flushes the directory even when it has nothing left to write. |
 
 Each save that changes the file is logged as `[props] revision <n>: saved <path> (wrote ...;
 removed ...; <n> shadowed by env or --set)`, naming properties, never values.

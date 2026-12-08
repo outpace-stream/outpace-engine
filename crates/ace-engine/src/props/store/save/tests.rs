@@ -810,3 +810,270 @@ fn shadowing_names_the_layer_that_wins_at_the_next_start() {
     );
     assert_eq!(shadowing(&layers, &crate::props::HTTP_BIND, &env), None);
 }
+
+#[test]
+fn edit_finds_a_key_however_the_file_spells_it() {
+    // Startup reads a quoted key holding dots as the property it names.
+    let quoted = "\"engine.max_sessions\" = 4 # four\n";
+    assert_eq!(
+        parse_toml(quoted).unwrap()["engine.max_sessions"].raw,
+        Some("4".into())
+    );
+    let removed = edit(quoted, &[], &["engine.max_sessions"]).unwrap();
+    assert!(
+        !parse_toml(&removed)
+            .unwrap()
+            .contains_key("engine.max_sessions"),
+        "{removed}"
+    );
+    let updated = edit(quoted, &[("engine.max_sessions", "6")], &[]).unwrap();
+    assert_eq!(updated, "\"engine.max_sessions\" = 6 # four\n");
+
+    // A quoted key under a table header.
+    let text = "[stream]\n\"hls.window_segments\" = 10\n";
+    let updated = edit(text, &[("stream.hls.window_segments", "11")], &[]).unwrap();
+    assert_eq!(updated, "[stream]\n\"hls.window_segments\" = 11\n");
+    let removed = edit(text, &[], &["stream.hls.window_segments"]).unwrap();
+    assert_eq!(removed, "[stream]\n");
+
+    // Two spellings of one property: a write keeps the first and deletes the other.
+    let twice = "\"engine.max_sessions\" = 4\n\n[engine]\nmax_sessions = 5\n";
+    let updated = edit(twice, &[("engine.max_sessions", "6")], &[]).unwrap();
+    assert_eq!(updated.matches("max_sessions").count(), 1, "{updated}");
+    assert_eq!(
+        parse_toml(&updated).unwrap()["engine.max_sessions"].raw,
+        Some("6".into())
+    );
+    let removed = edit(twice, &[], &["engine.max_sessions"]).unwrap();
+    assert!(!removed.contains("max_sessions"), "{removed}");
+}
+
+#[tokio::test]
+async fn a_quoted_key_is_removed_from_the_file() {
+    let fixture = fixture(
+        Some("\"engine.max_sessions\" = 4\nstream.hls.window_segments = 10\n"),
+        &[],
+        &[],
+    );
+    let (status, body) = fixture
+        .save(json!({ "remove": ["engine.max_sessions"] }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["removed"], json!(["engine.max_sessions"]));
+    assert_eq!(fixture.text(), "stream.hls.window_segments = 10\n");
+}
+
+#[tokio::test]
+async fn an_api_value_equal_to_the_default_is_written() {
+    let fixture = fixture(Some("[stream.hls]\nwindow_segments = 10\n"), &[], &[]);
+    // 8 is the built-in default: the operator chose it over the file's 10.
+    fixture
+        .patch(json!({ "set": { "stream.hls.window_segments": 8 } }))
+        .await;
+    let (status, body) = fixture.save(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["written"], json!(["stream.hls.window_segments"]));
+    assert_eq!(fixture.text(), "[stream.hls]\nwindow_segments = 8\n");
+}
+
+#[tokio::test]
+async fn a_cancelled_save_still_commits_what_it_wrote() {
+    let io = FileIo {
+        rename: |from, to| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::rename(from, to)
+        },
+        ..FileIo::default()
+    };
+    let fixture = fixture_io(Some("[stream.hls]\nwindow_segments = 10\n"), &[], &[], io);
+    fixture
+        .patch(json!({ "set": { "stream.hls.window_segments": 12 } }))
+        .await;
+    // The client goes away while the file is being replaced.
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(20),
+        fixture.save(json!({})),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the save outlived the timeout");
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+
+    assert_eq!(fixture.text(), "[stream.hls]\nwindow_segments = 12\n");
+    assert_eq!(fixture.store.revision(), 2, "the save committed");
+    let read = fixture.get("/properties/stream.hls.window_segments").await;
+    assert_eq!(read["saved"], true);
+    // The engine does not take its own write for an external edit.
+    fixture
+        .patch(json!({ "set": { "stream.hls.window_segments": 13 } }))
+        .await;
+    let (status, body) = fixture.save(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_save_with_nothing_left_retries_a_failed_directory_sync() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SYNCS: AtomicUsize = AtomicUsize::new(0);
+    let io = FileIo {
+        sync_dir: |_| match SYNCS.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(io::Error::other("injected sync failure")),
+            _ => Ok(()),
+        },
+        ..FileIo::default()
+    };
+    let fixture = fixture_io(Some("[stream.hls]\nwindow_segments = 10\n"), &[], &[], io);
+    fixture
+        .patch(json!({ "set": { "stream.hls.window_segments": 12 } }))
+        .await;
+    let (status, body) = fixture.save(json!({})).await;
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!("config_sync_failed")
+        )
+    );
+    assert_eq!(SYNCS.load(Ordering::SeqCst), 1);
+
+    // The same request has nothing left to write, but still syncs the directory.
+    let (status, body) = fixture.save(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["written"], json!([]));
+    assert_eq!(SYNCS.load(Ordering::SeqCst), 2);
+    // Once synced, a save with nothing to write does nothing.
+    let (status, _) = fixture.save(json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(SYNCS.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn the_recorded_stamp_is_the_file_the_save_wrote() {
+    let io = FileIo {
+        // An editor rewrites the file, keeping its length, right after the rename.
+        rename: |from, to| {
+            std::fs::rename(from, to)?;
+            let len = std::fs::metadata(to)?.len() as usize;
+            std::fs::write(to, vec![b'#'; len])?;
+            let edited = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(to)?
+                .set_modified(edited)
+        },
+        ..FileIo::default()
+    };
+    let fixture = fixture_io(Some("[stream.hls]\nwindow_segments = 10\n"), &[], &[], io);
+    fixture
+        .patch(json!({ "set": { "stream.hls.window_segments": 12 } }))
+        .await;
+    let (status, body) = fixture.save(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let list = fixture.get("/properties").await;
+    assert_eq!(list["config_file"]["changed_on_disk"], true);
+}
+
+#[tokio::test]
+async fn a_forced_save_with_nothing_to_write_adopts_the_file() {
+    let fixture = fixture(Some("[stream.hls]\nwindow_segments = 10\n"), &[], &[]);
+    std::fs::write(&fixture.path, "[stream.hls]\nwindow_segments = 11\n").unwrap();
+    let (status, body) = fixture.save(json!({ "force": true })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["written"], json!([]));
+    assert_eq!(body["revision"], 1);
+    assert_eq!(fixture.text(), "[stream.hls]\nwindow_segments = 11\n");
+    // Reads report the file's value, still pending until restart.
+    let read = fixture.get("/properties/stream.hls.window_segments").await;
+    assert_eq!(read["value"], 11);
+    assert_eq!(read["source"], "file");
+    assert_eq!(read["pending"]["effective"], 10);
+    let list = fixture.get("/properties").await;
+    assert_eq!(list["config_file"]["changed_on_disk"], false);
+    // The next save is not refused.
+    let (status, body) = fixture.save(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A file whose configuration is invalid is not adopted.
+    let invalid = "[stream.hls]\nstartup_segments = 10\n";
+    std::fs::write(&fixture.path, invalid).unwrap();
+    let (status, body) = fixture.save(json!({ "force": true })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_failed");
+    assert_eq!(fixture.text(), invalid);
+    assert_eq!(fixture.store.revision(), 1);
+    let (status, _) = fixture.save(json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_forced_save_rewrites_a_saved_secret_the_file_lost() {
+    let fixture = fixture(Some(""), &[], &[]);
+    fixture
+        .patch(json!({ "set": { "proxy.url": PROXY_SECRET } }))
+        .await;
+    let (status, body) = fixture.save(json!({})).await;
+    assert_eq!(
+        (status, body["written"].clone()),
+        (StatusCode::OK, json!(["proxy.url"]))
+    );
+    // The operator deletes it by hand; the process's marker is now stale.
+    std::fs::write(&fixture.path, "").unwrap();
+    let (status, body) = fixture
+        .save(json!({ "force": true, "paths": ["proxy.url"] }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["written"], json!(["proxy.url"]));
+    assert!(fixture.text().contains(PROXY_SECRET));
+    let read = fixture.get("/properties/proxy.url").await;
+    assert_eq!(read["saved"], true);
+}
+
+#[tokio::test]
+async fn a_save_never_writes_a_file_startup_would_refuse_as_too_large() {
+    let limit = crate::props::layers::MAX_FILE_BYTES as usize;
+    let table = "[stream.hls]\nwindow_segments = 10\n";
+    let padding = limit - 8 - table.len() - 2;
+    let text = format!("#{}\n{table}", "x".repeat(padding));
+    let fixture = fixture(Some(&text), &[], &[]);
+    fixture
+        .patch(json!({ "set": { "stream.hls.startup_segments": 4 } }))
+        .await;
+    let (status, body) = fixture.save(json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "config_file_invalid");
+    assert!(fixture.text() == text, "the file is unchanged");
+    assert_eq!(fixture.store.revision(), 1);
+    fixture.assert_no_temporary();
+}
+
+#[tokio::test]
+async fn the_first_save_syncs_the_parent_of_each_new_directory() {
+    use std::sync::Mutex;
+    static SYNCED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let io = FileIo {
+        sync_dir: |dir| {
+            SYNCED.lock().unwrap().push(dir.to_owned());
+            Ok(())
+        },
+        ..FileIo::default()
+    };
+    let fixture = fixture_io(None, &[], &[], io);
+    let conf = fixture.path.parent().unwrap().to_owned();
+    assert!(!conf.exists());
+    fixture
+        .patch(json!({ "set": { "stream.hls.window_segments": 9 } }))
+        .await;
+    let (status, body) = fixture.save(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        std::mem::take(&mut *SYNCED.lock().unwrap()),
+        vec![conf.parent().unwrap().to_owned(), conf.clone()]
+    );
+
+    // A save into a directory that exists syncs only that directory.
+    fixture
+        .patch(json!({ "set": { "stream.hls.window_segments": 10 } }))
+        .await;
+    let (status, _) = fixture.save(json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(*SYNCED.lock().unwrap(), vec![conf]);
+}
