@@ -165,8 +165,12 @@ How the body is made:
   exists because each segment must arrive within the 30-second request deadline while the
   client reads it in real time.
 - A viewer starts **three segments back** from the live edge and then fetches each new
-  segment in order, one at a time. The playlist is reloaded after its target duration, or half
-  of it when nothing new appeared. A viewer that falls out of the window skips ahead.
+  segment in order, one at a time. The next playlist reload is due one target duration after
+  the previous playlist fetch began, or half a target duration when that fetch brought nothing
+  new. The interval is clamped between 500 ms and 10 s. Time already spent delivering
+  segments counts toward it, so a player reading at real time is not held for another full
+  target duration after the segment has finished. A viewer that falls out of the window skips
+  ahead.
 - An origin restart is rejoined at the live edge. Outpace treats it as a restart when the
   media sequence falls more than 8 behind the viewer, when the discontinuity sequence goes
   down on a playlist that moved forward, or when the whole playlist stays behind the viewer
