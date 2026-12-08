@@ -1292,3 +1292,257 @@ async fn admitted_upstream_lists_its_statistics_until_dropped() {
     drop(runtime);
     assert!(table.snapshot().is_empty());
 }
+
+async fn underfilled_pool_discovery(private: bool) {
+    let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = v4(primary_listener.local_addr().unwrap());
+    let backup_addr = v4(backup_listener.local_addr().unwrap());
+    let client = TcpStream::connect(primary_addr).await.unwrap();
+    let (primary_stream, _) = primary_listener.accept().await.unwrap();
+    let primary_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_primary = primary_requests.clone();
+    let primary = tokio::spawn(async move {
+        let mut session = PeerSession::new(primary_stream);
+        session.send(&PeerMessage::Unchoke).await.unwrap();
+        while let Ok(msg) = session.read_message().await {
+            if let PeerMessage::Unknown { id: 6, payload } = msg {
+                let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+                recorded_primary.lock().unwrap().push(piece);
+                if session
+                    .send(&build_piece(0, piece, 0, [0; 8], &packet_piece(0x66)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+    let backup_accepted = Arc::new(AtomicU32::new(0));
+    let accepted = backup_accepted.clone();
+    let backup = tokio::spawn(async move {
+        let Ok(incoming) =
+            tokio::time::timeout(Duration::from_secs(4), backup_listener.accept()).await
+        else {
+            return;
+        };
+        let (stream, _) = incoming.unwrap();
+        accepted.store(1, Ordering::Relaxed);
+        let mut session = PeerSession::new(stream);
+        if session.accept_handshake([0; 20], |_| true).await.is_err() {
+            return;
+        }
+        if session.send(&PeerMessage::Unchoke).await.is_err() {
+            return;
+        }
+        if session
+            .send_extended_handshake(&OutgoingExtendedHandshake {
+                ace_metadata_version: 1,
+                ut_metadata_id: 2,
+                mi: Some(window(7, 8)),
+                node: NodeFields::default(),
+                peer_ip: None,
+                metadata_size: None,
+            })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        while let Ok(msg) = session.read_message().await {
+            if let PeerMessage::Unknown { id: 6, payload } = msg {
+                let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+                if session
+                    .send(&build_piece(0, piece, 0, [0; 8], &packet_piece(0x77)))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+    let (info, mut seed) = fixture(2);
+    if private {
+        seed.peer_policy =
+            crate::peer_policy::PeerPolicy::from_private_peers(Some(&primary_addr.to_string()))
+                .unwrap();
+    }
+    let observer = TestObserver::new(
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+    );
+    seed.metrics = Some(observer.clone());
+    let calls = Arc::new(AtomicU32::new(0));
+    let discovery_calls = calls.clone();
+    let seen_options = Arc::new(std::sync::Mutex::new(None));
+    let recorded_options = seen_options.clone();
+    let (tx, mut rx) = mpsc::channel(16);
+    let pool = tokio::spawn(async move {
+        let mut candidates = SessionCandidates::default();
+        let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(752, 752, 4096)));
+        FollowPoolFixture::new(&info, 1, &tx, &seed, &store)
+            .candidates(&mut candidates)
+            .discovery(completed_discovery(move |options| {
+                discovery_calls.fetch_add(1, Ordering::Relaxed);
+                *recorded_options.lock().unwrap() = Some(options);
+                let backup_addr = backup_addr;
+                Box::pin(async move { vec![backup_addr] })
+            }))
+            .run(vec![ConnectedUpstream {
+                session: PeerSession::new(client),
+                addr: primary_addr,
+                window: window(7, 8),
+                unchoked: false,
+                yourip: None,
+                client: Default::default(),
+            }])
+            .await
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut played = false;
+    while tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            biased;
+            msg = rx.recv() => {
+                if msg.is_some() {
+                    played = true;
+                } else {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        let admitted = observer.snapshot().active_upstreams;
+        let searches = calls.load(Ordering::Relaxed);
+        if private && played && searches == 0 && backup_accepted.load(Ordering::Relaxed) == 0 {
+            break;
+        }
+        if !private && played && admitted >= 2 && searches == 1 {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let searches = calls.load(Ordering::Relaxed);
+    let admitted = observer.snapshot().active_upstreams;
+    let backup_was_accepted = backup_accepted.load(Ordering::Relaxed) == 1;
+    let primary_served = !primary_requests.lock().unwrap().is_empty();
+    drop(rx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), pool).await;
+    primary.abort();
+    backup.abort();
+    let _ = primary.await;
+    let _ = backup.await;
+    if private {
+        assert!(
+            played,
+            "private playback must continue from the allowed peer"
+        );
+        assert_eq!(
+            searches, 0,
+            "private mode must not start background discovery"
+        );
+        assert!(
+            !backup_was_accepted,
+            "private mode must not dial a discovered backup"
+        );
+        assert_eq!(
+            admitted, 1,
+            "private pool keeps its single allowed upstream"
+        );
+        assert!(primary_served, "the playing peer must keep serving");
+    } else {
+        assert!(played, "playback must continue while the spare slot fills");
+        assert_eq!(
+            searches, 1,
+            "an under-filled pool starts one discovery pass"
+        );
+        assert_eq!(
+            seen_options.lock().unwrap().as_ref(),
+            Some(&background_discovery_options()),
+            "the pass uses the bounded background budget"
+        );
+        assert!(backup_was_accepted, "the discovered backup must be dialed");
+        assert!(
+            admitted >= 2,
+            "the backup must take the spare upstream slot"
+        );
+        assert!(primary_served, "the original peer must keep serving");
+    }
+}
+
+#[tokio::test]
+async fn underfilled_pool_admits_a_discovered_backup_while_playback_continues() {
+    underfilled_pool_discovery(false).await;
+}
+
+#[tokio::test]
+async fn private_underfilled_pool_does_not_search_for_a_backup() {
+    underfilled_pool_discovery(true).await;
+}
+
+#[tokio::test]
+async fn rebuilt_underfilled_pool_does_not_search_again_without_new_output() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = v4(listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut session = PeerSession::new(stream);
+                let _ = session.send(&PeerMessage::Unchoke).await;
+                while session.read_message().await.is_ok() {}
+            });
+        }
+    });
+    let (info, seed) = fixture(2);
+    let calls = Arc::new(AtomicU32::new(0));
+    let mut last = None;
+    let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(752, 752, 4096)));
+    for _ in 0..2 {
+        let calls = calls.clone();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut candidates = SessionCandidates::default();
+        let pool = FollowPoolFixture::new(&info, 1, &tx, &seed, &store)
+            .candidates(&mut candidates)
+            .underfilled_discovery_output(&mut last)
+            .discovery(completed_discovery(move |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Vec::new() })
+            }))
+            .run(vec![ConnectedUpstream {
+                session: PeerSession::new(client),
+                addr,
+                window: window(7, 8),
+                unchoked: false,
+                yourip: None,
+                client: Default::default(),
+            }]);
+        tokio::pin!(pool);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                biased;
+                _ = &mut pool => break,
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = rx.recv() => {}
+            }
+        }
+        drop(rx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), pool).await;
+    }
+    server.abort();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "a rebuild with no new media must not start another discovery pass"
+    );
+    assert_eq!(last, Some(0));
+}
