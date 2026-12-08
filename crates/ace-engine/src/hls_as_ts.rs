@@ -301,7 +301,7 @@ impl HlsAsTs {
         cancel: watch::Receiver<bool>,
     ) -> Result<Start, OriginError> {
         let budget = Instant::now() + self.request_timeout;
-        let (media_url, playlist, base) =
+        let (media_url, playlist, base, fetched_at) =
             tokio::time::timeout_at(budget, self.resolve_media(url, cancel.clone()))
                 .await
                 .unwrap_or(Err(FetchError::HeadersTimeout.into()))?;
@@ -342,6 +342,7 @@ impl HlsAsTs {
             cursor,
             rest,
             first,
+            fetched_at,
         })
     }
 
@@ -351,20 +352,24 @@ impl HlsAsTs {
         &self,
         url: &FetchUrl,
         cancel: watch::Receiver<bool>,
-    ) -> Result<(FetchUrl, Playlist, FetchUrl), OriginError> {
+    ) -> Result<(FetchUrl, Playlist, FetchUrl, Instant), OriginError> {
+        // RFC 8216 6.3.4 measures the reload interval from when the media playlist
+        // load began. A master playlist's own fetch is not that load.
+        let fetched_at = Instant::now();
         let (playlist, base) = self.fetch_playlist(url, cancel.clone()).await?;
-        let (media_url, playlist, base) = if playlist.media_timeline().is_some() {
-            (url.clone(), playlist, base)
+        let (media_url, playlist, base, fetched_at) = if playlist.media_timeline().is_some() {
+            (url.clone(), playlist, base, fetched_at)
         } else {
             let variant = playlist
                 .best_self_contained_variant()
                 .ok_or(OriginError::UnsupportedPlaylist)?;
             let media_url = base.join_reference(&variant.uri, self.policy)?;
+            let fetched_at = Instant::now();
             let (playlist, base) = self.fetch_playlist(&media_url, cancel).await?;
-            (media_url, playlist, base)
+            (media_url, playlist, base, fetched_at)
         };
         check_joinable(&playlist)?;
-        Ok((media_url, playlist, base))
+        Ok((media_url, playlist, base, fetched_at))
     }
 
     async fn fetch_playlist(
@@ -561,6 +566,8 @@ struct Start {
     /// The rest of the first plan, after `first`.
     rest: std::ops::Range<usize>,
     first: Option<ResourceResponse>,
+    /// When the media playlist load that produced `playlist` began.
+    fetched_at: Instant,
 }
 
 /// Why a viewer stopped handling a segment.
@@ -617,8 +624,10 @@ impl Viewer {
             mut cursor,
             rest,
             mut first,
+            fetched_at,
             ..
         } = start;
+        let mut fetched_at = fetched_at;
         let mut aligner = TsAligner::default();
         let mut last_progress = Instant::now();
         let mut segments = rest;
@@ -665,9 +674,13 @@ impl Viewer {
                 return End::Finished;
             }
             let target = playlist.target_duration().unwrap_or(DEFAULT_TARGET);
-            // RFC 8216 6.3.4: reload after the target duration, or half of it when the
-            // previous reload brought nothing new.
-            let wait = if progressed { target } else { target / 2 }.clamp(MIN_RELOAD, MAX_RELOAD);
+            // RFC 8216 6.3.4: the next reload is due one target duration after the previous
+            // playlist load began, or half of that when the load brought nothing new.
+            // Delivery already spent counts, so a player that drained the segment at 1x
+            // is not stalled for another target once the bytes have been sent.
+            let interval =
+                if progressed { target } else { target / 2 }.clamp(MIN_RELOAD, MAX_RELOAD);
+            let wait = interval.saturating_sub(fetched_at.elapsed());
             let mut stop = self.cancel.clone();
             tokio::select! {
                 biased;
@@ -675,6 +688,7 @@ impl Viewer {
                 _ = self.tx.closed() => return End::Stopped,
                 _ = tokio::time::sleep(wait) => {}
             }
+            fetched_at = Instant::now();
             // Boxed: keeps the reload state out of this task's own future.
             let reload = Box::pin(
                 self.service

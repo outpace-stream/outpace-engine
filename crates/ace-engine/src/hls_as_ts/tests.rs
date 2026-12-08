@@ -661,7 +661,7 @@ async fn hls_as_ts_segment_measurement() {
     // cursor directly so the whole window is fetched.
     let service = service();
     let url = FetchUrl::parse_source(&fixture.url("/live/index.m3u8"), test_policy()).unwrap();
-    let (media_url, playlist, base) = service.resolve_media(&url, closed()).await.unwrap();
+    let (media_url, playlist, base, _) = service.resolve_media(&url, closed()).await.unwrap();
     let (tx, mut rx) = mpsc::channel(QUEUE_FRAMES);
     let mut viewer = Viewer {
         service: service.clone(),
@@ -891,6 +891,140 @@ async fn a_hanging_playlist_fails_the_start_within_the_budget() {
         "{elapsed:?}"
     );
     assert_eq!(service.active_viewers(), 0);
+}
+
+// Loopback readiness is synchronous on Linux, so a paused clock stays put while the
+// origin answers. Elsewhere it can jump past a connect that is still pending.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_realtime_viewer_reloads_from_the_previous_playlist_fetch() {
+    // Source frames are at most 256 KiB. `QUEUE_FRAMES` of those is 2 MiB, so delivery
+    // blocks until the client reads once the segment is longer than that. 12_550 packets
+    // are 2_359_400 bytes: nine frames, which the queue of eight cannot hold.
+    const PACKETS: usize = 12_550;
+    let target = Duration::from_secs(1);
+    let segment_len = PACKETS * TS_PACKET;
+    let heavy = segment(1, PACKETS);
+    let served = heavy.clone();
+    let fetches = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let seen = fetches.clone();
+    let fixture = Fixture::new(move |path| match path {
+        "/live/index.m3u8" => {
+            let n = {
+                let mut times = seen.lock().unwrap();
+                times.push(Instant::now());
+                times.len()
+            };
+            if n == 1 {
+                playlist(media(1, 1, false))
+            } else {
+                playlist(media(2, 1, true))
+            }
+        }
+        "/live/seg/1.ts" => ts(served.clone()),
+        _ => segment_response(path).unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()),
+    })
+    .await;
+    let stream = service()
+        .open(&fixture.url("/live/index.m3u8"), closed(), None, None)
+        .await
+        .unwrap();
+    let mut stream = Box::pin(stream.into_stream());
+    // A 1x player keeps `deliver` blocked for the target duration. Sleep before reading
+    // so that wait is spent inside delivery, not after it.
+    tokio::time::sleep(target).await;
+    let mut got = Vec::with_capacity(segment_len);
+    while got.len() < segment_len {
+        let piece = stream
+            .next()
+            .await
+            .expect("segment 1")
+            .expect("segment 1 bytes");
+        got.extend_from_slice(&piece);
+    }
+    let delivered_at = Instant::now();
+    let mut rest = Vec::new();
+    while let Some(piece) = stream.next().await {
+        rest.extend_from_slice(&piece.expect("segment 2"));
+    }
+    let times = fetches.lock().unwrap().clone();
+    assert!(
+        times.len() >= 2,
+        "the playlist was not reloaded ({})",
+        times.len()
+    );
+    let since_fetch = times[1].saturating_duration_since(times[0]);
+    let after_delivery = times[1].saturating_duration_since(delivered_at);
+    assert!(
+        since_fetch >= target,
+        "reloaded {since_fetch:?} after the previous playlist fetch, inside the target interval"
+    );
+    assert!(
+        since_fetch < target + target / 2,
+        "reload waited {since_fetch:?} from the previous playlist fetch"
+    );
+    assert!(
+        after_delivery < target / 2,
+        "stalled {after_delivery:?} after the segment was already delivered"
+    );
+    assert_eq!(got, heavy);
+    assert_eq!(rest, segment(2, 4));
+    assert_eq!(fixture.count("/live/seg/1.ts"), 1);
+    assert_eq!(fixture.count("/live/seg/2.ts"), 1);
+}
+
+// Same clock constraint as the realtime viewer test above.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_fast_viewer_keeps_the_reload_interval_from_the_playlist_fetch() {
+    let target = Duration::from_secs(1);
+    let half = (target / 2).clamp(MIN_RELOAD, MAX_RELOAD);
+    let fetches = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let seen = fetches.clone();
+    let fixture = Fixture::new(move |path| match path {
+        "/live/index.m3u8" => {
+            let n = {
+                let mut times = seen.lock().unwrap();
+                times.push(Instant::now());
+                times.len()
+            };
+            match n {
+                1 => playlist(media(1, 1, false)),
+                // Nothing new: the next reload is half a target later.
+                2 => playlist(media(1, 1, false)),
+                _ => playlist(media(2, 1, true)),
+            }
+        }
+        _ => segment_response(path).unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()),
+    })
+    .await;
+    let stream = service()
+        .open(&fixture.url("/live/index.m3u8"), closed(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(collect(stream).await.unwrap(), tags(&[1, 2]));
+    let times = fetches.lock().unwrap().clone();
+    assert_eq!(
+        times.len(),
+        3,
+        "first load, unchanged reload, then the new segment"
+    );
+    let progressed = times[1].saturating_duration_since(times[0]);
+    let unchanged = times[2].saturating_duration_since(times[1]);
+    assert!(
+        (target..target + Duration::from_millis(50)).contains(&progressed),
+        "a fast viewer reloaded {progressed:?} after the fetch, not one target later"
+    );
+    assert!(
+        (half..half + Duration::from_millis(50)).contains(&unchanged),
+        "an unchanged playlist reloaded {unchanged:?} later, not half a target"
+    );
+    assert_eq!(
+        fixture.count("/live/seg/1.ts"),
+        1,
+        "segment 1 was not skipped or refetched"
+    );
+    assert_eq!(fixture.count("/live/seg/2.ts"), 1);
 }
 
 #[tokio::test]
