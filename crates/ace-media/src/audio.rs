@@ -112,8 +112,8 @@ impl AudioLanguage {
     }
 }
 
-/// Preference among language-matching tracks: ADTS AAC, then MPEG audio or AC-3, then any
-/// other recognized audio. Ties keep PMT order.
+/// Track preference: ADTS AAC, then MPEG audio or AC-3, then other recognized audio.
+/// Ties keep PMT order.
 fn codec_rank(codec: AudioCodec) -> u8 {
     match codec {
         AudioCodec::AdtsAac => 0,
@@ -258,13 +258,13 @@ pub struct TransportLayout {
 struct DescriptorCodecs {
     // Native selection historically uses the first recognized signal.
     first: Option<AudioCodec>,
-    conflicting: bool,
+    invalid_for_normalization: bool,
 }
 
-/// Validate once, retaining both legacy first-match and strict ambiguity evidence.
+/// Validate once, retaining the native first match and evidence of invalid audio signaling.
 fn descriptors(mut bytes: &[u8]) -> Option<DescriptorCodecs> {
     let mut codec = None;
-    let mut conflicting = false;
+    let mut invalid_for_normalization = false;
     while !bytes.is_empty() {
         let len = *bytes.get(1)? as usize;
         let body = bytes.get(2..2 + len)?;
@@ -288,17 +288,21 @@ fn descriptors(mut bytes: &[u8]) -> Option<DescriptorCodecs> {
                 b"DTS1" | b"DTS2" | b"DTS3" => Some(AudioCodec::Dts),
                 _ => None,
             },
+            0x05 | 0x6a | 0x7a | 0x7b => {
+                invalid_for_normalization = true;
+                None
+            }
             _ => None,
         };
         if let Some(signal) = signal {
-            conflicting |= codec.is_some_and(|first| first != signal);
+            invalid_for_normalization |= codec.is_some_and(|first| first != signal);
             codec = codec.or(Some(signal));
         }
         bytes = &bytes[2 + len..];
     }
     Some(DescriptorCodecs {
         first: codec,
-        conflicting,
+        invalid_for_normalization,
     })
 }
 
@@ -314,20 +318,17 @@ fn atsc_audio(ty: u8) -> Option<AudioCodec> {
 
 fn audio_codec(ty: u8, desc: &[u8]) -> Option<DescriptorCodecs> {
     let mut private = descriptors(desc)?;
-    private.first = match ty {
+    let explicit = match ty {
         0x0f => Some(AudioCodec::AdtsAac),
         0x11 => Some(AudioCodec::LatmAac),
         0x03 | 0x04 => Some(AudioCodec::MpegAudio),
-        0x06 => private.first,
-        _ => match atsc_audio(ty) {
-            Some(codec) => {
-                // A codec descriptor contradicting the stream type makes the entry ambiguous.
-                private.conflicting |= private.first.is_some_and(|signal| signal != codec);
-                Some(codec)
-            }
-            None => None,
-        },
+        0x06 => return Some(private),
+        _ => atsc_audio(ty),
     };
+    private.invalid_for_normalization |= private
+        .first
+        .is_some_and(|signal| explicit.is_some_and(|codec| signal != codec));
+    private.first = explicit;
     Some(private)
 }
 
@@ -641,9 +642,9 @@ impl LiveAudioSelection {
         if begin > end {
             return Err(Invalid);
         }
-        let mut conflicting = descriptors(s.get(12..begin).ok_or(Invalid)?)
+        let mut invalid_audio = descriptors(s.get(12..begin).ok_or(Invalid)?)
             .ok_or(Invalid)?
-            .conflicting;
+            .invalid_for_normalization;
         let mut pos = begin;
         let mut entries = Vec::new();
         while pos < end {
@@ -657,7 +658,7 @@ impl LiveAudioSelection {
                 return Err(Invalid);
             }
             let codec = audio_codec(h[0], &s[pos + 5..next]).ok_or(Invalid)?;
-            conflicting |= codec.conflicting;
+            invalid_audio |= codec.invalid_for_normalization;
             let es_pid = pid(&h[1..]);
             if entries.iter().any(|(_, _, p, _)| *p == es_pid) {
                 return Err(Unsupported);
@@ -665,7 +666,7 @@ impl LiveAudioSelection {
             entries.push((pos, next, es_pid, codec.first));
             pos = next;
         }
-        self.layout = if conflicting {
+        self.layout = if invalid_audio {
             LayoutDecision::Unsupported
         } else {
             self.decide_layout(s, &entries)
@@ -743,9 +744,9 @@ impl LiveAudioSelection {
             return Unsupported;
         }
         let mut video = None;
-        let mut first_audio = None;
-        let mut aac = None;
-        let mut has_audio = false;
+        let mut audio = None;
+        let mut best_rank = u8::MAX;
+        let mut has_dts = false;
         for &(a, _, es_pid, codec) in entries {
             let ty = s[a];
             if matches!(ty, 0x02 | 0x1b | 0x24) {
@@ -759,25 +760,22 @@ impl LiveAudioSelection {
                 // metadata) may accompany video. Unknown types can contain A/V.
                 return Unsupported;
             }
-            if ty == 0x06 && codec.is_none() {
-                return Unsupported;
-            }
-            if let Some(codec) = codec {
-                has_audio = true;
-                if codec == AudioCodec::AdtsAac && aac.is_none() {
-                    aac = Some(SelectedAudio { pid: es_pid, codec });
+            match codec {
+                Some(AudioCodec::Dts) => has_dts = true,
+                Some(codec) => {
+                    let rank = codec_rank(codec);
+                    if rank < best_rank {
+                        best_rank = rank;
+                        audio = Some(SelectedAudio { pid: es_pid, codec });
+                    }
                 }
-                if matches!(codec, AudioCodec::MpegAudio | AudioCodec::Ac3) && first_audio.is_none()
-                {
-                    first_audio = Some(SelectedAudio { pid: es_pid, codec });
-                }
+                None => {} // Includes private PES without an audio descriptor.
             }
         }
         let Some((video_pid, video_type)) = video else {
             return Unsupported;
         };
-        let audio = aac.or(first_audio);
-        if has_audio && audio.is_none() {
+        if has_dts && audio.is_none() {
             return Unsupported;
         }
         let mut semantic_identity = Vec::with_capacity(s.len() + 4);
@@ -1295,21 +1293,102 @@ mod tests {
     }
 
     #[test]
+    fn normalization_policy_accepts_private_pids_and_new_audio_vectors() {
+        for (vector, codec) in [
+            (
+                include_bytes!("../../../tests/vectors/media/pmt-aac-private-pids.ts"),
+                AudioCodec::AdtsAac,
+            ),
+            (
+                include_bytes!("../../../tests/vectors/media/pmt-eac3-atsc.ts"),
+                AudioCodec::Eac3,
+            ),
+            (
+                include_bytes!("../../../tests/vectors/media/pmt-eac3-dvb.ts"),
+                AudioCodec::Eac3,
+            ),
+            (
+                include_bytes!("../../../tests/vectors/media/pmt-latm-aac.ts"),
+                AudioCodec::LatmAac,
+            ),
+        ] {
+            let mut st = LiveAudioSelection::default();
+            for packet in vector.as_chunks::<N>().0 {
+                st.observe(*packet);
+            }
+            let LayoutDecision::Supported(layout) = st.layout() else {
+                panic!(
+                    "expected a supported {codec:?} layout, got {:?}",
+                    st.layout()
+                );
+            };
+            assert_eq!(layout.video_pid, 256);
+            assert_eq!(layout.audio, Some(SelectedAudio { pid: 257, codec }));
+        }
+    }
+
+    #[test]
+    fn normalization_policy_allows_private_pes_without_audio() {
+        let LayoutDecision::Supported(layout) =
+            normalization_policy_layout(&[(0x1b, 257, &[]), (0x06, 258, &[])])
+        else {
+            panic!("video with an unmarked private PID should be supported");
+        };
+        assert_eq!(layout.audio, None);
+    }
+
+    #[test]
+    fn normalization_policy_prefers_adts_over_eac3_and_latm() {
+        let eac3_registration = [0x05, 4, b'E', b'A', b'C', b'3'];
+        let eac3 = (0x06, 258, eac3_registration.as_slice());
+        let latm = (0x11, 259, &[][..]);
+        let adts = (0x0f, 260, &[][..]);
+        for (entries, pid, codec) in [
+            (vec![eac3, latm, adts], 260, AudioCodec::AdtsAac),
+            (vec![eac3, latm], 258, AudioCodec::Eac3),
+            (vec![latm, eac3], 259, AudioCodec::LatmAac),
+        ] {
+            let mut program = vec![(0x1b, 257, &[][..])];
+            program.extend(entries);
+            let LayoutDecision::Supported(layout) = normalization_policy_layout(&program) else {
+                panic!("expected a supported layout for {program:?}");
+            };
+            assert_eq!(layout.audio, Some(SelectedAudio { pid, codec }));
+        }
+    }
+
+    #[test]
+    fn normalization_policy_rejects_malformed_private_audio_descriptors() {
+        let vector = include_bytes!("../../../tests/vectors/media/pmt-malformed-private-audio.ts");
+        let mut st = LiveAudioSelection::default();
+        for packet in vector.as_chunks::<N>().0 {
+            st.observe(*packet);
+        }
+        assert_eq!(st.layout(), LayoutDecision::Unsupported);
+
+        for desc in [
+            &[0x6a, 0][..],
+            &[0x7a, 0],
+            &[0x7b, 4, 0, 0, 0, 0],
+            &[0x05, 3, b'A', b'C', b'-'],
+        ] {
+            assert_eq!(
+                normalization_policy_layout(&[(0x1b, 257, &[]), (0x06, 258, desc)]),
+                LayoutDecision::Unsupported,
+                "{desc:?}"
+            );
+        }
+    }
+
+    #[test]
     fn normalization_policy_rejects_unusable_or_ambiguous_layouts() {
         let cases: &[RejectionCase<'_>] = &[
-            ("LATM", &[(0x1b, 257, &[]), (0x11, 258, &[])]),
-            ("EAC3", &[(0x1b, 257, &[]), (6, 258, &[0x7a, 1, 0])]),
             (
                 "DTS",
                 &[(0x1b, 257, &[]), (6, 258, &[0x7b, 5, 0, 0, 0, 0, 0])],
             ),
-            ("unknown private", &[(0x1b, 257, &[]), (6, 258, &[])]),
             ("audio only", &[(15, 258, &[])]),
             ("multiple videos", &[(0x1b, 257, &[]), (0x02, 261, &[])]),
-            (
-                "unidentified private alongside supported audio",
-                &[(0x1b, 257, &[]), (15, 258, &[]), (6, 260, &[])],
-            ),
         ];
         for (label, entries) in cases {
             assert_eq!(
@@ -1455,7 +1534,7 @@ mod tests {
                 259,
                 AudioCodec::AdtsAac,
             ),
-            // ATSC E-AC3 is recognized and skipped in favour of convertible audio.
+            // Keep the existing AC-3 preference when E-AC-3 is also available.
             (
                 &[(0x1b, 257, &[]), (0x87, 259, &[]), (0x81, 258, &[])],
                 258,
@@ -1508,7 +1587,7 @@ mod tests {
     }
 
     #[test]
-    fn atsc_audio_stream_types_reject_contradicting_descriptors_and_lone_eac3() {
+    fn explicit_audio_stream_types_reject_contradicting_descriptors() {
         let ac3 = [0x6a, 1, 0];
         let eac3 = [0x7a, 1, 0];
         let dts = [0x7b, 5, 0, 0, 0, 0, 0];
@@ -1534,7 +1613,10 @@ mod tests {
                 "E-AC3 type, AC3 descriptor",
                 &[(0x1b, 257, &[]), (0x87, 258, &ac3)],
             ),
-            ("E-AC3 only", &[(0x1b, 257, &[]), (0x87, 258, &[])]),
+            (
+                "LATM-AAC type, E-AC-3 descriptor",
+                &[(0x1b, 257, &[]), (0x11, 258, &eac3)],
+            ),
         ];
         for (label, entries) in cases {
             assert_eq!(

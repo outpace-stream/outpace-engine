@@ -857,6 +857,73 @@ fn playlist_sequence_and_count(playlist: &str) -> (u64, usize) {
 }
 
 #[tokio::test]
+async fn generated_eac3_and_latm_are_normalized_to_stereo_adts_aac() {
+    let Some(tools) = require_tools() else { return };
+    for (case, stream_type) in [
+        (AudioCase::Eac3, 0x06),
+        (AudioCase::Eac3DefaultMux, 0x87),
+        (AudioCase::LatmAac, 0x11),
+    ] {
+        let input = support::generate_case(&tools, case)
+            .unwrap_or_else(|e| panic!("generate {case:?} case: {e}"));
+        assert_eq!(pmt_stream_types(&input.transport), [0x02, stream_type]);
+        let manager = manager_for(&input, &tools.ffmpeg);
+        let media = manager
+            .get_or_start_hls("synthetic", SYNTHETIC_STREAM_ID)
+            .await
+            .expect("start normalized HLS");
+        wait_ready(&media).await;
+        let output = media.segment(0).expect("normalized startup segment");
+        manager.shutdown().await;
+        assert_eq!(pmt_stream_types(&output), [0x02, 0x0f]);
+
+        let probe = run_ffprobe(
+            &tools,
+            &output,
+            &[
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=codec_name,profile,sample_rate,channels",
+                "-of",
+                "json",
+            ],
+        );
+        assert!(probe.status.success(), "{case:?}: probe output");
+        let probe: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let audio = &probe["streams"][0];
+        assert_eq!(audio["codec_name"], "aac", "{case:?}");
+        assert_eq!(audio["profile"], "LC", "{case:?}");
+        assert_eq!(audio["sample_rate"], "48000", "{case:?}");
+        assert_eq!(audio["channels"], 2, "{case:?}");
+
+        let decoded = run_ffmpeg(
+            &tools,
+            &output,
+            &[
+                "-map",
+                "0:a:0",
+                "-f",
+                "s16le",
+                "-c:a",
+                "pcm_s16le",
+                "pipe:1",
+            ],
+        );
+        assert!(decoded.status.success(), "{case:?}: decode output");
+        assert!(
+            decoded
+                .stdout
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|sample| i16::from_le_bytes(*sample).unsigned_abs() > 32),
+            "{case:?}: expected an audible output signal"
+        );
+    }
+}
+
+#[tokio::test]
 async fn generated_ac3_and_mpeg_audio_are_normalized_with_copy_video_and_correct_psi() {
     let Some(tools) = require_tools() else { return };
     let mut acceptance_failures = Vec::new();
