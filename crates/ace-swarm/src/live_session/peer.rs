@@ -224,7 +224,16 @@ pub(super) async fn connect_pool(
     discovery: &mut Option<DiscoveryRun>,
     resume: Option<ResumeCursor>,
 ) -> Vec<ConnectedUpstream> {
-    connect_pool_with_cancel(infohash, candidates, live_recovery, discovery, resume, None).await
+    let identity = resume.map(|_| Identity::generate());
+    connect_pool_with_cancel(
+        infohash,
+        candidates,
+        live_recovery,
+        discovery,
+        resume.zip(identity.as_ref()),
+        None,
+    )
+    .await
 }
 
 pub(super) async fn connect_pool_with_cancel(
@@ -232,9 +241,15 @@ pub(super) async fn connect_pool_with_cancel(
     candidates: &mut SessionCandidates,
     live_recovery: LiveRecoveryConfig,
     discovery: &mut Option<DiscoveryRun>,
-    resume: Option<ResumeCursor>,
+    reconnect: Option<(ResumeCursor, &Identity)>,
     output: Option<&mpsc::Sender<LiveOutput>>,
 ) -> Vec<ConnectedUpstream> {
+    let consumer_closed = || async {
+        match output {
+            Some(output) => output.closed().await,
+            None => std::future::pending().await,
+        }
+    };
     let mut attempted = HashSet::new();
     let mut stats = PeerConnectStats::default();
     loop {
@@ -251,6 +266,7 @@ pub(super) async fn connect_pool_with_cancel(
             break;
         };
         let mut set = tokio::task::JoinSet::new();
+        let mut gossip: Option<tokio::task::JoinSet<SessionCandidates>> = None;
         let mut connected: Vec<ConnectedUpstream> = Vec::new();
         let mut deadline = None;
         let mut canceled = false;
@@ -259,7 +275,9 @@ pub(super) async fn connect_pool_with_cancel(
             // New, less-explored addresses may join this cohort. Already pending
             // attempts keep their slot and are never restarted by a discovery update.
             for addr in candidates.eligible(Instant::now()) {
-                if set.len() + connected.len() >= live_recovery.max_parallel_connect {
+                if set.len() + connected.len() + gossip.as_ref().map_or(0, |jobs| jobs.len())
+                    >= live_recovery.max_parallel_connect
+                {
                     break;
                 }
                 if candidates.explorations(addr) <= cohort && attempted.insert(addr) {
@@ -276,16 +294,14 @@ pub(super) async fn connect_pool_with_cancel(
                     set.spawn(attempt);
                 }
             }
-            if set.is_empty() || connected.len() >= live_recovery.max_active_upstreams {
+            let harvesting = gossip.as_ref().is_some_and(|jobs| !jobs.is_empty());
+            if connected.len() >= live_recovery.max_active_upstreams
+                || (set.is_empty() && !harvesting)
+            {
                 break;
             }
             tokio::select! {
-                _ = async {
-                    match output {
-                        Some(output) => output.closed().await,
-                        None => std::future::pending().await,
-                    }
-                } => { canceled = true; break; },
+                _ = consumer_closed() => { canceled = true; break; },
                 _ = async {
                     match deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -297,16 +313,35 @@ pub(super) async fn connect_pool_with_cancel(
                         candidates.learn(peer, CandidateKind::Discovered);
                     }
                 }
-                joined = set.join_next() => {
+                learned = async { gossip.as_mut().expect("enabled gossip").join_next().await }, if harvesting => {
+                    if let Some(Ok(learned)) = learned {
+                        candidates.learn_gossip(learned);
+                    }
+                }
+                joined = set.join_next(), if !set.is_empty() => {
                     match joined {
                         Some(Ok(PeerConnectAttempt::Connected(candidate, timing))) => {
                             stats.record_connected(timing);
-                            if resume.is_some_and(|cursor| {
+                            if let Some((cursor, identity)) = reconnect.filter(|(cursor, _)| {
                                 !cursor.window_can_resume(&candidate.window)
                             }) {
+                                crate::alog!(
+                                    "[ace] {}: advertised window min={} max={} below resume floor {}; harvesting gossip only",
+                                    candidates.policy().log_endpoint(candidate.addr),
+                                    candidate.window.min_piece,
+                                    candidate.window.max_piece,
+                                    cursor.floor()
+                                );
                                 candidates.explored(candidate.addr);
                                 candidates.failed(candidate.addr, Instant::now());
-                                drop(candidate);
+                                // Keep this socket within the transport budget, outside the
+                                // media set and its selection deadline.
+                                gossip.get_or_insert_with(tokio::task::JoinSet::new).spawn(stale_gossip_job_with_policy(
+                                    candidate,
+                                    identity,
+                                    tokio::time::Instant::now() + STALE_GOSSIP_BUDGET,
+                                    candidates.policy(),
+                                ));
                                 continue;
                             }
                             connected.push(candidate);
@@ -330,10 +365,22 @@ pub(super) async fn connect_pool_with_cancel(
         set.abort_all();
         while set.join_next().await.is_some() {}
         if canceled {
+            if let Some(jobs) = &mut gossip {
+                jobs.shutdown().await;
+            }
             return Vec::new();
         }
         if connected.is_empty() {
             continue;
+        }
+        if let Some(jobs) = &mut gossip {
+            tokio::select! {
+                _ = consumer_closed() => {
+                    jobs.shutdown().await;
+                    return Vec::new();
+                }
+                _ = harvest_stale_gossip(jobs, candidates) => {}
+            }
         }
         connected.sort_by(|a, b| {
             if prefer_window(&a.window, &b.window) {
