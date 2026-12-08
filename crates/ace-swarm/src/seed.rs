@@ -1261,6 +1261,7 @@ mod tests {
             identity: ace_wire::identity::Identity::from_seed([7u8; 32]),
             peer_ip: [127, 0, 0, 1],
             coordinator: None,
+            broadcast_start: None,
         }
         .open();
         let mut client_session = PeerSession::new(client);

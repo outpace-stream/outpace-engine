@@ -191,8 +191,9 @@ async fn pull206_reservations_survive_repeated_restart() {
     };
     let handshake = ExtendedHandshake::parse(&payload).unwrap();
     let window = handshake.raw.get(b"mi").unwrap();
-    // A fresh viewer starts at the lower bound. A reconnecting viewer can accept
-    // this peer because its advertised head reaches the resumed cursor.
+    // A fresh viewer starts at the lower bound. The reconnecting viewer whose
+    // cursor is this piece is asserted in
+    // `empty_broadcast_window_lets_a_reconnecting_viewer_resume`.
     for field in [b"min_piece".as_slice(), b"max_piece", b"position"] {
         assert_eq!(
             window.get(field).and_then(|value| value.as_int()),

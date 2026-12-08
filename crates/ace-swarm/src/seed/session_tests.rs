@@ -47,6 +47,56 @@ async fn serve_reports_trailing_edge_eviction_before_the_next_piece_completes() 
 }
 
 #[tokio::test]
+async fn empty_broadcast_window_lets_a_reconnecting_viewer_resume() {
+    let start = 128;
+    let store = Arc::new(Mutex::new(PieceStore::new(8, 4, 1024)));
+    let (client, serve) = ServeDuplex {
+        broadcast_start: Some(start),
+        ..ServeDuplex::live(store)
+    }
+    .open();
+    let task = tokio::spawn(serve);
+    let mut peer = PeerSession::new(client).with_timeout(std::time::Duration::from_secs(2));
+    let PeerMessage::Extended { ext_id: 0, payload } = peer.read_message().await.unwrap() else {
+        panic!("expected the initial signed handshake");
+    };
+    let handshake = ExtendedHandshake::parse(&payload).unwrap();
+    let mi = handshake.raw.get(b"mi").expect("mi");
+    let advertised = LivePosition {
+        min_piece: mi.get(b"min_piece").and_then(Bencode::as_int).unwrap(),
+        max_piece: mi.get(b"max_piece").and_then(Bencode::as_int).unwrap(),
+        position: mi.get(b"position").and_then(Bencode::as_int).unwrap(),
+        distance_from_source: mi
+            .get(b"distance_from_source")
+            .and_then(Bencode::as_int)
+            .unwrap(),
+    };
+    assert_eq!(
+        (
+            advertised.min_piece,
+            advertised.max_piece,
+            advertised.position
+        ),
+        (start as i64, start as i64, start as i64)
+    );
+    let viewer = crate::live_session::ResumeCursor::new(start, start);
+    assert!(
+        viewer.window_can_resume(&advertised),
+        "a viewer parked on the persisted piece accepts the empty-store window"
+    );
+    assert!(
+        !viewer.window_can_resume(&LivePosition {
+            min_piece: 0,
+            max_piece: 0,
+            position: 0,
+            distance_from_source: -1,
+        }),
+        "the old 0..=0 window still rejects that viewer"
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn choked_peer_id6_and_bt_request_are_unanswered() {
     let store = Arc::new(Mutex::new(PieceStore::new(8, 4, 1024)));
     store.lock().await.put_chunk(7, 0, b"data");
