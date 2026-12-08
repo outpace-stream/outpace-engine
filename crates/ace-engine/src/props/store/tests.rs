@@ -28,6 +28,15 @@ fn fixture(extra: &[(&'static str, &str)]) -> Fixture {
 /// [`fixture`], with `adjust` changing the running configuration the store starts from, as an
 /// embedder's [`Config`] can without any layer.
 fn fixture_with(extra: &[(&'static str, &str)], adjust: impl FnOnce(&mut Config)) -> Fixture {
+    fixture_layers(extra, Layers::default(), adjust)
+}
+
+/// [`fixture_with`], starting from `layers` (a `--set` value, say) as the runtime would.
+fn fixture_layers(
+    extra: &[(&'static str, &str)],
+    layers: Layers,
+    adjust: impl FnOnce(&mut Config),
+) -> Fixture {
     let dir = TestDir::new("props-store");
     let mut vars: BTreeMap<String, OsString> =
         BTreeMap::from([("OUTPACE_DATA_DIR".to_owned(), dir.as_os_str().to_owned())]);
@@ -35,13 +44,13 @@ fn fixture_with(extra: &[(&'static str, &str)], adjust: impl FnOnce(&mut Config)
         vars.insert((*name).to_owned(), OsString::from(value));
     }
     let env: Env = Arc::new(move |name| vars.get(name).cloned());
-    let mut config = check(&raws(&Layers::default(), &env)).expect("valid test configuration");
+    let mut config = check(&raws(&layers, &env)).expect("valid test configuration");
     adjust(&mut config);
     let (guards_tx, guards) = watch::channel(Arc::new(HttpGuards::from_config(&config)));
     let manager = crate::manager::StreamManager::new(crate::provider::ProviderRegistry::new());
     let sessions = Arc::new(crate::http::AceSessionStore::default());
     let store = PropertyStore::new(
-        Layers::default(),
+        layers,
         config,
         env,
         Targets {
@@ -983,6 +992,29 @@ async fn unsigned_integers_reach_the_property_parser() {
             "{value}: {body}"
         );
     }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[tokio::test]
+async fn a_set_value_above_i64_max_reads_back_as_a_number() {
+    let mut layers = Layers::default();
+    let (prop, setting) =
+        super::super::layers::parse_set("engine.max_sessions=9223372036854775808").unwrap();
+    layers.cli.insert(prop.path, setting);
+    let fx = fixture_layers(&[], layers, |_| {});
+    let read = get_json(fx.app(), "/properties/engine.max_sessions?layers=true").await;
+    assert_eq!(read["source"], "cli", "{read}");
+    assert_eq!(
+        read["value"],
+        json!(9_223_372_036_854_775_808_u64),
+        "{read}"
+    );
+    let layers = read["layers"].as_array().unwrap();
+    assert_eq!(
+        layers.last().unwrap()["value"],
+        json!(9_223_372_036_854_775_808_u64),
+        "{read}"
+    );
 }
 
 #[tokio::test]

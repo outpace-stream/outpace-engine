@@ -544,8 +544,10 @@ pub fn env_toml(prop: &Prop, raw: &str) -> String {
             "0" | "false" => "false".to_owned(),
             _ => quoted(raw),
         },
-        Type::Uint => match raw.parse::<i64>() {
-            Ok(value) if value >= 0 => value.to_string(),
+        // Unsigned like the engine's parsers: a value above `i64::MAX` stays a number here, and
+        // `display_json` reads it back as one.
+        Type::Uint => match raw.parse::<u64>() {
+            Ok(value) => value.to_string(),
             _ => quoted(raw),
         },
         Type::List(_) => format!(
