@@ -482,8 +482,8 @@ How the file is written:
   missing parent directories are created with mode `0700`. The
   [Windows service](Deployment#windows-service) writes it with the data directory's private
   access list (SYSTEM and Administrators full control, the service modify), which its next
-  start accepts wherever `OUTPACE_CONFIG` points. Other Windows processes give it the
-  permissions of its folder.
+  start accepts wherever `OUTPACE_CONFIG` points. Other Windows processes give it a protected
+  access list that only its owner, SYSTEM and Administrators are on, whatever its folder grants.
 - **A symbolic link stays a link.** The file it points to is updated. The Windows service never
   follows a link.
 - **No config file, no save.** The first save creates a missing file, but with `--no-config`,

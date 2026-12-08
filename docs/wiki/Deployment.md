@@ -13,8 +13,10 @@ The HTTP API has **no authentication**, and some of its routes change state:
 - starting and stopping support sources;
 - (edge) changing settings with `PATCH /properties`: anyone who can reach the API can, for
   example, turn off the `Host` check, lift the session cap or switch routes on and off, and
-  probe whether local files exist. Other changes are stored but not applied in this version.
-  See the warning on [Properties](Properties#changing-properties-over-http).
+  probe whether local files exist. Other changes are stored but not applied until they are
+  saved to the config file with `POST /properties/save` and the engine restarts, which can then
+  run a local binary of the caller's choosing. See the warning on
+  [Properties](Properties#changing-properties-over-http).
 
 So:
 
@@ -267,6 +269,12 @@ sc.exe start outpace
     falling back to defaults. Keep it in a folder ordinary users can't write to, rename or
     replace (not one made directly under `C:\`, which lets every signed-in user modify its
     contents), so they can't move it away to stop the service.
+  - (edge) [`POST /properties/save`](Properties#saving-to-the-config-file) replaces the config
+    file by writing a new file next to it and renaming it, so the service account needs modify
+    rights on the file's folder. `%ProgramData%\outpace` grants them; for a file
+    `OUTPACE_CONFIG` names in a folder only administrators can write to, every save answers
+    `500 config_write_failed` and the file stays as it is. The saved file gets the data
+    directory's private access list, so the next start accepts it.
   - (edge) The service opens these files without letting anyone else write them, and
     Windows lets any account that can read a file hold it open the same way. So an ordinary
     user with read access to a named config file can keep the service from starting while they

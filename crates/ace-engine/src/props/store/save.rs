@@ -702,20 +702,18 @@ fn create_private(path: &Path) -> io::Result<std::fs::File> {
         .open(path)
 }
 
-/// A new file. Under the Windows service it gets the data directory's private access list
-/// (SYSTEM and Administrators full control, the service modify, nothing inherited), so the
-/// service's next start accepts it wherever `OUTPACE_CONFIG` points. Otherwise it inherits
-/// its directory's permissions, like every file the engine writes on Windows.
+/// A new file with a protected access list, whatever its folder grants. Under the Windows
+/// service it is the data directory's (SYSTEM and Administrators full control, the service
+/// modify), so the service's next start accepts it wherever `OUTPACE_CONFIG` points.
+/// Otherwise only its owner, SYSTEM and Administrators may open it.
 #[cfg(windows)]
 fn create_private(path: &Path) -> io::Result<std::fs::File> {
-    if crate::win_service::is_running() {
-        return crate::win_acl::create_private_file(path, crate::win_service::SERVICE_ACCOUNT)
-            .map_err(io::Error::other);
-    }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    let file = if crate::win_service::is_running() {
+        crate::win_acl::create_private_file(path, crate::win_service::SERVICE_ACCOUNT)
+    } else {
+        crate::win_acl::create_file_with_sddl(path, crate::win_acl::USER_PRIVATE_FILE_SDDL)
+    };
+    file.map_err(io::Error::other)
 }
 
 #[cfg(not(any(unix, windows)))]

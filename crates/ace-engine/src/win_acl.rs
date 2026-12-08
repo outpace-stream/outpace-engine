@@ -190,12 +190,22 @@ pub fn private_file_sddl(service_sid: &str) -> String {
     format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;{MODIFY:#x};;;{service_sid})")
 }
 
-/// Create the new file `path` (it must not exist) with [`private_file_sddl`], open for
-/// writing.
+/// SDDL for a file the engine writes outside the service: protected, full control for its
+/// owner (the user running the engine), SYSTEM and Administrators only.
+pub const USER_PRIVATE_FILE_SDDL: &str = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
+
+/// Create the new file `path` (it must not exist) with [`private_file_sddl`] for
+/// `service_account`, open for writing.
 pub fn create_private_file(path: &Path, service_account: &str) -> Result<std::fs::File, Error> {
-    use std::os::windows::io::FromRawHandle;
     let service = Sid::account(service_account)?;
-    let sddl = wide(OsStr::new(&private_file_sddl(&service.to_sddl()?)));
+    create_file_with_sddl(path, &private_file_sddl(&service.to_sddl()?))
+}
+
+/// Create the new file `path` (it must not exist) with the security descriptor `sddl`, open
+/// for writing.
+pub fn create_file_with_sddl(path: &Path, sddl: &str) -> Result<std::fs::File, Error> {
+    use std::os::windows::io::FromRawHandle;
+    let sddl = wide(OsStr::new(sddl));
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: `sddl` is NUL-terminated; on success `descriptor` is LocalAlloc'd and freed below.
     let ok = unsafe {
@@ -626,6 +636,8 @@ mod tests {
             private_file_sddl("S-1-5-80-1-2-3-4-5"),
             "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;S-1-5-80-1-2-3-4-5)"
         );
+        assert!(USER_PRIVATE_FILE_SDDL.starts_with("D:P("));
+        assert!(!USER_PRIVATE_FILE_SDDL.contains("WD") && !USER_PRIVATE_FILE_SDDL.contains("BU"));
     }
 
     #[test]
