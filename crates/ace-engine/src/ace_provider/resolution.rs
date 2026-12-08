@@ -861,7 +861,7 @@ impl AceProvider {
         Ok(Box::new(AceVodContent {
             file_preflight,
             peer_policy: self.peer_policy.clone(),
-            info,
+            info: Arc::new(info),
             bootstrap_peers: self.bootstrap_peers.clone(),
             announce_peer_port: self.announce_peer_port.clone(),
             store,

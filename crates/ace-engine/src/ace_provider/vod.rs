@@ -1,4 +1,24 @@
 use super::*;
+use ace_swarm::vod::VodError;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static VOD_DISCOVERY: Arc<dyn Fn() -> Vec<SocketAddrV4> + Send + Sync>;
+}
+
+async fn discover_vod_peers(info: &VodInfo, announce_port: u16) -> Vec<SocketAddrV4> {
+    #[cfg(test)]
+    if let Ok(peers) = VOD_DISCOVERY.try_with(|discover| discover()) {
+        return peers;
+    }
+    discover_peers(
+        &info.trackers,
+        &info.infohash,
+        &random_peer_id(),
+        announce_port,
+    )
+    .await
+}
 
 /// One whole verified piece from the cache, assembled chunk by chunk. `shared_block` is the
 /// peer-facing API and refuses anything over one 16 KiB BitTorrent request, so asking it for a
@@ -66,18 +86,16 @@ async fn cached_prefix(
 }
 
 /// A resolved VOD ready to serve byte ranges. Holds the descriptor geometry plus the discovery
-/// inputs `open_range` needs, and a shared bounded piece cache + once-discovered peer list so the
-/// many range reads of one playback (HLS segments, seeks) resolve peers once and download each
-/// covering piece at most once.
+/// inputs `open_range` needs, along with a shared bounded piece cache and reusable peer list for
+/// the many range reads of one playback (HLS segments, seeks).
 pub(super) struct AceVodContent {
     pub(super) peer_policy: ace_swarm::peer_policy::PeerPolicy,
-    pub(super) info: VodInfo,
+    pub(super) info: Arc<VodInfo>,
     pub(super) bootstrap_peers: Vec<SocketAddrV4>,
     pub(super) announce_peer_port: tokio::sync::watch::Receiver<Option<u16>>,
     /// Shared cache/reseed store and the producer lease anchoring its registry lifetime.
     pub(super) store: (Arc<tokio::sync::Mutex<PieceStore>>, SeedLease),
-    /// Nonempty discovery result reused by every range read (VOD swarms are stable, unlike the
-    /// live edge). `None` until a read discovers at least one peer.
+    /// Nonempty discovery result reused across range reads until those peers fail to supply a piece.
     pub(super) peers: Arc<tokio::sync::Mutex<Option<Vec<SocketAddrV4>>>>,
     /// Serializes cache inspection plus download streams so overlapping requests never fetch
     /// and write the same piece concurrently.
@@ -124,8 +142,7 @@ impl FilePreflight {
 }
 
 impl AceVodContent {
-    /// Peers for this VOD, discovered once and cached (an empty result is retried next read). Bootstrap peers (tests / explicit config)
-    /// are used directly. VOD swarms are standard BitTorrent, discovered like the live path.
+    /// Peers for this VOD. Reuse a nonempty result and use configured peers directly.
     async fn peers(&self) -> Vec<SocketAddrV4> {
         let mut guard = self.peers.lock().await;
         if self.peer_policy.is_private() {
@@ -136,13 +153,7 @@ impl AceVodContent {
         }
         let discovered = if self.bootstrap_peers.is_empty() {
             let announce_port = self.announce_peer_port.borrow().unwrap_or(0);
-            discover_peers(
-                &self.info.trackers,
-                &self.info.infohash,
-                &random_peer_id(),
-                announce_port,
-            )
-            .await
+            discover_vod_peers(&self.info, announce_port).await
         } else {
             self.bootstrap_peers.clone()
         };
@@ -189,14 +200,16 @@ impl VodContent for AceVodContent {
 
         let (tx, rx) = mpsc::channel::<Bytes>(64);
         if download_from < end_piece {
-            // VOD swarms are standard BitTorrent; discover the same way live does (once, cached).
-            let peers = self.peers().await;
+            let mut peers = self.peers().await;
             crate::alog!(
                 "[ace] open_range [{start}, {end}]: pieces [{download_from}, {end_piece}) \
                  (prefix {} cached), {} peer(s)",
                 prefix.len(),
                 peers.len()
             );
+            // An empty first search is not a failed cached list. The next range
+            // read tries again. Rediscovery below runs only after a nonempty list
+            // was unable to supply a piece.
             if peers.is_empty() {
                 return Err(ProviderError::NoPeers("no VOD peers discovered".into()));
             }
@@ -204,26 +217,64 @@ impl VodContent for AceVodContent {
             let store = self.store.0.clone();
             let chunk_length = self.info.chunk_length;
             // Download the missing suffix, teeing every whole verified piece into the cache as it
-            // streams so a later overlapping read finds it instead of re-downloading. The
-            // downloader runs detached: if the consumer drops (leaving the tee loop, dropping
-            // `drx`), `download_vod_pieces` sees `ConsumerGone` on its next send and stops.
+            // streams so a later overlapping read finds it instead of re-downloading. Dropping
+            // `drx` on cancellation also stops the downloader or an in-flight rediscovery.
             let (dtx, mut drx) = mpsc::channel::<Bytes>(64);
             let peer_policy = self.peer_policy.clone();
             let no_space = self.no_space.clone();
-            let downloader = tokio::spawn(async move {
-                if let Err(e) = ace_swarm::vod::download_vod_pieces_with_peer_policy(
-                    info,
-                    peers,
-                    dtx,
-                    download_from,
-                    end_piece,
-                    peer_policy,
-                )
-                .await
-                {
-                    crate::alog!("[ace] vod range download ended: {e:?}");
+            let discovery = (self.bootstrap_peers.is_empty() && !peer_policy.is_private())
+                .then(|| (self.peers.clone(), self.announce_peer_port.clone()));
+            let download = async move {
+                let mut next_piece = download_from;
+                for retry in [false, true] {
+                    let Err(error) = ace_swarm::vod::download_vod_pieces_with_peer_policy(
+                        info.clone(),
+                        peers,
+                        dtx.clone(),
+                        next_piece,
+                        end_piece,
+                        peer_policy.clone(),
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    crate::alog!("[ace] vod range download attempt failed: {error:?}");
+                    let (VodError::Unrecoverable(piece), Some((peer_cache, announce_peer_port))) =
+                        (error, &discovery)
+                    else {
+                        break;
+                    };
+                    *peer_cache.lock().await = None;
+                    if retry {
+                        break;
+                    }
+
+                    let announce_port = announce_peer_port.borrow().unwrap_or(0);
+                    peers = tokio::select! {
+                        biased;
+                        _ = dtx.closed() => break,
+                        peers = discover_vod_peers(&info, announce_port) => peers,
+                    };
+                    if peers.is_empty() {
+                        break;
+                    }
+                    remember_peers(&mut *peer_cache.lock().await, &peers);
+                    // The coordinator already sent the verified prefix on this channel.
+                    next_piece = piece;
                 }
-            });
+            };
+            #[cfg(test)]
+            let download = {
+                let discovery = VOD_DISCOVERY.try_with(Arc::clone).ok();
+                async move {
+                    match discovery {
+                        Some(discovery) => VOD_DISCOVERY.scope(discovery, download).await,
+                        None => download.await,
+                    }
+                }
+            };
+            let downloader = tokio::spawn(download);
             tokio::spawn(async move {
                 // Keep the range transaction serialized until the downloader has observed
                 // cancellation and exited, not merely until the HTTP consumer drops its source.

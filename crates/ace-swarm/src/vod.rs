@@ -10,6 +10,7 @@ use crate::types::VodInfo;
 use bytes::Bytes;
 use sha1::{Digest, Sha1};
 use std::net::SocketAddrV4;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -154,7 +155,7 @@ pub async fn download_vod_pieces(
 
 /// Download a range under an immutable endpoint policy, retained through worker retries.
 pub async fn download_vod_pieces_with_peer_policy(
-    info: VodInfo,
+    info: impl Into<Arc<VodInfo>>,
     peers: Vec<SocketAddrV4>,
     tx: mpsc::Sender<Bytes>,
     first_piece: u64,
