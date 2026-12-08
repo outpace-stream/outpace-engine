@@ -8,14 +8,20 @@ line. This page lists every setting the daemon reads, by its variable; the
 
 ## How settings are applied
 
-- **Precedence:** `--set` wins over your environment, the environment over the
+- **Precedence:** a change made over the HTTP API (`PATCH /properties`, see
+  [Properties](Properties#changing-properties-over-http)) wins until the next start; then
+  `--set` wins over your environment, the environment over the
   [config file](Properties#the-config-file), the config file over the container image's
   defaults file, and that over the built-in defaults. Each setting is decided on its own; see
   [Properties](Properties#where-a-value-comes-from). `outpace config show` prints where each
   value comes from.
-- **Read once at startup.** Nothing reloads while the daemon runs. Restart it after any change.
-  With Docker Compose, recreate the container (`docker compose up -d --wait`); a plain
-  `docker compose restart` keeps the old environment.
+- **Read at startup.** The config file, the environment and `--set` are read once; restart the
+  daemon after changing them. With Docker Compose, recreate the container
+  (`docker compose up -d --wait`); a plain `docker compose restart` keeps the old environment.
+  (edge) `PATCH /properties` changes a few settings while the daemon runs (the `Host` check,
+  media CORS, the compat, search, cast and metrics routes, managed HLS origins and
+  `OUTPACE_MAX_SESSIONS`) and keeps every other change until the next start; it doesn't save
+  anything. See [Properties](Properties#changing-properties-over-http).
 - **Strict validation.** A malformed value or an impossible combination stops the daemon before
   it opens any listener, with a message naming the setting. A typo never silently turns a
   feature off. The config file follows the same rules, and an unknown key in it is an error
@@ -51,6 +57,26 @@ These settings decide what the daemon exposes to the network. Change them delibe
 | `OUTPACE_MEDIA_CORS_ORIGINS` | unset (off) | Lets pages from the listed origins read media (HLS, TS, VOD) cross-origin. Never JSON or control routes. See [Media CORS for direct video](#media-cors-for-direct-video). |
 | `OUTPACE_DATA_DIR` | platform data dir + `outpace` | Node identity, broadcast signing keys and the key-name seed. |
 | `OUTPACE_CACHE_DIR` | `<data dir>/cache` | Disk cache and recent peer hints. **Wiped at startup** when disk caching is on. |
+
+### Security notes
+
+> **Warning:** the HTTP API has no authentication, and (edge) anyone who can reach it can
+> change settings with `PATCH /properties`. In this version that can turn off the `Host`
+> check, change media CORS, the session cap, the direct TS startup timeout, which compat,
+> search, cast and metrics routes are served and whether the origin-HLS relay accepts new
+> requests (the full list is under
+> [What takes effect at once](Properties#what-takes-effect-at-once)), and probe whether local
+> files exist. Changes to any other property are stored but not applied.
+> Later versions will apply more of them, up to running a local binary. Keep `OUTPACE_BIND`
+> on loopback, or put the API behind a reverse proxy with authentication, unless every host
+> that can reach it is trusted. Web pages on other origins can't send these changes while the
+> `Host` check is on. A DNS-rebinding page counts as the API's own origin, so the `Host` check
+> is what stops it: with `http.allowed_hosts` set to `*`, `PATCH /properties` refuses every
+> browser request (one with an `Origin` header) instead. The default `Host` check still answers
+> single-label and local-suffix names such as `outpace.lan`, which a hostile local resolver can
+> rebind to the engine like a public name, so on a network whose DNS you don't trust set
+> `OUTPACE_HOST_CHECK=strict` (see [Strict mode](#strict-mode)). See
+> [Properties](Properties#changing-properties-over-http) for the full list.
 
 The image binds HTTP and RTMP to `0.0.0.0` *inside the container* so that published ports work.
 It sets these in its image defaults file, so the environment or a config file on the data
@@ -402,10 +428,10 @@ accepts key names broadcasters publish to it. It is off unless
 | --- | --- | --- | --- | --- |
 | `OUTPACE_RESOLVER_BIND` | unset (off) | socket address | 1.5.0 | Where the relay listens, separately from `OUTPACE_BIND`. Any address other than loopback (including `0.0.0.0`) fails startup unless tokens are set. Setting any other `OUTPACE_RESOLVER_*` relay setting without it is an error. Fails startup in private mode. |
 | `OUTPACE_RESOLVER_TOKENS` | unset | comma-separated bearer tokens, 16–512 RFC 6750 characters each | 1.5.0 | Tokens the relay accepts as `Authorization: Bearer …`. Once any token is set, every lookup needs one, on loopback too. Give each user their own. At most 1024 in total. Never logged. |
-| `OUTPACE_RESOLVER_TOKENS_FILE` | unset | path | 1.5.0 | More tokens, one per line; blank lines and lines starting with `#` are skipped. Combined with `OUTPACE_RESOLVER_TOKENS`. |
+| `OUTPACE_RESOLVER_TOKENS_FILE` | unset | path | 1.5.0 | More tokens, one per line; blank lines and lines starting with `#` are skipped. Combined with `OUTPACE_RESOLVER_TOKENS`. (edge) A regular file of at most 1 MiB; a pipe is refused. |
 | `OUTPACE_RESOLVER_RATE` | `120` | integer `32`–`100000` | 1.5.0 | Names per minute each token may look up, with bursts up to the same number. Each name in a batch counts, and each [published key name](Resolvers#publishing-to-a-relay) counts as 4. Without tokens, all callers share one allowance. Over the limit: `429` with `Retry-After`. |
 | `OUTPACE_RESOLVER_CACHE_ENTRIES` | `1024` | integer `0`–`16384`, `0` = off | 1.5.0 | Answers the relay keeps, in memory and in `<OUTPACE_DATA_DIR>/resolver-relay` (owner-only; memory only on Windows), also capped at 16 MiB. Served while fresh, and served stale only after their source fails. [Published key names](Resolvers#publishing-to-a-relay) are kept here too, at most until their pointer expires (they can be evicted earlier when the cache is full); with `0` the relay accepts none (`PUT` answers `501`). |
-| `OUTPACE_RESOLVER_ATTESTATION_KEY_FILE` | unset | path to a file holding a 64-hex ed25519 secret seed | 1.5.0 | Sign a 24-hour attestation onto every content-id answer the relay serves, and list the public key in `/v1/info`. Clients that trust the key (`OUTPACE_RESOLVER_ATTESTERS`) then accept the relay's answers even through relays they don't trust. On Unix, startup fails if the file is readable by everyone or writable by anyone but its owner; group-readable is fine (Kubernetes: `defaultMode: 0400`). Other platforms don't check the file's permissions: restrict it to the daemon's account. |
+| `OUTPACE_RESOLVER_ATTESTATION_KEY_FILE` | unset | path to a file holding a 64-hex ed25519 secret seed | 1.5.0 | Sign a 24-hour attestation onto every content-id answer the relay serves, and list the public key in `/v1/info`. Clients that trust the key (`OUTPACE_RESOLVER_ATTESTERS`) then accept the relay's answers even through relays they don't trust. On Unix, startup fails if the file is readable by everyone or writable by anyone but its owner; group-readable is fine (Kubernetes: `defaultMode: 0400`). Other platforms don't check the file's permissions: restrict it to the daemon's account. (edge) A regular file of at most 1 MiB; a pipe is refused. |
 
 ### Last-known-good descriptors
 

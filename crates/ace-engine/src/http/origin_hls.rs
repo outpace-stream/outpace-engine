@@ -9,7 +9,7 @@ pub(super) async fn origin_hls_resource(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    let Some(relay) = state.origin_hls else {
+    let Some(relay) = state.origin_relay_for(&token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     // This initial backend does not implement LL-HLS reload query semantics.
@@ -49,7 +49,7 @@ pub(super) async fn origin_hls_stop(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> Response {
-    let Some(relay) = state.origin_hls else {
+    let Some(relay) = state.origin_relay_for(&token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let status = if relay.stop(&token) {
@@ -81,7 +81,7 @@ pub(super) async fn origin_hls_status(State(state): State<AppState>) -> Response
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
-            "enabled": state.origin_hls.is_some(),
+            "enabled": state.origin_relay_for_new().is_some(),
             "active_sessions": state.origin_hls.as_ref().map_or(0, |relay| relay.active_count()),
         })),
     )

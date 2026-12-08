@@ -708,3 +708,29 @@ async fn a_lookup_dropped_midway_puts_its_expired_answer_back() {
     let kept = resolver.cache.lock().unwrap().take(&content_id());
     assert!(matches!(kept, Some(Cached::Found { etag: Some(etag), .. }) if etag == "\"v1\""));
 }
+
+#[test]
+fn secret_files_are_regular_bounded_and_never_block() {
+    let dir = crate::test_dir::TestDir::new("secret-file");
+    let token = dir.join("token");
+    std::fs::write(&token, "abcdefghijklmnop\n").unwrap();
+    assert_eq!(
+        read_secret_file(&token, TOKEN_FILE_LIMIT).as_deref(),
+        Some("abcdefghijklmnop\n")
+    );
+    // At the limit it is read; over it, refused rather than cut.
+    let longest = "a".repeat(TOKEN_FILE_LIMIT as usize);
+    std::fs::write(&token, &longest).unwrap();
+    assert_eq!(read_secret_file(&token, TOKEN_FILE_LIMIT), Some(longest));
+    std::fs::write(&token, "a".repeat(TOKEN_FILE_LIMIT as usize + 1)).unwrap();
+    assert!(read_secret_file(&token, TOKEN_FILE_LIMIT).is_none());
+    assert!(read_secret_file(&dir, TOKEN_FILE_LIMIT).is_none());
+    #[cfg(unix)]
+    {
+        // A FIFO with no writer would block a plain open forever.
+        let fifo = dir.join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(read_secret_file(&fifo, TOKEN_FILE_LIMIT).is_none());
+    }
+}

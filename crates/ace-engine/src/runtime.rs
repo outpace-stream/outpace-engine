@@ -141,6 +141,30 @@ pub fn config_from_env() -> Result<Config, Box<dyn std::error::Error>> {
         .map_err(props::layers::explain_installed)
 }
 
+/// The configuration the current overlay describes (the installed one, or the one
+/// [`config_env::with_scoped`] gives this thread), run through every synchronous check
+/// [`build_runtime`] makes before its side effects: nothing is created, written or installed.
+/// Errors are not annotated with property paths. `PATCH /properties` checks candidates with it.
+pub(crate) fn checked_config() -> Result<Config, Box<dyn std::error::Error>> {
+    let config = env_config()?;
+    crate::engine_identity::validate(&config.acestream_identity)?;
+    config.srt.prepare(cfg!(feature = "srt"))?;
+    crate::private_network::validate_private_config(&config, &bootstrap_peers_from_env())?;
+    crate::outbound_proxy::validate_proxy_config(&config)?;
+    crate::broadcast_options::validate_broadcast_options(&config.broadcast_options)?;
+    if config.session_buffer == 0 {
+        return Err("OUTPACE_SESSION_BUFFER must be >= 1".into());
+    }
+    validate_descriptor_fallback_entries(config.descriptor_fallback_entries)?;
+    if let Some(relay) = &config.relay {
+        relay.validate()?;
+    }
+    config.private_descriptors.load()?;
+    crate::broadcast::preflight_broadcasts(&config)?;
+    preflight_disk_cache_paths(&config)?;
+    Ok(config)
+}
+
 /// [`config_from_env`] before its errors are annotated with property paths. Every variable
 /// name comes from the [`props`] registry; the compound parsers it delegates to (SRT, proxy,
 /// resolvers, relay, identity, private mode, catalog hosts) read their own variables.
@@ -949,13 +973,22 @@ fn ace_provider_with_resolvers(
         .with_live_recovery(config.live_recovery)
 }
 
+/// The checks [`build_runtime`] runs on a [`Config`] that read a property `PATCH /properties`
+/// applies to the running engine, against the rest of that `Config`. The property store runs
+/// them on the configuration it would publish, so a change the running `Config` (an
+/// embedder's included) could not start with is held instead of applied.
+pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
+    config
+        .acestream_services
+        .validate(config.peer_policy.is_private())?;
+    Ok(())
+}
+
 pub async fn build_runtime(
     mut config: Config,
     bootstrap_peers: Vec<SocketAddrV4>,
 ) -> Result<EngineRuntime, Box<dyn std::error::Error>> {
-    config
-        .acestream_services
-        .validate(config.peer_policy.is_private())?;
+    validate_live_fields(&config)?;
     crate::engine_identity::validate(&config.acestream_identity)?;
     let srt_config = config.srt.prepare(cfg!(feature = "srt"))?;
     config.support_sources.validate(&config)?;
@@ -1383,36 +1416,57 @@ async fn serve_http_inner(
     let rtmp_bind = config.rtmp_bind;
     // The relay always applies the public-destination policy; there is no opt-out. Its
     // retained replay shares the native packagers' history configuration and budget.
-    let origin_hls = config.managed_hls.then(|| {
+    // The relay, HLS-as-TS, search and cast services always exist (none starts a task until
+    // used), so `PATCH /properties` can switch them for new requests through their gates.
+    let origin_hls = {
         let (history, budget) = manager.history_context();
-        crate::origin_hls::OriginHls::new_with_history(FetchPolicy::default(), history, budget)
-    });
-    // Like the relay, HLS-as-TS always applies the public-destination policy.
-    let hls_as_ts = config
-        .hls_as_ts
-        .then(|| crate::hls_as_ts::HlsAsTs::new(FetchPolicy::default()));
-    let search = if config.acestream_services.enabled {
-        Some(Arc::new(
-            crate::acestream_search::SearchService::new(config.acestream_services.clone())
-                .map_err(|_| "invalid AceStream search service configuration")?,
-        ))
-    } else {
-        None
+        let relay =
+            crate::origin_hls::OriginHls::new_with_history(FetchPolicy::default(), history, budget);
+        relay.set_accepting(config.managed_hls);
+        relay
     };
+    // Like the relay, HLS-as-TS always applies the public-destination policy.
+    let hls_as_ts = crate::hls_as_ts::HlsAsTs::new(FetchPolicy::default());
+    hls_as_ts.set_accepting(config.hls_as_ts);
+    // Search conflicts with private peer mode, which only a restart changes.
+    let search = if config.peer_policy.is_private() {
+        None
+    } else {
+        Some(Arc::new(
+            crate::acestream_search::SearchService::new(crate::acestream_search::SearchSettings {
+                enabled: true,
+            })
+            .map_err(|_| "invalid AceStream search service configuration")?,
+        ))
+    };
+    let ace_sessions = Arc::new(
+        crate::http::AceSessionStore::default().with_direct_ts_startup_timeout(
+            std::time::Duration::from_millis(config.ace_ts_startup_timeout_ms),
+        ),
+    );
+    let (guards_tx, guards) = tokio::sync::watch::channel(Arc::new(
+        crate::http::guards::HttpGuards::from_config(&config),
+    ));
+    let properties = crate::props::store::PropertyStore::from_process(
+        &config,
+        crate::props::store::Targets {
+            guards: Some(guards_tx),
+            manager: Some(manager.clone()),
+            origin_hls: Some(origin_hls.clone()),
+            hls_as_ts: Some(hls_as_ts.clone()),
+            ace_sessions: Some(ace_sessions.clone()),
+        },
+    );
     let state = AppState {
         peer_policy: config.peer_policy.clone(),
         manager,
         networks: networks.clone(),
         resolve_content_ids_in_getstream: true,
-        ace_sessions: Arc::new(
-            crate::http::AceSessionStore::default().with_direct_ts_startup_timeout(
-                std::time::Duration::from_millis(config.ace_ts_startup_timeout_ms),
-            ),
-        ),
+        ace_sessions,
         experimental_ace_compat: config.experimental_ace_compat,
         search,
-        origin_hls,
-        hls_as_ts,
+        origin_hls: Some(origin_hls),
+        hls_as_ts: Some(hls_as_ts),
         broadcasts: Some(broadcasts.clone()),
     };
 
@@ -1524,11 +1578,11 @@ async fn serve_http_inner(
         );
         background.spawn_until(move |cancel| relay.serve(relay_listener, cancel));
     }
-    let cast = config.enable_cast.then(|| {
+    let cast = {
         let cast = Arc::new(crate::cast::CastService::new());
         cast.set_http_bind(listener.local_addr().unwrap_or(config.bind));
-        cast
-    });
+        Some(cast)
+    };
     *srt_owner = if srt_config.is_some() {
         crate::srt::SrtService::start(srt_config, broadcasts.clone()).await?
     } else {
@@ -1619,8 +1673,8 @@ async fn serve_http_inner(
         let draining_support = support.clone();
         let manager = state.manager.clone();
         let networks = state.networks.clone();
-        let mut app = crate::http::router_with_services(state, support, cast);
-        app = crate::engine_summary::mount(
+        let mut app = crate::http::router_with_gates(state, support, cast, true);
+        app = crate::engine_summary::mount_with_properties(
             app,
             crate::engine_summary::EngineSummary::from_config(&config, networks.clone())
                 .with_network(|network| {
@@ -1635,22 +1689,26 @@ async fn serve_http_inner(
                     }
                 }),
             manager.clone(),
+            Some(properties.clone()),
         );
         app = crate::http::events::mount(app, manager.clone());
-        app = crate::props::api::mount(app, crate::props::api::Snapshot::build(&config));
-        if config.metrics {
-            app = crate::metrics::instrument(app, manager, &networks);
-        }
-        // Inside the host guard, so a refused Host never gets CORS headers.
-        app = crate::http::media_cors::layer(app, &config.media_cors_origins);
-        app = crate::http::host_guard::layer(app, config.allowed_hosts.clone(), config.host_check);
+        app = crate::props::api::mount_store(app, properties);
+        // The Host guard, media CORS, the route gates and the metrics switch, read live from
+        // the properties store.
+        let app = crate::http::guards::GuardedApp::new(
+            app,
+            |app| crate::metrics::instrument(app, manager, &networks),
+            guards,
+        );
         if let Some(ready) = ready {
             ready();
         }
         // Connect info gives `/streams` each subscription's TCP peer address.
         axum::serve(
             listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<
+                std::net::SocketAddr,
+            >(app),
         )
         .with_graceful_shutdown(async move {
             // Axum runs this future in its own task. Cancelling the outer serving future

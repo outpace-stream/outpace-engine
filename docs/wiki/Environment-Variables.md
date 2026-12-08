@@ -106,7 +106,7 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_RESOLVER_CACHE_ENTRIES`](Configuration#resolver-relay) | `relay.cache_entries` | `1024` | 1.5.0 | Relay mode: answers and published key names kept in the relay's cache (also bounded to 16 MiB), `0`–`16384`, `0` = no cache and no publishing. |
 | [`OUTPACE_RESOLVER_RATE`](Configuration#resolver-relay) | `relay.rate_per_minute` | `120` | 1.5.0 | Relay mode: names per minute per token, `32`–`100000`. Each name in a batch counts; a published key name counts as 4. |
 | [`OUTPACE_RESOLVER_TOKENS`](Configuration#resolver-relay) | `relay.tokens` | unset | 1.5.0 | Relay mode: accepted bearer tokens, comma-separated. Treat as a secret. |
-| [`OUTPACE_RESOLVER_TOKENS_FILE`](Configuration#resolver-relay) | `relay.tokens_file` | unset | 1.5.0 | Relay mode: file of accepted bearer tokens, one per line (`#` comments and blank lines skipped). |
+| [`OUTPACE_RESOLVER_TOKENS_FILE`](Configuration#resolver-relay) | `relay.tokens_file` | unset | 1.5.0 | Relay mode: file of accepted bearer tokens, one per line (`#` comments and blank lines skipped). (edge) Both relay files must be regular files of at most 1 MiB. |
 | [`OUTPACE_RTMP_BIND`](Configuration#network-and-listeners) | `broadcast.ingest.rtmp.bind` | `127.0.0.1:1935` | all | RTMP ingest address. The container image's defaults file sets `0.0.0.0:1935`. |
 | [`OUTPACE_SEED_DEBUG`](Configuration#diagnostics) | `diagnostics.seed_debug` | unset | all | Log every inbound seeding message. Very verbose. |
 | [`OUTPACE_SEED_RETENTION_SECS`](Configuration#storage-and-cache) | `store.seed.retention_secs` | `45` | all | Seconds of recent pieces kept per live stream. |

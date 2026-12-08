@@ -821,6 +821,7 @@ PropertyStore (one per process, Arc)
   revision: u64
   scopes:                               one tokio::sync::watch per live scope
     http_guards:   watch<Arc<HttpGuards>>       allowed_hosts, host_check, media_cors, route gates
+                                                (compat, search, cast, metrics)
     session:       watch<Arc<SessionPolicy>>    session_buffer, prebuffer, recovery, prefetch,
                                                 hls (+ history per source), audio normalizers,
                                                 seeding, seed store bounds, vod reserve, bep9,
@@ -832,6 +833,7 @@ PropertyStore (one per process, Arc)
     SeedRegistry: max_connections, max_per_stream, max_unchoked, adopt
     HistoryBudget: max (total_bytes)
     StreamManager: max_sessions
+    origin HLS relay, HLS-as-TS service: accepting flags (stream.origin_hls.managed, .as_ts)
 ```
 
 Rules:
@@ -847,13 +849,20 @@ Rules:
   reload properties, so `pending` is simply the set of paths where `configured` and `effective`
   differ.
 - `/engine`'s "startup-only parts computed once" are recomputed after each commit and reload.
+- **Origin HLS is not a route gate.** Compat, search, cast and metrics are route gates in
+  `GuardedApp`: a request is refused as soon as its gate is off. `stream.origin_hls.managed` and
+  `stream.origin_hls.as_ts` instead flip an `accepting` flag on the origin HLS relay and the
+  HLS-as-TS service. While the flag is off, a new resolution or request is handled as when the
+  feature is not enabled, but a lease token the relay or service already knows keeps serving, so
+  viewers who are already playing continue until their lease ends.
 
 ### 5.2 Live application per subsystem
 
 - **HTTP guards and route gates.** The Host guard layer and the media CORS layer hold a
   `watch::Receiver<Arc<HttpGuards>>` and `borrow()` it once per request. Routes for compat,
-  search, cast, metrics and origin HLS are always registered and answer `404` while their gate is
-  off, as they do today when not registered (same body). `AppState` reads
+  search, cast and metrics are always registered and answer `404` while their gate is off, as they
+  do today when not registered (same body). Origin HLS and HLS-as-TS use accepting flags instead
+  of gates (section 5.1), so running leases survive a switch-off. `AppState` reads
   `compat.ts_startup_timeout_ms` from the same snapshot.
 - **Sessions.** `AceProvider` replaces its by-value builder fields with a
   `watch::Receiver<Arc<SessionPolicy>>`. Starting a session clones the `Arc` once and passes the
@@ -1051,8 +1060,8 @@ the same PR, and states its performance impact.
 4. **Write path for already-live state.** `PropertyStore` with writer lock, revision,
    configured/effective, pending reporting; `PATCH /properties` with atomic validation,
    `dry_run`, `if_revision`, cross-origin and content-type guard, `local_access` metadata. Wire the
-   `http_guards` scope (Host guard, media CORS, route gates for compat, search, cast, metrics,
-   origin HLS) and `engine.max_sessions`. Every other property is accepted as pending. Wiki:
+   `http_guards` scope (Host guard, media CORS, route gates for compat, search, cast, metrics),
+   the origin HLS and HLS-as-TS accepting flags, and `engine.max_sessions`. Every other property is accepted as pending. Wiki:
    Properties (API part and exposure warning), Security notes.
 5. **Session policy live.** `AceProvider` and `StreamManager` read `SessionPolicy` at creation;
    FFmpeg preflight in validation. Hot-path measurements required.

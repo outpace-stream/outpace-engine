@@ -59,7 +59,7 @@ pub(super) async fn origin_history_command(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    let Some(relay) = state.origin_hls else {
+    let Some(relay) = state.origin_relay_for(&token) else {
         return origin_hls_error(OriginError::NotFound);
     };
     let params = match command_params(query.as_deref()) {
@@ -141,7 +141,7 @@ pub(super) async fn origin_history_resource(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    let Some(relay) = state.origin_hls else {
+    let Some(relay) = state.origin_relay_for(&token) else {
         return origin_hls_error(OriginError::NotFound);
     };
     let Some(generation) = unsigned(&generation) else {

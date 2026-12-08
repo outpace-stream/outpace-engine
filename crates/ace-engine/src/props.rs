@@ -15,6 +15,7 @@
 pub mod api;
 pub mod layers;
 pub mod report;
+pub mod store;
 
 use crate::config::Config;
 use std::borrow::Cow;
@@ -1245,7 +1246,7 @@ pub fn annotate_env_error(error: Box<dyn std::error::Error>) -> Box<dyn std::err
 }
 
 /// [`annotate_env_error`] over a message; `None` when there is nothing to annotate.
-fn annotate_message(message: &str) -> Option<String> {
+pub(crate) fn annotate_message(message: &str) -> Option<String> {
     const PREFIX: &str = "OUTPACE_";
     let mut out = String::with_capacity(message.len() + 64);
     let mut rest = message;

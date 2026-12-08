@@ -1,7 +1,8 @@
 //! `GET /engine`: a JSON summary of this engine for dashboards and monitoring.
 //!
-//! The static part (build, enabled features, read-only config summary) is built once from the
-//! resolved [`Config`] when the router is assembled. Each request adds only cheap live values:
+//! The static part (build, enabled features, read-only config summary) is built from the
+//! resolved [`Config`] when the router is assembled and, with a property store, rebuilt from
+//! its effective configuration after each committed revision. Each request adds only cheap live values:
 //! uptime, allocator counters, session counts, admission occupancy, the `network` object
 //! (inbound listener, port mapping, DHT), which reads atomics and `watch` snapshots the
 //! network tasks already publish, and the `traffic` totals (#745), which sample each running
@@ -81,6 +82,33 @@ impl EngineSummary {
     /// runtime decide whether to mount or start that feature. `networks` is the registered
     /// provider list, the same one `/networks` reports.
     pub fn from_config(config: &Config, networks: Vec<String>) -> Self {
+        let (features, summary) = static_parts(config);
+        Self {
+            networks,
+            features,
+            config: summary,
+            network: NetworkHandles {
+                private: config.peer_policy.is_private(),
+                port_map_backend: config.port_map_backend.to_string(),
+                ..NetworkHandles::default()
+            },
+        }
+    }
+
+    /// Attach the runtime's live network handles. Without them every subsystem reports
+    /// disabled.
+    pub fn with_network(
+        mut self,
+        configure: impl FnOnce(NetworkHandles) -> NetworkHandles,
+    ) -> Self {
+        self.network = configure(std::mem::take(&mut self.network));
+        self
+    }
+}
+
+/// The `features` and `config` objects of `config`.
+fn static_parts(config: &Config) -> (Value, Value) {
+    {
         let private = config.peer_policy.is_private();
         let compat = config.experimental_ace_compat;
         let audio = config.normalization_config();
@@ -187,43 +215,75 @@ impl EngineSummary {
             "broadcast_profile_count": config.broadcast_options.len(),
             "private_descriptors_set": !config.private_descriptors.is_empty(),
         });
-        Self {
-            networks,
-            features,
-            config: summary,
-            network: NetworkHandles {
-                private,
-                port_map_backend: config.port_map_backend.to_string(),
-                ..NetworkHandles::default()
-            },
-        }
-    }
-
-    /// Attach the runtime's live network handles. Without them every subsystem reports
-    /// disabled.
-    pub fn with_network(
-        mut self,
-        configure: impl FnOnce(NetworkHandles) -> NetworkHandles,
-    ) -> Self {
-        self.network = configure(std::mem::take(&mut self.network));
-        self
+        (features, summary)
     }
 }
+
+/// The `features` and `config` objects, recomputed when the store's revision changes.
+type StaticParts = Arc<(u64, Value, Value)>;
 
 #[derive(Clone)]
 struct SummaryState {
     summary: Arc<EngineSummary>,
     manager: Arc<StreamManager>,
     started: Instant,
+    properties: Option<Arc<crate::props::store::PropertyStore>>,
+    parts: Arc<std::sync::RwLock<Option<StaticParts>>>,
+}
+
+impl SummaryState {
+    /// `features`, `config` and `properties` for the store's current revision (the startup
+    /// ones without a store), all from one committed state.
+    fn parts(&self) -> (Value, Value, Value) {
+        let Some(store) = &self.properties else {
+            return (
+                self.summary.features.clone(),
+                self.summary.config.clone(),
+                crate::props::api::engine_json(None),
+            );
+        };
+        let current = store.current();
+        let cached = self
+            .parts
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let parts = match cached {
+            Some(parts) if parts.0 == current.revision => parts,
+            _ => {
+                let (features, config) = static_parts(&current.effective);
+                let parts = Arc::new((current.revision, features, config));
+                *self
+                    .parts
+                    .write()
+                    .unwrap_or_else(|poison| poison.into_inner()) = Some(parts.clone());
+                parts
+            }
+        };
+        let properties = crate::props::api::engine_json(Some(&current.snapshot));
+        (parts.1.clone(), parts.2.clone(), properties)
+    }
 }
 
 /// Add `GET /engine` to `app`. Mount it before `metrics::instrument` (so its requests are
 /// counted) and before the host guard layer (so it sits behind it like every other route).
 pub fn mount(app: Router, summary: EngineSummary, manager: Arc<StreamManager>) -> Router {
+    mount_with_properties(app, summary, manager, None)
+}
+
+/// [`mount`], with `features`, `config` and `properties` following the property store.
+pub fn mount_with_properties(
+    app: Router,
+    summary: EngineSummary,
+    manager: Arc<StreamManager>,
+    properties: Option<Arc<crate::props::store::PropertyStore>>,
+) -> Router {
     let state = SummaryState {
         summary: Arc::new(summary),
         manager,
         started: Instant::now(),
+        properties,
+        parts: Arc::default(),
     };
     app.route("/engine", get(engine).with_state(state))
 }
@@ -234,6 +294,7 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
     let viewers: u64 = sessions.iter().map(|(_, _, viewers, _)| *viewers).sum();
     let traffic = state.manager.traffic().await;
     let summary = &state.summary;
+    let (features, config, properties) = state.parts();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "build": build_json(),
@@ -246,11 +307,11 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
             "occupied_sessions": occupied,
             "max_sessions": max,
         },
-        "features": summary.features,
-        "config": summary.config,
+        "features": features,
+        "config": config,
         "network": network_json(&summary.network),
         "traffic": traffic.to_json(),
-        "properties": crate::props::api::engine_json(),
+        "properties": properties,
     }))
 }
 

@@ -193,7 +193,9 @@ pub struct AceSessionStore {
     capacity: usize,
     warm_poll_idle: Duration,
     hls_idle: Duration,
-    direct_ts_startup_timeout: Option<Duration>,
+    /// `compat.ts_startup_timeout_ms` in nanoseconds; zero is off. Read once per direct TS
+    /// request, so a change reaches every later request.
+    direct_ts_startup_timeout: AtomicU64,
     /// A single weak-reference reaper handles every HLS deadline for this store. Mutations bump
     /// the watch generation so capacity eviction, stop, and revoke cancel its current sleep and
     /// make it recalculate the next live deadline.
@@ -225,20 +227,30 @@ impl AceSessionStore {
             capacity,
             warm_poll_idle: WARM_POLL_IDLE,
             hls_idle: HLS_LEASE_IDLE,
-            direct_ts_startup_timeout: None,
+            direct_ts_startup_timeout: AtomicU64::new(0),
             hls_reaper_signal,
             hls_reaper_started: AtomicBool::new(false),
             hls_reaper_workers: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    pub(crate) fn with_direct_ts_startup_timeout(mut self, timeout: Duration) -> Self {
-        self.direct_ts_startup_timeout = (!timeout.is_zero()).then_some(timeout);
+    pub(crate) fn with_direct_ts_startup_timeout(self, timeout: Duration) -> Self {
+        self.set_direct_ts_startup_timeout(timeout);
         self
     }
 
-    pub(super) fn direct_ts_startup_timeout(&self) -> Option<Duration> {
+    /// Change the first-media deadline of later direct TS requests; zero turns it off.
+    pub(crate) fn set_direct_ts_startup_timeout(&self, timeout: Duration) {
+        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         self.direct_ts_startup_timeout
+            .store(nanos, Ordering::Relaxed);
+    }
+
+    pub(crate) fn direct_ts_startup_timeout(&self) -> Option<Duration> {
+        match self.direct_ts_startup_timeout.load(Ordering::Relaxed) {
+            0 => None,
+            nanos => Some(Duration::from_nanos(nanos)),
+        }
     }
 
     #[cfg(test)]
@@ -731,6 +743,16 @@ impl AceSessionStore {
         drop(leases);
         drop(previous);
         Some(counter)
+    }
+
+    /// Whether lease `token` was already admitted as HLS-as-TS ([`Self::serve_origin`]).
+    pub(super) fn serves_origin_ts(&self, playback_id: &str, token: &str) -> bool {
+        self.leases
+            .lock()
+            .unwrap()
+            .get(token)
+            .filter(|lease| lease.playback_id == playback_id)
+            .is_some_and(|lease| matches!(lease.warm, WarmState::Origin(Some(_))))
     }
 
     /// Playback opened with its own subscription: release the warm hold, if any.

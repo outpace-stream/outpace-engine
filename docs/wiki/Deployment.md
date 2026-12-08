@@ -10,12 +10,17 @@ The HTTP API has **no authentication**, and some of its routes change state:
 - stopping streams;
 - creating and deleting broadcasts;
 - attaching pull sources;
-- starting and stopping support sources.
+- starting and stopping support sources;
+- (edge) changing settings with `PATCH /properties`: anyone who can reach the API can, for
+  example, turn off the `Host` check, lift the session cap or switch routes on and off, and
+  probe whether local files exist. Other changes are stored but not applied in this version.
+  See the warning on [Properties](Properties#changing-properties-over-http).
 
 So:
 
 - Keep `OUTPACE_BIND` on `127.0.0.1` (the default for the binary). With Docker, publish
-  `127.0.0.1:6878:6878`.
+  `127.0.0.1:6878:6878`: the image listens on all interfaces inside the container, so whoever
+  can reach a published port can also reconfigure the engine.
 - To serve players on your LAN, either bind to the LAN address and firewall the port to trusted
   clients, or put an authenticating reverse proxy in front.
 - Treat RTMP (`1935`) and SRT the same way. Anyone who can reach RTMP can publish to any

@@ -561,8 +561,11 @@ outpace play key:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde
 
 ## AceStream-compatible API
 
-It is on by default. Turn it off with `OUTPACE_ACE_COMPAT=0` and restart. With it off, every
-route below returns `404`.
+It is on by default. Turn it off with `OUTPACE_ACE_COMPAT=0` and restart (from edge,
+`PATCH /properties` with `compat.enabled` switches it without a restart; see
+[Properties](Properties#changing-properties-over-http)). With it off, `/ace/getstream`,
+`/ace/manifest.m3u8`, `/server/api` and `/webui/api/service` return `404`, so no session can start. A session
+started before it was turned off over `PATCH` keeps playing.
 
 ### Direct playback
 

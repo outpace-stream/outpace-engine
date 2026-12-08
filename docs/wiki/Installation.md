@@ -335,7 +335,10 @@ What the image sets up:
   override them. The image reads its config file from the data volume,
   `/var/lib/outpace/outpace.toml` (`OUTPACE_CONFIG`). Release images up to v1.5.1 set the three
   as `OUTPACE_*` variables instead.
-- It exposes `6878/tcp` (HTTP), `1935/tcp` (RTMP ingest) and `8621/tcp` (peers).
+- It exposes `6878/tcp` (HTTP), `1935/tcp` (RTMP ingest) and `8621/tcp` (peers). The HTTP
+  API has no authentication, and (edge) it can change every setting
+  ([Properties](Properties#changing-properties-over-http)): publish it as
+  `127.0.0.1:6878:6878` unless every host that can reach the port is trusted.
 
 ```bash
 docker run -d --name outpace --restart unless-stopped \

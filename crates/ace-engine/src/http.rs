@@ -48,6 +48,7 @@ mod broadcast_source;
 mod cast;
 mod compat;
 pub mod events;
+pub mod guards;
 mod hls_as_ts;
 pub mod host_guard;
 pub mod media_cors;
@@ -189,6 +190,39 @@ pub struct AppState {
     pub broadcasts: Option<BroadcastState>,
 }
 
+impl AppState {
+    /// The origin-HLS relay for a new resolution: `None` while `stream.origin_hls.managed` is
+    /// off.
+    pub(crate) fn origin_relay_for_new(&self) -> Option<&Arc<crate::origin_hls::OriginHls>> {
+        self.origin_hls.as_ref().filter(|relay| relay.accepting())
+    }
+
+    /// The relay serving `token`: while managed relaying is off, only for a lease it admitted
+    /// before, so turning it off never cuts a running playback.
+    pub(crate) fn origin_relay_for(
+        &self,
+        token: &str,
+    ) -> Option<Arc<crate::origin_hls::OriginHls>> {
+        self.origin_hls
+            .clone()
+            .filter(|relay| relay.accepting() || relay.knows(token))
+    }
+
+    /// HLS-as-TS for a new request: `None` while `stream.origin_hls.as_ts` is off.
+    pub(crate) fn hls_as_ts_for_new(&self) -> Option<&Arc<crate::hls_as_ts::HlsAsTs>> {
+        self.hls_as_ts
+            .as_ref()
+            .filter(|service| service.accepting())
+    }
+
+    /// HLS-as-TS for the lease `token`: while it is off, only for a lease minted before.
+    pub(crate) fn hls_as_ts_for(&self, token: &str) -> Option<&Arc<crate::hls_as_ts::HlsAsTs>> {
+        self.hls_as_ts
+            .as_ref()
+            .filter(|service| service.accepting() || service.status(token).is_some())
+    }
+}
+
 /// State `PUT /broadcast/{name}` needs: where minted broadcasts are tracked, the shared
 /// piece-store registry the S1/S2 serve path already reads from, and minting parameters.
 #[derive(Clone)]
@@ -319,7 +353,7 @@ impl BroadcastState {
 /// registration, declared support sources) must not be driven by whatever web page a local
 /// browser happens to open. `PUT`/`DELETE` and JSON bodies need a preflight, which fails because
 /// the server sends no CORS headers.
-pub(super) fn cross_site(headers: &HeaderMap) -> bool {
+pub(crate) fn cross_site(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return false;
     };
@@ -398,7 +432,23 @@ pub fn router_with_services(
     support_service: Option<Arc<crate::support::SupportService>>,
     cast: Option<Arc<crate::cast::CastService>>,
 ) -> Router {
-    let compat = state.experimental_ace_compat;
+    router_with_gates(state, support_service, cast, false)
+}
+
+/// [`router_with_services`] for live route gates. With `gated`, the compat, search and cast
+/// routes are registered whenever their service exists, and [`guards::GuardedApp`], which must
+/// then serve the router, answers an empty `404` for them while their gate in
+/// [`guards::HttpGuards`] is closed, so a `PATCH /properties` opens or closes them for the
+/// next request. The compat gate covers only the routes that start playback and the service
+/// API: lease routes stay reachable and validate their token, so closing it cuts no viewer.
+/// Without it, a route is registered only when `state` enables it.
+pub fn router_with_gates(
+    state: AppState,
+    support_service: Option<Arc<crate::support::SupportService>>,
+    cast: Option<Arc<crate::cast::CastService>>,
+    gated: bool,
+) -> Router {
+    let compat = gated || state.experimental_ace_compat;
     let hls_as_ts = state.hls_as_ts.is_some();
     let mut router = Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -446,7 +496,7 @@ pub fn router_with_services(
         .route("/broadcast/{name}/key-name", get(broadcast_key_name))
         .route("/broadcast/{name}/peers", get(broadcast_peers));
     if compat {
-        router = router
+        let mut routes = Router::new()
             .route("/ace/getstream", get(ace_getstream))
             .route("/ace/r/{id}/{token}", get(ace_playback))
             .route("/ace/manifest.m3u8", get(ace_manifest))
@@ -464,12 +514,15 @@ pub fn router_with_services(
             .route("/ace/cmd/{id}/{token}", get(ace_command))
             .route("/server/api", get(server_api))
             .route("/webui/api/service", get(server_api));
-        // Registered only when enabled, so a disabled daemon answers exactly as before.
+        // Registered only when the service exists, so a disabled daemon answers exactly as
+        // before. While `stream.origin_hls.as_ts` is off, the handlers serve only leases minted
+        // before.
         if hls_as_ts {
-            router = router
+            routes = routes
                 .route("/ace/hlsts/{token}", get(hls_ts_playback))
                 .route("/ace/hlsts/{token}/{action}", get(hls_ts_control));
         }
+        router = router.merge(routes);
     }
     if state.search.is_some() && !state.peer_policy.is_private() {
         router = router.route("/search", get(search::search));

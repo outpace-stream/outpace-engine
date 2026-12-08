@@ -8,22 +8,32 @@ use std::sync::{
 
 pub(crate) struct Admission {
     occupied: AtomicUsize,
-    max: Option<usize>,
+    /// The cap; zero is unlimited. `engine.max_sessions` changes it at runtime: a lower cap
+    /// refuses only new sessions, never ones already admitted.
+    max: AtomicUsize,
 }
 impl Admission {
     pub(crate) fn new(max: usize) -> Arc<Self> {
         Arc::new(Self {
             occupied: AtomicUsize::new(0),
-            max: (max != 0).then_some(max),
+            max: AtomicUsize::new(max),
         })
     }
+    fn max(&self) -> Option<usize> {
+        Some(self.max.load(Ordering::Relaxed)).filter(|max| *max != 0)
+    }
+    /// Change the cap; zero is unlimited.
+    pub(crate) fn set_max(&self, max: usize) {
+        self.max.store(max, Ordering::Relaxed);
+    }
     pub(crate) fn snapshot(&self) -> (usize, Option<usize>) {
-        (self.occupied.load(Ordering::Acquire), self.max)
+        (self.occupied.load(Ordering::Acquire), self.max())
     }
     pub(crate) fn reserve(self: &Arc<Self>) -> Result<Reservation, ProviderError> {
+        let max = self.max();
         self.occupied
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                if self.max.is_some_and(|max| n >= max) {
+                if max.is_some_and(|max| n >= max) {
                     None
                 } else {
                     n.checked_add(1)
@@ -33,7 +43,7 @@ impl Admission {
                 crate::alog!(
                     "[manager] session capacity reached: occupied={} max={}",
                     occupied,
-                    self.max.unwrap_or(usize::MAX)
+                    max.unwrap_or(usize::MAX)
                 );
                 ProviderError::CapacityExhausted
             })?;

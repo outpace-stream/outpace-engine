@@ -76,7 +76,7 @@ None of these start a stream. Use them for monitoring, never a playback URL.
 | `GET /healthz` | `ok` while the HTTP server runs. Liveness only: it doesn't prove peers or media. | all |
 | `GET /engine` | Version, build, uptime, memory, session occupancy, enabled features, a read-only config summary, live network state (inbound listener, port mapping, DHT) and traffic totals by kind as JSON. See [Engine summary](#engine-summary). Not in 1.5.1 and earlier. | all |
 | `GET /networks` | Provider networks, normally `{"networks":["ace"]}`. | all |
-| `GET /properties` | Every [property](Properties#reading-properties-over-http): its value and where it comes from, optionally with metadata and every layer. Secrets show only whether they are set. Also `GET /properties/<path>` and `GET /properties/defaults`. | edge |
+| `GET /properties` | Every [property](Properties#reading-properties-over-http): its value and where it comes from, optionally with metadata and every layer. Secrets show only whether they are set. Also `GET /properties/<path>` and `GET /properties/defaults`. `PATCH /properties` [changes them](Properties#changing-properties-over-http). | edge |
 | `GET /streams` | Active streams with their viewer count and metadata. | all |
 | `GET /streams/ace/<id>/status` | One stream: start `phase` and `error`, peers, bitrate, server buffer, upload, recovery counters, session occupancy, where the descriptor came from (`resolution`, see [Playing Streams](Playing-Streams)), and `network_path` (`direct` or `proxy`, see [Outbound Proxy](Outbound-Proxy#checking-which-path-is-in-use)). While starting, or shortly after a failed start, only `phase`, `error`, `clients`, `client_list`, `peers` and `network_path`. `404` when neither running nor recently started. | all |
 | `GET /events` | Live event feed (Server-Sent Events): engine totals and the stream list every second, status and peers of streams you name, and events such as stream started, stopped, stalled and peer joined. See [Event Feed](Event-Feed). | edge |
@@ -86,7 +86,7 @@ None of these start a stream. Use them for monitoring, never a playback URL.
 | `GET /support` | Support-source states. | all |
 | `GET /network-policy` | Public or private peer mode and allowlist size. The `proxy` object (from 1.2.0) shows the [outbound proxy](Outbound-Proxy) mode and current path. | all |
 | `GET /debug/memstats` | Allocator counters (live heap, resident) on 64-bit Linux and macOS builds. | all |
-| `GET /metrics` | Prometheus text metrics. Only when `OUTPACE_METRICS=1`, otherwise `404`. | all |
+| `GET /metrics` | Prometheus text metrics. Only when `OUTPACE_METRICS=1` (or, from edge, `diagnostics.metrics.enabled` set with `PATCH /properties`), otherwise `404`. | all |
 | `GET /server/api?method=get_status` | `dl` or `idle`, plus `active_sessions`, `occupied_sessions` and `max_sessions`. Needs compat on. | all |
 | `GET /server/api?method=get_version` | Outpace version. Needs compat on. | all |
 
@@ -96,7 +96,8 @@ The provided Compose file health-checks `/healthz` every 10 seconds.
 
 `GET /engine` returns one JSON object describing the running engine, for dashboards and
 monitoring that would rather not parse Prometheus text. It is always on, needs no setting, starts
-nothing and is cheap: the build, features and config parts are computed once at startup, and each
+nothing and is cheap: the build, features and config parts are computed at startup (and again
+after a [property change](Properties#changing-properties-over-http) that took effect), and each
 request only reads uptime, allocator counters, session counts, the network state the listener,
 port-mapping and DHT tasks already keep, and the byte counters of each running stream and
 broadcast for the traffic totals. Like every route it sits behind
@@ -184,7 +185,7 @@ The counters above are examples; the config values are the defaults.
 | `network.port_mapping` | `{"enabled": false, "state": "disabled"}` unless UPnP or NAT-PMP mapping runs. Otherwise the configured `backend`, the `state`, the `protocol` in use, `external_ip`, `external_port`, `lease_seconds`, `last_refresh_unix`, `expires_unix` and `last_error`. See [NAT and Port Mapping](NAT-and-Port-Mapping#checking-the-mapping-from-the-api). |
 | `traffic` | Media moved since the engine started, split by kind (see [Traffic totals](#traffic-totals)). |
 | `network.dht` | Mainline DHT activity: `enabled`, `disabled_reason` (`private` or `proxy`), `cached_nodes`, `bootstrap`, `lookups_started`, `lookups_in_flight` and the Unix times of the last answer (`last_response_unix`) and of the last answer that carried peers or a key-name record (`last_success_unix`), `null` until one arrives. See [NAT and Port Mapping](NAT-and-Port-Mapping#dht-state). |
-| `properties` | (edge) The properties `revision` and the `pending` lists of [properties](Properties#reading-properties-over-http) waiting for a reload or restart. Always `{"revision": 0, "pending": {"reload": [], "restart": []}}` until properties can change while the engine runs. |
+| `properties` | (edge) The properties `revision` and the `pending` lists of [properties](Properties#reading-properties-over-http) waiting for a reload or restart. `{"revision": 0, "pending": {"reload": [], "restart": []}}` until the first `PATCH /properties`. |
 
 #### Traffic totals
 

@@ -18,6 +18,8 @@ pub const DEFAULT_CACHE_ENTRIES: usize = 1024;
 pub const MAX_CACHE_ENTRIES: usize = 16_384;
 /// Most tokens the relay accepts.
 pub const MAX_TOKENS: usize = 1024;
+/// The most a tokens or key file is read: room for every token, with comments.
+const SECRET_FILE_LIMIT: u64 = 1024 * 1024;
 
 /// Relay mode: `outpace serve` also answers the open resolver API `/v1` on its own listener.
 /// Off unless `OUTPACE_RESOLVER_BIND` is set.
@@ -134,7 +136,7 @@ impl RelaySettings {
     pub fn from_env() -> Result<Option<Self>, String> {
         Self::parse_with(
             &|name| ace_swarm::config_env::var_os(name),
-            &|path| std::fs::read_to_string(path).ok(),
+            &|path| crate::resolvers::read_secret_file(path, SECRET_FILE_LIMIT),
             &file_mode,
         )
     }
