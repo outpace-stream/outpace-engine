@@ -11,15 +11,18 @@ Columns:
 - **Property**: the dotted name used in the [config file](Properties#the-config-file), `--set`
   and the [HTTP API](Properties#changing-properties-over-http).
 - **Variable**: the `OUTPACE_*` environment variable that sets it, with any deprecated alias.
-- **Type** and **Default**: the value type (with its unit) and the built-in default. Secrets
-  never show a value.
+- **Type** and **Default**: the value type (with its unit) and the built-in default. Secrets show
+  their built-in default too (usually empty, such as `[]` or `{}`); a configured secret value
+  never appears here, and the HTTP API redacts secret defaults as well.
 - **Applies**: how a change applies in this version. `now` means a `PATCH /properties` change
   takes effect when the request returns, unless it is held: behind a pending change it depends
   on, or by the running configuration itself (an embedded engine in private peer mode holds
   `compat.search.enabled`). The `PATCH` response and `pending` say what actually happened; see
   [Pending changes](Properties#pending-changes). `restart` means the change is kept as
-  pending and the engine uses it from the next start, if it was saved or is set in the config
-  file, the environment or `--set`. `GET /properties?meta=true` and `outpace config schema`
+  pending until the next start. A restart uses only the config file, the environment and
+  `--set`, so the change survives it only when it was saved to the config file and no
+  environment variable or `--set` overrides it (a saved `http.bind` stays overridden while
+  `OUTPACE_BIND` is set). `GET /properties?meta=true` and `outpace config schema`
   report the same value as `applies`.
 - **Planned apply**: the registry's apply class, which says how later versions will apply a
   change: `live` (with what it affects), `reload` (with the part of the engine restarted) or

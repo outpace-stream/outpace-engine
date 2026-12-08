@@ -252,12 +252,15 @@ Query parameters:
   `values` of an enum or the `items` of a list), `unit`, `default`, `env` and any deprecated
   `aliases`, `apply` (the planned class: `live`, `reload` or `restart`) with its `effect` or
   `reload_unit`, `applies` (what a change does in this version: `now` if it
-  [takes effect at once](#what-takes-effect-at-once), `restart` if it stays
-  [pending](#pending-changes) until the next start), `secret`, `local_access`, `api_writable`
-  and `doc`. `outpace config schema` carries the same information except `api_writable` (every
-  property is writable), in its own JSON layout (for example, enum values and list items are
-  part of its `type`), and it shows secret defaults, which HTTP metadata redacts; the [Property Reference](Property-Reference) is a summary (type,
-  default, `applies`, planned apply, the `secret` and `local-access` flags and the description).
+  [takes effect at once](#what-takes-effect-at-once) unless it is
+  [held](#pending-changes), `restart` if it stays pending until the next start), `secret`, `local_access`, `api_writable`
+  and `doc`. `outpace config schema` describes the same properties as a host-independent
+  reference, so its output differs in places. Among the differences: it has no `api_writable`
+  (every property is writable), it uses its own JSON layout (enum values and list items are part
+  of `type`), it shows secret defaults, which HTTP metadata redacts, and it describes a default
+  worked out at startup (such as `engine.data_dir`) where HTTP metadata gives this host's value.
+  The [Property Reference](Property-Reference) is a summary of the schema (type, default,
+  `applies`, planned apply, the `secret` and `local-access` flags and the description).
 - `layers=true`: add `layers`, every layer that sets the property, lowest first, so the last one
   is the layer `source` names (an `api` value is last). A file value has its `line`. When both a variable and its
   deprecated alias are set, the alias comes first because the variable wins. This answers "why is my file setting ignored": a later layer shadows it.
