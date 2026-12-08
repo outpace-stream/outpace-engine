@@ -157,7 +157,7 @@ outpace config show                     # every property, its value and where it
 outpace config show --prefix stream.hls # only the properties under stream.hls
 outpace config show --layers            # also every layer that sets each property
 outpace config check                    # validate as serve would, then exit 0 or 1
-outpace config schema --format markdown # the full property list
+outpace config schema --format markdown # the full property list (see Property-Reference)
 ```
 
 `outpace config show` prints TOML, with the source as a comment. Every value it prints from the
@@ -250,9 +250,17 @@ Query parameters:
   `/properties/defaults`.
 - `meta=true`: add each property's registry entry under `meta`: `type` (with the allowed
   `values` of an enum or the `items` of a list), `unit`, `default`, `env` and any deprecated
-  `aliases`, `apply` (`live`, `reload` or `restart`) with its `effect` or `reload_unit`,
-  `secret`, `local_access`, `api_writable` and `doc`. The same data as
-  `outpace config schema`.
+  `aliases`, `apply` (the planned class: `live`, `reload` or `restart`) with its `effect` or
+  `reload_unit`, `applies` (what a change does in this version: `now` if it
+  [takes effect at once](#what-takes-effect-at-once) unless it is
+  [held](#pending-changes), `restart` if it stays pending until the next start), `secret`, `local_access`, `api_writable`
+  and `doc`. `outpace config schema` describes the same properties as a host-independent
+  reference, so its output differs in places. Among the differences: it has no `api_writable`
+  (every property is writable), it uses its own JSON layout (enum values and list items are part
+  of `type`), it shows secret defaults, which HTTP metadata redacts, and it describes a default
+  worked out at startup (such as `engine.data_dir`) where HTTP metadata gives this host's value.
+  The [Property Reference](Property-Reference) is a summary of the schema (type, default,
+  `applies`, planned apply, the `secret` and `local-access` flags and the description).
 - `layers=true`: add `layers`, every layer that sets the property, lowest first, so the last one
   is the layer `source` names (an `api` value is last). A file value has its `line`. When both a variable and its
   deprecated alias are set, the alias comes first because the variable wins. This answers "why is my file setting ignored": a later layer shadows it.
@@ -356,7 +364,8 @@ and changes nothing; a secret is never reported as unchanged.
 
 ### What takes effect at once
 
-These properties apply as soon as `PATCH` returns:
+These properties apply as soon as `PATCH` returns. They are the ones with `"applies": "now"` in
+`GET /properties?meta=true` and `now` in the [Property Reference](Property-Reference):
 
 | Property | Effect |
 | --- | --- |
@@ -372,10 +381,10 @@ These properties apply as soon as `PATCH` returns:
 
 ### Pending changes
 
-Every other property is accepted and kept, and the running engine goes on with its current
-value until the next start. The response lists it under `pending` with `"needs": "restart"`
-and the property's `apply` class from the registry (`live`, `reload` or `restart`), which says
-how later versions will apply it. In `GET /properties` the property has the same `pending`
+Every other property (`"applies": "restart"`) is accepted and kept, and the running engine goes
+on with its current value until the next start. The response lists it under `pending` with
+`"needs": "restart"` and the property's planned `apply` class from the registry (`live`,
+`reload` or `restart`), which says how later versions will apply it, not how this one does. In `GET /properties` the property has the same `pending`
 object plus `effective`, the value the engine runs now (`null`, with `effective_set`, for a
 secret).
 
@@ -387,6 +396,13 @@ the held change needs several of them at once, `blocked_by` lists every other pe
 property. When several changes from the table can't all apply together, they're tried one at
 a time in the order of the table, and each one that still works is kept. So a change can be
 held because of one listed above it, even though it would work on its own.
+
+A change from the table can also be held when no other property is pending, because the running
+configuration itself rules it out: an embedder's private peer mode holds `compat.search.enabled`.
+Such an entry usually has no `blocked_by`, since there is no pending property to name.
+`blocked_by` is worked out from the configured values, not from an embedder's private
+configuration, so in that case it can also name another pending property that is not the
+actual cause.
 
 A pending entry for a property whose `apply` class is `reload` also has `unit`, the part of
 the engine a later version will reload for it.
@@ -545,8 +561,9 @@ removed ...; <n> shadowed by env or --set)`, naming properties, never values.
 
 ## Property names
 
-`outpace config schema` lists every property with its variable, type, unit, default and flags,
-as JSON (the default) or as a Markdown table. Each variable on the
+`outpace config schema` lists every property with its variable, type, unit, default, `applies`,
+planned `apply` class and flags, as JSON (the default) or as a Markdown table. The
+[Property Reference](Property-Reference) page is that table. Each variable on the
 [Environment Variables](Environment-Variables) page has a property; the scopes are:
 
 | Scope | What it covers |
@@ -571,6 +588,7 @@ as JSON (the default) or as a Markdown table. Each variable on the
 
 - [Configuration](Configuration)
 - [Environment Variables](Environment-Variables)
+- [Property Reference](Property-Reference)
 - [Command Line](Command-Line)
 - [Installation](Installation#container-image)
 - [Deployment](Deployment)

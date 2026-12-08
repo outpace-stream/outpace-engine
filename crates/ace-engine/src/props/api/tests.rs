@@ -188,7 +188,8 @@ async fn meta_reports_registry_metadata() {
         json!({
             "type": "uint", "unit": "segments", "default": 8,
             "env": "OUTPACE_HLS_WINDOW_SEGMENTS", "apply": "live",
-            "effect": "new_hls_packagers", "secret": false, "local_access": false,
+            "effect": "new_hls_packagers", "applies": "restart", "secret": false,
+            "local_access": false,
             "api_writable": true, "doc": "Segments kept in the live playlist.",
         })
     );
@@ -196,6 +197,7 @@ async fn meta_reports_registry_metadata() {
     assert_eq!(host_check["type"], "enum");
     assert_eq!(host_check["values"], json!(["default", "strict"]));
     assert_eq!(host_check["effect"], "now");
+    assert_eq!(host_check["applies"], "now");
     let bind = &properties["http.bind"]["meta"];
     assert_eq!(
         (bind["apply"].clone(), bind["reload_unit"].clone()),

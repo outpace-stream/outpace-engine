@@ -227,7 +227,7 @@ outpace config schema --format markdown
 | `show --prefix PATH` | Only properties at or under `PATH`, on dotted-segment boundaries. Repeat it for several. An unknown prefix is an error. |
 | `show --layers` | Under each property, list its built-in default and every layer that sets it, with the config file's line number. |
 | `check` | Read the defaults file, the config file, the environment and `--set`, and validate them together exactly as `serve` would. Exits `0` and prints `outpace config: valid (...)`, or exits `1` with the error. It doesn't check what only happens at startup, such as whether a port is free or the disk cache directory is usable. |
-| `schema` | Print the property registry: path, variable, type, unit, default, how a change applies, and the `secret` and `local_access` flags. |
+| `schema` | Print the property registry: path, variable, type, unit, default, `applies` (how a change over HTTP applies in this version: `now` or `restart`), the planned `apply` class (`live`, `reload` or `restart`), and the `secret` and `local_access` flags. The [Property Reference](Property-Reference) is its Markdown output. |
 | `schema --format json\|markdown` | JSON (the default) or a Markdown table. `schema` reads no config file. |
 
 

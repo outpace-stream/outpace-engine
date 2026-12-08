@@ -192,6 +192,7 @@ pub fn schema_json() -> String {
                     Apply::Reload(_) => "reload",
                     Apply::Restart => "restart",
                 },
+                "applies": super::store::applies(prop),
                 "secret": prop.flags.secret(),
                 "local_access": prop.flags.local_access(),
                 "doc": prop.doc,
@@ -230,7 +231,7 @@ pub fn schema_json() -> String {
 /// `outpace config schema --format markdown`: the registry as a Markdown table.
 pub fn schema_markdown() -> String {
     let mut out = String::from(
-        "| Property | Variable | Type | Default | Apply | Flags | Description |\n| --- | --- | --- | --- | --- | --- | --- |\n",
+        "| Property | Variable | Type | Default | Applies | Planned apply | Flags | Description |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n",
     );
     for prop in PROPS {
         let mut ty = type_name(prop.ty);
@@ -254,9 +255,11 @@ pub fn schema_markdown() -> String {
         .collect();
         let _ = writeln!(
             out,
-            "| `{}` | {env} | {} | {default} | {} | {} | {} |",
+            // A code span, so `list<string>` shows as text instead of being read as an HTML tag.
+            "| `{}` | {env} | `{}` | {default} | {} | {} | {} | {} |",
             prop.path,
             ty.replace('|', "\\|"),
+            super::store::applies(prop),
             apply_name(prop.apply),
             flags.join(", "),
             prop.doc.replace('|', "\\|"),
