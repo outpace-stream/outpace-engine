@@ -256,7 +256,7 @@ Query parameters:
   [pending](#pending-changes) until the next start), `secret`, `local_access`, `api_writable`
   and `doc`. `outpace config schema` carries the same information except `api_writable` (every
   property is writable), in its own JSON layout (for example, enum values and list items are
-  part of its `type`); the [Property Reference](Property-Reference) is a summary (type,
+  part of its `type`), and it shows secret defaults, which HTTP metadata redacts; the [Property Reference](Property-Reference) is a summary (type,
   default, `applies`, planned apply, the `secret` and `local-access` flags and the description).
 - `layers=true`: add `layers`, every layer that sets the property, lowest first, so the last one
   is the layer `source` names (an `api` value is last). A file value has its `line`. When both a variable and its
