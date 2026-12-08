@@ -271,11 +271,11 @@ See [HLS Output](HLS-Output) for how these interact.
 
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
-| `OUTPACE_HLS_SEGMENT_DURATION_MS`<br>`stream.hls.segment_duration_ms` | `5000` | ms, at least 1 | all | Target segment length. Segments cut on the next keyframe after this time. |
+| `OUTPACE_HLS_SEGMENT_DURATION_MS`<br>`stream.hls.segment_duration_ms` | `5000` | ms, at least 1 | all | Target segment length. The packet ceiling can trigger an earlier keyframe cut. |
 | `OUTPACE_HLS_WINDOW_SEGMENTS`<br>`stream.hls.window_segments` | `8` | at least 1 | all | Segments kept in the live playlist. |
 | `OUTPACE_HLS_STARTUP_SEGMENTS`<br>`stream.hls.startup_segments` | `6` | 0 to the window size (`0` acts as `1`) | all | Completed segments needed before the first playlist is returned. Lower it for faster HLS starts. |
 | `OUTPACE_HLS_STARTUP_TIMEOUT_MS`<br>`stream.hls.startup_timeout_ms` | `45000` | ms, at least the segment duration | all | How long a playlist request waits for startup before returning `503`. Also the startup deadline for audio normalisation. |
-| `OUTPACE_HLS_SEGMENT_PACKETS`<br>`stream.hls.segment_packets` | `65536` (about 12.3 MB) | at least 3 | all | Memory safety ceiling per segment, in 188-byte packets. Also the cut size for streams without usable timing. Raise it only for very high bitrates. |
+| `OUTPACE_HLS_SEGMENT_PACKETS`<br>`stream.hls.segment_packets` | `65536` (about 12.3 MB) | at least 3 | all | Memory safety ceiling per segment, in 188-byte packets. See [HLS Output](HLS-Output#how-segments-are-made) for how the ceiling affects cuts. |
 
 ## Audio normalisation
 
