@@ -402,6 +402,54 @@ impl ActivePeers {
         }
     }
 
+    /// Take every piece this peer was asked for. The caller decides which of them
+    /// return to the free set.
+    pub(crate) fn drain_in_flight(&mut self, id: u64) -> Vec<u64> {
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return Vec::new();
+        };
+        if peer.in_flight.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut peer.in_flight).into_iter().collect()
+    }
+
+    pub(crate) fn has_in_flight(&self, id: u64, piece: u64) -> bool {
+        self.peers
+            .get(&id)
+            .is_some_and(|peer| peer.in_flight.contains(&piece))
+    }
+
+    /// Whether any peer still holds an outstanding request for `piece`.
+    pub(crate) fn piece_in_flight(&self, piece: u64) -> bool {
+        self.peers
+            .values()
+            .any(|peer| peer.in_flight.contains(&piece))
+    }
+
+    /// Give `piece` to `id` when that peer is unchoked, covers it, and has a free slot.
+    /// Records the scheduler request. The caller has already decided this peer is the
+    /// only one allowed to fetch it.
+    pub(crate) fn claim(&mut self, id: u64, piece: u64, scheduler: &mut Scheduler) -> bool {
+        if scheduler.is_completed(piece) {
+            return false;
+        }
+        let Some(peer) = self.peers.get_mut(&id) else {
+            return false;
+        };
+        if !peer.unchoked
+            || piece < peer.min_piece
+            || piece > peer.max_piece
+            || peer.in_flight.contains(&piece)
+            || peer.in_flight.len() >= scheduler.max_in_flight
+        {
+            return false;
+        }
+        peer.in_flight.insert(piece);
+        scheduler.hold_request(piece);
+        true
+    }
+
     pub fn remove(&mut self, id: u64) -> Vec<u64> {
         let Some(peer) = self.peers.remove(&id) else {
             return Vec::new();
@@ -669,6 +717,15 @@ impl Scheduler {
         if let Ok(at) = self.completed.binary_search(&piece) {
             self.completed.remove(at);
         }
+    }
+
+    /// Keep `piece` out of the free set without assigning a peer.
+    pub(crate) fn hold_request(&mut self, piece: u64) {
+        self.requested.insert(piece);
+    }
+
+    pub(crate) fn is_completed(&self, piece: u64) -> bool {
+        !self.completed.is_empty() && self.completed.binary_search(&piece).is_ok()
     }
 
     /// Every outstanding request was tied to a peer that dropped. Requeue all pieces so
