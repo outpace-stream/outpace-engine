@@ -16,6 +16,11 @@ path = "src/lib.rs"
 [features]
 default = []
 srt = ["dep:cc", "dep:shlex"]
+# Global allocator, chosen at build time (see main.rs). Enable at most one; with neither, the
+# binary uses Rust's system allocator. Release builds pick one per target through
+# tools/release/allocator-features.sh.
+allocator-jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
+allocator-mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 
 [dependencies]
 ace-log = { path = "../ace-log" }
@@ -57,6 +62,19 @@ roxmltree = "0.21"
 # lockfile already carries for a build-time dependency; new in the binary.
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
+# `allocator-jemalloc` (see main.rs). It does not link on 32-bit musl, MSVC or current Android
+# NDKs; enabling it there is a build error, not a silent fallback. The default
+# `background_threads_runtime_support` feature lets main.rs's exported `malloc_conf` turn the purge
+# thread on where it is supported; do not force the `background_threads` feature, which compiles
+# `background_thread:true` in on every target and makes Apple builds print a startup warning.
+# `tikv-jemalloc-ctl` powers the allocator counters.
+tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
+# `allocator-mimalloc`: mimalloc v3 (the crate's default major). `libmimalloc-sys` is named directly
+# for `mi_process_info`, which the allocator counters read; `extended` exposes it.
+mimalloc = { version = "0.1.52", default-features = false, optional = true }
+libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"], optional = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
 windows-sys = { version = "0.101", features = [
@@ -69,22 +87,10 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_SystemServices",
 ] }
 
-# jemalloc is the default global allocator on 64-bit non-MSVC targets (see main.rs). 32-bit targets
-# (e.g. armv7) are excluded: jemalloc's 64-bit `ffs` helper needs a `__ffsdi2` builtin that fails to
-# link against static 32-bit musl. The default `background_threads_runtime_support` feature lets
-# main.rs's exported `malloc_conf` turn the purge thread on where it is supported; do not force the
-# `background_threads` feature, which compiles `background_thread:true` in on every target and makes
-# Apple builds print a startup warning. `tikv-jemalloc-ctl` powers `/debug/memstats`. Android keeps
-# Bionic's allocator (Scudo, or jemalloc on older releases), which already returns freed pages, and
-# tikv-jemalloc-sys links libgcc there, which current NDKs no longer ship.
-[target.'cfg(all(not(target_env = "msvc"), not(target_os = "android"), target_pointer_width = "64"))'.dependencies]
-tikv-jemallocator = "0.7"
-tikv-jemalloc-ctl = { version = "0.7", features = ["stats"] }
-
 # Unprefixed symbols let jemalloc back plain `malloc` too. tikv-jemalloc-sys refuses them on Apple,
 # Android and DragonFly (allocator-mixing crashes), so main.rs exports `_rjem_malloc_conf` there.
-[target.'cfg(all(not(target_env = "msvc"), target_pointer_width = "64", not(any(target_vendor = "apple", target_os = "android", target_os = "dragonfly"))))'.dependencies]
-tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms"] }
+[target.'cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "dragonfly")))'.dependencies]
+tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

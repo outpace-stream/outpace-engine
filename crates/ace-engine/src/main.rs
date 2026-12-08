@@ -1,31 +1,47 @@
 //! outpace daemon entry point.
 
-// outpace uses jemalloc as its global allocator on 64-bit non-MSVC targets. The default system
-// allocator (glibc) never returns the pages freed after a stream ends to the OS, so RSS climbs to
-// the playback high-water mark and stays there even with zero clients — the "memory leak" symptom
-// that is really allocator retention. jemalloc with a background purge thread and short decay hands
-// freed pages back, so idle RSS falls after teardown. 32-bit targets (e.g. armv7) keep the system
-// allocator: jemalloc's 64-bit `ffs` helper pulls in a `__ffsdi2` builtin that fails to link
-// against static 32-bit musl. Windows/MSVC also keeps the system allocator, and so does Android:
-// Bionic's allocator already returns freed pages, and tikv-jemalloc-sys links libgcc, which
-// current NDKs no longer ship. `/debug/memstats` reads jemalloc's live-heap vs resident counters
-// on the jemalloc path.
-#[cfg(all(
-    not(target_env = "msvc"),
-    not(target_os = "android"),
-    target_pointer_width = "64"
-))]
+// The global allocator is a build-time choice. With neither allocator feature the binary uses
+// Rust's system allocator; release builds pick one per target (see
+// `tools/release/allocator-features.sh`), and `ace_engine::allocator` reports which.
+//
+// `allocator-jemalloc`: glibc's allocator never returns the pages freed after a stream ends to the
+// OS, so RSS climbs to the playback high-water mark and stays there even with zero clients, the
+// "memory leak" symptom that is really allocator retention. jemalloc with a background purge
+// thread and short decay hands freed pages back, so idle RSS falls after teardown. It does not
+// link on 32-bit musl (its 64-bit `ffs` helper needs a `__ffsdi2` builtin), MSVC or current
+// Android NDKs (tikv-jemalloc-sys links libgcc, which they no longer ship).
+//
+// `allocator-mimalloc`: mimalloc v3, which builds on every target Outpace ships. It purges freed
+// memory 1 s after it goes idle by default (`MIMALLOC_PURGE_DELAY`), driven by allocator activity
+// rather than a background thread.
+#[cfg(feature = "allocator-jemalloc")]
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(all(feature = "allocator-mimalloc", not(feature = "allocator-jemalloc")))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(
+    test,
+    feature = "allocator-mimalloc",
+    not(feature = "allocator-jemalloc")
+))]
+mod mimalloc_tests {
+    #[test]
+    fn rust_allocations_come_from_mimalloc() {
+        let block = vec![0u8; 4096];
+        // SAFETY: the query only compares the address against mimalloc's arenas.
+        let owned = unsafe { libmimalloc_sys::mi_is_in_heap_region(block.as_ptr().cast()) };
+        assert!(owned, "the global allocator is not mimalloc");
+        assert_eq!(ace_engine::allocator::NAME, "mimalloc");
+    }
+}
 
 // Purge dirty pages ~1s after they go idle and return muzzy pages immediately. On Linux a
 // background thread does it even while the process is otherwise idle, which is what makes RSS drop
 // back toward the live set after a stream tears down.
-#[cfg(all(
-    not(target_env = "msvc"),
-    not(target_os = "android"),
-    target_pointer_width = "64"
-))]
+#[cfg(feature = "allocator-jemalloc")]
 mod allocator_config {
     // jemalloc excludes Mach-O from its background-thread implementation, so asking for one on
     // Apple only prints `option background_thread currently supports pthread only` at startup.

@@ -207,7 +207,7 @@ jobs:
           build-warnings: ""
 
       - name: Build release binary
-        run: cargo build --locked --release -p ace-engine --bin outpace
+        run: cargo build --locked --release -p ace-engine --bin outpace $(sh tools/release/allocator-features.sh)
 
       - name: Install, probe and uninstall the LaunchAgent
         run: |

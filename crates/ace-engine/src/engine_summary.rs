@@ -416,36 +416,15 @@ fn build_json() -> Value {
     })
 }
 
-#[cfg(all(
-    not(target_env = "msvc"),
-    not(target_os = "android"),
-    target_pointer_width = "64"
-))]
 fn allocator_name() -> &'static str {
-    "jemalloc"
-}
-
-#[cfg(not(all(
-    not(target_env = "msvc"),
-    not(target_os = "android"),
-    target_pointer_width = "64"
-)))]
-fn allocator_name() -> &'static str {
-    "system"
+    crate::allocator::NAME
 }
 
 /// Allocator counters in the `/debug/memstats` shape: a failed read is `null`, not `0`.
 fn memory_json() -> Value {
-    let allocator = allocator_name();
-    let mut memory = json!({ "allocator": allocator });
-    if allocator == "jemalloc" {
-        let stats = crate::metrics::allocator_stats();
-        for kind in ["allocated", "active", "resident", "retained", "mapped"] {
-            memory[kind] = stats
-                .iter()
-                .find(|(name, _)| *name == kind)
-                .map_or(Value::Null, |(_, value)| json!(value));
-        }
+    let mut memory = json!({ "allocator": allocator_name() });
+    for (kind, value) in crate::allocator::counters().values {
+        memory[kind] = json!(value);
     }
     memory
 }

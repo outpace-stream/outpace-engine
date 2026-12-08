@@ -373,40 +373,22 @@ pub(crate) enum RegistrationRefused {
     Broadcast(crate::broadcast::BroadcastError),
 }
 
-/// `GET /debug/memstats` — diagnostic heap counters. With `--features profiling`
-/// (jemalloc) this reports live-heap `allocated` vs `resident`/`retained`, which
-/// separates a real leak (`allocated` grows without bound) from allocator
-/// retention (`resident - allocated` grows). Without the feature it only reports
-/// that profiling is off; process RSS is still observable via `/proc`.
+/// `GET /debug/memstats` — diagnostic heap counters from the allocator this build links (see
+/// [`crate::allocator`]). On jemalloc, live-heap `allocated` vs `resident`/`retained` separates a
+/// real leak (`allocated` grows without bound) from allocator retention (`resident - allocated`
+/// grows). mimalloc reports its committed bytes; the system allocator reports no counters, and
+/// process RSS is still observable via `/proc`.
 async fn debug_memstats() -> Response {
-    #[cfg(all(
-        not(target_env = "msvc"),
-        not(target_os = "android"),
-        target_pointer_width = "64"
-    ))]
-    let body = {
-        use tikv_jemalloc_ctl::{epoch, stats};
-        // Refresh the cached stats; report the failure rather than silently returning stale values.
-        let epoch_err = epoch::advance().err().map(|e| e.to_string());
-        // A failed counter read serializes as JSON null, not 0 — a zeroed probe must not look like
-        // a valid "0 bytes" reading.
-        let read = |r: Result<usize, tikv_jemalloc_ctl::Error>| r.ok().map(|v| v as u64);
-        json!({
-            "allocator": "jemalloc",
-            "epoch_error": epoch_err,
-            "allocated": read(stats::allocated::read()),
-            "active": read(stats::active::read()),
-            "resident": read(stats::resident::read()),
-            "retained": read(stats::retained::read()),
-            "mapped": read(stats::mapped::read()),
-        })
-    };
-    #[cfg(not(all(
-        not(target_env = "msvc"),
-        not(target_os = "android"),
-        target_pointer_width = "64"
-    )))]
-    let body = json!({ "allocator": "system" });
+    let counters = crate::allocator::counters();
+    let mut body = json!({ "allocator": crate::allocator::NAME });
+    if cfg!(feature = "allocator-jemalloc") {
+        // Report a failed stats refresh rather than silently returning stale values.
+        body["epoch_error"] = json!(counters.epoch_error);
+    }
+    // A failed counter read serializes as JSON null, not 0.
+    for (kind, value) in counters.values {
+        body[kind] = json!(value);
+    }
     Json(body).into_response()
 }
 

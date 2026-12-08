@@ -123,7 +123,8 @@ jobs:
         shell: bash
         run: |
           # The dist profile (Cargo.toml) is the size-optimised release profile.
-          cargo build --locked --profile dist -p ace-engine --bin "$BIN_NAME" --target "${{ matrix.target }}"
+          cargo build --locked --profile dist -p ace-engine --bin "$BIN_NAME" --target "${{ matrix.target }}" \
+            $(sh tools/release/allocator-features.sh "${{ matrix.target }}")
 
       - name: Check Windows runtime imports
         # The archive must start on Windows without the Visual C++ Redistributable.
