@@ -1,5 +1,5 @@
 use super::*;
-use crate::http::guards::{self, GuardsRx};
+use crate::http::guards::{GuardedApp, GuardsRx};
 use crate::test_dir::TestDir;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
@@ -15,6 +15,7 @@ struct Fixture {
     store: Arc<PropertyStore>,
     guards: GuardsRx,
     manager: Arc<crate::manager::StreamManager>,
+    sessions: Arc<crate::http::AceSessionStore>,
     _dir: TestDir,
 }
 
@@ -31,6 +32,7 @@ fn fixture(extra: &[(&'static str, &str)]) -> Fixture {
     let config = check(&raws(&Layers::default(), &env)).expect("valid test configuration");
     let (guards_tx, guards) = watch::channel(Arc::new(HttpGuards::from_config(&config)));
     let manager = crate::manager::StreamManager::new(crate::provider::ProviderRegistry::new());
+    let sessions = Arc::new(crate::http::AceSessionStore::default());
     let store = PropertyStore::new(
         Layers::default(),
         config,
@@ -38,6 +40,7 @@ fn fixture(extra: &[(&'static str, &str)]) -> Fixture {
         Targets {
             guards: Some(guards_tx),
             manager: Some(manager.clone()),
+            ace_sessions: Some(sessions.clone()),
             ..Targets::default()
         },
     );
@@ -45,29 +48,42 @@ fn fixture(extra: &[(&'static str, &str)]) -> Fixture {
         store,
         guards,
         manager,
+        sessions,
         _dir: dir,
     }
 }
 
 impl Fixture {
-    /// The properties routes plus a gated `/gated` route and an ungated `/plain` one, behind
-    /// the live guards layer, as the runtime assembles them.
-    fn app(&self) -> Router {
-        let gated = guards::gate(
-            Router::new().route("/gated", get(|| async { "gated" })),
-            self.guards.clone(),
-            |guards| guards.compat,
-        );
+    /// The properties routes, `/engine`, a compat-gated `/server/api` route and an ungated
+    /// `/plain` one, served by the live dispatch as the runtime assembles them.
+    fn app(&self) -> GuardedApp {
         let app = Router::new()
             .route("/plain", get(|| async { "plain" }))
             .route("/streams/test/x/seg/1", get(|| async { "segment" }))
-            .merge(gated);
+            .route(
+                "/server/api",
+                get(|| async { "gated" }).post(|| async { "gated" }),
+            );
+        let app = crate::engine_summary::mount_with_properties(
+            app,
+            crate::engine_summary::EngineSummary::from_config(
+                &self.store.effective(),
+                vec!["test".to_owned()],
+            ),
+            self.manager.clone(),
+            Some(self.store.clone()),
+        );
         let app = crate::props::api::mount_store(app, self.store.clone());
-        guards::layer(app, self.guards.clone())
+        let manager = self.manager.clone();
+        GuardedApp::new(
+            app,
+            |app| crate::metrics::instrument(app, manager, &["test".to_owned()]),
+            self.guards.clone(),
+        )
     }
 }
 
-async fn send(app: Router, request: Request<Body>) -> (StatusCode, String) {
+async fn send(app: GuardedApp, request: Request<Body>) -> (StatusCode, String) {
     let response = app.oneshot(request).await.unwrap();
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -89,12 +105,12 @@ fn patch_request(body: &JsonValue) -> Request<Body> {
         .unwrap()
 }
 
-async fn patch(app: Router, body: JsonValue) -> (StatusCode, JsonValue) {
+async fn patch(app: GuardedApp, body: JsonValue) -> (StatusCode, JsonValue) {
     let (status, text) = send(app, patch_request(&body)).await;
     (status, serde_json::from_str(&text).unwrap())
 }
 
-async fn get_json(app: Router, uri: &str) -> JsonValue {
+async fn get_json(app: GuardedApp, uri: &str) -> JsonValue {
     let request = Request::get(uri)
         .header(header::HOST, "127.0.0.1:6878")
         .body(Body::empty())
@@ -450,7 +466,7 @@ async fn media_cors_and_route_gates_follow_writes() {
     for method in ["GET", "POST"] {
         let request = Request::builder()
             .method(method)
-            .uri("/gated")
+            .uri("/server/api")
             .header(header::HOST, "127.0.0.1:6878")
             .body(Body::empty())
             .unwrap();
@@ -463,7 +479,7 @@ async fn media_cors_and_route_gates_follow_writes() {
     }
     let (status, body) = patch(fx.app(), json!({"set": {"compat.enabled": true}})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let request = Request::get("/gated")
+    let request = Request::get("/server/api")
         .header(header::HOST, "127.0.0.1:6878")
         .body(Body::empty())
         .unwrap();
@@ -485,7 +501,7 @@ async fn other_changes_are_accepted_and_reported_pending() {
     assert_eq!(
         body["pending"],
         json!([
-            {"path": "http.bind", "needs": "restart", "apply": "reload", "reload_unit": "http"},
+            {"path": "http.bind", "needs": "restart", "apply": "reload", "unit": "http"},
             {"path": "stream.hls.window_segments", "needs": "restart", "apply": "live", "effect": "new_hls_packagers"},
         ])
     );
@@ -507,7 +523,7 @@ async fn other_changes_are_accepted_and_reported_pending() {
         json!({"needs": "restart", "apply": "live", "effect": "new_hls_packagers", "effective": 10})
     );
     assert_eq!(
-        crate::props::api::engine_json(Some(&fx.store)),
+        crate::props::api::engine_json(Some(&fx.store.current().snapshot)),
         json!({"revision": 1, "pending": {"reload": [], "restart": ["http.bind", "stream.hls.window_segments"]}})
     );
     // Unsetting restores the running value: nothing is pending any more.
@@ -610,9 +626,20 @@ async fn live_changes_wait_for_the_pending_values_they_need() {
     layers
         .api
         .insert(super::super::COMPAT_SEARCH_ENABLED.path, search);
+    // A pending change search does not need is not listed in `blocked_by`.
+    let window =
+        super::super::layers::api_setting(&super::super::STREAM_HLS_WINDOW_SEGMENTS, &json!(12))
+            .unwrap();
+    layers
+        .api
+        .insert(super::super::STREAM_HLS_WINDOW_SEGMENTS.path, window);
     let mut next = evaluate(layers, &current, &fx.store.env, &[]).expect("valid as configured");
     assert!(!next.effective.acestream_services.enabled);
-    assert_eq!(next.blocking_paths(), ["private.peers"]);
+    assert!(next.pending(index_of(&super::super::STREAM_HLS_WINDOW_SEGMENTS)));
+    assert_eq!(
+        next.blocked,
+        BTreeMap::from([("compat.search.enabled", vec!["private.peers"])])
+    );
     next.revision = 1;
     next.build_snapshot(&fx.store.env);
     *fx.store.state.write().unwrap() = Arc::new(next);
@@ -659,4 +686,146 @@ async fn compound_settings_are_validated_with_the_candidate() {
         "discovery.catalog_hosts"
     );
     assert_eq!(fx.store.revision(), 0);
+}
+
+#[tokio::test]
+async fn a_ts_startup_timeout_change_reaches_later_direct_requests() {
+    let fx = fixture(&[]);
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {"compat.ts_startup_timeout_ms": 5000}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"][0]["path"], "compat.ts_startup_timeout_ms");
+    assert_eq!(
+        fx.sessions.direct_ts_startup_timeout(),
+        Some(Duration::from_secs(5))
+    );
+    let (status, _) = patch(
+        fx.app(),
+        json!({"set": {"compat.ts_startup_timeout_ms": 0}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fx.sessions.direct_ts_startup_timeout(), None);
+}
+
+#[tokio::test]
+async fn engine_features_follow_each_revision() {
+    let fx = fixture(&[]);
+    let engine = get_json(fx.app(), "/engine").await;
+    assert_eq!(engine["features"]["metrics"], false);
+    assert_eq!(engine["properties"]["revision"], 0);
+    let (status, _) = patch(
+        fx.app(),
+        json!({"set": {"diagnostics.metrics.enabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let engine = get_json(fx.app(), "/engine").await;
+    assert_eq!(engine["features"]["metrics"], true);
+    assert_eq!(engine["properties"]["revision"], 1);
+    let (status, _) = patch(fx.app(), json!({"unset": ["diagnostics.metrics.enabled"]})).await;
+    assert_eq!(status, StatusCode::OK);
+    let engine = get_json(fx.app(), "/engine").await;
+    assert_eq!(engine["features"]["metrics"], false);
+    assert_eq!(engine["properties"]["revision"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_writes_with_one_revision_commit_exactly_one() {
+    let fx = fixture(&[]);
+    let write = |sessions: u64| {
+        let app = fx.app();
+        tokio::spawn(patch(
+            app,
+            json!({"set": {"engine.max_sessions": sessions}, "if_revision": 0}),
+        ))
+    };
+    let (first, second) = tokio::join!(write(3), write(4));
+    let mut statuses = [first.unwrap().0, second.unwrap().0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(fx.store.revision(), 1);
+}
+
+#[tokio::test]
+async fn a_chunked_body_over_the_limit_is_refused() {
+    let fx = fixture(&[]);
+    // No Content-Length: the limit applies while the body is read.
+    let chunk = bytes::Bytes::from(vec![b' '; 64 * 1024]);
+    let chunks = (0..9).map(move |_| Ok::<_, std::io::Error>(chunk.clone()));
+    let request = Request::patch("/properties")
+        .header(header::HOST, "127.0.0.1:6878")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(futures::stream::iter(chunks)))
+        .unwrap();
+    assert!(request.headers().get(header::CONTENT_LENGTH).is_none());
+    let (status, text) = send(fx.app(), request).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{text}");
+    assert!(text.contains("body_too_large"), "{text}");
+    assert_eq!(fx.store.revision(), 0);
+}
+
+#[tokio::test]
+async fn a_rebinding_page_is_stopped_by_the_host_guard_alone() {
+    let fx = fixture(&[]);
+    // A rebinding page is same-origin: its `Origin` names the `Host` it sends, so the
+    // cross-site check passes it and the Host guard refuses it.
+    let rebound = |host: &str| {
+        Request::patch("/properties")
+            .header(header::HOST, host)
+            .header(header::ORIGIN, format!("http://{host}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"set": {"engine.max_sessions": 1}}).to_string(),
+            ))
+            .unwrap()
+    };
+    let (status, text) = send(fx.app(), rebound("attacker.example:6878")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(text.contains("Host not allowed"), "{text}");
+    assert_eq!(fx.store.revision(), 0);
+
+    // With the guard off, any browser write is refused, and a native one still works.
+    let (status, _) = patch(fx.app(), json!({"set": {"http.allowed_hosts": ["*"]}})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, text) = send(fx.app(), rebound("attacker.example:6878")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(text.contains("host_guard_off"), "{text}");
+    assert_eq!(fx.store.revision(), 1);
+    let (status, _) = patch(fx.app(), json!({"set": {"engine.max_sessions": 1}})).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[test]
+fn secrets_from_every_layer_are_scrubbed_from_messages() {
+    let fx = fixture(&[("OUTPACE_PROXY", PROXY_SECRET)]);
+    let current = fx.store.state();
+    let mut layers = (*current.layers).clone();
+    layers.cli.insert(
+        super::super::PROXY_URL.path,
+        Setting {
+            raw: Some(OsString::from(
+                "socks5://cli-secret-sentinel@192.0.2.2:1080",
+            )),
+            display: String::new(),
+            line: None,
+            origin: None,
+        },
+    );
+    let configured_raw = raws(&layers, &fx.store.env);
+    let scrub = scrub_values(&layers, &fx.store.env, &current, &configured_raw, &[]);
+    for secret in [PROXY_SECRET, "socks5://cli-secret-sentinel@192.0.2.2:1080"] {
+        assert!(scrub.contains(&OsString::from(secret)), "{secret}");
+        let error: Box<dyn std::error::Error> =
+            format!("OUTPACE_PROXY_MODE cannot use proxy {secret}").into();
+        assert_eq!(error_json(&*error, &scrub)["message"], "invalid value");
+    }
+    // A non-secret value is not scrubbed.
+    assert!(!scrub.iter().any(|value| value
+        == fx.store.state().configured_raw[index_of(&super::super::ENGINE_DATA_DIR)]
+            .as_ref()
+            .unwrap()));
 }

@@ -432,24 +432,21 @@ pub fn router_with_services(
     support_service: Option<Arc<crate::support::SupportService>>,
     cast: Option<Arc<crate::cast::CastService>>,
 ) -> Router {
-    router_with_gates(state, support_service, cast, None)
+    router_with_gates(state, support_service, cast, false)
 }
 
-/// [`router_with_services`] with live route gates. With `gates`, the compat, search and cast
-/// routes are registered whenever their service exists and answer an empty `404` while their
-/// gate in [`guards::HttpGuards`] is closed, so a `PATCH /properties` opens or closes them for
-/// the next request. Without it, a route is registered only when `state` enables it.
+/// [`router_with_services`] for live route gates. With `gated`, the compat, search and cast
+/// routes are registered whenever their service exists, and [`guards::GuardedApp`], which must
+/// then serve the router, answers an empty `404` for them while their gate in
+/// [`guards::HttpGuards`] is closed, so a `PATCH /properties` opens or closes them for the
+/// next request. Without it, a route is registered only when `state` enables it.
 pub fn router_with_gates(
     state: AppState,
     support_service: Option<Arc<crate::support::SupportService>>,
     cast: Option<Arc<crate::cast::CastService>>,
-    gates: Option<guards::GuardsRx>,
+    gated: bool,
 ) -> Router {
-    let gated = |routes: Router<AppState>, open: fn(&guards::HttpGuards) -> bool| match &gates {
-        Some(rx) => guards::gate(routes, rx.clone(), open),
-        None => routes,
-    };
-    let compat = gates.is_some() || state.experimental_ace_compat;
+    let compat = gated || state.experimental_ace_compat;
     let hls_as_ts = state.hls_as_ts.is_some();
     let mut router = Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -523,19 +520,13 @@ pub fn router_with_gates(
                 .route("/ace/hlsts/{token}", get(hls_ts_playback))
                 .route("/ace/hlsts/{token}/{action}", get(hls_ts_control));
         }
-        router = router.merge(gated(routes, |guards| guards.compat));
+        router = router.merge(routes);
     }
     if state.search.is_some() && !state.peer_policy.is_private() {
-        router = router.merge(gated(
-            Router::new().route("/search", get(search::search)),
-            |guards| guards.search,
-        ));
+        router = router.route("/search", get(search::search));
     }
     if let Some(cast) = cast {
-        router = router.merge(gated(
-            Router::new().route("/cast/{*path}", cast::route(cast)),
-            |guards| guards.cast,
-        ));
+        router = router.route("/cast/{*path}", cast::route(cast));
     }
     router
         .with_state(state)

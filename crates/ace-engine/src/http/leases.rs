@@ -246,7 +246,7 @@ impl AceSessionStore {
             .store(nanos, Ordering::Relaxed);
     }
 
-    pub(super) fn direct_ts_startup_timeout(&self) -> Option<Duration> {
+    pub(crate) fn direct_ts_startup_timeout(&self) -> Option<Duration> {
         match self.direct_ts_startup_timeout.load(Ordering::Relaxed) {
             0 => None,
             nanos => Some(Duration::from_nanos(nanos)),

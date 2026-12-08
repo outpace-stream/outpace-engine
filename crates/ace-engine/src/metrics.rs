@@ -84,19 +84,10 @@ struct MetricsState {
     scrapes: Arc<Semaphore>,
 }
 
-/// Add `GET /metrics` and per-route request accounting to a fully assembled router.
+/// Add `GET /metrics` and per-route request accounting to a fully assembled router. The
+/// runtime serves this as the `tracked` half of [`crate::http::guards::GuardedApp`], which
+/// sends requests here only while `diagnostics.metrics.enabled` is on.
 pub fn instrument(app: Router, manager: Arc<StreamManager>, networks: &[String]) -> Router {
-    instrument_gated(app, manager, networks, None)
-}
-
-/// [`instrument`], switched by `diagnostics.metrics.enabled` in `gate`: while it is off,
-/// `GET /metrics` answers an empty `404` and no request is counted.
-pub fn instrument_gated(
-    app: Router,
-    manager: Arc<StreamManager>,
-    networks: &[String],
-    gate: Option<crate::http::guards::GuardsRx>,
-) -> Router {
     let state = MetricsState {
         manager,
         networks: networks.into(),
@@ -106,23 +97,16 @@ pub fn instrument_gated(
     };
     let track = TrackLayer {
         http: state.http.clone(),
-        gate: gate.clone(),
     };
-    let scrape = Router::new().route("/metrics", get(metrics).with_state(state));
-    let scrape = match gate {
-        Some(gate) => crate::http::guards::gate(scrape, gate, |guards| guards.metrics),
-        None => scrape,
-    };
-    app.merge(scrape).route_layer(track)
+    app.route("/metrics", get(metrics).with_state(state))
+        .route_layer(track)
 }
 
 /// Per-route request accounting. Hand-written rather than `axum::middleware::from_fn` so a
-/// request that is not counted (metrics switched off) costs no boxed future: it goes straight
-/// to the route's own future.
+/// request costs no boxed future beyond the route's own.
 #[derive(Clone)]
 struct TrackLayer {
     http: Arc<HttpMetrics>,
-    gate: Option<crate::http::guards::GuardsRx>,
 }
 
 impl<S> tower_layer::Layer<S> for TrackLayer {
@@ -199,14 +183,9 @@ where
     }
 
     fn call(&mut self, request: Request) -> Self::Future {
-        let counting = self
-            .layer
-            .gate
-            .as_ref()
-            .is_none_or(|gate| gate.borrow().metrics);
-        let tracked = counting
-            .then(|| request.extensions().get::<MatchedPath>())
-            .flatten()
+        let tracked = request
+            .extensions()
+            .get::<MatchedPath>()
             .map(|path| Tracked {
                 http: self.layer.http.clone(),
                 route: path.as_str().to_owned(),

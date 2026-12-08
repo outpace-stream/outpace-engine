@@ -1664,7 +1664,7 @@ async fn serve_http_inner(
         let draining_support = support.clone();
         let manager = state.manager.clone();
         let networks = state.networks.clone();
-        let mut app = crate::http::router_with_gates(state, support, cast, Some(guards.clone()));
+        let mut app = crate::http::router_with_gates(state, support, cast, true);
         app = crate::engine_summary::mount_with_properties(
             app,
             crate::engine_summary::EngineSummary::from_config(&config, networks.clone())
@@ -1684,16 +1684,22 @@ async fn serve_http_inner(
         );
         app = crate::http::events::mount(app, manager.clone());
         app = crate::props::api::mount_store(app, properties);
-        app = crate::metrics::instrument_gated(app, manager, &networks, Some(guards.clone()));
-        // The Host guard and, inside it, media CORS, read live from the properties store.
-        app = crate::http::guards::layer(app, guards);
+        // The Host guard, media CORS, the route gates and the metrics switch, read live from
+        // the properties store.
+        let app = crate::http::guards::GuardedApp::new(
+            app,
+            |app| crate::metrics::instrument(app, manager, &networks),
+            guards,
+        );
         if let Some(ready) = ready {
             ready();
         }
         // Connect info gives `/streams` each subscription's TCP peer address.
         axum::serve(
             listener,
-            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<
+                std::net::SocketAddr,
+            >(app),
         )
         .with_graceful_shutdown(async move {
             // Axum runs this future in its own task. Cancelling the outer serving future

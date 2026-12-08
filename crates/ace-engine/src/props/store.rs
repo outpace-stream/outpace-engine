@@ -14,14 +14,14 @@
 //! origin-HLS switches) and `engine.max_sessions` ([`WIRED`]). Every other change is stored
 //! and reported as pending until the next start. Before wired changes are published, the
 //! configuration the engine would then run (its effective values with those changes) is
-//! checked too. If that fails, each wired change is tried on its own, in [`WIRED`] order, and
-//! the ones that cannot run yet are held as pending with `blocked_by` naming the pending
-//! properties they need; the others still apply.
+//! checked too. If that fails, the wired changes are added one at a time, greedily in
+//! [`WIRED`] order, and the ones that cannot run yet are held as pending with `blocked_by`
+//! naming the pending properties they need ([`blockers`]); the others still apply.
 //!
 //! Reads never wait for the writer: they clone the `Arc` of the last committed state.
 
 use super::api::{apply_fields, Snapshot};
-use super::layers::{raw_value, Layers, Setting};
+use super::layers::{raw_value, Layers, Setting, Source};
 use super::{Prop, PROPS};
 use crate::config::Config;
 use crate::http::guards::HttpGuards;
@@ -168,6 +168,15 @@ struct State {
     configured: Arc<Config>,
     effective: Arc<Config>,
     snapshot: Arc<Snapshot>,
+    /// Each held wired property and the pending properties it waits for ([`blockers`]).
+    blocked: BTreeMap<&'static str, Vec<&'static str>>,
+}
+
+/// One consistent view of a committed revision.
+pub struct Current {
+    pub revision: u64,
+    pub effective: Arc<Config>,
+    pub snapshot: Arc<Snapshot>,
 }
 
 impl State {
@@ -179,22 +188,18 @@ impl State {
             || (prop.flags.secret() && !is_wired(prop) && self.layers.api.contains_key(prop.path))
     }
 
-    /// Pending properties that are not wired: what a held wired change waits for. A wired
-    /// property is pending only while it is held.
-    fn blocking_paths(&self) -> Vec<&'static str> {
-        (0..PROPS.len())
-            .filter(|&index| !is_wired(PROPS[index]) && self.pending(index))
-            .map(|index| PROPS[index].path)
-            .collect()
+    /// What held wired property `prop` waits for: empty when it is not held.
+    fn blocked_by(&self, prop: &Prop) -> &[&'static str] {
+        self.blocked.get(prop.path).map_or(&[], Vec::as_slice)
     }
 
     /// The `pending` entry of property `index` for `GET /properties`, `None` when it is not.
-    fn pending_entry(&self, index: usize, blocked_by: &[&'static str]) -> Option<JsonValue> {
+    fn pending_entry(&self, index: usize) -> Option<JsonValue> {
         if !self.pending(index) {
             return None;
         }
         let prop = PROPS[index];
-        let mut entry = pending_fields(prop, blocked_by);
+        let mut entry = pending_fields(prop, self.blocked_by(prop));
         if prop.flags.secret() {
             entry.insert("effective".into(), JsonValue::Null);
             entry.insert(
@@ -214,15 +219,9 @@ impl State {
     }
 
     fn build_snapshot(&mut self, env: &Env) {
-        let blocked_by = self.blocking_paths();
         let pending: BTreeMap<&'static str, JsonValue> = (0..PROPS.len())
             .filter_map(|index| {
-                let held = if is_wired(PROPS[index]) {
-                    &blocked_by[..]
-                } else {
-                    &[]
-                };
-                self.pending_entry(index, held)
+                self.pending_entry(index)
                     .map(|entry| (PROPS[index].path, entry))
             })
             .collect();
@@ -236,12 +235,13 @@ impl State {
     }
 }
 
-/// `needs`, the registry's apply class and, when held, `blocked_by`. Nothing applies a
-/// pending change before the next start in this build: there is no reload yet.
+/// `needs`, the registry's apply class (with `unit` for a reload property, as in design
+/// section 4.3) and, when held, `blocked_by`. Nothing applies a pending change before the next
+/// start in this build: there is no reload yet.
 fn pending_fields(prop: &Prop, blocked_by: &[&'static str]) -> Map<String, JsonValue> {
     let mut entry = Map::new();
     entry.insert("needs".into(), "restart".into());
-    apply_fields(prop, &mut entry);
+    apply_fields(prop, &mut entry, "unit");
     if !blocked_by.is_empty() {
         entry.insert("blocked_by".into(), json!(blocked_by));
     }
@@ -262,6 +262,7 @@ impl PropertyStore {
             configured: config.clone(),
             effective: config,
             snapshot: Arc::new(Snapshot::empty()),
+            blocked: BTreeMap::new(),
         };
         state.build_snapshot(&env);
         Arc::new(Self {
@@ -294,6 +295,16 @@ impl PropertyStore {
 
     pub fn revision(&self) -> u64 {
         self.state().revision
+    }
+
+    /// The revision, effective configuration and snapshot of one committed state.
+    pub fn current(&self) -> Current {
+        let state = self.state();
+        Current {
+            revision: state.revision,
+            effective: state.effective.clone(),
+            snapshot: state.snapshot.clone(),
+        }
     }
 
     /// What `GET /properties` reports.
@@ -350,12 +361,18 @@ impl PropertyStore {
 
         let env = self.env.clone();
         let base = current.clone();
-        let mut next =
+        let evaluated =
             tokio::task::spawn_blocking(move || evaluate(layers, &base, &env, &supplied))
                 .await
-                .map_err(|_| PatchError::Internal)??;
+                .map_err(|_| PatchError::Internal)?;
+        let mut next = match evaluated {
+            Ok(next) => next,
+            Err(error) => {
+                log_probes("refused write", &changed);
+                return Err(error);
+            }
+        };
 
-        let blocked_by = next.blocking_paths();
         let mut applied = Vec::new();
         let mut pending = Vec::new();
         for prop in &changed {
@@ -363,15 +380,15 @@ impl PropertyStore {
             let mut entry = Map::new();
             entry.insert("path".into(), prop.path.into());
             if next.pending(index) {
-                let held = if is_wired(prop) { &blocked_by[..] } else { &[] };
-                entry.extend(pending_fields(prop, held));
+                entry.extend(pending_fields(prop, next.blocked_by(prop)));
                 pending.push(JsonValue::Object(entry));
             } else {
-                apply_fields(prop, &mut entry);
+                apply_fields(prop, &mut entry, "unit");
                 applied.push(JsonValue::Object(entry));
             }
         }
         if request.dry_run {
+            log_probes("dry run", &changed);
             return Ok(PatchOutcome {
                 revision: current.revision,
                 applied,
@@ -386,11 +403,7 @@ impl PropertyStore {
         let publish = !Arc::ptr_eq(&next.effective, &current.effective);
         let effective = next.effective.clone();
         let revision = next.revision;
-        let held: Vec<&'static str> = WIRED
-            .iter()
-            .filter(|prop| next.pending(index_of(prop)))
-            .map(|prop| prop.path)
-            .collect();
+        let blocked = next.blocked.clone();
         *self
             .state
             .write()
@@ -398,7 +411,7 @@ impl PropertyStore {
         if publish {
             self.targets.publish(&effective);
         }
-        log_commit(revision, &changed, &pending, &held, &blocked_by);
+        log_commit(revision, &changed, &pending, &blocked);
         Ok(PatchOutcome {
             revision,
             applied,
@@ -409,12 +422,29 @@ impl PropertyStore {
     }
 }
 
+/// Log the local-access properties a write that commits nothing still validated. Validation
+/// checks the paths they name on this host (that a file exists, a directory is writable), so a
+/// dry run or a refused write can tell a caller about local files: it is audited like a
+/// committed one. Property paths only, never values.
+fn log_probes(what: &str, changed: &[&'static Prop]) {
+    let paths: Vec<&str> = changed
+        .iter()
+        .filter(|prop| prop.flags.local_access())
+        .map(|prop| prop.path)
+        .collect();
+    if !paths.is_empty() {
+        crate::alog!(
+            "[props] {what} from api checked local-access {}",
+            paths.join(", ")
+        );
+    }
+}
+
 fn log_commit(
     revision: u64,
     changed: &[&'static Prop],
     pending: &[JsonValue],
-    held: &[&'static str],
-    blocked_by: &[&'static str],
+    blocked: &BTreeMap<&'static str, Vec<&'static str>>,
 ) {
     let paths: Vec<&str> = changed.iter().map(|prop| prop.path).collect();
     crate::alog!(
@@ -425,10 +455,9 @@ fn log_commit(
     for prop in changed.iter().filter(|prop| prop.flags.local_access()) {
         crate::alog!("[props] set {} from api (local-access)", prop.path);
     }
-    if !held.is_empty() {
+    for (held, blocked_by) in blocked {
         crate::alog!(
-            "[props] live changes to {} held until restart: they need {}",
-            held.join(", "),
+            "[props] live change to {held} held until restart: it needs {}",
             blocked_by.join(", ")
         );
     }
@@ -480,13 +509,7 @@ fn evaluate(
     supplied: &[OsString],
 ) -> Result<State, PatchError> {
     let configured_raw = raws(&layers, env);
-    // Secrets set by earlier writes are scrubbed from messages too.
-    let mut scrub = supplied.to_vec();
-    for (path, setting) in &layers.api {
-        if super::by_path(path).is_some_and(|prop| prop.flags.secret()) {
-            scrub.extend(setting.raw.clone());
-        }
-    }
+    let scrub = scrub_values(&layers, env, current, &configured_raw, supplied);
     let configured = check(&configured_raw)
         .map_err(|error| PatchError::Validation(vec![error_json(&*error, &scrub)]))?;
     let mut next_raw = current.effective_raw.clone();
@@ -511,6 +534,7 @@ fn evaluate(
         }
         None => (current.effective_raw.clone(), current.effective.clone()),
     };
+    let blocked = blockers(&configured_raw, &effective_raw);
     Ok(State {
         revision: current.revision,
         layers: Arc::new(layers),
@@ -519,11 +543,101 @@ fn evaluate(
         configured: Arc::new(configured),
         effective,
         snapshot: current.snapshot.clone(),
+        blocked,
     })
 }
 
+/// Every value of a secret that a validation message must never repeat: the values this
+/// request supplied, and each secret's value in every layer (image, file, environment, `--set`
+/// and API), configured and effective, before and after this write.
+fn scrub_values(
+    layers: &Layers,
+    env: &Env,
+    current: &State,
+    configured_raw: &[Option<OsString>],
+    supplied: &[OsString],
+) -> Vec<OsString> {
+    let mut scrub = supplied.to_vec();
+    for (index, prop) in PROPS.iter().enumerate() {
+        if !prop.flags.secret() {
+            continue;
+        }
+        let from_layers = [&*current.layers, layers].into_iter().flat_map(|layers| {
+            [Source::Image, Source::File, Source::Cli, Source::Api]
+                .into_iter()
+                .filter_map(move |source| layers.value(prop, source))
+                .filter_map(|setting| setting.raw.clone())
+        });
+        let from_env = std::iter::once(prop.env)
+            .chain(prop.aliases.iter().copied())
+            .filter_map(|name| env(name));
+        let resolved = [
+            &current.configured_raw[index],
+            &current.effective_raw[index],
+            &configured_raw[index],
+        ]
+        .into_iter()
+        .filter_map(Clone::clone);
+        scrub.extend(from_layers.chain(from_env).chain(resolved));
+    }
+    scrub.retain(|value| !value.is_empty());
+    scrub.sort();
+    scrub.dedup();
+    scrub
+}
+
+/// Most validations [`blockers`] runs for one write; past it, a held change lists every other
+/// pending property.
+const MAX_BLOCKER_TRIALS: usize = 64;
+
+/// What each held wired property waits for. A wired property is held when its configured
+/// value differs from the effective one. Its blockers are the other pending properties (held
+/// wired ones included) that, applied with it alone onto the effective values, give a
+/// configuration the startup checks accept. When no single one does (the change needs several
+/// at once), or the trial budget runs out, every other pending property is listed, so the field
+/// is never empty and never omits a dependency.
+fn blockers(
+    configured_raw: &[Option<OsString>],
+    effective_raw: &[Option<OsString>],
+) -> BTreeMap<&'static str, Vec<&'static str>> {
+    let differs = |index: usize| configured_raw[index] != effective_raw[index];
+    let held: Vec<usize> = WIRED
+        .iter()
+        .map(|prop| index_of(prop))
+        .filter(|&index| differs(index))
+        .collect();
+    let pending: Vec<usize> = (0..PROPS.len()).filter(|&index| differs(index)).collect();
+    let mut budget = MAX_BLOCKER_TRIALS;
+    held.iter()
+        .map(|&held| {
+            let others: Vec<usize> = pending.iter().copied().filter(|&i| i != held).collect();
+            let mut needed = Vec::new();
+            if others.len() <= budget {
+                budget -= others.len();
+                for &other in &others {
+                    let mut trial = effective_raw.to_vec();
+                    trial[held] = configured_raw[held].clone();
+                    trial[other] = configured_raw[other].clone();
+                    if check(&trial).is_ok() {
+                        needed.push(other);
+                    }
+                }
+            }
+            if needed.is_empty() {
+                needed = others;
+            }
+            (
+                PROPS[held].path,
+                needed.into_iter().map(|index| PROPS[index].path).collect(),
+            )
+        })
+        .collect()
+}
+
 /// Add the wired changes to the effective values one at a time, in [`WIRED`] order, keeping
-/// each one the configuration still accepts. `None` when none can run yet.
+/// each one the configuration still accepts. `None` when none can run yet. Greedy: a change
+/// accepted early is kept even when it makes a later one fail that would have run without it;
+/// that later one is then held until restart.
 fn apply_each(
     configured_raw: &[Option<OsString>],
     current: &State,

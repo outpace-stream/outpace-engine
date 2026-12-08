@@ -232,23 +232,27 @@ struct SummaryState {
 }
 
 impl SummaryState {
-    /// `features` and `config` for the store's current revision (the startup ones without a
-    /// store).
-    fn parts(&self) -> (Value, Value) {
+    /// `features`, `config` and `properties` for the store's current revision (the startup
+    /// ones without a store), all from one committed state.
+    fn parts(&self) -> (Value, Value, Value) {
         let Some(store) = &self.properties else {
-            return (self.summary.features.clone(), self.summary.config.clone());
+            return (
+                self.summary.features.clone(),
+                self.summary.config.clone(),
+                crate::props::api::engine_json(None),
+            );
         };
-        let revision = store.revision();
+        let current = store.current();
         let cached = self
             .parts
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
         let parts = match cached {
-            Some(parts) if parts.0 == revision => parts,
+            Some(parts) if parts.0 == current.revision => parts,
             _ => {
-                let (features, config) = static_parts(&store.effective());
-                let parts = Arc::new((revision, features, config));
+                let (features, config) = static_parts(&current.effective);
+                let parts = Arc::new((current.revision, features, config));
                 *self
                     .parts
                     .write()
@@ -256,7 +260,8 @@ impl SummaryState {
                 parts
             }
         };
-        (parts.1.clone(), parts.2.clone())
+        let properties = crate::props::api::engine_json(Some(&current.snapshot));
+        (parts.1.clone(), parts.2.clone(), properties)
     }
 }
 
@@ -289,7 +294,7 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
     let viewers: u64 = sessions.iter().map(|(_, _, viewers, _)| *viewers).sum();
     let traffic = state.manager.traffic().await;
     let summary = &state.summary;
-    let (features, config) = state.parts();
+    let (features, config, properties) = state.parts();
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "build": build_json(),
@@ -306,7 +311,7 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
         "config": config,
         "network": network_json(&summary.network),
         "traffic": traffic.to_json(),
-        "properties": crate::props::api::engine_json(state.properties.as_deref()),
+        "properties": properties,
     }))
 }
 

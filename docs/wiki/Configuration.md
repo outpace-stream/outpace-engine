@@ -67,8 +67,11 @@ These settings decide what the daemon exposes to the network. Change them delibe
 > (`stream.audio.ffmpeg_path`) or read local files. An API that anyone untrusted can reach is
 > equivalent to a shell as the engine's user. Keep `OUTPACE_BIND` on loopback, or put the API
 > behind a reverse proxy with authentication, unless every host that can reach it is trusted.
-> Web pages on other origins can't send these changes; see
-> [Properties](Properties#changing-properties-over-http) for the full list.
+> Web pages on other origins can't send these changes while the `Host` check is on. A
+> DNS-rebinding page counts as the API's own origin, so the `Host` check is what stops it: with
+> `http.allowed_hosts` set to `*`, `PATCH /properties` refuses every browser request (one with
+> an `Origin` header) instead. See [Properties](Properties#changing-properties-over-http) for
+> the full list.
 
 The image binds HTTP and RTMP to `0.0.0.0` *inside the container* so that published ports work.
 It sets these in its image defaults file, so the environment or a config file on the data

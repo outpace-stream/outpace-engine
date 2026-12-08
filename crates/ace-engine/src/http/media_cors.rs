@@ -321,7 +321,7 @@ struct CorsService<S> {
 /// The inner response future, plus the headers to add once it resolves (`None`: none).
 /// Requiring an `Unpin` inner future (axum's route future is) keeps this a plain struct with
 /// no pin projection, no boxing and no extra dependency.
-pub(super) struct CorsFuture<F> {
+pub struct CorsFuture<F> {
     pub(super) inner: F,
     pub(super) annotation: Option<Option<HeaderValue>>,
 }

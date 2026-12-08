@@ -22,6 +22,7 @@ mod compat_catalog;
 mod compat_hls;
 mod compat_warm;
 mod events;
+mod gates;
 mod media_cors;
 mod native;
 mod origin_history;

@@ -298,7 +298,12 @@ objects follow changes that took effect.
 > a URL it controls (`token-env=` in `discovery.resolvers`). An API that anyone untrusted can
 > reach is equivalent to a shell as the engine's user. These properties have
 > `"local_access": true` in `GET /properties?meta=true`, and every change to one is logged as
-> `[props] set <path> from api (local-access)`.
+> `[props] set <path> from api (local-access)`. Checking a request runs the same file and
+> directory checks as startup on the paths it names, so a dry run or a refused request can still
+> tell the caller whether a local file exists: those are logged too, as
+> `[props] dry run from api checked local-access <paths>` or
+> `[props] refused write from api checked local-access <paths>`. The log names properties,
+> never values.
 
 (edge) `PATCH /properties` sets and unsets properties in the `api` layer, which wins over every
 other layer, including the environment and `--set`, until the daemon restarts.
@@ -345,7 +350,7 @@ These properties apply as soon as `PATCH` returns:
 | `compat.enabled` | The AceStream-compatible routes (`/ace/*`, `/server/api`): off, they answer `404`. |
 | `compat.ts_startup_timeout_ms` | Later direct TS requests. |
 | `compat.search.enabled` | `GET /search` (never in private peer mode). |
-| `cast.enabled` | The `/cast/*` routes. |
+| `cast.enabled` | The `/cast/*` routes. Off, they answer `404`, except `POST /cast/targets/{target}/stop`, so a cast that is already playing can still be stopped. |
 | `diagnostics.metrics.enabled` | `GET /metrics` and request counting. Counts start again from where they stopped. |
 | `stream.origin_hls.managed`, `stream.origin_hls.as_ts` | New origin resolutions and requests. Playback already started keeps going. |
 
@@ -360,7 +365,15 @@ secret).
 
 A change can only take effect together with values it depends on. When the configuration the
 engine would run with is invalid until a pending change also applies, the changes in the table
-above are held too, with `blocked_by` naming the pending properties they wait for.
+above are held too, with `blocked_by` naming the pending properties they wait for: each pending
+property that makes the configuration valid when applied together with the held change. When
+the held change needs several of them at once, `blocked_by` lists every other pending
+property. When several changes from the table can't all apply together, they're tried one at
+a time in the order of the table, and each one that still works is kept. So a change can be
+held because of one listed above it, even though it would work on its own.
+
+A pending entry for a property whose `apply` class is `reload` also has `unit`, the part of
+the engine a later version will reload for it.
 
 Since changes are not saved yet, a restart applies only what the config file, the environment
 and `--set` say. Put a setting you want to keep there.
@@ -373,6 +386,7 @@ Errors are JSON and never repeat a value:
 | --- | --- | --- |
 | `400` | `invalid_json`, `invalid_request` | The body isn't JSON, or isn't an object with the keys above, or names a property in both `set` and `unset`. |
 | `403` | `cross_origin` | A web page on another origin sent it. |
+| `403` | `host_guard_off` | A browser sent it (the request has an `Origin` header) while `http.allowed_hosts` contains `*`. Checked after `cross_origin`. |
 | `404` | `unknown_property` | A name no property has; `errors` lists them. |
 | `409` | `revision_conflict` | `if_revision` isn't the current revision. |
 | `413` | `body_too_large` | The body is over 512 KiB. |
@@ -381,9 +395,13 @@ Errors are JSON and never repeat a value:
 
 `PATCH /properties` refuses a browser request whose `Origin` isn't the API's own address, and
 it requires `Content-Type: application/json`, which a web page on another origin can only send
-after a CORS check that the API never passes. Native clients such as curl send no `Origin` and
-aren't affected. This doesn't replace the warning above: it only stops web pages, not someone
-who can reach the API directly.
+after a CORS check that the API never passes. A DNS-rebinding page is different: it points its
+own host name at the engine, so the browser treats the API as the page's own origin and both
+checks pass. Only the `Host` check stops it, because the request carries the attacker's host
+name. So while `http.allowed_hosts` contains `*` (the `Host` check is off), `PATCH /properties`
+refuses every request that has an `Origin` header with `403 host_guard_off`. Native clients
+such as curl send no `Origin` and aren't affected. None of this replaces the warning above: it
+only stops web pages, not someone who can reach the API directly.
 
 ## Property names
 

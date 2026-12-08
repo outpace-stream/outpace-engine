@@ -41,12 +41,11 @@ pub const MAX_PREFIXES: usize = 16;
 /// Longest path or prefix an error repeats.
 const MAX_ECHOED_PATH: usize = 128;
 
-/// The `properties` object of `GET /engine`: the revision and the pending lists. Without a
-/// store, nothing can change: revision 0 and empty lists.
-pub fn engine_json(store: Option<&PropertyStore>) -> JsonValue {
-    match store {
-        Some(store) => {
-            let snapshot = store.snapshot();
+/// The `properties` object of `GET /engine`: the revision and the pending lists of `snapshot`.
+/// Without a store, nothing can change: revision 0 and empty lists.
+pub fn engine_json(snapshot: Option<&Snapshot>) -> JsonValue {
+    match snapshot {
+        Some(snapshot) => {
             json!({ "revision": snapshot.revision, "pending": snapshot.pending_lists })
         }
         None => json!({ "revision": 0, "pending": pending_json(&BTreeMap::new()) }),
@@ -429,8 +428,9 @@ fn layers_json(
 }
 
 /// The registry's apply class of `prop` as `apply`, plus `effect` for a live property and
-/// `reload_unit` for a reload one.
-pub(super) fn apply_fields(prop: &Prop, out: &mut Map<String, JsonValue>) {
+/// the reload unit for a reload one, under `unit_key`: `reload_unit` in `meta` (where `unit`
+/// is the value's unit) and `unit` in a `pending` entry (design section 4.3).
+pub(super) fn apply_fields(prop: &Prop, out: &mut Map<String, JsonValue>, unit_key: &str) {
     let apply = match prop.apply {
         Apply::Live(effect) => {
             let effect = match effect {
@@ -441,7 +441,7 @@ pub(super) fn apply_fields(prop: &Prop, out: &mut Map<String, JsonValue>) {
             "live"
         }
         Apply::Reload(unit) => {
-            out.insert("reload_unit".into(), unit_name(unit).into());
+            out.insert(unit_key.into(), unit_name(unit).into());
             "reload"
         }
         Apply::Restart => "restart",
@@ -487,7 +487,7 @@ fn meta_json(prop: &Prop, default: &(JsonValue, Option<&'static str>)) -> JsonVa
     if !prop.aliases.is_empty() {
         meta.insert("aliases".into(), json!(prop.aliases));
     }
-    apply_fields(prop, &mut meta);
+    apply_fields(prop, &mut meta, "reload_unit");
     meta.insert("secret".into(), prop.flags.secret().into());
     meta.insert("local_access".into(), prop.flags.local_access().into());
     // Every property is settable through the API (maintainer decision D2).
@@ -721,7 +721,8 @@ fn is_json(headers: &HeaderMap) -> bool {
 }
 
 /// `PATCH /properties` (design section 4.3). Checked in order: a cross-site browser request
-/// is `403`, a body that is not JSON `415`, an oversized one `413`, malformed JSON or shape
+/// is `403 cross_origin`, any browser request (one with `Origin`) while the Host guard is off
+/// (`http.allowed_hosts` contains `*`) `403 host_guard_off`, a body that is not JSON `415`, an oversized one `413`, malformed JSON or shape
 /// `400`, unknown paths `404`, wrong types `422`; then the store validates the candidate.
 async fn patch(State(reads): State<Reads>, headers: HeaderMap, body: Body) -> Response {
     let Reads::Store(store) = reads else {
@@ -729,6 +730,11 @@ async fn patch(State(reads): State<Reads>, headers: HeaderMap, body: Body) -> Re
     };
     if crate::http::cross_site(&headers) {
         return error(StatusCode::FORBIDDEN, "cross_origin");
+    }
+    // A DNS-rebinding page is same-origin with the API (its `Origin` names the `Host` it
+    // sends), so only the Host guard stops it. With the guard off, no browser write is safe.
+    if headers.contains_key(header::ORIGIN) && store.effective().allowed_hosts.allows_any() {
+        return error(StatusCode::FORBIDDEN, "host_guard_off");
     }
     if !is_json(&headers) {
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
