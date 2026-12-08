@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
 
-const MAX_CANDIDATES: usize = 1024;
+pub(super) const MAX_CANDIDATES: usize = 1024;
 // A stream normally has one source. Bound priority announcements so bad sources cannot
 // place an arbitrarily long run of timeouts in front of healthy PEX/discovery peers.
 const MAX_SOURCES: usize = 8;
@@ -15,7 +15,7 @@ pub(super) const REJECTED_PEER_COOLDOWN: Duration = Duration::from_secs(120);
 /// concurrently rejected peers, the one whose cooldown ends first is forgotten.
 const MAX_REJECTIONS: usize = 64;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum CandidateKind {
     Source,
     Pex,
@@ -46,6 +46,13 @@ impl Candidate {
     fn retry_after(&mut self, at: Instant) {
         let at = self.rejected_until.map_or(at, |until| at.max(until));
         self.retry_at = self.held_until.map_or(at, |until| at.max(until));
+    }
+
+    /// Source-signature rejection (#561) or an explicit live-edge cooldown (#601).
+    /// Both outrank ordinary failure backoff and stay until their deadline.
+    fn protected(&self, now: Instant) -> bool {
+        self.rejected_until.is_some_and(|until| until > now)
+            || self.held_until.is_some_and(|until| until > now)
     }
 }
 
@@ -100,15 +107,11 @@ impl SessionCandidates {
             return; // Repeated gossip must not reset a failed connection's cooldown.
         }
         if self.entries.len() == MAX_CANDIDATES {
-            let Some(index) = self
-                .entries
-                .iter()
-                .enumerate()
-                .rev()
-                .filter(|(_, c)| c.kind > kind)
-                .max_by_key(|(_, c)| c.kind)
-                .map(|(i, _)| i)
-            else {
+            // A strictly lower-priority kind is evicted first. When every slot is the
+            // same kind, a failed entry can still make room for a new eligible address
+            // (#734). An active rejection or explicit cooldown is not that entry.
+            let now = Instant::now();
+            let Some(index) = self.eviction_index(kind, addr, now) else {
                 return;
             };
             self.entries.remove(index);
@@ -131,6 +134,44 @@ impl SessionCandidates {
             held_until: None,
             origin,
         });
+    }
+
+    /// Who loses a slot at [`MAX_CANDIDATES`]. Lower priority wins; otherwise the failed
+    /// same-kind entry with the most failures, then the latest retry. A new address that
+    /// is itself under a source-signature rejection does not take a same-kind slot.
+    fn eviction_index(
+        &self,
+        kind: CandidateKind,
+        addr: SocketAddrV4,
+        now: Instant,
+    ) -> Option<usize> {
+        let lower_priority = self
+            .entries
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, candidate)| candidate.kind > kind)
+            .max_by_key(|(_, candidate)| candidate.kind)
+            .map(|(index, _)| index);
+        // An active rejection is not an eligible arrival, so it cannot displace a
+        // same-kind failure. A lower-priority slot is still released, as before.
+        if lower_priority.is_some() || self.rejection_active(addr, now) {
+            return lower_priority;
+        }
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| {
+                candidate.kind == kind && candidate.failures > 0 && !candidate.protected(now)
+            })
+            .max_by_key(|(_, candidate)| (candidate.failures, candidate.retry_at))
+            .map(|(index, _)| index)
+    }
+
+    fn rejection_active(&self, addr: SocketAddrV4, now: Instant) -> bool {
+        self.rejections
+            .iter()
+            .any(|&(rejected, until)| rejected == addr && until > now)
     }
 
     /// [`learn`](Self::learn) a warm-peer cache hint, remembering that origin when the
@@ -545,6 +586,104 @@ mod tests {
                 .count(),
             MAX_SOURCES
         );
+    }
+
+    #[test]
+    fn full_table_replaces_a_failed_same_kind_entry() {
+        #[derive(Clone, Copy, Debug)]
+        enum Protect {
+            None,
+            Rejection,
+            Cooldown,
+        }
+        let now = Instant::now();
+        let mut candidates = SessionCandidates::default();
+        for port in 1..=MAX_CANDIDATES as u16 {
+            candidates.learn(addr(port), CandidateKind::Discovered);
+            candidates.failed(addr(port), now);
+        }
+        let rejected = addr(1);
+        let cooled = addr(2);
+        let repeated = addr(3);
+        candidates.rejected(rejected, now);
+        candidates.cool_down(cooled, now + Duration::from_secs(60));
+        let rejected_snapshot = candidates.failure_snapshot(rejected);
+        let cooled_snapshot = candidates.failure_snapshot(cooled);
+        let repeated_snapshot = candidates.failure_snapshot(repeated);
+        // Gossip for an address already present upgrades kind and must not clear cooldown
+        // or free a slot for someone else.
+        let occupied = candidates.all();
+        candidates.learn(repeated, CandidateKind::Source);
+        assert_eq!(candidates.all(), occupied);
+        assert_eq!(candidates.kind(repeated), CandidateKind::Source);
+        assert_eq!(candidates.failure_snapshot(repeated), repeated_snapshot);
+        assert_eq!(candidates.entries.len(), MAX_CANDIDATES);
+
+        let fresh = addr(4000);
+        candidates.learn(fresh, CandidateKind::Discovered);
+        assert_eq!(candidates.entries.len(), MAX_CANDIDATES);
+        assert!(candidates.all().contains(&fresh));
+        assert!(candidates.all().contains(&repeated));
+        assert_eq!(candidates.kind(repeated), CandidateKind::Source);
+        assert!(!candidates.all().contains(&addr(MAX_CANDIDATES as u16)));
+        assert_eq!(candidates.failure_snapshot(rejected), rejected_snapshot);
+        assert_eq!(candidates.failure_snapshot(cooled), cooled_snapshot);
+        let checked = Instant::now();
+        assert!(candidates.eligible(checked).contains(&fresh));
+        assert!(!candidates.eligible(checked).contains(&rejected));
+        assert!(!candidates.eligible(checked).contains(&cooled));
+
+        // Another hundred arrivals stay inside the cap by replacing further failures.
+        for port in 4001..4100 {
+            candidates.learn(addr(port), CandidateKind::Discovered);
+            assert!(candidates.entries.len() <= MAX_CANDIDATES);
+        }
+        assert_eq!(candidates.entries.len(), MAX_CANDIDATES);
+        assert_eq!(candidates.failure_snapshot(rejected), rejected_snapshot);
+        assert_eq!(candidates.failure_snapshot(cooled), cooled_snapshot);
+
+        // A rejected address is not an eligible replacement, so it takes no failed slot.
+        let blocked = addr(7000);
+        candidates.rejected(blocked, now);
+        candidates.learn(blocked, CandidateKind::Discovered);
+        assert!(!candidates.all().contains(&blocked));
+        assert_eq!(candidates.entries.len(), MAX_CANDIDATES);
+
+        // Same-kind Pex failures are replaceable too, once nothing lower-priority remains.
+        let mut pex = SessionCandidates::default();
+        for port in 1..=MAX_CANDIDATES as u16 {
+            pex.learn(addr(port), CandidateKind::Pex);
+            pex.failed(addr(port), now);
+        }
+        pex.learn(addr(4100), CandidateKind::Pex);
+        assert_eq!(pex.entries.len(), MAX_CANDIDATES);
+        assert!(pex.all().contains(&addr(4100)));
+        assert_eq!(pex.kind(addr(4100)), CandidateKind::Pex);
+
+        // Unfailed entries, and failures that are only a rejection or an explicit
+        // cooldown, do not make room for another address of the same kind.
+        for protect in [Protect::None, Protect::Rejection, Protect::Cooldown] {
+            let mut held = SessionCandidates::default();
+            for port in 1..=MAX_CANDIDATES as u16 {
+                held.learn(addr(port), CandidateKind::Discovered);
+                match protect {
+                    Protect::None => {}
+                    Protect::Rejection => held.rejected(addr(port), now),
+                    Protect::Cooldown => {
+                        held.failed(addr(port), now);
+                        held.cool_down(addr(port), now + Duration::from_secs(30));
+                    }
+                }
+            }
+            let extra = addr(8000);
+            held.learn(extra, CandidateKind::Discovered);
+            assert_eq!(held.entries.len(), MAX_CANDIDATES);
+            assert!(
+                !held.all().contains(&extra),
+                "protect {protect:?} must keep the full table"
+            );
+            assert!(held.failure_snapshot(addr(1)).is_some());
+        }
     }
 }
 
