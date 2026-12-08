@@ -1,5 +1,6 @@
 use super::*;
 use ace_wire::handshake::Handshake;
+use ace_wire::message::PeerMessage;
 use std::sync::Barrier;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{timeout, Duration};
@@ -349,6 +350,154 @@ async fn expect_closed_without_reply(client: &mut tokio::io::DuplexStream) {
         .expect("rejected handshake close deadline")
         .unwrap();
     assert_eq!(read, 0, "rejection must close without a handshake response");
+}
+
+async fn connect_broadcast_peer(
+    admission: &InboundAdmission,
+    registry: SeedRegistry,
+    key: [u8; 20],
+) -> (
+    PeerSession<tokio::io::DuplexStream>,
+    tokio::task::JoinHandle<ace_peer::Result<()>>,
+) {
+    let (mut client, task) = connect_handler(admission, registry, key, 1024).await;
+    expect_handshake_reply(&mut client).await;
+    let mut peer = PeerSession::new(client);
+    assert!(matches!(
+        peer.read_message().await.unwrap(),
+        PeerMessage::Extended { ext_id: 0, .. }
+    ));
+    (peer, task)
+}
+
+const BROADCAST_KEY: [u8; 20] = [73; 20];
+const BROADCAST_ALIAS: [u8; 20] = [74; 20];
+
+// Keep the producer’s lease alive throughout each test.
+async fn broadcast_fixture() -> (SeedRegistry, SharedStore, SeedLease) {
+    let registry = SeedRegistry::new();
+    let (store, lease) =
+        registry.lease_broadcast(BROADCAST_KEY, BROADCAST_ALIAS, b"metadata".to_vec(), || {
+            PieceStore::new(4, 4, 1024)
+        });
+    store.lock().await.put_chunk(5, 0, b"data");
+    (registry, store, lease)
+}
+
+#[tokio::test(start_paused = true)]
+async fn broadcast_idle_inbound_releases_slot_for_viewer() {
+    let (registry, _store, _lease) = broadcast_fixture().await;
+    let key = BROADCAST_KEY;
+    let alias = BROADCAST_ALIAS;
+    let admission = policy(2, 1, 1);
+
+    let (mut idle, task) = connect_broadcast_peer(&admission, registry.clone(), alias).await;
+    let (mut rejected, rejected_task) =
+        connect_handler(&admission, registry.clone(), key, 1024).await;
+    expect_closed_without_reply(&mut rejected).await;
+    assert!(rejected_task.await.unwrap().is_err());
+    assert_eq!(admission.global.available_permits(), 1);
+
+    timeout(Duration::from_secs(151), task)
+        .await
+        .expect("a silent admitted peer must release its slot")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        idle.read_message().await,
+        Err(ace_peer::PeerError::Closed)
+    ));
+    assert_eq!(admission.global.available_permits(), 2);
+
+    let (mut viewer, viewer_task) = connect_broadcast_peer(&admission, registry, key).await;
+    viewer.send(&PeerMessage::Interested).await.unwrap();
+    assert_eq!(viewer.read_message().await.unwrap(), PeerMessage::Unchoke);
+    viewer
+        .send(&ace_wire::live_codec::chunk_request(5, 0))
+        .await
+        .unwrap();
+    assert!(matches!(
+        viewer.read_message().await.unwrap(),
+        PeerMessage::Piece { begin: 5, block, .. } if &block[10..] == b"data"
+    ));
+    drop(viewer);
+    assert!(viewer_task.await.unwrap().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn broadcast_idle_inbound_refreshes_on_control_and_media_requests() {
+    let (registry, store, _lease) = broadcast_fixture().await;
+    let admission = policy(1, 1, 1);
+
+    let (mut peer, mut task) = connect_broadcast_peer(&admission, registry, BROADCAST_KEY).await;
+    peer.send(&PeerMessage::Extended {
+        ext_id: 0,
+        payload: b"de".to_vec(),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        peer.read_message().await.unwrap(),
+        PeerMessage::Bitfield(_)
+    ));
+    peer.send(&PeerMessage::Interested).await.unwrap();
+    assert_eq!(peer.read_message().await.unwrap(), PeerMessage::Unchoke);
+
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    peer.send(&PeerMessage::KeepAlive).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    peer.send(&ace_wire::live_codec::chunk_request(5, 0))
+        .await
+        .unwrap();
+    assert!(matches!(
+        peer.read_message().await.unwrap(),
+        PeerMessage::Piece { begin: 5, .. }
+    ));
+
+    assert!(timeout(Duration::from_secs(120), &mut task).await.is_err());
+    assert_eq!(admission.global.available_permits(), 0);
+    store.lock().await.put_chunk(6, 0, b"next");
+    assert_eq!(
+        peer.read_message().await.unwrap(),
+        ace_wire::live_codec::live_have(6)
+    );
+    timeout(Duration::from_secs(31), task)
+        .await
+        .expect("outbound advertisements do not extend the idle window")
+        .unwrap()
+        .unwrap();
+    assert_eq!(admission.global.available_permits(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn broadcast_idle_inbound_waits_for_active_request() {
+    let (registry, store, _lease) = broadcast_fixture().await;
+    let admission = policy(1, 1, 1);
+    let (mut peer, mut task) = connect_broadcast_peer(&admission, registry, BROADCAST_KEY).await;
+    peer.send(&PeerMessage::Interested).await.unwrap();
+    assert_eq!(peer.read_message().await.unwrap(), PeerMessage::Unchoke);
+
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    // Stall reply preparation through an entire idle window. This peer has yet to ask for a
+    // bitfield, so the live-edge poll does not touch the locked store.
+    let guard = store.lock().await;
+    peer.send(&ace_wire::live_codec::chunk_request(5, 0))
+        .await
+        .unwrap();
+    assert!(timeout(Duration::from_secs(151), &mut task).await.is_err());
+    drop(guard);
+    assert!(matches!(
+        peer.read_message().await.unwrap(),
+        PeerMessage::Piece { begin: 5, .. }
+    ));
+
+    assert!(timeout(Duration::from_secs(149), &mut task).await.is_err());
+    timeout(Duration::from_secs(2), task)
+        .await
+        .expect("the idle window starts after the reply")
+        .unwrap()
+        .unwrap();
+    assert_eq!(admission.global.available_permits(), 1);
 }
 
 #[tokio::test]
