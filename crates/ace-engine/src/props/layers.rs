@@ -2,8 +2,9 @@
 //!
 //! Lowest to highest: the built-in default, the image defaults file (`OUTPACE_DEFAULTS_FILE`),
 //! the engine config file (`--config`, `OUTPACE_CONFIG` or the platform default), the
-//! `OUTPACE_*` environment, and `--set path=value` on the command line. The API layer of the
-//! later steps sits above them all and is not part of startup.
+//! `OUTPACE_*` environment, and `--set path=value` on the command line. The API layer
+//! (`PATCH /properties`, [`super::store`]) sits above them all; it is empty at startup and is
+//! never installed into the process-wide overlay.
 //!
 //! Every layer is reduced to the text form the environment uses, so one set of parsers and
 //! validators reads them all: [`Layers::install`] hands the file and CLI layers to
@@ -40,6 +41,8 @@ pub enum Source {
     /// The variable that set it (the property's own, or a deprecated alias).
     Env(&'static str),
     Cli,
+    /// `PATCH /properties` since the last start.
+    Api,
 }
 
 impl std::fmt::Display for Source {
@@ -50,6 +53,7 @@ impl std::fmt::Display for Source {
             Source::File => f.write_str("file"),
             Source::Env(name) => write!(f, "env:{name}"),
             Source::Cli => f.write_str("cli"),
+            Source::Api => f.write_str("api"),
         }
     }
 }
@@ -133,6 +137,8 @@ pub struct Layers {
     /// `None` with `--no-config`.
     pub file: Option<FileLayer>,
     pub cli: BTreeMap<&'static str, Setting>,
+    /// Values set through `PATCH /properties`; empty at startup.
+    pub api: BTreeMap<&'static str, Setting>,
 }
 
 /// A layer could not be read or is invalid. The message never contains a value.
@@ -177,7 +183,12 @@ pub fn load(options: &Options) -> Result<Layers, LoadError> {
         let (prop, setting) = parse_set(arg)?;
         cli.insert(prop.path, setting);
     }
-    Ok(Layers { image, file, cli })
+    Ok(Layers {
+        image,
+        file,
+        cli,
+        api: BTreeMap::new(),
+    })
 }
 
 fn non_empty_env(name: &str) -> Option<OsString> {
@@ -192,7 +203,9 @@ impl Layers {
 
     /// [`Self::source`], with `env` saying whether a variable is set.
     pub fn source_with(&self, prop: &Prop, env: &dyn Fn(&str) -> bool) -> Source {
-        if self.cli.contains_key(prop.path) {
+        if self.api.contains_key(prop.path) {
+            Source::Api
+        } else if self.cli.contains_key(prop.path) {
             Source::Cli
         } else if let Some(name) = env_name(prop, env) {
             Source::Env(name)
@@ -212,6 +225,7 @@ impl Layers {
     /// The layer value behind `source`, for the layers this module reads.
     pub fn value(&self, prop: &Prop, source: Source) -> Option<&Setting> {
         match source {
+            Source::Api => self.api.get(prop.path),
             Source::Cli => self.cli.get(prop.path),
             Source::File => self.setting(&self.file, prop),
             Source::Image => self.setting(&self.image, prop),
@@ -231,8 +245,8 @@ impl Layers {
         });
     }
 
-    /// The overlay [`ace_swarm::config_env`] reads through: `--set` above the environment,
-    /// the config file (else the image defaults) below it.
+    /// The overlay [`ace_swarm::config_env`] reads through: the API layer and `--set` above
+    /// the environment, the config file (else the image defaults) below it.
     pub fn overlay(&self) -> Overlay {
         self.overlay_with(&process_env)
     }
@@ -241,7 +255,7 @@ impl Layers {
     pub fn overlay_with(&self, env: &dyn Fn(&str) -> bool) -> Overlay {
         let mut overlay = Overlay::default();
         for prop in PROPS {
-            if let Some(setting) = self.cli.get(prop.path) {
+            if let Some(setting) = self.api.get(prop.path).or_else(|| self.cli.get(prop.path)) {
                 overlay
                     .above
                     .insert(prop.env.to_owned(), setting.raw.clone());
@@ -317,7 +331,7 @@ impl Layers {
                     format!("{}{line}", layer.path.display())
                 }
                 Source::Cli => "--set".to_owned(),
-                Source::Default | Source::Env(_) => continue,
+                Source::Default | Source::Env(_) | Source::Api => continue,
             };
             let _ = write!(notes, "; {} is set in {place}", prop.path);
         }
@@ -414,6 +428,63 @@ fn readable_by_others(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn readable_by_others(_path: &Path) -> bool {
     false
+}
+
+/// The environment-form value `overlay` gives `prop`, reading the process environment through
+/// `env`: its own variable, else (while no layer or variable sets that) a deprecated alias.
+/// This is the text [`crate::runtime::config_from_env`] parses.
+pub fn raw_value(
+    overlay: &Overlay,
+    prop: &Prop,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Option<OsString> {
+    let own = overlay.lookup(prop.env, env);
+    if own.is_some() || overlay.above.contains_key(prop.env) {
+        return own;
+    }
+    prop.aliases
+        .iter()
+        .find_map(|alias| overlay.lookup(alias, env))
+}
+
+/// A JSON value from `PATCH /properties` as an API-layer [`Setting`], by the config file's
+/// rules: typed values only (a string is never read as a number), no empty list, and a map is
+/// an object. `Err` says what the property expects and never repeats the value.
+pub fn api_setting(prop: &Prop, value: &serde_json::Value) -> Result<Setting, &'static str> {
+    let mut text = String::new();
+    if !json_to_toml(value, &mut text) {
+        return Err(expected(prop));
+    }
+    let document = toml_edit::Document::parse(format!("v = {text}")).map_err(|_| expected(prop))?;
+    let item = document.as_table().get("v").ok_or_else(|| expected(prop))?;
+    let (raw, display) = convert(prop, item).map_err(|expected| {
+        if expected == EMPTY_LIST {
+            "a non-empty array (empty list; unset the property to use the next layer)"
+        } else {
+            expected
+        }
+    })?;
+    Ok(Setting {
+        raw,
+        display: if prop.flags.secret() {
+            "(set)".to_owned()
+        } else {
+            display
+        },
+        line: None,
+        origin: None,
+    })
+}
+
+/// What [`convert`] expects of `prop`, for values it cannot even read.
+fn expected(prop: &Prop) -> &'static str {
+    match prop.ty {
+        Type::Bool => "true or false",
+        Type::Uint => "a non-negative integer",
+        Type::Addr | Type::Path | Type::Str | Type::Enum(_) => "a string",
+        Type::List(_) => "an array of strings",
+        Type::Map => "a table",
+    }
 }
 
 /// The variable that sets `prop` in the process environment, if any: its own, else a set

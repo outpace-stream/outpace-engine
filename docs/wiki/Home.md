@@ -77,7 +77,7 @@ content streamed, broadcast, or shared using Outpace.
 | Play a stream in five minutes | [Getting Started](Getting-Started) |
 | Pick a binary, container or source build | [Installation](Installation) |
 | Look up a setting | [Configuration](Configuration) (by topic) · [Environment Variables](Environment-Variables) (A–Z) |
-| Use a config file, `--set` or `outpace config`, or read properties over HTTP | [Properties](Properties) |
+| Use a config file, `--set` or `outpace config`, or read and change properties over HTTP | [Properties](Properties) |
 | Use `outpace play`, `broadcast` or other commands | [Command Line](Command-Line) |
 | Point a player or app at Outpace | [Playing Streams](Playing-Streams) |
 | Add Outpace channels to Jellyfin, Dispatcharr or Kodi | [Jellyfin](Jellyfin) · [Dispatcharr](Dispatcharr) · [Kodi](Kodi) |

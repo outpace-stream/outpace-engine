@@ -3,17 +3,20 @@
 (edge) Every Outpace setting is a **property** with a dotted name, such as
 `stream.hls.window_segments`, grouped by the part of the engine it belongs to. Each property is
 also an `OUTPACE_*` environment variable, which keeps working exactly as before. You can set
-properties in four places:
+properties in these places:
 
 - a **config file** in TOML;
 - **environment variables** (`OUTPACE_*`);
 - **`--set path=value`** on the command line;
 - for container images and the Windows service, an **image defaults file** that the
-  distribution ships.
+  distribution ships;
+- while the daemon runs, the **HTTP API** (`PATCH /properties`,
+  [below](#changing-properties-over-http)).
 
-The daemon still reads them once at startup: restart it after a change. You can read every
-property over the HTTP API ([below](#reading-properties-over-http)); changing properties while
-the daemon runs is planned, not available yet.
+The daemon reads the first four at startup. You can read every property over the HTTP API
+([below](#reading-properties-over-http)) and change any of them there: some changes take effect
+at once, the others are kept and wait for the next start. Changes made over HTTP are not saved
+to the config file yet, so a restart drops them.
 
 ## Where a value comes from
 
@@ -26,6 +29,7 @@ From lowest to highest precedence:
 | Config file | `file` | The engine config file, below. |
 | Environment | `env:OUTPACE_X` | The `OUTPACE_*` variable for the property. |
 | Command line | `cli` | `--set path=value`. |
+| HTTP API | `api` | `PATCH /properties` since the daemon started. Not saved: a restart drops it. |
 
 The highest layer that sets a property wins, and each property is decided on its own. So an
 environment variable overrides the config file for that property only, and the file still
@@ -173,7 +177,7 @@ for every option.
 
 ## Reading properties over HTTP
 
-(edge) The daemon reports its properties on the normal HTTP API, read-only. Like every route,
+(edge) The daemon reports its properties on the normal HTTP API. Like every route,
 these sit behind the [`Host` check](Configuration#allowed-host-names), and they never get the
 cross-origin headers of `OUTPACE_MEDIA_CORS_ORIGINS`, so a web page on another origin can't read
 them.
@@ -207,9 +211,9 @@ curl 'http://127.0.0.1:6878/properties?prefix=stream.hls,proxy.url'
 ```
 
 - `source` is `default`, `image`, `file`, `env:OUTPACE_X` (the variable that set it, which can
-  be a deprecated alias) or `cli`: `--set`, and what `outpace broadcast` changes itself
-  (`--public-host` adds to `http.allowed_hosts`, `peer.inbound.enabled` is always on, and
-  `--key-name` or `--key-label` change `broadcast.options`).
+  be a deprecated alias), `cli` (`--set`, and what `outpace broadcast` changes itself:
+  `--public-host` adds to `http.allowed_hosts`, `peer.inbound.enabled` is always on, and
+  `--key-name` or `--key-label` change `broadcast.options`) or `api` (`PATCH /properties`).
 - An enum value is reported in its listed spelling: `OUTPACE_HOST_CHECK=STRICT` shows as
   `strict`, which is what the engine runs.
 - `value` is in JSON: numbers, booleans, strings, arrays and objects. An unset optional
@@ -224,8 +228,11 @@ curl 'http://127.0.0.1:6878/properties?prefix=stream.hls,proxy.url'
 - `config_file` is the file the daemon read, `null` with `--no-config`. `changed_on_disk` is
   `true` once the file's size or modification time differs from when the daemon read it: the
   running engine doesn't have those changes until you restart it.
-- `revision` is `0`, every `pending` is `null` and the `pending` lists are empty. They become
-  useful once properties can change while the daemon runs.
+- `value` is the configured value. When the running engine still uses another one (a change
+  that waits for a restart), the property's `pending` says so, with the running value as
+  `effective` (see [below](#pending-changes)); otherwise `pending` is `null`.
+- `revision` counts the changes made over HTTP since the daemon started (`0` before the first
+  one). The top-level `pending` lists name every property with a pending change.
 
 Query parameters:
 
@@ -239,7 +246,7 @@ Query parameters:
   `secret`, `local_access`, `api_writable` and `doc`. The same data as
   `outpace config schema`.
 - `layers=true`: add `layers`, every layer that sets the property, lowest first, so the last one
-  is the layer `source` names. A file value has its `line`. When both a variable and its
+  is the layer `source` names (an `api` value is last). A file value has its `line`. When both a variable and its
   deprecated alias are set, the alias comes first because the variable wins. This answers "why is my file setting ignored": a later layer shadows it.
 
 ```bash
@@ -269,7 +276,114 @@ Errors are JSON, as on every native route, and never repeat a value:
 | `404` | `unknown_property` | A path or prefix no property has. `errors` lists each one, in request order; something that doesn't look like a property name is listed as `{"code": "invalid_path"}` without repeating it. |
 
 `GET /engine` also has a `properties` object with the same `revision` and `pending` lists (see
-[Engine summary](Support-Sources-and-Operations#engine-summary)).
+[Engine summary](Support-Sources-and-Operations#engine-summary)). Its `features` and `config`
+objects follow changes that took effect.
+
+## Changing properties over HTTP
+
+> **Warning: anyone who can reach the HTTP API can reconfigure the engine.** There is no
+> password or token. Anyone who can reach the HTTP API can change every property. That includes
+> `http.bind` (expose the API on all interfaces), `http.allowed_hosts` (`*` turns off the
+> DNS-rebinding guard), `peer.inbound.enabled` and `peer.port_mapping.enabled` (open a port on
+> your router), `broadcast.sources_allow_non_global` together with `broadcast.sources` (make the
+> engine fetch from your private network), `discovery.*_allow_non_global`,
+> `broadcast.catalog_register` (publish your broadcasts to the public catalog, irreversibly), and
+> every limit and buffer. Keep `OUTPACE_BIND` on loopback, or put the API behind a reverse proxy
+> with authentication, unless every host that can reach it is trusted.
+>
+> The same caller can also make the engine **execute** any local binary
+> (`stream.audio.ffmpeg_path`), wipe or fill a directory of its choosing (`store.cache.dir`,
+> `engine.data_dir`, applied at the next restart), read local files (`*_file` properties,
+> `file:///` resolver bundles, `private.descriptors`) and send any environment variable's value to
+> a URL it controls (`token-env=` in `discovery.resolvers`). An API that anyone untrusted can
+> reach is equivalent to a shell as the engine's user. These properties have
+> `"local_access": true` in `GET /properties?meta=true`, and every change to one is logged as
+> `[props] set <path> from api (local-access)`.
+
+(edge) `PATCH /properties` sets and unsets properties in the `api` layer, which wins over every
+other layer, including the environment and `--set`, until the daemon restarts.
+
+```bash
+curl -X PATCH http://127.0.0.1:6878/properties \
+  -H 'Content-Type: application/json' \
+  -d '{"set": {"engine.max_sessions": 4, "stream.hls.window_segments": 10}, "unset": ["http.host_check"]}'
+```
+
+```json
+{
+  "revision": 3,
+  "applied": [{"path": "engine.max_sessions", "apply": "live", "effect": "now"}],
+  "pending": [{"path": "stream.hls.window_segments", "needs": "restart", "apply": "live", "effect": "new_hls_packagers"}],
+  "unchanged": ["http.host_check"]
+}
+```
+
+The body is a JSON object, at most 512 KiB, with any of these keys:
+
+- `set`: property names and their new values, typed as in `GET /properties`: numbers,
+  booleans, strings, arrays and objects. A string is never read as a number, and a list can't be
+  empty (unset the property instead).
+- `unset`: property names whose `api` value to remove, so the next layer applies again.
+- `if_revision`: apply the change only if `revision` is still this number, else
+  `409 revision_conflict` with the current `revision`. Use it when several clients write.
+- `dry_run`: `true` to validate and report what would happen, without changing anything.
+
+The whole request is checked first, by the same rules as at startup, on the configuration it
+would produce. If anything is wrong, nothing changes. Otherwise all of it is applied together
+and `revision` goes up by one. A value equal to the current one is listed under `unchanged`
+and changes nothing; a secret is never reported as unchanged.
+
+### What takes effect at once
+
+These properties apply as soon as `PATCH` returns:
+
+| Property | Effect |
+| --- | --- |
+| `engine.max_sessions` | Admission of new sources. Lowering it below the running number stops none of them. |
+| `http.allowed_hosts`, `http.host_check` | The `Host` check of the next request. |
+| `http.media_cors_origins` | The media CORS headers of the next request. |
+| `compat.enabled` | The AceStream-compatible routes (`/ace/*`, `/server/api`): off, they answer `404`. |
+| `compat.ts_startup_timeout_ms` | Later direct TS requests. |
+| `compat.search.enabled` | `GET /search` (never in private peer mode). |
+| `cast.enabled` | The `/cast/*` routes. |
+| `diagnostics.metrics.enabled` | `GET /metrics` and request counting. Counts start again from where they stopped. |
+| `stream.origin_hls.managed`, `stream.origin_hls.as_ts` | New origin resolutions and requests. Playback already started keeps going. |
+
+### Pending changes
+
+Every other property is accepted and kept, and the running engine goes on with its current
+value until the next start. The response lists it under `pending` with `"needs": "restart"`
+and the property's `apply` class from the registry (`live`, `reload` or `restart`), which says
+how later versions will apply it. In `GET /properties` the property has the same `pending`
+object plus `effective`, the value the engine runs now (`null`, with `effective_set`, for a
+secret).
+
+A change can only take effect together with values it depends on. When the configuration the
+engine would run with is invalid until a pending change also applies, the changes in the table
+above are held too, with `blocked_by` naming the pending properties they wait for.
+
+Since changes are not saved yet, a restart applies only what the config file, the environment
+and `--set` say. Put a setting you want to keep there.
+
+### Errors
+
+Errors are JSON and never repeat a value:
+
+| Status | Code | When |
+| --- | --- | --- |
+| `400` | `invalid_json`, `invalid_request` | The body isn't JSON, or isn't an object with the keys above, or names a property in both `set` and `unset`. |
+| `403` | `cross_origin` | A web page on another origin sent it. |
+| `404` | `unknown_property` | A name no property has; `errors` lists them. |
+| `409` | `revision_conflict` | `if_revision` isn't the current revision. |
+| `413` | `body_too_large` | The body is over 512 KiB. |
+| `415` | `unsupported_media_type` | The request has no `Content-Type: application/json`. |
+| `422` | `validation_failed` | A wrong type or a rule broken; `errors` lists `{"path", "code", "message"}`, with `paths` when a rule involves several properties. |
+
+`PATCH /properties` refuses a browser request whose `Origin` isn't the API's own address, and
+it requires `Content-Type: application/json`, which a web page on another origin can only send
+after a CORS check that the API never passes. Native clients such as curl send no `Origin` and
+aren't affected. This doesn't replace the warning above: it only stops web pages, not someone
+who can reach the API directly.
 
 ## Property names
 

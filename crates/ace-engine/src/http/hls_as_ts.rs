@@ -28,7 +28,7 @@ pub(super) async fn origin_ts_direct(
     url: &str,
     lease: Option<CompatLease>,
 ) -> Option<Response> {
-    let service = s.hls_as_ts.as_ref()?;
+    let service = s.hls_as_ts_for_new()?;
     let opened = match lease {
         Some((cancel, expires_at, downloaded)) => {
             let deadline = tokio::time::Instant::from_std(expires_at);
@@ -56,7 +56,7 @@ pub(super) fn origin_ts_lease_json(
     public_id: &str,
     content_id: Option<&str>,
 ) -> Option<Response> {
-    let service = s.hls_as_ts.as_ref()?;
+    let service = s.hls_as_ts_for_new()?;
     let token = match service.mint(
         &origin.manifest_url,
         LeaseInfo {
@@ -85,7 +85,7 @@ pub(super) async fn hls_ts_playback(
     State(s): State<AppState>,
     Path(token): Path<String>,
 ) -> Response {
-    let Some(service) = s.hls_as_ts.as_ref() else {
+    let Some(service) = s.hls_as_ts_for(&token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     match service.open_lease(&token).await {
@@ -102,7 +102,7 @@ pub(super) async fn hls_ts_control(
     Path((token, action)): Path<(String, String)>,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
-    let Some(service) = s.hls_as_ts.as_ref() else {
+    let Some(service) = s.hls_as_ts_for(&token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let body = match action.as_str() {

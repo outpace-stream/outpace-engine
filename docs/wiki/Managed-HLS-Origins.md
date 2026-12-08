@@ -86,7 +86,9 @@ failure and is looked up again on the next start.
 
 ## Managed relay
 
-Set `OUTPACE_MANAGED_HLS=1` (and restart) to have Outpace fetch the origin itself and serve it
+Set `OUTPACE_MANAGED_HLS=1` (and restart, or from edge set `stream.origin_hls.managed` with
+[`PATCH /properties`](Properties#changing-properties-over-http), which applies to new
+resolutions at once) to have Outpace fetch the origin itself and serve it
 through a local relay:
 
 - Playback routes redirect to a per-viewer relay URL, `/origin-hls/<token>/0.m3u8`. The
@@ -119,7 +121,8 @@ With Compose, `OUTPACE_MANAGED_HLS` must go in `compose.override.yml`; see
 
 Some clients only accept MPEG-TS from `/ace/getstream`: gateways, aceproxy-style relays and
 IPTV players fed from AceStream playlists. A handoff or a relay playlist is no use to them.
-Set `OUTPACE_HLS_AS_TS=1` (and restart) to have `/ace/getstream` serve the origin as one
+Set `OUTPACE_HLS_AS_TS=1` (and restart, or from edge set `stream.origin_hls.as_ts` with
+[`PATCH /properties`](Properties#changing-properties-over-http)) to have `/ace/getstream` serve the origin as one
 continuous MPEG-TS body instead, as the original engine does
 ([#592](https://github.com/outpace-stream/outpace-engine/issues/592)). It is off by default,
 and off, nothing changes.

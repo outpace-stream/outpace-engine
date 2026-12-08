@@ -561,7 +561,9 @@ outpace play key:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde
 
 ## AceStream-compatible API
 
-It is on by default. Turn it off with `OUTPACE_ACE_COMPAT=0` and restart. With it off, every
+It is on by default. Turn it off with `OUTPACE_ACE_COMPAT=0` and restart (from edge,
+`PATCH /properties` with `compat.enabled` switches it without a restart; see
+[Properties](Properties#changing-properties-over-http)). With it off, every
 route below returns `404`.
 
 ### Direct playback

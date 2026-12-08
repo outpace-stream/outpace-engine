@@ -48,6 +48,7 @@ fn layered() -> (Layers, BTreeMap<&'static str, OsString>) {
         image: Some(image),
         file: Some(file),
         cli,
+        ..Layers::default()
     };
     let env = BTreeMap::from([
         ("OUTPACE_HLS_WINDOW_SEGMENTS", OsString::from("12")),
@@ -570,7 +571,7 @@ fn properties_routes_are_not_media_routes() {
 #[test]
 fn engine_json_has_revision_and_empty_pending_lists() {
     assert_eq!(
-        engine_json(),
+        engine_json(None),
         json!({"revision": 0, "pending": {"reload": [], "restart": []}})
     );
 }

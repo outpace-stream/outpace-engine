@@ -291,7 +291,7 @@ fn valid_port(port: &str) -> bool {
 
 impl HostGuard {
     /// The `403` response for a request the guard refuses, or `None` to pass it on.
-    fn refuse<B>(&self, request: &axum::http::Request<B>) -> Option<Response> {
+    pub(super) fn refuse<B>(&self, request: &axum::http::Request<B>) -> Option<Response> {
         let host = match request.headers().get(header::HOST) {
             Some(host) => host.as_bytes(),
             // HTTP/2 carries the authority in the URI instead of a `Host` header.

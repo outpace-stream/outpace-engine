@@ -630,6 +630,12 @@ impl StreamManager {
         self.admission.snapshot()
     }
 
+    /// Change the provider resource cap (`engine.max_sessions`); zero is unlimited. Sessions
+    /// already admitted keep running when the cap drops below their number.
+    pub fn set_max_sessions(&self, max: usize) {
+        self.admission.set_max(max);
+    }
+
     /// Resolve `id` to a single-file VOD, caching the resolved handle per `(network, id)` so a
     /// whole playback — the HLS manifest plus every segment read — shares one resolution (and, for
     /// the ace provider, one piece cache + one peer discovery) instead of re-resolving per request.

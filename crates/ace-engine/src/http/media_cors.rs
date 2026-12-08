@@ -205,7 +205,7 @@ pub(crate) fn is_media_path(path: &str) -> bool {
 }
 
 /// What the layer does with one request.
-enum Decision {
+pub(super) enum Decision {
     /// Not ours: hand the request on untouched.
     Pass,
     /// A media `GET`/`HEAD`. Its response always gets `Vary: Origin`, so a shared cache keeps
@@ -215,12 +215,22 @@ enum Decision {
     Preflight(HeaderValue),
 }
 
-struct MediaCors {
+#[derive(Debug)]
+pub(crate) struct MediaCors {
     origins: MediaCorsOrigins,
 }
 
 impl MediaCors {
-    fn decide<B>(&self, request: &Request<B>) -> Decision {
+    /// The layer for `origins`; `None` when there is none, so no response changes.
+    pub(crate) fn new(origins: &MediaCorsOrigins) -> Option<Arc<Self>> {
+        (!origins.is_empty()).then(|| {
+            Arc::new(MediaCors {
+                origins: origins.clone(),
+            })
+        })
+    }
+
+    pub(super) fn decide<B>(&self, request: &Request<B>) -> Decision {
         let method = request.method();
         let preflight = method == Method::OPTIONS;
         if !(preflight || method == Method::GET || method == Method::HEAD)
@@ -261,7 +271,7 @@ fn annotate(response: &mut Response, origin: Option<HeaderValue>) {
     headers.append(header::VARY, HeaderValue::from_static("Origin"));
 }
 
-fn preflight(origin: HeaderValue) -> Response {
+pub(super) fn preflight(origin: HeaderValue) -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
     let headers = response.headers_mut();
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
@@ -311,9 +321,9 @@ struct CorsService<S> {
 /// The inner response future, plus the headers to add once it resolves (`None`: none).
 /// Requiring an `Unpin` inner future (axum's route future is) keeps this a plain struct with
 /// no pin projection, no boxing and no extra dependency.
-struct CorsFuture<F> {
-    inner: F,
-    annotation: Option<Option<HeaderValue>>,
+pub(super) struct CorsFuture<F> {
+    pub(super) inner: F,
+    pub(super) annotation: Option<Option<HeaderValue>>,
 }
 
 impl<F, E> std::future::Future for CorsFuture<F>

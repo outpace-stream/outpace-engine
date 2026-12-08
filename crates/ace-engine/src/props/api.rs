@@ -1,36 +1,39 @@
-//! The read-only properties API (design section 4.2): `GET /properties`,
-//! `GET /properties/{path}` and `GET /properties/defaults`, and the `properties` object of
-//! `GET /engine`.
+//! The properties API (design sections 4.2, 4.3 and 4.5): `GET /properties`,
+//! `GET /properties/{path}`, `GET /properties/defaults`, `PATCH /properties`, and the
+//! `properties` object of `GET /engine`.
 //!
-//! Properties change only at startup until the write path exists, so every entry is built once,
-//! when the router is assembled, from the installed [`Layers`], the environment and the running
-//! [`Config`]. A request only filters the prebuilt entries, clones the parts it asked for and
-//! checks whether the config file changed on disk (one `stat`, compared with the stamp taken
-//! when the file was read).
+//! Every entry is built when a revision is committed ([`super::store::PropertyStore`]), from
+//! the layers, the environment and the configured [`Config`]. A read only filters the
+//! prebuilt entries of the current revision, clones the parts it asked for and checks whether
+//! the config file changed on disk (one `stat`, compared with the stamp taken when the file
+//! was read). `PATCH` validates and commits through the store.
 //!
 //! Secrets follow `outpace config show` (design section 2.4): their value is `null` with
 //! `"set": true|false`, a map-valued secret also lists its keys, and the same applies to every
 //! layer and to the defaults. No error repeats a value; an unknown path is echoed only when it
 //! looks like a property path.
 
-use super::layers::{display_json, env_toml, Layers, Setting, Source};
+use super::layers::{api_setting, display_json, env_toml, Layers, Setting, Source};
 use super::report::{default_json, matches_prefix, unit_name};
+use super::store::{PatchError, PatchRequest, PropertyStore};
 use super::{by_path, Apply, DefaultValue, Effect, Prop, Type, Value, PROPS};
 use crate::config::Config;
+use axum::body::Body;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Map, Value as JsonValue};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// The properties revision. Only writes bump it, and there are none yet.
-pub const REVISION: u64 = 0;
+/// Largest `PATCH /properties` body.
+pub const MAX_PATCH_BODY: usize = 512 * 1024;
 
 /// Most prefixes one `GET /properties` or `GET /properties/defaults` accepts.
 pub const MAX_PREFIXES: usize = 16;
@@ -38,19 +41,34 @@ pub const MAX_PREFIXES: usize = 16;
 /// Longest path or prefix an error repeats.
 const MAX_ECHOED_PATH: usize = 128;
 
-/// The `properties` object of `GET /engine`: the revision and the pending lists, which stay
-/// empty until properties can change at runtime.
-pub fn engine_json() -> JsonValue {
-    json!({ "revision": REVISION, "pending": pending_json() })
+/// The `properties` object of `GET /engine`: the revision and the pending lists. Without a
+/// store, nothing can change: revision 0 and empty lists.
+pub fn engine_json(store: Option<&PropertyStore>) -> JsonValue {
+    match store {
+        Some(store) => {
+            let snapshot = store.snapshot();
+            json!({ "revision": snapshot.revision, "pending": snapshot.pending_lists })
+        }
+        None => json!({ "revision": 0, "pending": pending_json(&BTreeMap::new()) }),
+    }
 }
 
-fn pending_json() -> JsonValue {
-    json!({ "reload": [], "restart": [] })
+/// The top-level `pending` lists. Nothing applies a pending change before the next start in
+/// this build, so every pending path is listed under `restart`.
+fn pending_json(pending: &BTreeMap<&'static str, JsonValue>) -> JsonValue {
+    let restart: Vec<&str> = PROPS
+        .iter()
+        .map(|prop| prop.path)
+        .filter(|path| pending.contains_key(path))
+        .collect();
+    json!({ "reload": [], "restart": restart })
 }
 
-/// Everything the read routes report, built once.
+/// Everything the read routes report for one revision, built when it is committed.
 #[derive(Debug)]
 pub struct Snapshot {
+    revision: u64,
+    pending_lists: JsonValue,
     config_file: Option<ConfigFile>,
     entries: Vec<Entry>,
 }
@@ -89,17 +107,45 @@ impl Snapshot {
         config: &Config,
         env: &dyn Fn(&str) -> Option<OsString>,
     ) -> Self {
+        Self::build_state(layers, config, env, 0, BTreeMap::new())
+    }
+
+    /// A snapshot with no entries, replaced before anything reads it.
+    pub(super) fn empty() -> Self {
+        Snapshot {
+            revision: 0,
+            pending_lists: pending_json(&BTreeMap::new()),
+            config_file: None,
+            entries: Vec::new(),
+        }
+    }
+
+    /// The snapshot of revision `revision`: `config` is the configured configuration, and
+    /// `pending` the `pending` entry of every property that has one.
+    pub(super) fn build_state(
+        layers: &Layers,
+        config: &Config,
+        env: &dyn Fn(&str) -> Option<OsString>,
+        revision: u64,
+        mut pending: BTreeMap<&'static str, JsonValue>,
+    ) -> Self {
         let defaults = Config::default();
         let config_file = layers.file.as_ref().map(|file| ConfigFile {
             path: file.path.clone(),
             exists: file.exists,
             stamp: file.stamp.map(|stamp| (stamp.len, stamp.modified)),
         });
+        let pending_lists = pending_json(&pending);
         let entries = PROPS
             .iter()
-            .map(|prop| Entry::build(prop, layers, config, &defaults, env))
+            .map(|prop| {
+                let pending = pending.remove(prop.path).unwrap_or(JsonValue::Null);
+                Entry::build(prop, layers, config, &defaults, env, pending)
+            })
             .collect();
         Snapshot {
+            revision,
+            pending_lists,
             config_file,
             entries,
         }
@@ -141,6 +187,7 @@ impl Entry {
         config: &Config,
         defaults: &Config,
         env: &dyn Fn(&str) -> Option<OsString>,
+        pending: JsonValue,
     ) -> Self {
         let source = layers.source_with(prop, &|name| env(name).is_some());
         let secret = prop.flags.secret();
@@ -173,7 +220,7 @@ impl Entry {
             base.insert("value".into(), value);
         }
         base.insert("source".into(), source.to_string().into());
-        base.insert("pending".into(), JsonValue::Null);
+        base.insert("pending".into(), pending);
 
         // A secret's `default` and `image` take the redacted read shape, so a client can tell
         // a value that is set but hidden from one that is not set.
@@ -278,7 +325,7 @@ fn setting_json(prop: &Prop, setting: &Setting) -> JsonValue {
 }
 
 /// An environment value, read the way the engine reads it (as `outpace config show` does).
-fn env_json(prop: &Prop, raw: Option<OsString>) -> JsonValue {
+pub(super) fn env_json(prop: &Prop, raw: Option<OsString>) -> JsonValue {
     let raw = raw.unwrap_or_default();
     canonical(
         prop,
@@ -369,14 +416,37 @@ fn layers_json(
             )));
         }
     }
-    if let Some(setting) = layers.value(prop, Source::Cli) {
-        out.push(JsonValue::Object(entry(
-            "cli".to_owned(),
-            setting_json(prop, setting),
-            setting.raw.clone(),
-        )));
+    for source in [Source::Cli, Source::Api] {
+        if let Some(setting) = layers.value(prop, source) {
+            out.push(JsonValue::Object(entry(
+                source.to_string(),
+                setting_json(prop, setting),
+                setting.raw.clone(),
+            )));
+        }
     }
     JsonValue::Array(out)
+}
+
+/// The registry's apply class of `prop` as `apply`, plus `effect` for a live property and
+/// `reload_unit` for a reload one.
+pub(super) fn apply_fields(prop: &Prop, out: &mut Map<String, JsonValue>) {
+    let apply = match prop.apply {
+        Apply::Live(effect) => {
+            let effect = match effect {
+                Effect::Now => "now".to_owned(),
+                Effect::New(what) => format!("new_{}", what.to_lowercase().replace(' ', "_")),
+            };
+            out.insert("effect".into(), effect.into());
+            "live"
+        }
+        Apply::Reload(unit) => {
+            out.insert("reload_unit".into(), unit_name(unit).into());
+            "reload"
+        }
+        Apply::Restart => "restart",
+    };
+    out.insert("apply".into(), apply.into());
 }
 
 /// Registry metadata, from the same declarations `outpace config schema` prints.
@@ -417,22 +487,7 @@ fn meta_json(prop: &Prop, default: &(JsonValue, Option<&'static str>)) -> JsonVa
     if !prop.aliases.is_empty() {
         meta.insert("aliases".into(), json!(prop.aliases));
     }
-    let apply = match prop.apply {
-        Apply::Live(effect) => {
-            let effect = match effect {
-                Effect::Now => "now".to_owned(),
-                Effect::New(what) => format!("new_{}", what.to_lowercase().replace(' ', "_")),
-            };
-            meta.insert("effect".into(), effect.into());
-            "live"
-        }
-        Apply::Reload(unit) => {
-            meta.insert("reload_unit".into(), unit_name(unit).into());
-            "reload"
-        }
-        Apply::Restart => "restart",
-    };
-    meta.insert("apply".into(), apply.into());
+    apply_fields(prop, &mut meta);
     meta.insert("secret".into(), prop.flags.secret().into());
     meta.insert("local_access".into(), prop.flags.local_access().into());
     // Every property is settable through the API (maintainer decision D2).
@@ -441,16 +496,48 @@ fn meta_json(prop: &Prop, default: &(JsonValue, Option<&'static str>)) -> JsonVa
     JsonValue::Object(meta)
 }
 
-/// Add the read routes to `app`. Mount it before the host guard layer, like every route, and
-/// outside the media CORS paths (which never match `/properties`).
+/// Where the read routes take their snapshot from.
+#[derive(Clone)]
+enum Reads {
+    /// One snapshot for the life of the router: read-only.
+    Fixed(Arc<Snapshot>),
+    /// The current revision of a store, which also takes writes.
+    Store(Arc<PropertyStore>),
+}
+
+impl Reads {
+    fn snapshot(&self) -> Arc<Snapshot> {
+        match self {
+            Reads::Fixed(snapshot) => snapshot.clone(),
+            Reads::Store(store) => store.snapshot(),
+        }
+    }
+}
+
+/// Add the read routes over one fixed snapshot to `app`. Mount it before the host guard
+/// layer, like every route, and outside the media CORS paths (which never match
+/// `/properties`).
 pub fn mount(app: Router, snapshot: Snapshot) -> Router {
-    let state = Arc::new(snapshot);
-    app.route("/properties", get(list).with_state(state.clone()))
+    routes(app, Reads::Fixed(Arc::new(snapshot)))
+}
+
+/// Add the read routes and `PATCH /properties` over `store` to `app`, mounted like
+/// [`mount`].
+pub fn mount_store(app: Router, store: Arc<PropertyStore>) -> Router {
+    routes(app, Reads::Store(store))
+}
+
+fn routes(app: Router, reads: Reads) -> Router {
+    let list_route = match &reads {
+        Reads::Fixed(_) => get(list),
+        Reads::Store(_) => get(list).patch(patch),
+    };
+    app.route("/properties", list_route.with_state(reads.clone()))
         .route(
             "/properties/defaults",
-            get(defaults).with_state(state.clone()),
+            get(defaults).with_state(reads.clone()),
         )
-        .route("/properties/{path}", get(one).with_state(state))
+        .route("/properties/{path}", get(one).with_state(reads))
 }
 
 /// The query pairs, in order. A query that is not `application/x-www-form-urlencoded` is
@@ -568,10 +655,8 @@ fn looks_like_path(path: &str) -> bool {
 }
 
 /// `GET /properties?prefix=a,b&meta=true&layers=true`.
-async fn list(
-    State(snapshot): State<Arc<Snapshot>>,
-    params: Params,
-) -> Result<Json<JsonValue>, ReadError> {
+async fn list(State(reads): State<Reads>, params: Params) -> Result<Json<JsonValue>, ReadError> {
+    let snapshot = reads.snapshot();
     let options = options(params, &["prefix", "meta", "layers"])?;
     let properties: Map<String, JsonValue> = snapshot
         .select(&options.prefixes)
@@ -583,19 +668,20 @@ async fn list(
         })
         .collect();
     Ok(Json(json!({
-        "revision": REVISION,
+        "revision": snapshot.revision,
         "config_file": snapshot.config_file_json().await,
-        "pending": pending_json(),
+        "pending": snapshot.pending_lists,
         "properties": properties,
     })))
 }
 
 /// `GET /properties/{path}?meta=true&layers=true`: one entry plus the revision.
 async fn one(
-    State(snapshot): State<Arc<Snapshot>>,
+    State(reads): State<Reads>,
     path: Result<UrlPath<String>, PathRejection>,
     params: Params,
 ) -> Result<Json<JsonValue>, ReadError> {
+    let snapshot = reads.snapshot();
     let options = options(params, &["meta", "layers"])?;
     let path = path.map(|UrlPath(path)| path).unwrap_or_default();
     // A prefix is not a property: `GET /properties?prefix=` lists one.
@@ -603,21 +689,148 @@ async fn one(
         return Err(ReadError::Unknown(vec![path]));
     };
     let mut body = entry.render(options.meta, options.layers);
-    body.insert("revision".into(), REVISION.into());
+    body.insert("revision".into(), snapshot.revision.into());
     Ok(Json(JsonValue::Object(body)))
 }
 
 /// `GET /properties/defaults?prefix=a,b`: built-in and image defaults.
 async fn defaults(
-    State(snapshot): State<Arc<Snapshot>>,
+    State(reads): State<Reads>,
     params: Params,
 ) -> Result<Json<JsonValue>, ReadError> {
+    let snapshot = reads.snapshot();
     let options = options(params, &["prefix"])?;
     let properties: Map<String, JsonValue> = snapshot
         .select(&options.prefixes)
         .map(|entry| (entry.prop.path.to_owned(), entry.defaults.clone()))
         .collect();
     Ok(Json(json!({ "properties": properties })))
+}
+
+fn error(status: StatusCode, code: &str) -> Response {
+    (status, Json(json!({ "error": { "code": code } }))).into_response()
+}
+
+/// Whether the request says its body is JSON: `application/json`, with any parameters.
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
+/// `PATCH /properties` (design section 4.3). Checked in order: a cross-site browser request
+/// is `403`, a body that is not JSON `415`, an oversized one `413`, malformed JSON or shape
+/// `400`, unknown paths `404`, wrong types `422`; then the store validates the candidate.
+async fn patch(State(reads): State<Reads>, headers: HeaderMap, body: Body) -> Response {
+    let Reads::Store(store) = reads else {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    };
+    if crate::http::cross_site(&headers) {
+        return error(StatusCode::FORBIDDEN, "cross_origin");
+    }
+    if !is_json(&headers) {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+    }
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared.is_some_and(|length| length > MAX_PATCH_BODY as u64) {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_PATCH_BODY).await else {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
+    };
+    let Ok(value) = serde_json::from_slice::<JsonValue>(&bytes) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_json");
+    };
+    let request = match patch_request(value) {
+        Ok(request) => request,
+        Err(response) => return *response,
+    };
+    match store.patch(request).await {
+        Ok(outcome) => (StatusCode::OK, Json(outcome.to_json())).into_response(),
+        Err(PatchError::RevisionConflict(revision)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": { "code": "revision_conflict", "revision": revision } })),
+        )
+            .into_response(),
+        Err(PatchError::Validation(errors)) => validation_failed(errors),
+        Err(PatchError::Internal) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+fn validation_failed(errors: Vec<JsonValue>) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({ "error": { "code": "validation_failed", "errors": errors } })),
+    )
+        .into_response()
+}
+
+/// Parse and type-check a `PATCH /properties` body. No error repeats a value.
+fn patch_request(value: JsonValue) -> Result<PatchRequest, Box<Response>> {
+    let invalid = || Box::new(error(StatusCode::BAD_REQUEST, "invalid_request"));
+    let JsonValue::Object(body) = value else {
+        return Err(invalid());
+    };
+    let mut set = Map::new();
+    let mut unset: Vec<String> = Vec::new();
+    let mut request = PatchRequest::default();
+    for (key, value) in body {
+        match (key.as_str(), value) {
+            ("set", JsonValue::Object(entries)) => set = entries,
+            ("unset", JsonValue::Array(paths)) => {
+                for path in paths {
+                    let JsonValue::String(path) = path else {
+                        return Err(invalid());
+                    };
+                    if !unset.contains(&path) {
+                        unset.push(path);
+                    }
+                }
+            }
+            ("if_revision", value) => {
+                request.if_revision = Some(value.as_u64().ok_or_else(invalid)?)
+            }
+            ("dry_run", JsonValue::Bool(dry_run)) => request.dry_run = dry_run,
+            _ => return Err(invalid()),
+        }
+    }
+    if unset.iter().any(|path| set.contains_key(path)) {
+        return Err(invalid());
+    }
+    let unknown: Vec<String> = set
+        .keys()
+        .chain(unset.iter())
+        .filter(|path| by_path(path).is_none())
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        return Err(Box::new(unknown_property(&unknown)));
+    }
+    let mut errors = Vec::new();
+    for (path, value) in &set {
+        let prop = by_path(path).expect("checked above");
+        match api_setting(prop, value) {
+            Ok(setting) => request.set.push((prop, setting)),
+            Err(expected) => errors.push(json!({
+                "path": prop.path,
+                "code": "invalid_type",
+                "message": format!("expected {expected}"),
+            })),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(Box::new(validation_failed(errors)));
+    }
+    request.unset = unset
+        .iter()
+        .map(|path| by_path(path).expect("checked above"))
+        .collect();
+    Ok(request)
 }
 
 #[cfg(test)]

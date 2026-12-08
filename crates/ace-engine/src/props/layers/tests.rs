@@ -191,7 +191,7 @@ fn layers_rank_default_image_file_env_cli() {
         file: Some(file_layer(
             "http.bind = \"127.0.0.1:9000\"\nstream.hls.window_segments = 10\nengine.max_sessions = 4\n",
         )),
-        cli: BTreeMap::new(),
+        ..Default::default()
     };
     let (prop, setting) = parse_set("engine.max_sessions=2").unwrap();
     layers.cli.insert(prop.path, setting);

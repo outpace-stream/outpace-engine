@@ -8,14 +8,20 @@ line. This page lists every setting the daemon reads, by its variable; the
 
 ## How settings are applied
 
-- **Precedence:** `--set` wins over your environment, the environment over the
+- **Precedence:** a change made over the HTTP API (`PATCH /properties`, see
+  [Properties](Properties#changing-properties-over-http)) wins until the next start; then
+  `--set` wins over your environment, the environment over the
   [config file](Properties#the-config-file), the config file over the container image's
   defaults file, and that over the built-in defaults. Each setting is decided on its own; see
   [Properties](Properties#where-a-value-comes-from). `outpace config show` prints where each
   value comes from.
-- **Read once at startup.** Nothing reloads while the daemon runs. Restart it after any change.
-  With Docker Compose, recreate the container (`docker compose up -d --wait`); a plain
-  `docker compose restart` keeps the old environment.
+- **Read at startup.** The config file, the environment and `--set` are read once; restart the
+  daemon after changing them. With Docker Compose, recreate the container
+  (`docker compose up -d --wait`); a plain `docker compose restart` keeps the old environment.
+  (edge) `PATCH /properties` changes a few settings while the daemon runs (the `Host` check,
+  media CORS, the compat, search, cast and metrics routes, managed HLS origins and
+  `OUTPACE_MAX_SESSIONS`) and keeps every other change until the next start; it doesn't save
+  anything. See [Properties](Properties#changing-properties-over-http).
 - **Strict validation.** A malformed value or an impossible combination stops the daemon before
   it opens any listener, with a message naming the setting. A typo never silently turns a
   feature off. The config file follows the same rules, and an unknown key in it is an error
@@ -51,6 +57,18 @@ These settings decide what the daemon exposes to the network. Change them delibe
 | `OUTPACE_MEDIA_CORS_ORIGINS` | unset (off) | Lets pages from the listed origins read media (HLS, TS, VOD) cross-origin. Never JSON or control routes. See [Media CORS for direct video](#media-cors-for-direct-video). |
 | `OUTPACE_DATA_DIR` | platform data dir + `outpace` | Node identity, broadcast signing keys and the key-name seed. |
 | `OUTPACE_CACHE_DIR` | `<data dir>/cache` | Disk cache and recent peer hints. **Wiped at startup** when disk caching is on. |
+
+### Security notes
+
+> **Warning:** the HTTP API has no authentication, and (edge) anyone who can reach it can
+> change every setting with `PATCH /properties`: expose the API on all interfaces, turn off the
+> `Host` check, open a port on your router, make the engine fetch from your private network,
+> publish your broadcasts to the public catalog, run a local binary of their choosing
+> (`stream.audio.ffmpeg_path`) or read local files. An API that anyone untrusted can reach is
+> equivalent to a shell as the engine's user. Keep `OUTPACE_BIND` on loopback, or put the API
+> behind a reverse proxy with authentication, unless every host that can reach it is trusted.
+> Web pages on other origins can't send these changes; see
+> [Properties](Properties#changing-properties-over-http) for the full list.
 
 The image binds HTTP and RTMP to `0.0.0.0` *inside the container* so that published ports work.
 It sets these in its image defaults file, so the environment or a config file on the data

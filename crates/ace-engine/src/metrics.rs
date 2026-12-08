@@ -9,7 +9,6 @@ use crate::manager::StreamManager;
 use crate::provider::SourceStats;
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{header, Method, StatusCode};
-use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -87,6 +86,17 @@ struct MetricsState {
 
 /// Add `GET /metrics` and per-route request accounting to a fully assembled router.
 pub fn instrument(app: Router, manager: Arc<StreamManager>, networks: &[String]) -> Router {
+    instrument_gated(app, manager, networks, None)
+}
+
+/// [`instrument`], switched by `diagnostics.metrics.enabled` in `gate`: while it is off,
+/// `GET /metrics` answers an empty `404` and no request is counted.
+pub fn instrument_gated(
+    app: Router,
+    manager: Arc<StreamManager>,
+    networks: &[String],
+    gate: Option<crate::http::guards::GuardsRx>,
+) -> Router {
     let state = MetricsState {
         manager,
         networks: networks.into(),
@@ -94,30 +104,120 @@ pub fn instrument(app: Router, manager: Arc<StreamManager>, networks: &[String])
         started: Instant::now(),
         scrapes: Arc::new(Semaphore::new(SCRAPE_CONCURRENCY)),
     };
-    app.route("/metrics", get(metrics).with_state(state.clone()))
-        .route_layer(axum::middleware::from_fn_with_state(state, track))
+    let track = TrackLayer {
+        http: state.http.clone(),
+        gate: gate.clone(),
+    };
+    let scrape = Router::new().route("/metrics", get(metrics).with_state(state));
+    let scrape = match gate {
+        Some(gate) => crate::http::guards::gate(scrape, gate, |guards| guards.metrics),
+        None => scrape,
+    };
+    app.merge(scrape).route_layer(track)
 }
 
-async fn track(State(state): State<MetricsState>, request: Request, next: Next) -> Response {
-    let Some(route) = request
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|path| path.as_str().to_owned())
-    else {
-        return next.run(request).await;
-    };
-    let method = request.method().clone();
-    let start = Instant::now();
-    let response = next.run(request).await;
-    // Streaming bodies (MPEG-TS, segments) keep flowing after this point: the duration is
-    // time to response headers, not transfer time.
-    state.http.record(
-        &route,
-        &method,
-        response.status().as_u16(),
-        start.elapsed().as_secs_f64(),
-    );
-    response
+/// Per-route request accounting. Hand-written rather than `axum::middleware::from_fn` so a
+/// request that is not counted (metrics switched off) costs no boxed future: it goes straight
+/// to the route's own future.
+#[derive(Clone)]
+struct TrackLayer {
+    http: Arc<HttpMetrics>,
+    gate: Option<crate::http::guards::GuardsRx>,
+}
+
+impl<S> tower_layer::Layer<S> for TrackLayer {
+    type Service = TrackService<S>;
+    fn layer(&self, inner: S) -> Self::Service {
+        TrackService {
+            inner,
+            layer: self.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TrackService<S> {
+    inner: S,
+    layer: TrackLayer,
+}
+
+/// What to record once the response headers are ready.
+struct Tracked {
+    http: Arc<HttpMetrics>,
+    route: String,
+    method: Method,
+    start: Instant,
+}
+
+/// The route's future, plus what to record when it resolves (`None`: nothing). Requiring an
+/// `Unpin` inner future (axum's route future is) keeps this free of pin projection.
+struct TrackFuture<F> {
+    inner: F,
+    tracked: Option<Tracked>,
+}
+
+impl<F, E> Future for TrackFuture<F>
+where
+    F: Future<Output = Result<Response, E>> + Unpin,
+{
+    type Output = Result<Response, E>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        let result = std::task::ready!(std::pin::Pin::new(&mut this.inner).poll(cx));
+        if let (Ok(response), Some(tracked)) = (&result, this.tracked.take()) {
+            // Streaming bodies (MPEG-TS, segments) keep flowing after this point: the duration
+            // is time to response headers, not transfer time.
+            tracked.http.record(
+                &tracked.route,
+                &tracked.method,
+                response.status().as_u16(),
+                tracked.start.elapsed().as_secs_f64(),
+            );
+        }
+        std::task::Poll::Ready(result)
+    }
+}
+
+impl<S> tower_service::Service<Request> for TrackService<S>
+where
+    S: tower_service::Service<Request, Response = Response>,
+    S::Future: Unpin,
+{
+    type Response = Response;
+    type Error = S::Error;
+    type Future = TrackFuture<S::Future>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: Request) -> Self::Future {
+        let counting = self
+            .layer
+            .gate
+            .as_ref()
+            .is_none_or(|gate| gate.borrow().metrics);
+        let tracked = counting
+            .then(|| request.extensions().get::<MatchedPath>())
+            .flatten()
+            .map(|path| Tracked {
+                http: self.layer.http.clone(),
+                route: path.as_str().to_owned(),
+                method: request.method().clone(),
+                start: Instant::now(),
+            });
+        TrackFuture {
+            inner: self.inner.call(request),
+            tracked,
+        }
+    }
 }
 
 /// Run `collect` only with a free scrape permit and within `deadline`. `None` means the scrape

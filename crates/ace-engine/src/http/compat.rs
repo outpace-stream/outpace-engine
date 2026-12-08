@@ -593,7 +593,7 @@ pub(super) async fn ace_playback(
                 ProviderError::DirectHls(origin) => {
                     // Opt-in HLS-as-TS keeps the lease: its stat reports the origin as
                     // playable, and its stop command or expiry ends this body.
-                    if s.hls_as_ts.is_some() {
+                    if s.hls_as_ts_for_new().is_some() {
                         let Some(downloaded) = s.ace_sessions.serve_origin(&id, &token) else {
                             return StatusCode::NOT_FOUND.into_response();
                         };
@@ -1330,7 +1330,7 @@ async fn origin_hls_response(
     content_id: Option<&str>,
     json_mode: bool,
 ) -> Response {
-    let managed = match &s.origin_hls {
+    let managed = match s.origin_relay_for_new() {
         Some(relay) => match relay.start(&origin.manifest_url).await {
             Ok(playback) => Some(playback),
             Err(error) => return origin_hls_error(error),
@@ -1377,7 +1377,7 @@ pub(super) async fn resolved_origin_redirect(
     url: &str,
     engine_root: &str,
 ) -> Response {
-    match &s.origin_hls {
+    match s.origin_relay_for_new() {
         Some(relay) => match relay.start(url).await {
             Ok(playback) => origin_hls_redirect(&format!(
                 "{engine_root}{}",

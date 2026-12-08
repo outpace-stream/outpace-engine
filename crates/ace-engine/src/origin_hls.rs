@@ -358,8 +358,23 @@ pub struct OriginHls {
     lifetime: watch::Sender<bool>,
     history_config: HlsHistoryConfig,
     history_budget: HistoryBudget,
+    /// `stream.origin_hls.managed`: whether new resolutions start relay leases. Leases already
+    /// admitted keep serving while it is off.
+    accepting: AtomicBool,
 }
 impl OriginHls {
+    /// Whether new resolutions go through the relay.
+    pub fn accepting(&self) -> bool {
+        self.accepting.load(Ordering::Relaxed)
+    }
+    /// Turn relaying of new resolutions on or off.
+    pub fn set_accepting(&self, accepting: bool) {
+        self.accepting.store(accepting, Ordering::Relaxed);
+    }
+    /// Whether `token` names a live lease.
+    pub fn knows(&self, token: &str) -> bool {
+        self.sessions.lock().unwrap().contains_key(token)
+    }
     pub fn new(policy: FetchPolicy) -> Arc<Self> {
         Self::new_with_history(policy, HlsHistoryConfig::default(), HistoryBudget::new(0))
     }
@@ -380,6 +395,7 @@ impl OriginHls {
             lifetime,
             history_config,
             history_budget,
+            accepting: AtomicBool::new(true),
         })
     }
     /// Admit the resolved origin. Media remains lazy, so creating a playback does not

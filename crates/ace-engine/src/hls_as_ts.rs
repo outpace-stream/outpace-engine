@@ -107,6 +107,9 @@ pub struct HlsAsTs {
     leases: Mutex<HashMap<String, Lease>>,
     idle_timeout: Duration,
     request_timeout: Duration,
+    /// `stream.origin_hls.as_ts`: whether new requests are served as TS. Leases already minted
+    /// keep serving while it is off.
+    accepting: std::sync::atomic::AtomicBool,
 }
 
 impl HlsAsTs {
@@ -118,7 +121,19 @@ impl HlsAsTs {
             leases: Mutex::new(HashMap::new()),
             idle_timeout: IDLE_TIMEOUT,
             request_timeout: REQUEST_TIMEOUT,
+            accepting: std::sync::atomic::AtomicBool::new(true),
         })
+    }
+
+    /// Whether new requests are served as TS.
+    pub fn accepting(&self) -> bool {
+        self.accepting.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Turn TS output for new requests on or off.
+    pub fn set_accepting(&self, accepting: bool) {
+        self.accepting
+            .store(accepting, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(test)]
