@@ -809,6 +809,8 @@ pub(super) fn retire_peer_runtime(
             if continuity.active_peers.piece_in_flight(piece) {
                 continue;
             }
+            // The last holder left, so the replacement starts a fresh request timeout.
+            // An unhedged piece keeps the deadline it already had.
             continuity.requested_at.remove(&piece);
         }
         continuity.scheduler.on_drop(piece);
