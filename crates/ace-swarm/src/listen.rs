@@ -342,7 +342,9 @@ impl SeedRegistry {
     }
 
     /// An admission domain for a listener serving this registry, using `policy`. Its limits are
-    /// the registry's, so [`Self::set_inbound_policy`] changes them while it runs.
+    /// the registry's, so [`Self::set_inbound_policy`] changes them while it runs. Setting
+    /// `policy` replaces the limits of every domain already built from this registry, and each
+    /// domain counts its own connections against the global cap, so build one per registry.
     pub fn admission(&self, policy: InboundPolicy) -> InboundAdmission {
         self.inbound_limits.set(policy);
         InboundAdmission::with_limits(self.inbound_limits.clone())

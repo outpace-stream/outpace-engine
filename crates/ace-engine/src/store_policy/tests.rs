@@ -27,8 +27,8 @@ async fn the_reaper_follows_ttl_changes_and_parks_at_zero() {
     settle().await;
     assert!(registry.serves(&[1; 20]));
 
-    // Enabling it starts sweeping without a restart. The registry clock is wall time, so a
-    // one-second TTL (sweeps every 5 s) needs the entry to have idled a real second.
+    // Enabling it starts sweeping without a restart. The registry clock is wall time, so even a
+    // one-millisecond TTL (sweeps every 5 s) needs the entry to have idled a few real milliseconds.
     policy.set_seed_ttl(Duration::from_millis(1));
     std::thread::sleep(Duration::from_millis(5));
     settle().await;
