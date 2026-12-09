@@ -7,15 +7,131 @@ fn broadcast_state() -> AppState {
         registry: crate::broadcast::BroadcastRegistry::new(),
         seed_registry: ace_swarm::listen::SeedRegistry::new(),
         trackers: vec![],
-        // A few pieces' worth of headroom (piece_length is 1 MiB) — big enough that a
-        // freshly-completed piece 0 isn't immediately evicted the instant piece 1's
-        // first chunk arrives (PieceStore evicts the lowest piece once over budget).
+        // Leave headroom so the next piece does not immediately evict the previous one.
         store_bytes: 4 << 20,
         // No inbound listener in tests -> self-announce is a no-op (see the field doc);
         // keeps these tests offline/instant instead of hitting the network.
         inbound_peer_port: tokio::sync::watch::channel(None).1,
     });
     st
+}
+
+#[tokio::test]
+async fn local_broadcast_plays_with_empty_discovery_and_inbound_disabled() {
+    use crate::ace_provider::AceProvider;
+    use crate::config::HlsConfig;
+    use ace_swarm::resolve::infohash_hex;
+    use ace_wire::identity::Identity;
+    use futures::StreamExt;
+    use std::sync::atomic::AtomicUsize;
+
+    let mut st = broadcast_state();
+    let broadcasts = st.broadcasts.as_ref().unwrap();
+    let registry = broadcasts.registry.clone();
+    let (broadcast, mut producer) = registry
+        .acquire_producer(
+            "synthetic-origin",
+            &[],
+            &broadcasts.seed_registry,
+            broadcasts.store_bytes,
+            crate::broadcast::ProducerKind::RawPut,
+        )
+        .await
+        .unwrap();
+    let mut ingest = producer.open_ingest().unwrap();
+
+    let discovery_runs = Arc::new(AtomicUsize::new(0));
+    let mut provider = AceProvider::new(Arc::new(Identity::generate()), 0)
+        .with_seed_registry(broadcasts.seed_registry.clone())
+        .with_broadcast_registry(registry.clone());
+    provider.test_live_discovery = Some(Arc::new({
+        let runs = discovery_runs.clone();
+        move |_, _| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {})
+        }
+    }));
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(provider));
+    st.manager = StreamManager::with_config(
+        providers,
+        32,
+        HlsConfig {
+            segment_duration_ms: 1,
+            startup_segments: 1,
+            ..Default::default()
+        },
+    );
+    st.networks = vec!["ace".into()];
+    st.experimental_ace_compat = true;
+    st.resolve_content_ids_in_getstream = true;
+    let manager = st.manager.clone();
+    let app = router(st);
+
+    let cid = infohash_hex(&broadcast.content_id);
+    let hash = infohash_hex(&broadcast.infohash);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let cid_selector = format!("cid:{cid}");
+        let local_ts = format!("/streams/ace/{cid_selector}.ts");
+
+        // Open while the store is empty and deliver the first publication to the
+        // already-connected viewer. The fixture fits in one short, signed piece.
+        let response = send_get(&app, &local_ts).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        assert!(futures::poll!(body.next()).is_pending());
+        ingest.push_bytes(FIXTURE).await.unwrap();
+        ingest.finish().await.unwrap();
+        drop(ingest);
+        drop(producer);
+        assert_eq!(body.next().await.unwrap().unwrap()[0], 0x47);
+        drop(body);
+        assert!(manager.stop("ace", &cid_selector).await);
+
+        for (selector, manager_id, compat) in [
+            (
+                cid_selector.clone(),
+                &cid_selector,
+                format!("content_id={cid}"),
+            ),
+            (format!("ih:{hash}"), &hash, format!("infohash={hash}")),
+        ] {
+            let manifest = format!("/streams/ace/{selector}.m3u8");
+            let response = send_get(&app, &manifest).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let playlist = response_text(response).await;
+            let segment = resolved_segment_path(&manifest, &playlist);
+            let response = send_get(&app, segment).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response_bytes(response).await[0], 0x47);
+            assert!(manager.stop("ace", manager_id).await);
+
+            for path in [
+                format!("/streams/ace/{selector}.ts"),
+                format!("/ace/getstream?{compat}"),
+            ] {
+                let response = send_get(&app, path).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let mut body = response.into_body().into_data_stream();
+                assert_eq!(body.next().await.unwrap().unwrap()[0], 0x47);
+                drop(body);
+                assert!(manager.stop("ace", manager_id).await);
+            }
+        }
+
+        let response = send_get(&app, local_ts).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap()[0], 0x47);
+        registry.delete("synthetic-origin").await.unwrap();
+        while let Some(chunk) = body.next().await {
+            chunk.unwrap();
+        }
+    })
+    .await
+    .expect("local playback must deliver media without any peers");
+    assert_eq!(discovery_runs.load(Ordering::Relaxed), 0);
+    registry.shutdown().await.unwrap();
 }
 
 #[tokio::test]

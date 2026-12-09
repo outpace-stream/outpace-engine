@@ -332,6 +332,7 @@ pub struct AceProvider {
     /// Bounded short-lived suppression of failed cold lookups; never a source of metadata.
     infohash_failures: std::sync::Mutex<VecDeque<([u8; 20], Instant)>>,
     seed_registry: SeedRegistry,
+    broadcast_registry: Option<Arc<crate::broadcast::BroadcastRegistry>>,
     seed_store_bytes: u64,
     /// Age bound for live seed stores; `None` disables it (byte-only). Default `SEED_STORE_RETENTION`.
     seed_store_retention: Option<Duration>,
@@ -358,6 +359,8 @@ pub struct AceProvider {
     /// harvesting is inert (never wired). Shared with the inbound listener and the daemon's
     /// periodic reachability status logger.
     reachability: Option<Arc<ReachabilityMonitor>>,
+    #[cfg(test)]
+    pub(crate) test_live_discovery: Option<PeerDiscovery>,
     /// Scripted content-id and infohash catalogs for opens that run on manager workers,
     /// outside a test's task-local scope.
     #[cfg(test)]
@@ -384,6 +387,7 @@ impl AceProvider {
             infohash_index: InfohashIndex::new(INFOHASH_INDEX_CAPACITY),
             infohash_failures: std::sync::Mutex::new(VecDeque::new()),
             seed_registry: SeedRegistry::new(),
+            broadcast_registry: None,
             seed_store_bytes: SEED_STORE_BYTES,
             seed_store_retention: Some(SEED_STORE_RETENTION),
             prefetch_pieces: None,
@@ -398,6 +402,8 @@ impl AceProvider {
             resolvers: Arc::default(),
             key_names: Arc::default(),
             reachability: None,
+            #[cfg(test)]
+            test_live_discovery: None,
             #[cfg(test)]
             test_catalogs: None,
         }
@@ -563,6 +569,15 @@ impl AceProvider {
         } else {
             peers
         };
+        self
+    }
+
+    /// Use the daemon's broadcast registry for local playback and lifetime tracking.
+    pub(crate) fn with_broadcast_registry(
+        mut self,
+        registry: Arc<crate::broadcast::BroadcastRegistry>,
+    ) -> Self {
+        self.broadcast_registry = Some(registry);
         self
     }
 
@@ -841,6 +856,25 @@ impl StreamProvider for AceProvider {
         resolution::log_provenance(&resolution);
         progress.resolved();
 
+        if let Some(registry) = self
+            .broadcast_registry
+            .as_ref()
+            .filter(|_| resolution.source == resolution::BROADCAST.as_str())
+        {
+            let broadcast = registry
+                .get_by_infohash(&info.infohash)
+                .ok_or(ProviderError::NotFound)?;
+            let bitrate = info.metadata.bitrate;
+            let mut source = StartupBufferedSource::for_live(
+                Box::new(live::BroadcastSource::new(broadcast, info.metadata)),
+                self.startup_buffer,
+                bitrate,
+                resolved_at,
+            );
+            source.set_resolution(resolution);
+            return Ok(source);
+        }
+
         // Only a direct start under `OUTPACE_PROXY_MODE=fallback` can be retried, so only
         // then is the resolved info kept for a second attempt.
         let retry = (ace_swarm::proxy::mode() == ace_swarm::proxy::ProxyMode::Fallback
@@ -871,6 +905,10 @@ impl StreamProvider for AceProvider {
 
 impl AceProvider {
     fn live_discovery(&self, info: &StreamInfo) -> PeerDiscovery {
+        #[cfg(test)]
+        if let Some(discovery) = &self.test_live_discovery {
+            return discovery.clone();
+        }
         let trackers = info.trackers.clone();
         let infohash = info.infohash;
         let port = self.discovery_announce_port();

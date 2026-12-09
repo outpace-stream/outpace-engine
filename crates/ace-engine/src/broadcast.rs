@@ -205,7 +205,8 @@ pub struct BroadcastCursor {
     poisoned: Arc<AtomicBool>,
     closed: AtomicBool,
     service_closed: Arc<AtomicBool>,
-    cancel: watch::Receiver<bool>,
+    pub(crate) cancel: watch::Receiver<bool>,
+    pub(crate) published: watch::Sender<Option<PublishedPiece>>,
     sink: Option<CursorSink>,
     io: Arc<Mutex<()>>,
     pub(crate) publication: Arc<Mutex<()>>,
@@ -394,6 +395,12 @@ impl BroadcastTraffic {
             upload_rate: meters.1.read(now, uploaded),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PublishedPiece {
+    pub(crate) index: u64,
+    pub(crate) wire_len: usize,
 }
 
 #[derive(Clone)]
@@ -856,6 +863,16 @@ impl BroadcastRegistry {
             data.broadcast.clone()
         }
     }
+    pub(crate) fn get_by_infohash(&self, infohash: &[u8; 20]) -> Option<Broadcast> {
+        self.by_name.lock().unwrap().values().find_map(|entry| {
+            let data = entry.state.data.lock().unwrap();
+            data.broadcast
+                .as_ref()
+                .filter(|bc| &bc.infohash == infohash && !data.stopping && !data.closed)
+                .cloned()
+        })
+    }
+
     pub async fn names(&self) -> Vec<String> {
         self.by_name
             .lock()
@@ -2547,6 +2564,7 @@ fn initialize(
         closed: AtomicBool::new(false),
         service_closed: state.service_closed.clone(),
         cancel: state.cancel.subscribe(),
+        published: watch::channel(None).0,
         sink: persist.map(|persist| CursorSink {
             persist,
             name: name.to_owned(),
