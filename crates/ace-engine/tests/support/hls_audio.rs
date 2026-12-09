@@ -191,6 +191,9 @@ pub enum AudioCase {
     Ac3,
     /// AC3 from FFmpeg's default MPEG-TS mux: ATSC stream type 0x81, no AC-3 descriptor.
     Ac3DefaultMux,
+    Eac3,
+    Eac3DefaultMux,
+    LatmAac,
     MpegLayer2,
     MpegLayer3,
     AacAndAc3,
@@ -310,6 +313,12 @@ pub fn generate_case(tools: &SyntheticTools, case: AudioCase) -> Result<Syntheti
         AudioCase::Ac3 | AudioCase::Ac3DefaultMux => {
             command.args(["-map", "1:a:0", "-c:a", "ac3", "-b:a", "192k"]);
         }
+        AudioCase::Eac3 | AudioCase::Eac3DefaultMux => {
+            command.args(["-map", "1:a:0", "-c:a", "eac3", "-b:a", "192k"]);
+        }
+        AudioCase::LatmAac => {
+            command.args(["-map", "1:a:0", "-c:a", "aac", "-b:a", "128k"]);
+        }
         AudioCase::MpegLayer2 => {
             command.args(["-map", "1:a:0", "-c:a", "mp2", "-b:a", "192k"]);
         }
@@ -324,8 +333,13 @@ pub fn generate_case(tools: &SyntheticTools, case: AudioCase) -> Result<Syntheti
         }
         AudioCase::VideoOnly => {}
     }
-    if !matches!(case, AudioCase::Ac3DefaultMux) {
-        command.args(["-mpegts_flags", "+system_b"]);
+    let mux_flags = match case {
+        AudioCase::Ac3DefaultMux | AudioCase::Eac3DefaultMux => None,
+        AudioCase::LatmAac => Some("+system_b+latm"),
+        _ => Some("+system_b"),
+    };
+    if let Some(flags) = mux_flags {
+        command.args(["-mpegts_flags", flags]);
     }
     let status = command
         .arg("-t")
