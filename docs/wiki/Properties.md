@@ -364,7 +364,9 @@ and changes nothing; a secret is never reported as unchanged.
 
 ### What takes effect at once
 
-These properties apply as soon as `PATCH` returns. They are the ones with `"applies": "now"` in
+These properties apply as soon as `PATCH` returns, unless the change is held (see
+[Pending changes](#pending-changes): behind another pending change it depends on, or by an
+embedder's private running configuration). They are the ones with `"applies": "now"` in
 `GET /properties?meta=true` and `now` in the [Property Reference](Property-Reference):
 
 | Property | Effect |

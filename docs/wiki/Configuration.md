@@ -37,7 +37,9 @@ start.
 - **"Exact `1`" switches.** Three security-sensitive switches
   (`OUTPACE_ALLOW_NON_GLOBAL_BROADCAST_SOURCE`, `OUTPACE_ALLOW_NON_GLOBAL_TRANSPORT`,
   `OUTPACE_TRACKER_ALLOW_NON_GLOBAL`) turn on only for the string `1`. Every other value,
-  including `true`, leaves them off.
+  including `true`, leaves them off. "Exact `1`" in the tables below is this environment
+  spelling; the same properties in the config file, `--set` and `PATCH /properties` take a
+  boolean (`true` or `false`).
 - **Units** are in the setting name: `_MS` is milliseconds, `_SECS`/`_SECONDS` is seconds and
   `_BYTES` is bytes. Byte values are plain integers: write `134217728`, not `128MiB`.
 - **Addresses** are numeric socket addresses: `127.0.0.1:6878`, `0.0.0.0:8621`,
