@@ -77,9 +77,10 @@ and carries a clock reference on every video frame, so viewers who join mid-stre
 over HLS, including in the [dashboard](Dashboard). When the publish has audio, audio frames add
 clock references between slow or stalled video frames, keeping the gap to about 61 ms or less.
 A video-only publish below 10 fps has a clock gap as long as one frame, for example 200 ms at
-5 fps. HLS still needs video: an audio-only RTMP publish keeps a clock, but HLS viewers cannot
-start it. Each new RTMP publish starts with a discontinuity marker, so HLS viewers
-continue across an encoder reconnect even though its timestamps restart. Earlier releases sent
+5 fps. An audio-only RTMP publish advertises a video track, so HLS waits for a video keyframe.
+The [raw HTTP PUT](#raw-http-put) supports AAC-only MPEG-TS with recurring PAT, PMT and PCR for
+HLS playback. Each new RTMP publish starts with a discontinuity marker, so HLS viewers continue
+across an encoder reconnect even though its timestamps restart. Earlier releases sent
 the tables only once, so a late viewer's HLS never started; only direct-TS players such as VLC
 and mpv coped.
 

@@ -4,8 +4,9 @@
 //! tracks PCR timing and discontinuities, and owns startup readiness, the retained segment
 //! window, and live playlist rendering. It uses [`ace_media::mpegts::SelectedPcrClock`] and
 //! [`ace_media::mpegts::VideoAccessPointState`] for pure media analysis. Segments carry cached
-//! PAT/PMT tables and prefer video access-point boundaries; the packet ceiling can force a
-//! mid-GOP continuation once the target duration is reached, or discard an incomplete run.
+//! PAT/PMT tables and prefer video access points or AAC PES starts for audio-only programs.
+//! The packet ceiling can force a continuation once the target duration is reached, or discard
+//! an incomplete run.
 //!
 //! [`crate::manager`] manages shared packagers and session lifecycle. [`crate::http`] handles
 //! HTTP playlist and segment requests, using this module's readiness and media accessors;
@@ -98,8 +99,8 @@ struct HlsState {
     last_access: Option<Instant>,
     access: VideoAccessPointState,
     awaiting_access_point: bool,
-    /// The current run starts at a video access point with fresh tables, so it can begin
-    /// a replay. A forced byte-ceiling continuation may start mid-GOP and cannot.
+    /// The current run starts at an access point with fresh tables and can begin a replay.
+    /// A forced byte-ceiling continuation can start between access points.
     independent_start: bool,
     /// Set when `access` carries a title, so upstream SDT-PID packets must be dropped from
     /// segment bodies to avoid duplicating (or conflicting with) our synthesized SDT.
@@ -672,7 +673,7 @@ impl HlsPackager {
             let mut packet = [0; TS_PACKET];
             packet.copy_from_slice(&st.cur[packet_offset..packet_offset + TS_PACKET]);
             let mut timing = ts_timing(&packet);
-            let is_access_point = st.access.observe(&packet);
+            let video_access = st.access.observe(&packet);
             let duplicate_source_marker = timing.discontinuity && st.deduplicate_source_marker;
 
             if timing.discontinuity {
@@ -710,6 +711,7 @@ impl HlsPackager {
             }
 
             if st.awaiting_access_point {
+                let is_access_point = video_access || st.audio.is_adts_access_point(&packet);
                 let Some(prefix) = is_access_point.then(|| st.access.table_prefix()).flatten()
                 else {
                     if duplicate_source_marker {
@@ -760,7 +762,10 @@ impl HlsPackager {
             }
             let elapsed = st.clock.elapsed().map(|duration| duration.as_secs_f32());
             let target_reached = elapsed.is_some_and(|d| d >= self.seg_duration);
-            if packet_offset > 0 && target_reached && is_access_point {
+            if packet_offset > 0
+                && target_reached
+                && (video_access || st.audio.is_adts_access_point(&packet))
+            {
                 let duration = elapsed.unwrap_or(self.seg_duration);
                 self.emit(st, packet_offset, duration);
                 // The next run opens at this access point behind fresh tables.
@@ -768,7 +773,7 @@ impl HlsPackager {
                 let prefix = st
                     .access
                     .table_prefix()
-                    .expect("an observed video access point has PAT/PMT state");
+                    .expect("an observed access point has PAT/PMT state");
                 st.cur.splice(0..0, prefix.iter().copied());
                 st.scanned_packets = prefix.len() / TS_PACKET;
                 st.clock.reset();
@@ -785,7 +790,7 @@ impl HlsPackager {
     /// run; any other packet proves that run cannot end cleanly within its configured bound.
     fn scan_lookahead(&self, st: &mut HlsState, packet: &[u8; TS_PACKET]) {
         let mut timing = ts_timing(packet);
-        let is_access_point = st.access.observe(packet);
+        let is_access_point = st.access.observe(packet) || st.audio.is_adts_access_point(packet);
 
         if timing.discontinuity {
             if st.deduplicate_source_marker {
@@ -829,8 +834,7 @@ impl HlsPackager {
                 .access
                 .table_prefix()
                 .expect("an accumulated run past the ceiling has cached PAT/PMT state");
-            // The boundary packet need not be an access point: then this continuation
-            // starts mid-GOP and is not a replay seek point.
+            // A continuation between access points cannot be used as a replay seek point.
             self.seed_clean_run(st, &prefix, packet, timing, is_access_point);
             st.boundary_timing = boundary_timing;
             st.clock.reset();
@@ -845,7 +849,7 @@ impl HlsPackager {
             let prefix = st
                 .access
                 .table_prefix()
-                .expect("an observed video access point has PAT/PMT state");
+                .expect("an observed access point has PAT/PMT state");
             self.seed_clean_run(st, &prefix, packet, timing, true);
         }
     }
@@ -1416,6 +1420,78 @@ mod tests {
         section.extend_from_slice(&[0; 4]);
         section[2] = (section.len() - 3) as u8;
         valid_crc(psi(PMT_PID, &section))
+    }
+
+    #[test]
+    fn aac_only_live_hls_starts_and_retains_a_bounded_window() {
+        // A synthesized 440 Hz tone encoded as ADTS AAC, with recurring PAT, PMT and PCR.
+        let input = include_bytes!("../../../tests/vectors/media/aac-only.ts");
+        let config = HlsConfig {
+            segment_duration_ms: 500,
+            segment_packets: 96,
+            window_segments: 3,
+            startup_segments: 2,
+            ..HlsConfig::default()
+        };
+        let p = HlsPackager::new(config, None);
+        for chunk in input.chunks(1024) {
+            p.feed(chunk);
+        }
+
+        assert!(p.is_ready(), "AAC-only input should complete startup");
+        let playlist = p.playlist_with_segment_prefix("segment/");
+        assert_eq!(playlist.matches("#EXTINF:").count(), config.window_segments);
+        assert!(!playlist.contains("#EXT-X-ENDLIST"));
+
+        let st = p.state.lock().unwrap();
+        assert!(st.media_seq > 0, "old segments should be evicted");
+        assert_eq!(st.segments.len(), config.window_segments);
+        assert!(st.cur.len() <= p.max_segment_bytes);
+        for segment in &st.segments {
+            assert!(segment.bytes.len() <= p.max_segment_bytes);
+            let (packets, tail) = segment.bytes.as_chunks::<TS_PACKET>();
+            assert!(tail.is_empty());
+            assert_eq!(
+                packets[..3]
+                    .iter()
+                    .map(|pkt| ts_pid(pkt))
+                    .collect::<Vec<_>>(),
+                [0, 0x1000, 0x100]
+            );
+            assert_ne!(packets[2][1] & 0x40, 0, "segment starts at an AAC PES");
+            assert!(packets.iter().any(|packet| ts_timing(packet).pcr.is_some()));
+        }
+    }
+
+    #[test]
+    fn aac_only_ceiling_uses_pes_lookahead_and_video_remap_waits_for_keyframe() {
+        let p = clean_pkg(3);
+        let aac_pes = |pcr| {
+            let mut packet = pcr_packet(AUDIO_PID, pcr, false, false, 0);
+            packet[12..16].copy_from_slice(&[0, 0, 1, 0xc0]);
+            packet
+        };
+        let mut aac_only_pmt = pmt(PMT_PID, AUDIO_PID);
+        aac_only_pmt[17] = 0x0f; // replace the sole stream type with ADTS AAC
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&valid_crc(aac_only_pmt));
+        p.feed(&aac_pes(0));
+        p.feed(&aac_pes(90_000));
+        assert_eq!(
+            p.segment(0).expect("first AAC segment").len(),
+            3 * TS_PACKET
+        );
+
+        p.feed(&audio_pmt(&[0x0f], AUDIO_PID));
+        p.feed(&aac_pes(180_000));
+        p.feed(&aac_pes(270_000));
+        assert!(p.state.lock().unwrap().awaiting_access_point);
+        assert!(p.segment(1).is_none());
+
+        p.feed(&random_access_packet(1));
+        assert!(!p.state.lock().unwrap().awaiting_access_point);
+        let st = p.state.lock().unwrap();
+        assert_eq!(ts_pid(&st.cur[2 * TS_PACKET..]), VIDEO_PID);
     }
 
     #[test]
