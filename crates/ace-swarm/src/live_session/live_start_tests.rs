@@ -59,6 +59,141 @@ fn v4(addr: std::net::SocketAddr) -> SocketAddrV4 {
         _ => unreachable!(),
     }
 }
+
+#[tokio::test]
+async fn original_initial_dial_survives_selection_until_admission_or_cancel() {
+    original_initial_dial(false).await;
+    original_initial_dial(true).await;
+}
+
+async fn original_initial_dial(cancel: bool) {
+    use worker_ownership::lifetime_probe::{Probe, CONNECT};
+
+    let provisional = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fresh = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addrs = [
+        v4(provisional.local_addr().unwrap()),
+        v4(fresh.local_addr().unwrap()),
+    ];
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let (prefetched_tx, prefetched_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let mut servers = tokio::task::JoinSet::new();
+    servers.spawn(async move {
+        let (socket, _) = provisional.accept().await.unwrap();
+        accepted_rx.await.unwrap();
+        serve_initial_window(socket, window(7, 8), 0x55, Some(prefetched_tx)).await;
+    });
+    servers.spawn(async move {
+        // Only this first socket can ever supply the fresh window.
+        let (socket, _) = fresh.accept().await.unwrap();
+        accepted_tx.send(()).unwrap();
+        if release_rx.await.is_ok() {
+            serve_initial_window(socket, window(1000, 1001), 0x66, None).await;
+        }
+    });
+
+    let (info, mut seed) = fixture(2);
+    seed.live_recovery.max_parallel_connect = 2;
+    let (tx, mut rx) = mpsc::channel(16);
+    let probe = Arc::new(Probe::default());
+    let follower = tokio::spawn(CONNECT.scope(
+        probe.clone(),
+        follow_live_session(
+            info,
+            addrs.to_vec(),
+            Arc::new(Identity::generate()),
+            tx,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU32::new(0)),
+            seed,
+            completed_discovery(|_| async { vec![] }),
+            None,
+        ),
+    ));
+    // A real piece request proves the provisional peer has entered the active pool.
+    tokio::time::timeout(Duration::from_secs(2), prefetched_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    if cancel {
+        let pending_before_close = probe.active.load(Ordering::SeqCst);
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(1), follower)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending_before_close, 1, "original dial must still be owned");
+        assert_eq!(
+            probe.active.load(Ordering::SeqCst),
+            0,
+            "cancellation must join the dial"
+        );
+        return;
+    }
+    release_tx.send(()).unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("the one-second corroboration window must bound the startup decision")
+        .unwrap();
+    drop(rx);
+    tokio::time::timeout(Duration::from_secs(1), follower)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.bytes.is_empty());
+    assert!(
+        output
+            .bytes
+            .as_chunks::<188>()
+            .0
+            .iter()
+            .all(|packet| packet[4] == 0x66),
+        "first output must come from the fresher original dial"
+    );
+}
+
+async fn serve_initial_window(
+    socket: TcpStream,
+    window: WireLivePosition,
+    marker: u8,
+    mut first_request: Option<tokio::sync::oneshot::Sender<()>>,
+) {
+    let mut session = PeerSession::new(socket);
+    if session.accept_handshake([0; 20], |_| true).await.is_err() {
+        return;
+    }
+    session
+        .send_extended_handshake(&OutgoingExtendedHandshake {
+            ace_metadata_version: 1,
+            ut_metadata_id: 2,
+            mi: Some(window),
+            node: NodeFields::default(),
+            peer_ip: None,
+            metadata_size: None,
+        })
+        .await
+        .unwrap();
+    session.send(&PeerMessage::Unchoke).await.unwrap();
+    while let Ok(message) = session.read_message().await {
+        if let PeerMessage::Unknown { id: 6, payload } = message {
+            if let Some(first_request) = first_request.take() {
+                first_request.send(()).unwrap();
+            }
+            let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+            if session
+                .send(&build_piece(0, piece, 0, [0; 8], &packet_piece(marker)))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+}
+
 async fn stale_then_source(max_active: usize, matching_window: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let source_addr = v4(listener.local_addr().unwrap());

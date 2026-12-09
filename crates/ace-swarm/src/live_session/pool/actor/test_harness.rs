@@ -92,6 +92,8 @@ impl<'a> PoolActor<'a> {
             next_peer_id: peers.keys().next_back().map_or(1, |id| id + 1),
             loss_count: 0,
             peers,
+            initial_connects: None,
+            deferred_initial: Vec::new(),
             learned_pending: HashSet::new(),
             learned_connects: tokio::task::JoinSet::new(),
             inbound: Default::default(),

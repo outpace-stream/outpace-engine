@@ -53,6 +53,10 @@ In a query string (the compatibility API) the `/` can stay as it is. Labels are 
 Opening any of these starts the stream, or joins it if it's already running. Every viewer of one
 source shares a single download.
 
+When playback starts with one usable peer, Outpace can prefetch from it while holding
+output for up to one second. Connections already in progress can finish during that
+time and confirm the live position or supply a fresher starting window.
+
 Direct MPEG-TS, including [`/ace/getstream`](#acestream-compatible-api), starts with program
 tables and a video access point for H.264, HEVC, and MPEG-2 video. When the program tables identify
 an audio-only program, playback can start at the next audio packet that begins a PES. This also

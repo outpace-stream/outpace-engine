@@ -582,3 +582,62 @@ async fn full_worker_budget_keeps_healthy_control_and_cancellation_responsive() 
         "activation wrote before obtaining worker ownership"
     );
 }
+
+#[tokio::test]
+async fn pending_activation_counts_as_work_after_startup_dials_stop() {
+    let info = StreamInfo {
+        protection: None,
+        infohash: [0; 20],
+        piece_length: 4,
+        chunk_length: 2,
+        trackers: vec![],
+        metadata: Default::default(),
+        sig_len: 0,
+        source_pubkey: vec![],
+    };
+    let identity = Identity::generate();
+    let policy = LiveRecoveryConfig::default();
+    let seed = SeedConfig {
+        peer_policy: Default::default(),
+        metrics: None,
+        registry: SeedRegistry::new(),
+        store_factory: test_store_factory(4096, None),
+        enabled: true,
+        prefetch_pieces: 0,
+        live_recovery: policy,
+        warm_peers: WarmPeerCache::memory(),
+    };
+    let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(4, 2, 4096)));
+    let (tx, _output) = mpsc::channel(1);
+    let counters = TestCounters::default();
+    let (mut continuity, _) = Continuity::fresh(&info, 0, 0, 0, policy);
+    let mut candidates = SessionCandidates::default();
+    let mut discovery = None;
+    let channels = TestChannels::new();
+    let deps = TestDeps {
+        info: &info,
+        identity: &identity,
+        seed: &seed,
+        store: &store,
+        tx: &tx,
+        counters: &counters,
+        candidates: &mut candidates,
+        discovery_run: &mut discovery,
+        continuity: &mut continuity,
+    };
+    let mut actor = PoolActor::for_test(deps, channels, BTreeMap::new());
+    actor.activation = Some(activation::Activation {
+        addr: SocketAddrV4::new([127, 0, 0, 1].into(), 9),
+        peer_id: 1,
+        replacement: None,
+        probe: false,
+        inbound: false,
+        write: Box::pin(std::future::pending()),
+    });
+    assert!(actor.initial_connects.is_none());
+    assert!(actor.peers.is_empty());
+    assert!(
+        actor.has_work_without_peers(),
+        "a handshake already in progress must outlive the startup dial set"
+    );
+}

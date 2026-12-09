@@ -161,7 +161,7 @@ mod peer;
 use peer::prefer_window;
 use peer::{
     background_discovery_options, connect_pool_with_cancel, connect_upstream_with_policy,
-    peer_worker_with_stats, pool_refill_candidates,
+    peer_worker_with_stats, pool_refill_candidates, InitialConnects,
 };
 #[cfg(test)]
 use peer::{connect_pool, connect_upstream, peer_worker};
@@ -464,7 +464,7 @@ async fn follow_live_session_inner(
         let reconnect = continuity
             .as_ref()
             .map(|c| (c.resume_cursor(), identity.as_ref()));
-        let upstreams = connect_pool_with_cancel(
+        let (upstreams, mut initial_connects) = connect_pool_with_cancel(
             info.infohash,
             &mut candidates,
             seed.live_recovery,
@@ -474,6 +474,9 @@ async fn follow_live_session_inner(
         )
         .await;
         if tx.is_closed() {
+            if let Some(connects) = &mut initial_connects {
+                connects.tasks.shutdown().await;
+            }
             return;
         }
         if upstreams.is_empty() {
@@ -568,6 +571,7 @@ async fn follow_live_session_inner(
                 seed: &seed,
                 store: &store,
                 continuity: &mut continuity,
+                initial_connects,
                 refill_candidates,
                 known_refill_peers,
                 discovery: discovery.clone(),
@@ -756,6 +760,8 @@ pub(super) enum PoolRefill {
 }
 
 type CandidateConnectCompletion = (SocketAddrV4, Option<PeerConnectFailure>, bool);
+type InitialConnectCompletion =
+    Result<(tokio::task::Id, PeerConnectAttempt), tokio::task::JoinError>;
 
 enum PoolWake {
     Output(Result<mpsc::OwnedPermit<LiveOutput>, mpsc::error::SendError<()>>),
@@ -770,6 +776,7 @@ enum PoolWake {
     Peer(Option<PeerEvent>),
     Refill(Option<PoolRefill>),
     Discovery(Option<SocketAddrV4>),
+    InitialConnect(InitialConnectCompletion),
     ConnectCompletion(Option<Result<CandidateConnectCompletion, tokio::task::JoinError>>),
     ProbeCompletion(Result<ConnectedUpstream, SocketAddrV4>),
     CandidateRetry,

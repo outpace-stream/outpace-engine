@@ -63,6 +63,29 @@ fn decline(inbound: Option<inbound::InboundReturn>, upstream: ConnectedUpstream)
     WakeOutcome::Continue
 }
 
+async fn next_refill(
+    rx: &mut mpsc::Receiver<PoolRefill>,
+    initial_connects: Option<&mut InitialConnects>,
+    admit_refill: bool,
+) -> PoolWake {
+    if let Some(connects) = initial_connects.filter(|connects| !connects.tasks.is_empty()) {
+        if admit_refill {
+            tokio::select! {
+                biased;
+                Some(joined) = connects.tasks.join_next_with_id() => PoolWake::InitialConnect(joined),
+                refill = rx.recv() => PoolWake::Refill(refill),
+            }
+        } else {
+            match connects.tasks.join_next_with_id().await {
+                Some(joined) => PoolWake::InitialConnect(joined),
+                None => std::future::pending().await,
+            }
+        }
+    } else {
+        PoolWake::Refill(rx.recv().await)
+    }
+}
+
 // Fields owning resources follow the original locals' reverse declaration order.
 // In particular peers retire before connect tasks, channel endpoints, then stats.
 pub(super) struct PoolActor<'a> {
@@ -81,6 +104,9 @@ pub(super) struct PoolActor<'a> {
     pub(super) peers: BTreeMap<u64, PeerRuntime>,
     // Drops after peer workers and before connection tasks and channel endpoints.
     pub(super) gossip: Option<pool_support::GossipJob>,
+    pub(super) initial_connects: Option<InitialConnects>,
+    /// Initial dials that finished while gossip or activation held the refill gate.
+    pub(super) deferred_initial: Vec<PoolRefill>,
     pub(super) learned_pending: HashSet<SocketAddrV4>,
     pub(super) learned_connects:
         tokio::task::JoinSet<(SocketAddrV4, Option<PeerConnectFailure>, bool)>,
@@ -117,6 +143,7 @@ impl PoolActor<'_> {
         self.activation.take();
         self.gossip.take();
         self.learned_connects.abort_all();
+        self.stop_initial_connects().await;
         pool_support::shutdown_peer_pool(&mut self.peers, self.continuity).await;
         while self.learned_connects.join_next().await.is_some() {}
         match result {
@@ -218,6 +245,8 @@ impl PoolActor<'_> {
                 self.maybe_refill(false);
             }
             self.observed_capacity = (self.peers.len(), self.learned_pending.len());
+            self.collect_finished_initial_dials().await;
+            self.admit_deferred_initial().await;
             let now = Instant::now();
             let _stats_work = self
                 .continuity
@@ -282,7 +311,11 @@ impl PoolActor<'_> {
             record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
             self.release_departed_inbound();
             self.retire_lone_inbound();
-            if self.peers.is_empty() && !self.continuity.has_delivery_work() {
+            if self.initial_connects.is_some() && self.continuity.startup_deadline.is_none() {
+                self.stop_initial_connects().await;
+                self.maybe_refill(false);
+            }
+            if self.peers.is_empty() && !self.has_work_without_peers() {
                 return FollowEnd::PeerLost(self.loss_count);
             }
             self.peer_count
@@ -342,6 +375,13 @@ impl PoolActor<'_> {
                 &mut self.closed_peer_events,
             );
             let event_was_polled = pending_event.is_some();
+            let admit_refill = self.can_receive_refill();
+            let poll_held_initial = !admit_refill
+                && (self.gossip.is_some() || self.activation.is_some())
+                && self
+                    .initial_connects
+                    .as_ref()
+                    .is_some_and(|connects| !connects.tasks.is_empty());
             let event = match pending_event {
             Some(event) => PoolWake::Peer(Some(event)),
             None if reciprocal_completed => PoolWake::Reciprocal(None),
@@ -380,9 +420,7 @@ impl PoolActor<'_> {
                         tokio::time::sleep_until(retry_deadline.expect("enabled retry deadline").into()).await;
                     }, if retry_deadline.is_some() => PoolWake::CandidateRetry,
                     peer=next_discovery_peer(self.discovery_run), if self.discovery_run.is_some()=>PoolWake::Discovery(peer),
-                    upstream = self.refill_rx.recv(), if self.can_receive_refill() => {
-                        PoolWake::Refill(upstream)
-                    }
+                    refill = next_refill(&mut self.refill_rx, self.initial_connects.as_mut(), admit_refill), if admit_refill || poll_held_initial => refill,
                 }
             })
             .await
@@ -405,6 +443,57 @@ impl PoolActor<'_> {
 
             if let Some(end) = self.on_peer_event(event).await {
                 return end;
+            }
+        }
+    }
+
+    fn has_work_without_peers(&self) -> bool {
+        self.continuity.has_delivery_work()
+            || self.activation.is_some()
+            || !self.deferred_initial.is_empty()
+            || self
+                .initial_connects
+                .as_ref()
+                .is_some_and(|connects| !connects.tasks.is_empty())
+    }
+
+    /// Take initial dials that have already finished. Callers observe them before the
+    /// startup deadline is cleared, so a dial that connected during the window is not
+    /// dropped when the set is shut down.
+    async fn collect_finished_initial_dials(&mut self) {
+        loop {
+            let joined = self
+                .initial_connects
+                .as_mut()
+                .and_then(|connects| connects.tasks.try_join_next_with_id());
+            let Some(joined) = joined else {
+                break;
+            };
+            self.on_initial_connect(joined).await;
+        }
+    }
+
+    async fn admit_deferred_initial(&mut self) {
+        let pending = std::mem::take(&mut self.deferred_initial);
+        let mut waiting = Vec::new();
+        for refill in pending {
+            if self.activation.is_some() || self.gossip.is_some() {
+                waiting.push(refill);
+                continue;
+            }
+            self.on_refill(refill).await;
+        }
+        if !waiting.is_empty() {
+            waiting.append(&mut self.deferred_initial);
+            self.deferred_initial = waiting;
+        }
+    }
+
+    async fn stop_initial_connects(&mut self) {
+        if let Some(mut connects) = self.initial_connects.take() {
+            connects.tasks.shutdown().await;
+            for (addr, _) in connects.pending.into_values() {
+                self.learned_pending.remove(&addr);
             }
         }
     }
@@ -510,6 +599,7 @@ impl PoolActor<'_> {
                 for (addr, kind) in learned.into_learned() {
                     self.candidates.learn(addr, kind);
                 }
+                self.admit_deferred_initial().await;
                 self.maybe_refill(true);
                 WakeOutcome::Continue
             }
@@ -527,6 +617,7 @@ impl PoolActor<'_> {
             PoolWake::ConsumerGone => WakeOutcome::End(FollowEnd::ConsumerGone),
             PoolWake::CandidateRetry => self.on_candidate_retry(),
             PoolWake::ConnectCompletion(result) => self.on_connect_completion(result),
+            PoolWake::InitialConnect(result) => self.on_initial_connect(result).await,
             PoolWake::ProbeCompletion(result) => {
                 self.finish_probe_dial(result);
                 WakeOutcome::Continue
@@ -538,7 +629,7 @@ impl PoolActor<'_> {
             PoolWake::Peer(Some(_)) => WakeOutcome::Continue,
             PoolWake::Peer(None) => {
                 pool_support::shutdown_current_workers(&mut self.peers, self.continuity).await;
-                if self.continuity.has_delivery_work() {
+                if self.has_work_without_peers() {
                     WakeOutcome::Continue
                 } else {
                     WakeOutcome::End(FollowEnd::PeerLost(self.loss_count))
@@ -564,6 +655,49 @@ impl PoolActor<'_> {
                 self.maybe_refill(false);
             }
         }
+        WakeOutcome::Continue
+    }
+
+    async fn on_initial_connect(&mut self, result: InitialConnectCompletion) -> WakeOutcome {
+        let id = match &result {
+            Ok((id, _)) => *id,
+            Err(error) => error.id(),
+        };
+        let (addr, retry_at) = self
+            .initial_connects
+            .as_mut()
+            .and_then(|connects| connects.pending.remove(&id))
+            .expect("each initial dial owns a reserved refill slot");
+        let failure = match result {
+            Ok((_, PeerConnectAttempt::Connected(upstream, _))) => {
+                let now = Instant::now();
+                // The deadline is cleared only after finished dials have been collected.
+                // A dial that connected during the window stays eligible on that turn.
+                if self.continuity.startup_deadline.is_none() {
+                    self.learned_pending.remove(&addr);
+                    return WakeOutcome::Continue;
+                }
+                self.candidates.attempting(addr, retry_at);
+                let refill = if self.candidates.kind(addr) == CandidateKind::Discovered {
+                    PoolRefill::ReservedDiscovered(upstream, now)
+                } else {
+                    PoolRefill::Learned(upstream, now)
+                };
+                if self.activation.is_some() || self.gossip.is_some() {
+                    self.deferred_initial.push(refill);
+                    return WakeOutcome::Continue;
+                }
+                return self.on_refill(refill).await;
+            }
+            Ok((_, PeerConnectAttempt::Failed(failure))) => Some(failure),
+            Err(_) => None,
+        };
+        finish_candidate_connect(
+            (addr, failure, false),
+            &mut self.learned_pending,
+            self.candidates,
+        );
+        self.maybe_refill(false);
         WakeOutcome::Continue
     }
 
@@ -765,6 +899,7 @@ impl PoolActor<'_> {
         }
         if job.probe {
             self.finish_probe_activation(job, result).await;
+            self.admit_deferred_initial().await;
             return;
         }
         let peer_id = job.peer_id;
@@ -901,6 +1036,7 @@ impl PoolActor<'_> {
         // Reservation consumption may have been observed on an earlier busy
         // turn. Completion itself releases the held transport slot.
         self.maybe_refill(false);
+        self.admit_deferred_initial().await;
     }
 
     async fn on_peer_event(&mut self, event: PeerEvent) -> Option<FollowEnd> {
@@ -916,7 +1052,7 @@ impl PoolActor<'_> {
                     self.peer_count,
                 )
                 .await
-                    && !self.continuity.has_delivery_work()
+                    && !self.has_work_without_peers()
                 {
                     return Some(FollowEnd::PeerLost(self.loss_count));
                 }
@@ -1146,7 +1282,7 @@ impl PoolActor<'_> {
             }
             _ => {}
         }
-        if self.peers.is_empty() && !self.continuity.has_delivery_work() {
+        if self.peers.is_empty() && !self.has_work_without_peers() {
             return Some(FollowEnd::PeerLost(self.loss_count));
         }
         if should_refresh_stale_deadline(self.continuity.emitted, made_output, made_activity) {

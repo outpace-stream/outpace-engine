@@ -212,6 +212,11 @@ pub(super) fn background_discovery_options() -> DiscoveryOptions {
     }
 }
 
+pub(super) struct InitialConnects {
+    pub(super) tasks: tokio::task::JoinSet<PeerConnectAttempt>,
+    pub(super) pending: HashMap<tokio::task::Id, (SocketAddrV4, Instant)>,
+}
+
 /// Remember addresses `learn` adds. Peers already in the table, including ones
 /// whose cooldown expires during this round, stay out of `dialable`.
 fn admit_new_referrals(
@@ -250,6 +255,7 @@ pub(super) async fn connect_pool(
         None,
     )
     .await
+    .0
 }
 
 pub(super) async fn connect_pool_with_cancel(
@@ -259,7 +265,8 @@ pub(super) async fn connect_pool_with_cancel(
     discovery: &mut Option<DiscoveryRun>,
     reconnect: Option<(ResumeCursor, &Identity)>,
     output: Option<&mpsc::Sender<LiveOutput>>,
-) -> Vec<ConnectedUpstream> {
+) -> (Vec<ConnectedUpstream>, Option<InitialConnects>) {
+    let can_corroborate = reconnect.is_none() && output.is_some();
     let consumer_closed = || async {
         match output {
             Some(output) => output.closed().await,
@@ -275,7 +282,7 @@ pub(super) async fn connect_pool_with_cancel(
         candidates.eligible(Instant::now()).into_iter().collect();
     loop {
         if output.is_some_and(mpsc::Sender::is_closed) {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         admit_new_referrals(candidates, &mut dialable, |candidates| {
             drain_discovery(discovery, candidates);
@@ -289,6 +296,7 @@ pub(super) async fn connect_pool_with_cancel(
             break;
         };
         let mut set = tokio::task::JoinSet::new();
+        let mut pending = HashMap::new();
         let mut gossip: Option<tokio::task::JoinSet<SessionCandidates>> = None;
         let mut connected: Vec<ConnectedUpstream> = Vec::new();
         let mut deadline = None;
@@ -330,12 +338,15 @@ pub(super) async fn connect_pool_with_cancel(
                     #[cfg(test)]
                     let lifetime = worker_ownership::lifetime_probe::capture_connect();
                     #[cfg(test)]
-                    set.spawn(async move {
+                    let task = set.spawn(async move {
                         let _lifetime = lifetime;
                         attempt.await
                     });
                     #[cfg(not(test))]
-                    set.spawn(attempt);
+                    let task = set.spawn(attempt);
+                    if can_corroborate {
+                        pending.insert(task.id(), (addr, Instant::now() + CONNECT_TIMEOUT));
+                    }
                 }
             }
             let harvesting = gossip.as_ref().is_some_and(|jobs| !jobs.is_empty());
@@ -366,9 +377,10 @@ pub(super) async fn connect_pool_with_cancel(
                         });
                     }
                 }
-                joined = set.join_next(), if !set.is_empty() => {
+                joined = set.join_next_with_id(), if !set.is_empty() => {
                     match joined {
-                        Some(Ok(PeerConnectAttempt::Connected(candidate, timing))) => {
+                        Some(Ok((id, PeerConnectAttempt::Connected(candidate, timing)))) => {
+                            pending.remove(&id);
                             stats.record_connected(timing);
                             if let Some((cursor, identity)) = reconnect.filter(|(cursor, _)| {
                                 !cursor.window_can_resume(&candidate.window)
@@ -397,33 +409,48 @@ pub(super) async fn connect_pool_with_cancel(
                                 tokio::time::Instant::now() + UPSTREAM_SELECTION_GRACE
                             });
                         }
-                        Some(Ok(PeerConnectAttempt::Failed(failure))) => {
+                        Some(Ok((id, PeerConnectAttempt::Failed(failure)))) => {
+                            pending.remove(&id);
                             candidates.explored(failure.addr);
                             candidates.failed(failure.addr, Instant::now());
                             stats.record_failure(failure);
                         }
-                        Some(Err(_)) => stats.record_task_failure(),
+                        Some(Err(error)) => {
+                            pending.remove(&error.id());
+                            stats.record_task_failure();
+                        }
                         None => break,
                     }
                 }
             }
         }
-        // Abort is only a request. Keep the entire cohort owned until every
-        // attempt future (including its socket) has actually been destroyed.
-        set.abort_all();
-        while set.join_next().await.is_some() {}
+        let initial_connects = if can_corroborate
+            && !canceled
+            && connected.len() == 1
+            && !set.is_empty()
+            && output.is_some_and(|tx| !tx.is_closed())
+        {
+            Some(InitialConnects {
+                tasks: set,
+                pending,
+            })
+        } else {
+            // Join unused attempts before returning or starting another cohort.
+            set.shutdown().await;
+            None
+        };
         if canceled {
             if let Some(jobs) = &mut gossip {
                 jobs.shutdown().await;
             }
-            return Vec::new();
+            return (Vec::new(), None);
         }
         if connected.is_empty() {
             if let Some(jobs) = &mut gossip {
                 tokio::select! {
                     _ = consumer_closed() => {
                         jobs.shutdown().await;
-                        return Vec::new();
+                        return (Vec::new(), None);
                     }
                     _ = harvest_stale_gossip(jobs, candidates) => {}
                 }
@@ -434,7 +461,7 @@ pub(super) async fn connect_pool_with_cancel(
             tokio::select! {
                 _ = consumer_closed() => {
                     jobs.shutdown().await;
-                    return Vec::new();
+                    return (Vec::new(), None);
                 }
                 _ = harvest_stale_gossip(jobs, candidates) => {}
             }
@@ -452,11 +479,10 @@ pub(super) async fn connect_pool_with_cancel(
         if stats.has_observations() {
             crate::alog!("[ace] initial upstream selection: {}", stats.summary());
         }
-        // The non-selected attempt cohort has been joined before publication.
-        return connected;
+        return (connected, initial_connects);
     }
     if stats.has_observations() {
         crate::alog!("[ace] no usable upstreams: {}", stats.summary());
     }
-    Vec::new()
+    (Vec::new(), None)
 }
