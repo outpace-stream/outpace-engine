@@ -261,6 +261,8 @@ struct DescriptorCodecs {
     invalid_for_normalization: bool,
     /// A private stream carried an audio descriptor this selector does not decode.
     unrecognized_audio: bool,
+    /// EN 300 468 AAC descriptor (tag 0x7c). It agrees with ADTS and LATM.
+    aac_descriptor: bool,
 }
 
 /// Validate once, retaining the native first match and evidence of invalid audio signaling.
@@ -268,6 +270,7 @@ fn descriptors(mut bytes: &[u8]) -> Option<DescriptorCodecs> {
     let mut codec = None;
     let mut invalid_for_normalization = false;
     let mut unrecognized_audio = false;
+    let mut aac_descriptor = false;
     while !bytes.is_empty() {
         let len = *bytes.get(1)? as usize;
         let body = bytes.get(2..2 + len)?;
@@ -295,9 +298,11 @@ fn descriptors(mut bytes: &[u8]) -> Option<DescriptorCodecs> {
                 }
                 _ => None,
             },
-            // DVB AAC (EN 300 468 tag 0x7c). The tag itself names AAC.
+            // DVB AAC descriptor (EN 300 468 tag 0x7c). On ADTS or LATM it
+            // describes that stream. On a private PES it names AAC this
+            // selector does not decode.
             0x7c => {
-                unrecognized_audio = true;
+                aac_descriptor = true;
                 None
             }
             // Extension descriptor (tag 0x7f). The first selector byte is the
@@ -326,6 +331,7 @@ fn descriptors(mut bytes: &[u8]) -> Option<DescriptorCodecs> {
         first: codec,
         invalid_for_normalization,
         unrecognized_audio,
+        aac_descriptor,
     })
 }
 
@@ -345,7 +351,10 @@ fn audio_codec(ty: u8, desc: &[u8]) -> Option<DescriptorCodecs> {
         0x0f => Some(AudioCodec::AdtsAac),
         0x11 => Some(AudioCodec::LatmAac),
         0x03 | 0x04 => Some(AudioCodec::MpegAudio),
-        0x06 => return Some(private),
+        0x06 => {
+            private.unrecognized_audio |= private.aac_descriptor;
+            return Some(private);
+        }
         _ => atsc_audio(ty),
     };
     private.invalid_for_normalization |= private
@@ -354,6 +363,10 @@ fn audio_codec(ty: u8, desc: &[u8]) -> Option<DescriptorCodecs> {
     // Opus, AC-4, and DTS-HD registrations do not set `first`, so the comparison
     // above cannot see them contradict a stream type that already names its codec.
     private.invalid_for_normalization |= explicit.is_some() && private.unrecognized_audio;
+    // The AAC descriptor matches ADTS and LATM. On another named type it conflicts.
+    private.invalid_for_normalization |= private.aac_descriptor
+        && explicit
+            .is_some_and(|codec| !matches!(codec, AudioCodec::AdtsAac | AudioCodec::LatmAac));
     private.first = explicit;
     Some(private)
 }
@@ -1681,6 +1694,7 @@ mod tests {
         let dts = [0x7b, 5, 0, 0, 0, 0, 0];
         let eac3_registration = [0x05, 4, b'E', b'A', b'C', b'3'];
         let opus = [0x05, 4, b'O', b'p', b'u', b's'];
+        let aac_descriptor = [0x7c, 2, 0x40, 0x15];
         let cases: &[RejectionCase<'_>] = &[
             (
                 "AC3 type, E-AC3 descriptor",
@@ -1710,6 +1724,10 @@ mod tests {
                 "LATM-AAC type, Opus registration",
                 &[(0x1b, 257, &[]), (0x11, 258, &opus)],
             ),
+            (
+                "AC3 type, AAC descriptor",
+                &[(0x1b, 257, &[]), (0x81, 258, &aac_descriptor)],
+            ),
         ];
         for (label, entries) in cases {
             assert_eq!(
@@ -1738,6 +1756,22 @@ mod tests {
                 codec: AudioCodec::LatmAac
             })
         );
+        for (label, ty, codec) in [
+            ("ADTS", 0x0f, AudioCodec::AdtsAac),
+            ("LATM", 0x11, AudioCodec::LatmAac),
+        ] {
+            let LayoutDecision::Supported(layout) = normalization_policy_layout(&[
+                (0x1b, 257, &[][..]),
+                (ty, 258, &aac_descriptor[..]),
+            ]) else {
+                panic!("{label} with a DVB AAC descriptor should be supported");
+            };
+            assert_eq!(
+                layout.audio,
+                Some(SelectedAudio { pid: 258, codec }),
+                "{label}"
+            );
+        }
     }
 
     #[test]
