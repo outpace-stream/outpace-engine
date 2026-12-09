@@ -25,6 +25,7 @@ struct SelectionPeerOutcome {
     handshake_accepted: bool,
     window_sent: bool,
     window_sent_at: Option<Instant>,
+    gossip_requested: bool,
     socket_closed: bool,
 }
 
@@ -69,12 +70,25 @@ async fn selection_peer(delay: Duration, window: WireLivePosition) -> SelectionP
             };
         }
         let window_sent_at = Instant::now();
-        while session.read_message().await.is_ok() {}
+        let mut gossip_requested = false;
+        while let Ok(message) = session.read_message().await {
+            if matches!(message, PeerMessage::Extended { ext_id: 0, .. }) {
+                gossip_requested = true;
+                // Fill the bounded gossip reader so selection timing tests measure
+                // the selection grace without also waiting on a silent relay.
+                for _ in 0..32 {
+                    if session.send(&PeerMessage::KeepAlive).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
         SelectionPeerOutcome {
             accepted_at: Some(accepted_at),
             handshake_accepted: true,
             window_sent: true,
             window_sent_at: Some(window_sent_at),
+            gossip_requested,
             socket_closed: true,
         }
     });
@@ -102,7 +116,9 @@ async fn reap_selection_peer(
 
 #[tokio::test]
 async fn stale_gossip_harvests_each_peer_with_one_total_deadline() {
-    let mut upstreams = Vec::new();
+    let mut jobs = tokio::task::JoinSet::new();
+    let identity = Identity::generate();
+    let deadline = tokio::time::Instant::now() + STALE_GOSSIP_BUDGET;
     let mut servers = Vec::new();
     let announced = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 23456);
     for gossip in [false, true] {
@@ -112,14 +128,18 @@ async fn stale_gossip_harvests_each_peer_with_one_total_deadline() {
         };
         let client = TcpStream::connect(addr).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
-        upstreams.push(ConnectedUpstream {
-            session: PeerSession::new(client),
-            addr,
-            window: live_pos(1, 1),
-            unchoked: false,
-            yourip: None,
-            client: Default::default(),
-        });
+        jobs.spawn(stale_gossip_job(
+            ConnectedUpstream {
+                session: PeerSession::new(client),
+                addr,
+                window: live_pos(1, 1),
+                unchoked: false,
+                yourip: None,
+                client: Default::default(),
+            },
+            &identity,
+            deadline,
+        ));
         servers.push(tokio::spawn(async move {
             let mut session = PeerSession::new(server);
             let handshake = session.read_message().await.unwrap();
@@ -148,7 +168,7 @@ async fn stale_gossip_harvests_each_peer_with_one_total_deadline() {
     }
     let mut candidates = SessionCandidates::default();
     let started = Instant::now();
-    harvest_stale_gossip(upstreams, &Identity::generate(), &mut candidates).await;
+    harvest_stale_gossip(&mut jobs, &mut candidates).await;
     assert!(
         started.elapsed() < Duration::from_millis(1200),
         "the batch shares a single 750ms budget"
@@ -648,6 +668,137 @@ async fn learned_source_recovers_after_pool_stale() {
 #[tokio::test]
 async fn learned_source_recovers_after_peer_lost() {
     learned_source_recovers_after_outage(true, false, false).await;
+}
+
+#[tokio::test]
+async fn reconnect_recovers_from_referral_learned_only_on_stale_relay() {
+    async fn handshake(session: &mut PeerSession<TcpStream>, window: WireLivePosition) {
+        session.accept_handshake([0; 20], |_| true).await.unwrap();
+        session
+            .send_extended_handshake(&OutgoingExtendedHandshake {
+                mi: Some(window),
+                ace_metadata_version: 1,
+                ut_metadata_id: 2,
+                node: NodeFields::default(),
+                peer_ip: None,
+                metadata_size: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn serve_piece(session: &mut PeerSession<TcpStream>, piece: u32, marker: u8) {
+        session.send(&PeerMessage::Unchoke).await.unwrap();
+        while let Ok(message) = session.read_message().await {
+            if let PeerMessage::Unknown { id: 6, payload } = message {
+                assert_eq!(u32::from_be_bytes(payload[4..8].try_into().unwrap()), piece);
+                let mut media = [marker; 4 * 188];
+                let (packets, _) = media.as_chunks_mut::<188>();
+                for (cc, packet) in packets.iter_mut().enumerate() {
+                    packet[..4].copy_from_slice(&[0x47, 1, 0, 0x10 | cc as u8]);
+                }
+                session
+                    .send(&build_piece(0, piece, 0, [0; 8], &media))
+                    .await
+                    .unwrap();
+                return;
+            }
+        }
+        panic!("expected a request for piece {piece}");
+    }
+
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(relay_addr) = relay.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let std::net::SocketAddr::V4(source_addr) = source.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let (disconnect, wait_for_output) = tokio::sync::oneshot::channel();
+    let mut servers = tokio::task::JoinSet::new();
+    servers.spawn(async move {
+        let mut initial = PeerSession::new(relay.accept().await.unwrap().0);
+        handshake(&mut initial, live_pos(7, 7)).await;
+        serve_piece(&mut initial, 7, 0x55).await;
+        wait_for_output.await.unwrap();
+        drop(initial);
+
+        let mut stale = PeerSession::new(relay.accept().await.unwrap().0);
+        handshake(&mut stale, live_pos(1, 1)).await;
+        assert!(matches!(
+            stale.read_message().await.unwrap(),
+            PeerMessage::Extended { ext_id: 0, .. }
+        ));
+        let mut payload = vec![0; 14];
+        payload[8..12].copy_from_slice(&source_addr.ip().octets());
+        payload[12..14].copy_from_slice(&source_addr.port().to_be_bytes());
+        stale
+            .send(&PeerMessage::Unknown { id: 36, payload })
+            .await
+            .unwrap();
+        while let Ok(message) = stale.read_message().await {
+            assert!(!matches!(
+                message,
+                PeerMessage::Interested | PeerMessage::Unknown { id: 6, .. }
+            ));
+        }
+    });
+    servers.spawn(async move {
+        let mut current = PeerSession::new(source.accept().await.unwrap().0);
+        handshake(&mut current, live_pos(8, 8)).await;
+        serve_piece(&mut current, 8, 0x66).await;
+        while current.read_message().await.is_ok() {}
+    });
+
+    let (info, mut seed) = cancellation_fixture();
+    // A one-peer pool keeps background backup discovery out of this reconnect test.
+    seed.live_recovery.max_active_upstreams = 1;
+    let (tx, mut rx) = mpsc::channel(16);
+    let discovery_calls = Arc::new(AtomicU32::new(0));
+    let calls = discovery_calls.clone();
+    let session = tokio::spawn(follow_live_session(
+        info,
+        vec![relay_addr],
+        Arc::new(Identity::generate()),
+        tx,
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        seed,
+        completed_discovery(move |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { vec![] })
+        }),
+        None,
+    ));
+    let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("initial relay should play")
+        .unwrap();
+    assert!(first.bytes.contains(&0x55));
+    disconnect.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let output = rx.recv().await.expect("session should stay open");
+            if output.bytes.contains(&0x66) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the stale relay's referral should resume playback");
+    assert_eq!(discovery_calls.load(Ordering::Relaxed), 0);
+    drop(rx);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        session.await.unwrap();
+        while let Some(server) = servers.join_next().await {
+            server.unwrap();
+        }
+    })
+    .await
+    .expect("consumer close should close the fixture sockets");
 }
 
 #[tokio::test]
@@ -2373,12 +2524,14 @@ async fn reconnect_selection_grace_can_cancel_later_covering_peer() {
         "the rejected stale candidate enters cooldown"
     );
     assert_eq!(candidates.explorations(stale_addr), 1);
+    assert_eq!(candidates.failure_snapshot(stale_addr).unwrap().0, 1);
     assert_eq!(candidates.explorations(covering_addr), 0);
     assert!(
         stale_outcome.handshake_accepted
             && stale_outcome.window_sent
+            && stale_outcome.gossip_requested
             && stale_outcome.socket_closed,
-        "a protocol-valid stale candidate is rejected and closed"
+        "a protocol-valid stale candidate is harvested and closed"
     );
     assert!(
         covering_outcome.handshake_accepted
@@ -2466,6 +2619,7 @@ async fn reconnect_stale_only_candidates_cool_down_across_cohorts() {
     assert!(!candidates.eligible(Instant::now()).contains(&later_addr));
     assert!(first_outcome.handshake_accepted && first_outcome.window_sent);
     assert!(later_outcome.handshake_accepted && later_outcome.window_sent);
+    assert!(first_outcome.gossip_requested && later_outcome.gossip_requested);
     assert!(first_outcome.socket_closed && later_outcome.socket_closed);
 }
 

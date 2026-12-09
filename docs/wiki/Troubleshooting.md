@@ -139,6 +139,10 @@ Check the stream's `/status` while it stalls:
   Open the stream again.
 - `peers` dropping, or `recovery.upstream_reconnects` and `recovery.stale_teardowns` climbing:
   Outpace is rebuilding the pool after peers disconnected or stopped delivering contiguous media.
+- `harvesting gossip only` during a reconnect means a peer's advertised window ends before the
+  resume point. Outpace briefly reads peer and source referrals from that connection, then closes
+  it. When no current peer is available, Outpace tries eligible referrals before waiting on
+  rediscovery.
 - `sole-upstream rediscovery` marks a stall after a public stream has delivered media. The only
   upstream went stale, any earlier discovery pass had finished, and the same peer is the only
   known candidate. Outpace starts one discovery pass during that peer's retry cooldown so a
