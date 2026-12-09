@@ -42,7 +42,7 @@ that is being shut down still counts until it has stopped.
 
 ## Startup
 
-A new playlist request waits until `OUTPACE_HLS_STARTUP_SEGMENTS` (default 6) segments are
+The first playlist waits until `OUTPACE_HLS_STARTUP_SEGMENTS` (default 6) segments are
 complete, so the player starts with a healthy buffer. With the defaults that is about 30 seconds
 of media after the swarm starts delivering.
 
@@ -83,7 +83,7 @@ decides how long HLS waits.
 | --- | --- |
 | Still starting, before the timeout | The request waits. |
 | Not ready at the timeout | `503`, `Retry-After: 1` |
-| Recovering from a source gap | The playlist waits for fresh segments after the gap; completed segments stay available. |
+| Audio normalisation recovering after playback started | The playlist waits for the first complete segment after the gap. Previously completed segments stay available within the window. |
 | Packaging failed (for example audio conversion failed) | `503`, `Retry-After: 1`, until the stream is stopped |
 | Source ended | Closed playlist with `#EXT-X-ENDLIST` (see below) |
 
@@ -159,6 +159,10 @@ rejected when it doesn't. Turning normalisation on can therefore refuse streams 
 
 Short source interruptions (upstream reconnects, lag, layout or transport changes) do not end
 playback: the conversion restarts at the next keyframe and the player sees one discontinuity.
+Once an HLS playlist has reached its startup buffer, a normalisation restart makes it readable
+again as soon as the first complete, clean segment is ready. The playlist retains completed
+segments from before the gap within its sliding window and marks the first new segment with
+`#EXT-X-DISCONTINUITY`.
 A restart counts toward a limit unless the output before it had been playing for at least
 10 seconds. A fourth counted restart within 60 seconds stops the session with `recovery_limit`.
 The daemon log records each restart and failure under `[audio]`.
