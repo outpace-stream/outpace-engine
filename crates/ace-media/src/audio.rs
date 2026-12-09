@@ -443,7 +443,10 @@ pub(crate) fn audio_only_pmt_pid(packet: &[u8], program: u16) -> Option<u16> {
         let (desc, remaining) = rest.split_at_checked(len)?;
         let codec = audio_codec(*ty, desc)?;
         let pid = pid(&[*pid_hi, *pid_lo]);
-        if codec.first.is_none() || codec.invalid_for_normalization || !(0x20..0x1fff).contains(&pid) {
+        if codec.first.is_none()
+            || codec.invalid_for_normalization
+            || !(0x20..0x1fff).contains(&pid)
+        {
             return None;
         }
         audio_pid.get_or_insert(pid);
