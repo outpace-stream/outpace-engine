@@ -56,11 +56,11 @@ Registration also pins newly-associated aliases for an already-occupied canonica
 accounting references let it do so without making the registry own connection accounting.
 
 The connection future owns G throughout handshake and serving; its snapshot owns N across
-optional peer-id stages, handshake response, signing, and all serving awaits. Read/write errors,
-EOF, serving errors and task cancellation release both. Backpressured replies retain both until
-completion/error or cancellation. Admission before removal retains a coherent resource snapshot;
-removal first rejects. DELETE is not revocation: existing sessions can continue serving retained
-data/coordinators, and their old coordinators no longer receive registry-driven rotations.
+optional peer-id stages, handshake response, signing, and all serving awaits. Idle expiry,
+read/write errors, EOF, serving errors and task cancellation release both. Backpressured replies
+retain both until completion, error or cancellation. Admission before removal retains a coherent
+resource snapshot. Removal first rejects new connections. After DELETE, existing sessions can
+continue serving retained data, and their old coordinators stop receiving registry-driven rotations.
 Aborting the listener alone does not cancel its detached handlers.
 
 For I interested peers the exact-key coordinator desires `min(I, U + 1)` selections in
@@ -71,10 +71,13 @@ coordinators despite sharing N. Admission grants no bandwidth limit, equal share
 reservation; metadata-only clients can crowd out media, and silent handshakes can exhaust G.
 It does not bound accept churn, kernel backlog, CPU or host egress.
 
-TTL=300 (zero disables the reaper) concerns ownerless registry entries, not connection lifetime.
-The existing 250 ms serve polling can cancel pending reads and their inner I/O timeouts;
-per-operation timeouts therefore do not establish a whole-session idle deadline. Listener
-addresses, exposure, enable flags, cache paths and outbound reciprocal serving remain unchanged.
+TTL=300 (zero disables the reaper) governs ownerless registry entries. Inbound serving tracks
+connection idleness separately after the signed extended handshake. The 250 ms serving poll
+starts a 150-second idle window on the first tick after bootstrap or after a complete inbound
+frame. Each complete inbound frame, including a keep-alive or a media request, clears that
+window. The poll closes the session when the window expires. Outbound advertisements and
+coordinator updates do not refresh it. Request handling still runs to completion or its usual
+I/O error before the loop checks for idleness.
 
 The prepared reply carries its media-byte count for caller accounting. The pool
 counts after successful command enqueue and records its current peer count.
