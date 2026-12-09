@@ -390,7 +390,13 @@ An active stream status response has stable field names and numeric counters:
   "download_bps": 2450000,
   "upload_bps": 800000,
   "outputs": ["ts"],
-  "buffer_ms": 6200,
+  "buffer_ms": 0,
+  "cushion": {
+    "startup": {"phase": "released", "reservoir_ms": 0, "target_ms": 30000},
+    "reassembler": {"buffer_pieces": 0, "buffer_pieces_ms": 0, "buffer_complete": true},
+    "hls": null,
+    "ts_ring": null
+  },
   "normalization": null,
   "uploaded": 1048576,
   "peers_served": 2,
@@ -455,12 +461,10 @@ the status is built, never per chunk. The start-attempt form has `0`, `0` and `[
 `clients` counts direct consumers of the shared byte stream; internal HLS packaging does not
 inflate it. See [Stream clients](#stream-clients) for what counts and for `client_list`. The top-level `bitrate` is the measured session rate; `metadata.bitrate` is the
 descriptor's advertised rate converted from its raw bytes-per-second unit. Both JSON rates
-are bits per second (conversion saturates at the unsigned 64-bit maximum). `buffer_ms` is the
-estimated duration currently queued on the server, and `uploaded` is bytes. In particular, `buffer_ms` is not a
-decoder or player lead measurement: a client can drain the server queue faster than real time,
-or maintain its own independent buffer. Metadata always has the stable `title`, `bitrate`, and
-`categories` fields;
-descriptors without metadata return `null`, `null`, and `[]` respectively.
+are bits per second (conversion saturates at the unsigned 64-bit maximum). See
+[Live statistics](#live-statistics) for how `buffer_ms` and `cushion` are measured.
+`uploaded` is bytes. Metadata always has the stable `title`, `bitrate`, and `categories` fields.
+Descriptors without metadata return `null`, `null`, and `[]` respectively.
 The descriptor title is authoritative for both `metadata.title` and `Icy-Name`; Outpace does not
 invent a title.
 Live HLS media playlists are unchanged because they have no portable stream-title field.
@@ -723,6 +727,28 @@ hole do not count. It excludes the provider handoff channel, socket buffers,
 session broadcast backlog, HLS retention and all client buffers. It can correctly
 approach zero after draining and must not be interpreted as player lead.
 
+The `cushion` object shows independent server-side observations. The `stream`
+message on `GET /events` carries the same object under `status`. Attempt and
+retirement records without a session report `cushion: null`.
+
+- `startup` is `null` for sources without a startup reservoir. Otherwise, `phase`
+  is `collecting`, `draining`, `released`, or `disabled`. `reservoir_ms` is the
+  current media duration in the reservoir and is zero after release or when
+  disabled. `target_ms` is the configured target and is zero when disabled.
+- `reassembler` is `null` without a live position. It reports `buffer_pieces`,
+  `buffer_pieces_ms` and `buffer_complete`. An incomplete scan reports numeric
+  zeros and `buffer_complete: false`. A drained queue reports zero pieces and
+  zero milliseconds once the scan is complete.
+- `hls` is `null` without a shared live HLS packager for the session.
+  `retained_ms` sums completed segments in the live playlist window. A
+  packager with an empty window reports zero. The sum excludes the segment
+  in progress and any separate timeshift history.
+- `ts_ring` is reserved for shared TS retention and subscriber lag and
+  currently returns `null`.
+
+These durations describe separate stages and can overlap. They cannot be added
+to obtain a player's playback cushion.
+
 `livepos` is null until a position is known. Otherwise `pos` is the next piece
 needed by reassembly, `last` the pool's request head (the highest piece any request
 may target), native-only `head` the trusted live head described under `lag`, `live_first` and
@@ -733,13 +759,10 @@ wall-clock timestamps is available. These observations are not a client's
 playhead or an authenticated source clock. Other providers without independent
 readers retain their existing post-output cached statistics behavior.
 
-Native `livepos.buffer_complete` distinguishes a completed buffer measurement
-from unavailable numeric zeros. When false, `buffer_ms` and `buffer_pieces` are
-unavailable; when true, numeric zeros are completed measurements.
-`buffer_pieces=0` indicates no complete contiguous pieces; `buffer_ms=0` alone
-does not establish emptiness. Cursor
-movement and completed-piece additions invalidate measurements while an
-incremental scan catches up. These metrics do not gate media readiness. The
+Native `livepos.buffer_complete` distinguishes a completed reassembler scan
+from unavailable numeric zeros. With a completed scan, `buffer_pieces=0`
+indicates no complete contiguous pieces. Cursor movement and completed-piece
+additions invalidate measurements while an incremental scan catches up. These metrics do not gate media readiness. The
 compatibility position object omits `buffer_complete`, so its numeric zeros alone
 cannot distinguish unavailable from empty.
 
@@ -787,15 +810,15 @@ as it omits `livepos`. All values are piece indexes or piece counts from the sna
 - `head_pieces`: `head - cursor`, saturating at 0. 0 means only the head piece (or
   nothing) is outstanding.
 - `request_pieces`: `request_head - cursor`, saturating at 0.
-- `head_ms`: `head_pieces` scaled by the pool's measured duration per ready piece (the
-  duration of the `livepos.buffer_pieces` complete pieces at the cursor, divided by their
-  count). Null unless `livepos.buffer_complete` is true and both are nonzero. It uses the
-  pool's own measurement, so it is not `buffer_ms / livepos.buffer_pieces` while the
-  startup reservoir is collecting or draining, when top-level `buffer_ms` reports the
-  reservoir instead. It is an estimate, not a playback-clock measurement.
+- `head_ms`: `head_pieces` scaled by the pool's measured duration per ready
+  piece. If the reported queue has zero pieces, the estimate can use the last
+  complete nonzero measurement from the same continuity epoch for up to 30
+  seconds. A piece gap or transport resynchronization clears the cached
+  measurement. The value is `null` when no eligible estimate exists.
+  The startup reservoir's duration never contributes to this estimate.
 
 A `head_pieces` that grows over successive polls means the pool is falling behind the
-live edge. Compatibility `/ace/stat` does not expose `lag` or `livepos.head`.
+live edge. Compatibility `/ace/stat` omits `cushion`, `lag`, and `livepos.head`.
 
 ## Live startup buffering
 

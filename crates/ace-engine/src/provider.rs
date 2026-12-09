@@ -17,6 +17,10 @@ pub struct SourceStats {
     pub download_rate: u64, // measured reassembled payload bytes/sec
     pub upload_rate: u64,   // measured uploaded bytes/sec
     pub livepos: Option<LivePositionStats>,
+    /// Independent of the reassembler buffer and absent for sources without a startup reservoir.
+    pub startup_prebuffer: Option<StartupPrebufferStats>,
+    /// Recent timing from the current live continuity epoch.
+    pub recent_piece_duration: Option<PieceDuration>,
     /// Source-session recovery observations; None for unsupported providers.
     pub recovery: Option<LiveRecoveryStats>,
     /// Bytes downloaded from the source and emitted as MPEG-TS.
@@ -25,6 +29,29 @@ pub struct SourceStats {
     pub uploaded: u64,
     /// Distinct peers we have served at least one chunk to.
     pub peers_served: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupPrebufferPhase {
+    Collecting,
+    Draining,
+    Released,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct StartupPrebufferStats {
+    pub phase: StartupPrebufferPhase,
+    pub reservoir_ms: u64,
+    pub target_ms: u64,
+}
+
+/// Preserve the ratio so sub-millisecond precision is kept until lag is scaled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PieceDuration {
+    pub duration_ms: u64,
+    pub pieces: u64,
 }
 
 /// The cumulative counters the engine's traffic totals read from a source (#745).

@@ -214,7 +214,8 @@ pub(super) async fn status_of(
             let idle = session.output_idle();
             let clients = session.client_snapshot();
             let mut outputs = clients.outputs;
-            if manager.hls_in_use(network, id).await {
+            let hls = manager.hls_window_status(network, id).await;
+            if hls.is_some_and(|(in_use, _)| in_use) {
                 outputs.insert(crate::session::Output::Hls);
             }
             Some(json!({
@@ -236,7 +237,17 @@ pub(super) async fn status_of(
                 "upload_bps": stats.upload_rate.saturating_mul(8),
                 "outputs": outputs_json(outputs),
                 "livepos": native_live_position_json(stats.livepos.as_ref()),
-                "lag": live_lag_json(stats.livepos.as_ref()),
+                "lag": live_lag_json(stats.livepos.as_ref(), stats.recent_piece_duration),
+                "cushion": {
+                    "startup": stats.startup_prebuffer,
+                    "reassembler": stats.livepos.as_ref().map(|position| json!({
+                        "buffer_pieces": position.buffer_pieces,
+                        "buffer_pieces_ms": position.buffer_pieces_ms,
+                        "buffer_complete": position.buffer_complete,
+                    })),
+                    "hls": hls.map(|(_, retained_ms)| json!({ "retained_ms": retained_ms })),
+                    "ts_ring": null,
+                },
                 "recovery": stats.recovery,
                 "normalization": normalization_status_json(session.playback_state()),
                 "buffer_ms": stats.buffer_ms,
@@ -270,6 +281,7 @@ pub(super) async fn status_of(
                 "download_bps": 0,
                 "upload_bps": 0,
                 "outputs": [],
+                "cushion": null,
                 })
             }),
     }
@@ -914,22 +926,33 @@ fn native_live_position_json(
 /// How far our cursor trails the live edge, from the position the pool already publishes:
 /// `head` is the trusted (corroborated) live head, `request_head` the highest piece any
 /// request may target, `cursor` the next piece not yet taken for output. Lags count pieces
-/// past the cursor, so 0 means only the head piece is outstanding. `head_ms` scales the head
-/// lag by the measured ready buffer's duration per piece, and is null until one is measured.
-/// It uses the pool's own `buffer_pieces_ms`, not top-level `buffer_ms`, which the startup
-/// reservoir replaces with its own duration while it collects and drains.
+/// past the cursor, so 0 means only the head piece is outstanding. When the ready
+/// queue drains, a recent measurement from the same continuity epoch can still scale the lag.
 /// Null when the source publishes no live position or the pool has not placed its cursor.
-fn live_lag_json(position: Option<&crate::provider::LivePositionStats>) -> serde_json::Value {
+fn live_lag_json(
+    position: Option<&crate::provider::LivePositionStats>,
+    recent: Option<crate::provider::PieceDuration>,
+) -> serde_json::Value {
+    use crate::provider::PieceDuration;
+
     let Some((position, cursor, head)) = position.and_then(|p| Some((p, p.pos?, p.head?))) else {
         return serde_json::Value::Null;
     };
     let head_pieces = head.saturating_sub(cursor);
-    let buffer_ms = position.buffer_pieces_ms;
-    let head_ms =
-        (position.buffer_complete && position.buffer_pieces > 0 && buffer_ms > 0).then(|| {
+    let timing = if position.buffer_pieces == 0 {
+        recent
+    } else {
+        position.buffer_complete.then_some(PieceDuration {
+            duration_ms: position.buffer_pieces_ms,
+            pieces: position.buffer_pieces,
+        })
+    };
+    let head_ms = timing
+        .filter(|timing| timing.duration_ms > 0 && timing.pieces > 0)
+        .map(|timing| {
             u64::try_from(
-                u128::from(head_pieces) * u128::from(buffer_ms)
-                    / u128::from(position.buffer_pieces),
+                u128::from(head_pieces) * u128::from(timing.duration_ms)
+                    / u128::from(timing.pieces),
             )
             .unwrap_or(u64::MAX)
         });
@@ -1007,7 +1030,7 @@ mod buffer_contract_tests {
             ..Default::default()
         };
         assert_eq!(
-            live_lag_json(Some(&p)),
+            live_lag_json(Some(&p), None),
             json!({
                 "head": 106,
                 "request_head": 112,
@@ -1022,19 +1045,19 @@ mod buffer_contract_tests {
             buffer_complete: false,
             ..p.clone()
         };
-        assert!(live_lag_json(Some(&unmeasured))["head_ms"].is_null());
+        assert!(live_lag_json(Some(&unmeasured), None)["head_ms"].is_null());
         let zero_ms = crate::provider::LivePositionStats {
             buffer_pieces_ms: 0,
             ..p.clone()
         };
-        assert!(live_lag_json(Some(&zero_ms))["head_ms"].is_null());
+        assert!(live_lag_json(Some(&zero_ms), None)["head_ms"].is_null());
         // A cursor past the head (the head piece already taken) reports no lag.
         let caught_up = crate::provider::LivePositionStats {
             pos: Some(107),
             last: Some(106),
             ..p.clone()
         };
-        let lag = live_lag_json(Some(&caught_up));
+        let lag = live_lag_json(Some(&caught_up), None);
         assert_eq!(
             (lag["head_pieces"].clone(), lag["request_pieces"].clone()),
             (json!(0), json!(0))
@@ -1043,18 +1066,18 @@ mod buffer_contract_tests {
 
     #[test]
     fn lag_is_null_without_a_live_position_or_head() {
-        assert!(live_lag_json(None).is_null());
+        assert!(live_lag_json(None, None).is_null());
         let no_head = crate::provider::LivePositionStats {
             pos: Some(3),
             last: Some(4),
             ..Default::default()
         };
-        assert!(live_lag_json(Some(&no_head)).is_null());
+        assert!(live_lag_json(Some(&no_head), None).is_null());
         let no_cursor = crate::provider::LivePositionStats {
             head: Some(4),
             ..Default::default()
         };
-        assert!(live_lag_json(Some(&no_cursor)).is_null());
+        assert!(live_lag_json(Some(&no_cursor), None).is_null());
     }
 }
 

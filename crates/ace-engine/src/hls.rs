@@ -1158,6 +1158,17 @@ impl HlsPackager {
         }
     }
 
+    /// Duration of the completed segments in the live playlist window.
+    pub(crate) fn retained_window_ms(&self) -> u64 {
+        let st = self.state.lock().unwrap();
+        let seconds: f64 = st
+            .segments
+            .iter()
+            .map(|segment| f64::from(segment.duration))
+            .sum();
+        (seconds * 1000.0).round() as u64
+    }
+
     pub(crate) fn was_accessed_within(&self, now: Instant, grace: Duration) -> bool {
         self.state
             .lock()
@@ -2440,6 +2451,7 @@ mod tests {
 
         let playlist = p.playlist("synthetic");
         assert!(playlist.contains("#EXT-X-START:TIME-OFFSET=-29.000,PRECISE=NO"));
+        assert_eq!(p.retained_window_ms(), 44_000);
     }
 
     #[test]

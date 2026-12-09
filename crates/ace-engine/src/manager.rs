@@ -1199,6 +1199,15 @@ impl StreamManager {
             .is_some_and(|entry| entry.media.was_accessed_within(Instant::now(), self.grace))
     }
 
+    /// Read the existing packager without starting one or extending native demand.
+    pub(crate) async fn hls_window_status(&self, network: &str, id: &str) -> Option<(bool, u64)> {
+        let packager = self.get_hls(network, id).await?;
+        Some((
+            packager.was_accessed_within(Instant::now(), self.grace),
+            packager.retained_window_ms(),
+        ))
+    }
+
     /// The live event feed's bus.
     pub(crate) fn events(&self) -> &crate::events::EventBus {
         &self.events
