@@ -648,6 +648,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn eac3_and_latm_source_audio_goes_through_the_aac_child() {
+        use crate::hls_audio::process::test_support::{
+            fake_prepared_child, process_test_lock, ChildMode,
+        };
+        use ace_media::audio::{AudioCodec, LayoutDecision, LiveAudioSelection};
+
+        let _serial = process_test_lock().await;
+        for (codec, tables) in [
+            (
+                "ATSC E-AC-3",
+                include_bytes!("../../../../tests/vectors/media/pmt-eac3-atsc.ts"),
+            ),
+            (
+                "DVB E-AC-3",
+                include_bytes!("../../../../tests/vectors/media/pmt-eac3-dvb.ts"),
+            ),
+            (
+                "LATM-AAC",
+                include_bytes!("../../../../tests/vectors/media/pmt-latm-aac.ts"),
+            ),
+        ] {
+            let tracker = crate::manager::CleanupTracker::default();
+            let (prepared, counters) = fake_prepared_child(ChildMode::ReadyThenStall);
+            let mut bytes = tables.to_vec();
+            bytes.extend_from_slice(&process::test_fixtures::video_access_packet(256));
+            let mut output = spawn(
+                Box::new(Fixture {
+                    bytes: Some(bytes.into()),
+                    dropped: Arc::new(AtomicBool::new(false)),
+                }),
+                prepared,
+                Duration::from_secs(5),
+                &tracker,
+            );
+
+            let media = timeout(Duration::from_secs(3), output.next()).await;
+            let state = output.playback_state().unwrap().snapshot();
+            output.shutdown().await;
+            assert!(tracker.drain().await);
+            let bytes = media
+                .unwrap()
+                .unwrap_or_else(|| panic!("{codec}: {state:?}"));
+            assert_eq!(state.phase, PlaybackPhase::Ready, "{codec}");
+            let cleanup = counters.snapshot();
+            assert_eq!(
+                (cleanup.children_started, cleanup.children_reaped),
+                (1, 1),
+                "{codec}"
+            );
+            let mut selector = LiveAudioSelection::default();
+            for packet in bytes.as_chunks::<188>().0 {
+                selector.observe(*packet);
+            }
+            let LayoutDecision::Supported(layout) = selector.layout() else {
+                panic!("{codec}: expected child output with a supported layout");
+            };
+            assert_eq!(
+                layout.audio.map(|a| a.codec),
+                Some(AudioCodec::AdtsAac),
+                "{codec}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn transformed_source_reaps_child_and_pumps_before_releasing_source_admission() {
         use crate::hls_audio::process::test_support::{
             fake_prepared_child, process_test_lock, ChildMode,
