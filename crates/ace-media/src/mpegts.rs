@@ -1740,7 +1740,7 @@ mod tests {
         assert!(gate.push(&rest[..TS_PACKET_LEN]).is_empty());
         let resumed = gate.push(first_audio);
         let audio_packet = resumed.as_chunks::<TS_PACKET_LEN>().0[3];
-        assert_eq!(ts_pid(&audio_packet), 0x0100);
+        assert_eq!(ts_pid(&audio_packet), VIDEO_PID);
         assert!(ts_timing(&audio_packet).discontinuity);
 
         gate.reset_for_discontinuity();
