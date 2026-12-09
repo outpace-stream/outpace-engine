@@ -54,3 +54,42 @@ fn hls_packaging_measurement() {
         );
     }
 }
+
+// Run with `cargo test --release --locked -p ace-engine --lib hls_emission_measurement -- --ignored --nocapture`.
+#[test]
+#[ignore = "bounded synthetic HLS emission benchmark; run explicitly in release mode"]
+fn hls_emission_measurement() {
+    const ITERATIONS: usize = 100_000;
+    // Small segments isolate emission from TS parsing and large buffer copies.
+    let segment = [0; 3 * TS_PACKET];
+    for (name, normalized) in [("native", false), ("normalized", true)] {
+        let pkg = HlsPackager::new(config(), None);
+        if normalized {
+            pkg.begin_generation(
+                GenerationId(1),
+                tokio::time::Instant::now() + pkg.startup_timeout(),
+                false,
+            );
+        }
+        let mut st = pkg.state.lock().unwrap();
+        for _ in 0..pkg.window {
+            st.cur.extend_from_slice(&segment);
+            pkg.emit(&mut st, segment.len(), 2.0);
+        }
+        assert_eq!(st.status, HlsStatus::Ready);
+
+        let mut samples = [0.0; 11];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..ITERATIONS {
+                st.cur.extend_from_slice(black_box(&segment));
+                pkg.emit(&mut st, segment.len(), 2.0);
+            }
+            *sample = start.elapsed().as_secs_f64() * 1e9 / ITERATIONS as f64;
+        }
+        assert_eq!(st.media_seq, (ITERATIONS * samples.len()) as u64);
+        samples.sort_by(f64::total_cmp);
+        let median = samples[samples.len() / 2];
+        println!("{name}: {median:.2} ns/segment (median of {samples:?})");
+    }
+}
