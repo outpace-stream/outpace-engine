@@ -197,6 +197,189 @@ async fn read_all(mut src: Box<dyn VodByteSource>) -> Vec<u8> {
     out
 }
 
+struct RangeFixtureProvider(tokio::sync::Mutex<Option<AceVodContent>>);
+
+#[async_trait]
+impl StreamProvider for RangeFixtureProvider {
+    fn network(&self) -> &'static str {
+        "fixture"
+    }
+
+    async fn open(&self, _id: &str) -> Result<Box<dyn TsSource>, ProviderError> {
+        Err(ProviderError::NotFound)
+    }
+
+    async fn resolve_vod(&self, _id: &str) -> Result<Box<dyn VodContent>, ProviderError> {
+        self.0
+            .lock()
+            .await
+            .take()
+            .map(|vod| Box::new(vod) as Box<dyn VodContent>)
+            .ok_or(ProviderError::NotFound)
+    }
+}
+
+#[tokio::test]
+async fn unread_vod_response_allows_cached_and_disjoint_http_ranges() {
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    const PIECE: u64 = 256;
+    const FIRST_END: u64 = 256 * PIECE - 1;
+    const TOTAL: u64 = FIRST_END + 1 + 3 * PIECE;
+    let (content, info) = make_vod_content(PIECE, PIECE, TOTAL);
+    let mut seeder = spawn_scripted_vod_seeder(info.clone()).await;
+    let registry = SeedRegistry::new();
+    let store = registry.lease_store(info.infohash, || PieceStore::new(PIECE, PIECE, TOTAL));
+    let cache = store.0.clone();
+    let vod = AceVodContent {
+        peer_policy: Default::default(),
+        info: Arc::new(info),
+        bootstrap_peers: vec![seeder.addr],
+        announce_peer_port: tokio::sync::watch::channel(None).1,
+        store,
+        peers: Arc::new(tokio::sync::Mutex::new(None)),
+        downloads: Default::default(),
+        no_space: Default::default(),
+        file_preflight: None,
+    };
+    let mut providers = crate::provider::ProviderRegistry::new();
+    providers.register(Arc::new(RangeFixtureProvider(tokio::sync::Mutex::new(
+        Some(vod),
+    ))));
+    let router = crate::http::router(crate::http::AppState {
+        peer_policy: Default::default(),
+        manager: crate::manager::StreamManager::new(providers),
+        networks: vec!["fixture".into()],
+        resolve_content_ids_in_getstream: false,
+        ace_sessions: Default::default(),
+        experimental_ace_compat: false,
+        search: None,
+        origin_hls: None,
+        hls_as_ts: None,
+        broadcasts: None,
+    });
+    let request = |range: String| {
+        let response = router.clone().oneshot(
+            Request::get("/vod/fixture/file")
+                .header(header::RANGE, range)
+                .body(Body::empty())
+                .unwrap(),
+        );
+        async move {
+            let response = tokio::time::timeout(Duration::from_secs(3), response)
+                .await
+                .expect("range headers arrive promptly")
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            response
+        }
+    };
+    let check = |response: axum::response::Response, start: u64| {
+        let end = start + 3;
+        let expected = &content[start as usize..=end as usize];
+        async move {
+            assert_eq!(
+                response.headers()[header::CONTENT_RANGE],
+                format!("bytes {start}-{end}/{TOTAL}")
+            );
+            let body = tokio::time::timeout(
+                Duration::from_secs(3),
+                axum::body::to_bytes(response.into_body(), 4),
+            )
+            .await
+            .expect("range body arrives promptly")
+            .unwrap();
+            assert_eq!(&body[..], expected);
+        }
+    };
+    let reply = |request: ScriptedRequest| {
+        let start = (u64::from(request.index) * PIECE + u64::from(request.begin)) as usize;
+        let end = start + request.length as usize;
+        request.reply.send(content[start..end].to_vec()).unwrap();
+    };
+
+    let first = request(format!("bytes=0-{FIRST_END}")).await;
+    // Leave the body unread while the producer fills its 64-piece body queue.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        for index in 0..=80 {
+            let request = seeder.requests.recv().await.unwrap();
+            assert_eq!(request.index, index);
+            reply(request);
+        }
+        while PieceStore::shared_chunk(&cache, 80, 0).await.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the unread response populates the cache");
+
+    check(request("bytes=2-5".into()).await, 2).await;
+
+    // Keep serving any prefetch for the unread first response, and expose the other
+    // downloads individually so we can hold their slots open.
+    let (cold_tx, mut cold_rx) = mpsc::channel(4);
+    let mut requests = std::mem::replace(&mut seeder.requests, mpsc::channel(1).1);
+    let data = content.clone();
+    let forward = tokio::spawn(async move {
+        while let Some(request) = requests.recv().await {
+            if u64::from(request.index) <= FIRST_END / PIECE {
+                let start = (u64::from(request.index) * PIECE + u64::from(request.begin)) as usize;
+                let end = start + request.length as usize;
+                let _ = request.reply.send(data[start..end].to_vec());
+            } else if cold_tx.send(request).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let a = FIRST_END + 1;
+    let b = a + PIECE;
+    let range = |start| format!("bytes={start}-{}", start + 3);
+    let one = request(range(a)).await;
+    let two = request(range(b)).await;
+    let (mut fetch_a, mut fetch_b) = tokio::time::timeout(Duration::from_secs(3), async {
+        (cold_rx.recv().await.unwrap(), cold_rx.recv().await.unwrap())
+    })
+    .await
+    .expect("two disjoint pieces start while the first body is unread");
+    if fetch_a.index > fetch_b.index {
+        std::mem::swap(&mut fetch_a, &mut fetch_b);
+    }
+    assert_eq!(u64::from(fetch_a.index), a / PIECE);
+    assert_eq!(u64::from(fetch_b.index), b / PIECE);
+
+    let overlap = request(range(a + 2)).await;
+    let suffix = request("bytes=-4".into()).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), cold_rx.recv())
+            .await
+            .is_err(),
+        "the overlapping piece shares its download and a third cold piece waits for a slot"
+    );
+
+    reply(fetch_a);
+    check(one, a).await;
+    check(overlap, a + 2).await;
+    let fetch_suffix = tokio::time::timeout(Duration::from_secs(3), cold_rx.recv())
+        .await
+        .expect("the suffix can use the released slot")
+        .unwrap();
+    assert_eq!(u64::from(fetch_suffix.index), (TOTAL - 1) / PIECE);
+    reply(fetch_suffix);
+    check(suffix, TOTAL - 4).await;
+    reply(fetch_b);
+    check(two, b).await;
+
+    drop(first);
+    forward.abort();
+    let _ = forward.await;
+    seeder.stop().await;
+}
+
 #[tokio::test]
 async fn open_range_downloads_each_covering_piece_at_most_once() {
     // 3 pieces of 16 bytes (one 16-byte block per piece). Two reads that both fall inside
@@ -214,7 +397,7 @@ async fn open_range_downloads_each_covering_piece_at_most_once() {
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
-        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        downloads: Default::default(),
         no_space: Default::default(),
         file_preflight: None,
     };
@@ -252,7 +435,7 @@ async fn open_range_reuses_cached_pieces_larger_than_one_request() {
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
-        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        downloads: Default::default(),
         no_space: Default::default(),
         file_preflight: None,
     };
@@ -282,11 +465,10 @@ async fn open_range_reuses_cached_pieces_larger_than_one_request() {
     }
     assert_eq!(served.load(Ordering::SeqCst), 2 * CHUNK + CHUNK / 2);
 
-    // A range spanning all three pieces serves cached piece 0 and downloads from the first
-    // missing piece on (only the leading cached run is reused, so piece 2 is fetched again).
+    // A range spanning all three pieces serves cached pieces 0 and 2 and fetches only piece 1.
     let all = read_all(vod.open_range(0, content.len() as u64 - 1).await.unwrap()).await;
     assert_eq!(all, content);
-    assert_eq!(served.load(Ordering::SeqCst), 4 * CHUNK + CHUNK);
+    assert_eq!(served.load(Ordering::SeqCst), 4 * CHUNK + CHUNK / 2);
 }
 
 #[tokio::test]
@@ -305,7 +487,7 @@ async fn open_range_spanning_a_new_piece_downloads_only_the_missing_suffix() {
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
-        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        downloads: Default::default(),
         no_space: Default::default(),
         file_preflight: None,
     };
@@ -331,7 +513,7 @@ async fn downloaded_vod_piece_is_served_to_an_inbound_bittorrent_peer() {
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
-        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        downloads: Default::default(),
         no_space: Default::default(),
         file_preflight: None,
     };
@@ -390,7 +572,6 @@ async fn cancelled_range_finishes_background_transaction_before_overlap_download
     let upstream = spawn_counting_vod_seeder(content.clone(), info.clone(), served.clone()).await;
     let registry = SeedRegistry::new();
     let store = registry.lease_store(info.infohash, || PieceStore::new(16, 16, 128));
-    let range_lock = Arc::new(tokio::sync::Mutex::new(()));
     let vod = AceVodContent {
         peer_policy: Default::default(),
         info: Arc::new(info),
@@ -398,19 +579,13 @@ async fn cancelled_range_finishes_background_transaction_before_overlap_download
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
-        range_lock: range_lock.clone(),
+        downloads: Default::default(),
         no_space: Default::default(),
         file_preflight: None,
     };
 
     let cancelled = vod.open_range(0, 15).await.unwrap();
     drop(cancelled);
-    // The supervisor owns the lock until its downloader observes cancellation and exits.
-    let guard = tokio::time::timeout(Duration::from_secs(1), range_lock.clone().lock_owned())
-        .await
-        .expect("cancelled background transaction shuts down");
-    drop(guard);
-
     assert_eq!(
         read_all(vod.open_range(0, 15).await.unwrap()).await,
         content[..16]
@@ -575,7 +750,7 @@ async fn open_range_rediscovers_when_cached_seeder_goes_away() {
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
-        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        downloads: Default::default(),
         no_space: Default::default(),
         file_preflight: None,
     };
@@ -632,7 +807,7 @@ async fn empty_swarm_discovers_once_for_one_range() {
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
-        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        downloads: Default::default(),
         no_space: Default::default(),
         file_preflight: None,
     };
@@ -671,7 +846,6 @@ async fn cancelling_multi_peer_range_is_followed_by_correct_overlapping_range() 
     let registry = SeedRegistry::new();
     let store = registry.lease_store(info.infohash, || PieceStore::new(16, 16, 128));
     let shared_store = store.0.clone();
-    let range_lock = Arc::new(tokio::sync::Mutex::new(()));
     let vod = Arc::new(AceVodContent {
         peer_policy: Default::default(),
         info: Arc::new(info.clone()),
@@ -679,7 +853,7 @@ async fn cancelling_multi_peer_range_is_followed_by_correct_overlapping_range() 
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
-        range_lock: range_lock.clone(),
+        downloads: Default::default(),
         no_space: Default::default(),
         file_preflight: None,
     });
@@ -697,9 +871,6 @@ async fn cancelling_multi_peer_range_is_followed_by_correct_overlapping_range() 
     .await
     .expect("both peer sockets receive active piece requests");
 
-    // Queue the overlap while the first transaction still owns the lock.
-    let next_vod = vod.clone();
-    let overlapping = tokio::spawn(async move { next_vod.open_range(0, 31).await });
     drop(cancelled);
     tokio::time::timeout(Duration::from_secs(3), async {
         while seeders
@@ -713,14 +884,7 @@ async fn cancelling_multi_peer_range_is_followed_by_correct_overlapping_range() 
     .expect("cancellation closes every active upstream socket");
     drop(pending);
 
-    // Both old sockets report EOF before the queued overlap is awaited for correct completion.
-    // This observes socket shutdown followed by overlap correctness, not exact remote-EOF versus
-    // lock-release timing.
-    let second = tokio::time::timeout(Duration::from_secs(3), overlapping)
-        .await
-        .expect("the cancelled range releases its lock")
-        .unwrap()
-        .unwrap();
+    let second = vod.open_range(0, 31).await.unwrap();
     let reader = tokio::spawn(read_all(second));
     let mut requested = Vec::new();
     let bytes = tokio::time::timeout(Duration::from_secs(3), async {
@@ -764,7 +928,7 @@ async fn out_of_order_and_corrupt_upstream_never_reseed_unverified_bytes() {
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
-        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        downloads: Default::default(),
         no_space: Default::default(),
         file_preflight: None,
     };
@@ -916,15 +1080,13 @@ async fn full_disk_mid_download_ends_the_range_with_no_space() {
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
-        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        downloads: Default::default(),
         no_space: Default::default(),
         file_preflight: None,
     };
 
     let partial = read_all(vod.open_range(0, 31).await.unwrap()).await;
     assert!(partial.len() < 32, "the range ends early on a full disk");
-    // The supervisor sets the flag before releasing the range lock; wait for it.
-    drop(vod.range_lock.lock().await);
     let error = vod
         .open_range(0, 31)
         .await
@@ -964,7 +1126,7 @@ async fn vod_native_serving_measurement() {
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
-        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        downloads: Default::default(),
         no_space: Default::default(),
         file_preflight: None,
     };
@@ -1053,7 +1215,7 @@ fn multi_file_handle(info: VodInfo, addr: SocketAddrV4) -> AceVodContent {
         announce_peer_port: tokio::sync::watch::channel(None).1,
         store,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
-        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        downloads: Default::default(),
         no_space: Default::default(),
         file_preflight: None,
     }
@@ -1214,7 +1376,7 @@ async fn vod_selected_file_serving_measurement() {
         bootstrap_peers: vec![addr],
         announce_peer_port: tokio::sync::watch::channel(None).1,
         peers: Arc::new(tokio::sync::Mutex::new(None)),
-        range_lock: Arc::new(tokio::sync::Mutex::new(())),
+        downloads: Default::default(),
         no_space: Default::default(),
         file_preflight: None,
     };
