@@ -74,7 +74,7 @@ fn hls_emission_measurement() {
         let mut st = pkg.state.lock().unwrap();
         for _ in 0..pkg.window {
             st.cur.extend_from_slice(&segment);
-            pkg.emit(&mut st, segment.len(), 2.0);
+            pkg.emit(&mut st, segment.len(), 2.0, None);
         }
         assert_eq!(st.status, HlsStatus::Ready);
 
@@ -83,7 +83,7 @@ fn hls_emission_measurement() {
             let start = Instant::now();
             for _ in 0..ITERATIONS {
                 st.cur.extend_from_slice(black_box(&segment));
-                pkg.emit(&mut st, segment.len(), 2.0);
+                pkg.emit(&mut st, segment.len(), 2.0, None);
             }
             *sample = start.elapsed().as_secs_f64() * 1e9 / ITERATIONS as f64;
         }

@@ -5,8 +5,9 @@
 //! window, and live playlist rendering. It uses [`ace_media::mpegts::SelectedPcrClock`] and
 //! [`ace_media::mpegts::VideoAccessPointState`] for pure media analysis. Segments carry cached
 //! PAT/PMT tables and prefer video access points or AAC PES starts for audio-only programs.
-//! The packet ceiling can force a continuation once the target duration is reached, or discard
-//! an incomplete run.
+//! Before the duration target, the packet ceiling can cut at a buffered access point with
+//! elapsed PCR time, or discard the incomplete run. Once the target is reached, the ceiling
+//! can force a mid-GOP continuation.
 //!
 //! [`crate::manager`] manages shared packagers and session lifecycle. [`crate::http`] handles
 //! HTTP playlist and segment requests, using this module's readiness and media accessors;
@@ -91,6 +92,8 @@ struct HlsState {
     clock: SelectedPcrClock,
     /// Selected PCR retained only to rebase the clock at a segment boundary.
     boundary_timing: Option<TsTiming>,
+    /// Latest internal access point with positive elapsed PCR time.
+    buffered_access_point: Option<BufferedAccessPoint>,
     max_segment_duration: f32,
     discontinuity_pending: bool,
     /// A provider recovery announces its boundary out of band and also marks the first resumed
@@ -113,6 +116,12 @@ struct HlsSegment {
     bytes: Bytes,
     duration: f32,
     discontinuity: bool,
+}
+
+struct BufferedAccessPoint {
+    offset: usize,
+    duration: f32,
+    timing: TsTiming,
 }
 
 impl HlsPackager {
@@ -155,6 +164,7 @@ impl HlsPackager {
                 scanned_packets: 0,
                 clock: SelectedPcrClock::new(),
                 boundary_timing: None,
+                buffered_access_point: None,
                 max_segment_duration: config.segment_duration_secs(),
                 discontinuity_pending: false,
                 deduplicate_source_marker: false,
@@ -572,6 +582,7 @@ impl HlsPackager {
         st.scanned_packets = 0;
         st.clock.reset();
         st.boundary_timing = None;
+        st.buffered_access_point = None;
         st.discontinuity_pending = true;
         st.deduplicate_source_marker = deduplicate_source_marker;
         st.access.reset();
@@ -692,6 +703,7 @@ impl HlsPackager {
                     st.scanned_packets = 0;
                     st.clock.reset();
                     st.boundary_timing = None;
+                    st.buffered_access_point = None;
                     st.discontinuity_pending = true;
                     st.awaiting_access_point = true;
                     st.independent_start = false;
@@ -754,40 +766,51 @@ impl HlsPackager {
                 st.audio.reset();
                 st.cur.drain(..packet_offset + TS_PACKET);
                 st.scanned_packets = 0;
+                st.buffered_access_point = None;
                 st.discontinuity_pending = true;
                 st.deduplicate_source_marker = false;
                 st.awaiting_access_point = true;
                 st.independent_start = false;
                 continue;
             }
-            let elapsed = st.clock.elapsed().map(|duration| duration.as_secs_f32());
-            let target_reached = elapsed.is_some_and(|d| d >= self.seg_duration);
-            if packet_offset > 0
-                && target_reached
-                && (video_access || st.audio.is_adts_access_point(&packet))
-            {
-                let duration = elapsed.unwrap_or(self.seg_duration);
-                self.emit(st, packet_offset, duration);
-                // The next run opens at this access point behind fresh tables.
-                st.independent_start = true;
-                let prefix = st
-                    .access
-                    .table_prefix()
-                    .expect("an observed access point has PAT/PMT state");
-                st.cur.splice(0..0, prefix.iter().copied());
-                st.scanned_packets = prefix.len() / TS_PACKET;
-                st.clock.reset();
-                if let Some(boundary) = st.boundary_timing {
-                    st.clock.observe(boundary);
+            let is_access_point = video_access || st.audio.is_adts_access_point(&packet);
+            if is_access_point && packet_offset > 0 {
+                if let Some(duration) = st.clock.elapsed().map(|duration| duration.as_secs_f32()) {
+                    if duration >= self.seg_duration {
+                        self.emit(st, packet_offset, duration, None);
+                        // The next run opens at this access point behind fresh tables.
+                        st.independent_start = true;
+                        let prefix = st
+                            .access
+                            .table_prefix()
+                            .expect("an observed access point has PAT/PMT state");
+                        st.cur.splice(0..0, prefix.iter().copied());
+                        st.scanned_packets = prefix.len() / TS_PACKET;
+                        st.clock.reset();
+                        if let Some(boundary) = st.boundary_timing {
+                            st.clock.observe(boundary);
+                        }
+                        continue;
+                    }
+                    Self::remember_access_point(st, packet_offset, duration);
                 }
-                continue;
             }
             st.scanned_packets += 1;
         }
     }
 
-    /// Classify the packet after a ceiling-full run. A clean access point completes the retained
-    /// run; any other packet proves that run cannot end cleanly within its configured bound.
+    fn remember_access_point(st: &mut HlsState, offset: usize, duration: f32) {
+        if let Some(timing) = st.boundary_timing.filter(|_| duration > 0.0) {
+            st.buffered_access_point = Some(BufferedAccessPoint {
+                offset,
+                duration,
+                timing,
+            });
+        }
+    }
+
+    /// Classify the packet after a ceiling-full run. It provides timing and access-point
+    /// lookahead while the current segment stays within its byte ceiling.
     fn scan_lookahead(&self, st: &mut HlsState, packet: &[u8; TS_PACKET]) {
         let mut timing = ts_timing(packet);
         let is_access_point = st.access.observe(packet) || st.audio.is_adts_access_point(packet);
@@ -826,10 +849,9 @@ impl HlsPackager {
         // out this way does not end on a keyframe, so the continuation segment starts mid-GOP --
         // seamless for sequential live playback, with the next keyframe re-aligning boundaries.
         // It is not a transport discontinuity, so no #EXT-X-DISCONTINUITY is emitted.
-        if elapsed.is_some_and(|duration| duration >= self.seg_duration) {
-            let duration = elapsed.unwrap_or(self.seg_duration);
+        if let Some(duration) = elapsed.filter(|&duration| duration >= self.seg_duration) {
             let boundary_timing = st.boundary_timing;
-            self.emit(st, self.max_segment_bytes, duration);
+            self.emit(st, self.max_segment_bytes, duration, None);
             let prefix = st
                 .access
                 .table_prefix()
@@ -844,6 +866,12 @@ impl HlsPackager {
             return;
         }
 
+        if elapsed.is_some_and(|duration| duration > 0.0)
+            && self.cut_at_buffered_access_point(st, packet, is_access_point)
+        {
+            return;
+        }
+
         self.discard_incomplete_run(st);
         if is_access_point {
             let prefix = st
@@ -852,6 +880,37 @@ impl HlsPackager {
                 .expect("an observed access point has PAT/PMT state");
             self.seed_clean_run(st, &prefix, packet, timing, true);
         }
+    }
+
+    fn cut_at_buffered_access_point(
+        &self,
+        st: &mut HlsState,
+        packet: &[u8; TS_PACKET],
+        is_access_point: bool,
+    ) -> bool {
+        let Some(boundary) = st.buffered_access_point.take() else {
+            return false;
+        };
+        let Some(prefix) = st.access.table_prefix() else {
+            return false;
+        };
+        self.emit(st, boundary.offset, boundary.duration, Some(prefix));
+        // The retained tail and lookahead have already passed packet and clock checks.
+        // Rebase at the saved keyframe timing and keep the latest PCR for subsequent cuts.
+        let lookahead_offset = st.cur.len();
+        st.cur.extend_from_slice(packet);
+        st.scanned_packets = st.cur.len() / TS_PACKET;
+        st.independent_start = true;
+        st.clock.reset();
+        st.clock.observe(boundary.timing);
+        if let Some(latest) = st.boundary_timing {
+            if let (true, ClockObservation::Advanced(duration)) =
+                (is_access_point, st.clock.observe(latest))
+            {
+                Self::remember_access_point(st, lookahead_offset, duration.as_secs_f32());
+            }
+        }
+        true
     }
 
     fn seed_clean_run(
@@ -879,6 +938,7 @@ impl HlsPackager {
         st.scanned_packets = 0;
         st.clock.reset();
         st.boundary_timing = None;
+        st.buffered_access_point = None;
         st.discontinuity_pending = true;
         st.deduplicate_source_marker = false;
         st.awaiting_access_point = true;
@@ -898,7 +958,7 @@ impl HlsPackager {
         observation
     }
 
-    fn emit(&self, st: &mut HlsState, end: usize, duration: f32) {
+    fn emit(&self, st: &mut HlsState, end: usize, duration: f32, next_prefix: Option<Vec<u8>>) {
         let was_ready = st.status == HlsStatus::Ready;
         // Evict before splitting/pushing so emission never transiently retains `window + 1`
         // completed segments in addition to the current segment. Configuration accounts for
@@ -913,7 +973,19 @@ impl HlsPackager {
             }
             st.media_seq += 1;
         }
-        let rest = st.cur.split_off(end);
+        let rest = if let Some(mut prefix) = next_prefix {
+            // Carry the early cut's tail directly behind fresh tables in one copy and
+            // leave room for the packet that triggered the ceiling check.
+            let tail = &st.cur[end..];
+            let additional = tail.len() + TS_PACKET;
+            debug_assert!(prefix.len() + additional <= self.max_segment_bytes);
+            prefix.reserve_exact(additional);
+            prefix.extend_from_slice(tail);
+            st.cur.truncate(end);
+            prefix
+        } else {
+            st.cur.split_off(end)
+        };
         let mut seg = std::mem::replace(&mut st.cur, rest);
         st.audio.emitted(&mut seg);
         let discontinuity = std::mem::take(&mut st.discontinuity_pending);
@@ -955,6 +1027,7 @@ impl HlsPackager {
         }
         st.max_segment_duration = st.max_segment_duration.max(duration);
         st.scanned_packets = 0;
+        st.buffered_access_point = None;
     }
 
     /// Whether the playlist is available to serve.
@@ -2067,6 +2140,98 @@ mod tests {
             .segments
             .iter()
             .all(|segment| segment.bytes.len() <= p.max_segment_bytes));
+    }
+
+    #[test]
+    fn hard_ceiling_before_target_cuts_at_last_buffered_access_point() {
+        let p = HlsPackager::new(
+            HlsConfig {
+                segment_packets: 13,
+                segment_duration_ms: 5000,
+                startup_segments: 2,
+                ..HlsConfig::default()
+            },
+            None,
+        );
+        let history_bytes = 16 * 1024;
+        p.state.lock().unwrap().history = HistoryStore::new(
+            HlsHistoryConfig {
+                max_seconds: 60,
+                max_bytes: history_bytes,
+                global_max_bytes: history_bytes,
+            },
+            HistoryBudget::new(history_bytes),
+        );
+
+        p.feed(&pat(PMT_PID));
+        p.feed(&pmt(PMT_PID, VIDEO_PID));
+        // Keyframes arrive once a second. Each ceiling hit falls between keyframes with
+        // two usable boundaries buffered, well before the five-second target.
+        let packets: Vec<_> = (0..20)
+            .map(|i| pcr_packet(VIDEO_PID, i * 22_500, i % 4 == 0, false, i as u8))
+            .collect();
+        for packet in &packets {
+            p.feed(packet);
+        }
+
+        let playlist = p.playlist_snapshot("/segments", false).unwrap();
+        assert_eq!(playlist.matches("#EXTINF:2.000,").count(), 2);
+        assert!(!playlist.contains("#EXT-X-DISCONTINUITY"));
+        for (seq, expected_media) in packets[..16].as_chunks::<8>().0.iter().enumerate() {
+            let segment = p.segment(seq as u64).unwrap();
+            assert!(segment.len() <= p.max_segment_bytes);
+            assert_eq!(segment[2 * TS_PACKET..], expected_media.concat());
+        }
+        let replay = p.prepare_history(Duration::from_secs(1)).unwrap();
+        assert_eq!(replay.first_seq, 1);
+        assert_eq!(
+            p.history_segment(&replay, 1).unwrap(),
+            p.segment(1).unwrap()
+        );
+        assert!(p.state.lock().unwrap().cur.len() <= p.max_segment_bytes);
+    }
+
+    #[test]
+    fn early_ceiling_preserves_lookahead_access_point_without_pcr_for_the_next_cut() {
+        let p = HlsPackager::new(
+            HlsConfig {
+                segment_packets: 8,
+                segment_duration_ms: 5000,
+                startup_segments: 1,
+                ..HlsConfig::default()
+            },
+            None,
+        );
+        p.feed(&pat(PMT_PID));
+        p.feed(&pmt(PMT_PID, VIDEO_PID));
+        let mut packets: Vec<_> = (0..=10)
+            .map(|i| {
+                pcr_packet(
+                    VIDEO_PID,
+                    i * 22_500,
+                    matches!(i, 0 | 4 | 6),
+                    false,
+                    i as u8,
+                )
+            })
+            .collect();
+        // Packet 6 is the first ceiling's lookahead. Its access point uses packet 5's PCR.
+        packets[6][5] &= !0x10;
+        for packet in &packets {
+            p.feed(packet);
+        }
+
+        assert_eq!(
+            p.segment(0).unwrap()[2 * TS_PACKET..],
+            packets[..4].concat()
+        );
+        assert_eq!(
+            p.segment(1).unwrap()[2 * TS_PACKET..],
+            packets[4..6].concat()
+        );
+        let playlist = p.playlist_snapshot("/segments", false).unwrap();
+        assert!(playlist.contains("#EXTINF:1.000,"));
+        assert!(playlist.contains("#EXTINF:0.250,"));
     }
 
     #[test]
