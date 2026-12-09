@@ -213,7 +213,18 @@ pub fn media_resync(data: &[u8]) {
         assert!(timing.pid < 8192);
         assert!(timing.pcr.is_none_or(|value| value < (1 << 33)));
         clock.observe(timing);
-        selection.observe(*packet);
+        if timing.discontinuity {
+            selection.reset();
+        }
+        if let Some(packet) = selection
+            .observe(*packet)
+            .packet
+            .filter(|packet| selection.is_adts_access_point(packet))
+        {
+            assert_eq!(selection.tables().count(), 2);
+            assert_eq!(packet[1] & 0xc0, 0x40);
+            assert_ne!(packet[3] & 0x10, 0);
+        }
         if let LayoutDecision::Supported(layout) = selection.layout() {
             assert_ne!(layout.video_pid, layout.pmt_pid);
             if let Some(audio) = layout.audio {
