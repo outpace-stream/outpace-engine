@@ -769,6 +769,32 @@ fn resume_gap_arms_output_keyframe_gate() {
 }
 
 #[test]
+fn armed_output_gate_resumes_mpeg2_at_the_next_i_picture() {
+    use ace_media::mpegts::TS_PACKET_LEN;
+
+    let input = include_bytes!("../../../../../tests/vectors/media/mpeg2-keyframes.ts");
+    let (mut c, _) = Continuity::fresh(
+        &info(),
+        100,
+        149,
+        PREFETCH_PIECES,
+        LiveRecoveryConfig::default(),
+    );
+    c.arm_output_gate();
+
+    // Resync retains one packet of lookahead. Include a packet after the I-picture.
+    assert!(c
+        .resync_output(&input[8 * TS_PACKET_LEN..17 * TS_PACKET_LEN])
+        .is_empty());
+    let output = c.resync_output(&input[17 * TS_PACKET_LEN..19 * TS_PACKET_LEN]);
+    assert_eq!(output.len(), 1);
+    assert!(output[0].discontinuity);
+    assert!(output[0]
+        .bytes
+        .ends_with(&input[17 * TS_PACKET_LEN..18 * TS_PACKET_LEN]));
+}
+
+#[test]
 fn arming_output_gate_discards_buffered_pre_gap_ts_bytes() {
     const TS_PACKET: usize = 188;
 
