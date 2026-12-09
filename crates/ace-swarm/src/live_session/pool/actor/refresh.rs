@@ -156,7 +156,7 @@ pub(super) struct ProbeRound {
     /// The round owns a new dial itself so expiry cannot leave a receipt queued after
     /// a full actor stops reading. Existing ordinary receipts stay under their owner.
     pub(super) dial: Option<super::probe::Dial>,
-    pub(super) exhausted_pool: bool,
+    pub(super) stalled_pool: bool,
     all_lagging: Option<bool>,
 }
 
@@ -224,12 +224,12 @@ impl UpstreamRefresh {
     }
 
     /// Scan no more often than one request-check interval, and respect probe pacing.
-    pub(super) fn due(&mut self, now: Instant, check: Duration, exhausted_pool: bool) -> bool {
+    pub(super) fn due(&mut self, now: Instant, check: Duration, stalled_pool: bool) -> bool {
         if now < self.next_check {
             return false;
         }
         self.next_check = now + check;
-        let (last_round, interval) = if exhausted_pool {
+        let (last_round, interval) = if stalled_pool {
             (self.backoff.last_stalled_round, EVICTION_INTERVAL)
         } else {
             (self.backoff.last_round, self.backoff.interval)
@@ -237,8 +237,8 @@ impl UpstreamRefresh {
         last_round.is_none_or(|last| now.saturating_duration_since(last) >= interval)
     }
 
-    pub(super) fn start_probe(&mut self, now: Instant, victim: u64, exhausted_pool: bool) {
-        if exhausted_pool {
+    pub(super) fn start_probe(&mut self, now: Instant, victim: u64, stalled_pool: bool) {
+        if stalled_pool {
             self.backoff.last_stalled_round = Some(now);
         }
         self.probe = Some(ProbeRound {
@@ -247,7 +247,7 @@ impl UpstreamRefresh {
             deadline: now + PROBE_ROUND_BUDGET,
             attempts: 0,
             dial: None,
-            exhausted_pool,
+            stalled_pool,
             all_lagging: None,
         });
     }
@@ -256,7 +256,7 @@ impl UpstreamRefresh {
         let Some(probe) = self.probe.take() else {
             return;
         };
-        if probe.exhausted_pool {
+        if probe.stalled_pool {
             self.backoff.last_stalled_round = Some(now);
         } else {
             self.backoff.last_round = Some(now);
@@ -270,10 +270,10 @@ impl UpstreamRefresh {
                     self.evictions += 1;
                 }
             }
-            ProbeOutcome::Exhausted if !probe.exhausted_pool => {
+            ProbeOutcome::Exhausted if !probe.stalled_pool => {
                 self.backoff.back_off(probe.all_lagging)
             }
-            ProbeOutcome::Abandoned if !probe.exhausted_pool => self.backoff.back_off(None),
+            ProbeOutcome::Abandoned if !probe.stalled_pool => self.backoff.back_off(None),
             ProbeOutcome::Exhausted | ProbeOutcome::Abandoned => (),
         }
     }
@@ -332,8 +332,8 @@ impl UpstreamRefresh {
     }
 }
 
-/// A stalled pool that has used up all its windows has no cursor source to preserve.
-pub(super) fn exhausted_victim(peers: &[UpstreamView], inbound: Option<u64>) -> Option<u64> {
+/// Choose a victim for a stalled pool, retaining at least one existing outbound upstream.
+pub(super) fn stalled_victim(peers: &[UpstreamView], inbound: Option<u64>) -> Option<u64> {
     peers
         .iter()
         .filter(|peer| {
@@ -351,7 +351,7 @@ pub(super) fn covers_for_swap(
     freshness: Freshness,
     victim_max: u64,
     window: &WireLivePosition,
-    exhausted_pool: bool,
+    can_skip: bool,
 ) -> bool {
     let (Ok(min), Ok(max)) = (
         u64::try_from(window.min_piece),
@@ -360,7 +360,7 @@ pub(super) fn covers_for_swap(
         return false;
     };
     min <= max
-        && (exhausted_pool || min <= freshness.next_needed)
+        && (can_skip || min <= freshness.next_needed)
         && max >= freshness.next_needed.max(freshness.admission_floor())
         && max > victim_max
         && max <= u32::MAX as u64

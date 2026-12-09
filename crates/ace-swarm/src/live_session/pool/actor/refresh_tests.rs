@@ -181,7 +181,7 @@ fn abandoning_a_partially_sampled_round_keeps_the_lagging_only_streak() {
 }
 
 #[test]
-fn exhausted_pool_probes_are_paced_independently_of_normal_failures() {
+fn stalled_pool_probes_are_paced_independently_of_normal_failures() {
     let base = Instant::now();
     let check = Duration::from_secs(1);
     let mut refresh = UpstreamRefresh::starting(base);
@@ -560,8 +560,12 @@ impl Fixture {
     /// A pool after output, cursor at `cursor`, with one upstream per `(min, max)` window
     /// (ids from 1), and a default `max_active_upstreams` of 4.
     fn new(head: u64, cursor: u64, windows: &[(u64, u64)]) -> Self {
-        let info = info();
+        Self::with_info(head, cursor, windows, info())
+    }
+
+    fn with_info(head: u64, cursor: u64, windows: &[(u64, u64)], info: StreamInfo) -> Self {
         let policy = LiveRecoveryConfig::default();
+        let (piece_length, chunk_length) = (info.piece_length, info.chunk_length);
         let (mut continuity, start) = Continuity::fresh(&info, 0, head, PREFETCH, policy);
         assert!(cursor >= start);
         continuity.reasm.skip_to(cursor);
@@ -580,13 +584,17 @@ impl Fixture {
                 peer_policy: Default::default(),
                 metrics: None,
                 registry: SeedRegistry::new(),
-                store_factory: test_store_factory(4096, None),
+                store_factory: Arc::new(move |_| PieceStore::new(piece_length, chunk_length, 4096)),
                 enabled: false,
                 prefetch_pieces: PREFETCH,
                 live_recovery: policy,
                 warm_peers: WarmPeerCache::memory(),
             },
-            store: Arc::new(tokio::sync::Mutex::new(PieceStore::new(4, 2, 4096))),
+            store: Arc::new(tokio::sync::Mutex::new(PieceStore::new(
+                piece_length,
+                chunk_length,
+                4096,
+            ))),
             info,
             identity: Identity::generate(),
             policy,
@@ -786,7 +794,7 @@ async fn exhausted_pool_probes_past_cursor_but_keeps_peers_until_delivery() {
             .is_err(),
         "an advertised window and Unchoke alone do not finish the probe"
     );
-    assert!(actor.refresh.probe.as_ref().unwrap().exhausted_pool);
+    assert!(actor.refresh.probe.as_ref().unwrap().stalled_pool);
     assert_eq!(actor.peers.len(), 4);
     assert_eq!(actor.continuity.reasm.next_needed(), 101);
     assert_eq!(actor.refresh.evictions, 0);
@@ -1512,4 +1520,82 @@ fn upstream_refresh_measurement() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn silent_covering_pool_recovers_before_teardown() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(candidate) = listener.local_addr().unwrap() else {
+        unreachable!();
+    };
+    let payload: Vec<u8> = (0..4)
+        .flat_map(|cc| {
+            let mut packet = [0x55; 188];
+            packet[..4].copy_from_slice(&[0x47, 0x01, 0x00, 0x10 | cc]);
+            packet
+        })
+        .collect();
+    let mut f = Fixture::with_info(
+        100,
+        98,
+        &[(0, 100); 4],
+        StreamInfo {
+            piece_length: payload.len() as u64,
+            chunk_length: (payload.len() / 2) as u64,
+            ..info()
+        },
+    );
+    f.policy.request_timeout_ms = 100;
+    f.policy.request_check_interval_ms = 10;
+    f.policy.stale_upstream_timeout_ms = 3000;
+    f.continuity.live_recovery = f.policy;
+    f.candidates.learn(candidate, CandidateKind::Pex);
+    let output = std::mem::replace(&mut f._output, mpsc::channel(1).1);
+    let actor = f.actor(MIN_UPSTREAM_TENURE);
+    let peer_count = actor.peer_count.clone();
+    let server = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut peer = PeerSession::new(stream);
+        peer.accept_handshake([0; 20], |_| true).await.unwrap();
+        peer.send_extended_handshake(&candidate_handshake(window(0, 120)))
+            .await
+            .unwrap();
+        peer.send(&PeerMessage::Unchoke).await.unwrap();
+        assert_eq!(peer_count.load(Ordering::Relaxed), 4);
+        for (chunk, data) in (0u16..).zip(payload.chunks_exact(payload.len() / 2)) {
+            loop {
+                let message = peer.read_message().await.unwrap();
+                if matches!(message, PeerMessage::Unknown { id: 6, .. }) {
+                    assert_eq!(message, chunk_request(98, chunk));
+                    break;
+                }
+            }
+            peer.send(&ace_wire::live_codec::build_piece(
+                0, 98, chunk, [0; 8], data,
+            ))
+            .await
+            .unwrap();
+        }
+        peer
+    };
+    let mut run = std::pin::pin!(actor.run());
+    let _peer = tokio::select! {
+        _ = &mut run => panic!("pool ended before candidate proof"),
+        peer = server => peer,
+        _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("no candidate probe before teardown"),
+    };
+    let mut output = output;
+    let receive_piece = async {
+        let media = output.recv().await.expect("candidate restored output");
+        assert!(!media.discontinuity);
+        assert!(!media.bytes.is_empty());
+        assert!(payload.starts_with(&media.bytes));
+    };
+    tokio::select! {
+        _ = &mut run => panic!("pool ended before cursor publication"),
+        () = receive_piece => {}
+        _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("candidate proof did not restore output"),
+    }
+    drop(output);
+    assert!(matches!(run.await, FollowEnd::ConsumerGone));
 }

@@ -1,5 +1,5 @@
 use super::*;
-use refresh::{covers_for_swap, exhausted_victim, Freshness, ProbeOutcome, UpstreamView};
+use refresh::{covers_for_swap, stalled_victim, Freshness, ProbeOutcome, UpstreamView};
 use std::{future::Future, pin::Pin};
 
 pub(super) type DialResult = Result<ConnectedUpstream, SocketAddrV4>;
@@ -54,7 +54,7 @@ impl PoolActor<'_> {
             } else if self.learned_pending.is_empty() {
                 let fresh = Freshness::of(self.continuity);
                 if self
-                    .victim_max(now, fresh, probe.victim, probe.exhausted_pool)
+                    .victim_max(now, fresh, probe.victim, probe.stalled_pool)
                     .is_none()
                 {
                     self.end_probe(now, ProbeOutcome::Abandoned);
@@ -74,11 +74,11 @@ impl PoolActor<'_> {
             return;
         }
         let fresh = Freshness::of(self.continuity);
-        let exhausted_pool = self.pool_exhausted(now, fresh.next_needed);
+        let stalled_pool = self.pool_delivery_stalled(now, fresh.next_needed);
         if !self.refresh.due(
             now,
             self.live_recovery.request_check_interval(),
-            exhausted_pool,
+            stalled_pool,
         ) {
             return;
         }
@@ -87,24 +87,21 @@ impl PoolActor<'_> {
             .iter()
             .map(|(&id, peer)| self.upstream_view(id, peer))
             .collect();
-        let victim = if exhausted_pool {
-            exhausted_victim(&views, self.adopted_inbound())
+        let victim = if stalled_pool {
+            stalled_victim(&views, self.adopted_inbound())
         } else {
             self.refresh.lagging_victim(now, fresh, &views)
         };
         let Some(victim) = victim else {
             return;
         };
-        if self
-            .victim_max(now, fresh, victim, exhausted_pool)
-            .is_none()
-        {
+        if self.victim_max(now, fresh, victim, stalled_pool).is_none() {
             return;
         }
         if !self.learned_pending.is_empty() {
-            self.refresh.start_probe(now, victim, exhausted_pool);
+            self.refresh.start_probe(now, victim, stalled_pool);
         } else if let Some(addr) = self.next_probe_candidate(now, now) {
-            self.refresh.start_probe(now, victim, exhausted_pool);
+            self.refresh.start_probe(now, victim, stalled_pool);
             self.dial_probe(addr, now);
         }
     }
@@ -165,15 +162,25 @@ impl PoolActor<'_> {
         }
     }
 
-    fn pool_exhausted(&self, now: Instant, cursor: u64) -> bool {
-        !self.continuity.playback_hold()
-            && self
-                .continuity
-                .output_clock
-                .now(now)
-                .duration_since(self.continuity.next_needed_since)
-                >= self.live_recovery.request_timeout()
-            && self.peers.values().all(|peer| peer.max_piece < cursor)
+    fn pool_delivery_stalled(&self, now: Instant, cursor: u64) -> bool {
+        if self.continuity.playback_hold() {
+            return false;
+        }
+        let now = self.continuity.output_clock.now(now);
+        let timeout = self.live_recovery.request_timeout();
+        let cursor_age = now.duration_since(self.continuity.next_needed_since);
+        if cursor_age < timeout {
+            return false;
+        }
+        let delivery_timeout = timeout.saturating_mul(2);
+        self.windows_exhausted(cursor)
+            || (cursor_age >= delivery_timeout
+                && now.duration_since(self.continuity.last_progress) >= delivery_timeout
+                && self.continuity.requested_at.contains_key(&cursor))
+    }
+
+    fn windows_exhausted(&self, cursor: u64) -> bool {
+        self.peers.values().all(|peer| peer.max_piece < cursor)
     }
 
     fn victim_max(
@@ -181,7 +188,7 @@ impl PoolActor<'_> {
         now: Instant,
         freshness: Freshness,
         id: u64,
-        exhausted_pool: bool,
+        stalled_pool: bool,
     ) -> Option<u64> {
         // IDs are generations, so a reconnect at this address cannot become the victim
         // of a probe authorized against a previous transport.
@@ -203,9 +210,9 @@ impl PoolActor<'_> {
         {
             return None;
         }
-        if exhausted_pool {
+        if stalled_pool {
             return self
-                .pool_exhausted(now, freshness.next_needed)
+                .pool_delivery_stalled(now, freshness.next_needed)
                 .then_some(incumbent.max_piece);
         }
         if !self
@@ -275,7 +282,7 @@ impl PoolActor<'_> {
             probe.attempts += 1;
         }
         let victim = probe.victim;
-        let exhausted_pool = probe.exhausted_pool;
+        let stalled_pool = probe.stalled_pool;
         let deadline = probe
             .deadline
             .min(now + refresh::PROBE_CONTROL_BUDGET)
@@ -289,12 +296,12 @@ impl PoolActor<'_> {
             return;
         }
         let freshness = Freshness::of(self.continuity);
-        let Some(victim_max) = self.victim_max(now, freshness, victim, exhausted_pool) else {
+        let Some(victim_max) = self.victim_max(now, freshness, victim, stalled_pool) else {
             self.candidates.refresh_stale_transport(upstream.addr, now);
             self.end_probe(now, ProbeOutcome::Abandoned);
             return;
         };
-        if !exhausted_pool {
+        if !stalled_pool {
             self.refresh
                 .probe
                 .as_mut()
@@ -303,7 +310,8 @@ impl PoolActor<'_> {
                     (upstream.window.max_piece.max(0) as u64) < freshness.eviction_floor(),
                 );
         }
-        if !covers_for_swap(freshness, victim_max, &upstream.window, exhausted_pool) {
+        let can_skip = stalled_pool && self.windows_exhausted(freshness.next_needed);
+        if !covers_for_swap(freshness, victim_max, &upstream.window, can_skip) {
             self.candidates.refresh_stale_transport(upstream.addr, now);
             return;
         }
@@ -332,9 +340,13 @@ impl PoolActor<'_> {
                 write,
                 addr,
                 deadline,
-                exhausted_pool.then(|| activation::ProbeDelivery {
+                stalled_pool.then(|| activation::ProbeDelivery {
                     cursor: freshness.next_needed,
-                    max_forward: self.live_recovery.max_piece_advance,
+                    max_forward: if can_skip {
+                        self.live_recovery.max_piece_advance
+                    } else {
+                        0
+                    },
                     info: self.info.clone(),
                     chunks_per_piece: self.chunks_per_piece,
                 }),
@@ -361,7 +373,7 @@ impl PoolActor<'_> {
             return;
         };
         let victim = probe.victim;
-        let exhausted_pool = probe.exhausted_pool;
+        let stalled_pool = probe.stalled_pool;
         let freshness = Freshness::of(self.continuity);
         if self.peers.len() != self.live_recovery.max_active_upstreams
             || self.continuity.startup_deadline.is_some()
@@ -379,15 +391,16 @@ impl PoolActor<'_> {
         {
             return;
         }
-        let Some(victim_max) = self.victim_max(now, freshness, victim, exhausted_pool) else {
+        let Some(victim_max) = self.victim_max(now, freshness, victim, stalled_pool) else {
             self.end_probe(now, ProbeOutcome::Abandoned);
             return;
         };
-        if !covers_for_swap(freshness, victim_max, &upstream.window, exhausted_pool) {
+        let can_skip = stalled_pool && self.windows_exhausted(freshness.next_needed);
+        if !covers_for_swap(freshness, victim_max, &upstream.window, can_skip) {
             return;
         }
 
-        let recovery_piece = if exhausted_pool {
+        let recovery_piece = if stalled_pool {
             let target = freshness.next_needed.max(upstream.window.min_piece as u64);
             if self.continuity.solo.owned(target)
                 || !deferred.iter().any(|message| {
@@ -440,7 +453,7 @@ impl PoolActor<'_> {
             self.continuity.release_rejected_piece(piece);
             self.continuity.scheduler.hold_request(piece);
         }
-        // Replay reciprocal/discovery messages and the piece received by an exhausted
+        // Replay reciprocal/discovery messages and the piece received by a stalled
         // pool's probe. The piece follows the normal reassembly and publication path.
         for message in deferred {
             match message {

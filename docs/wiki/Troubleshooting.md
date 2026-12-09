@@ -158,12 +158,15 @@ Check the stream's `/status` while it stalls:
   A regular swap requires a fresher, unchoked candidate and another proven upstream
   that still covers the next piece. The lag threshold is five pieces. The decision uses
   the edge independent upstreams agree on, capped at the newest piece Outpace has received.
+  If the next piece stays outstanding for two request timeouts without output, Outpace
+  can probe a fresher candidate even while the current windows still cover that piece.
+  The candidate must deliver the next piece before it replaces an upstream.
   If every active window ends before the stalled cursor, Outpace can resume from a
   candidate that delivers a complete piece. A skip from this probe is limited by
   `OUTPACE_MAX_PIECE_ADVANCE`. For signed streams, Outpace verifies the piece before swapping.
   Each round checks up to 16 candidates for up to 15 seconds. Regular rounds wait
   10 seconds after a swap. Repeated rounds that only find lagging windows can
-  extend the wait to 16 minutes. An exhausted pool can probe independently of
+  extend the wait to 16 minutes. A stalled pool can probe independently of
   that wait, at most once every 10 seconds. If a slot opens, ordinary refill takes priority.
 - Outpace favors peers with shorter recent whole-piece delivery times for the next
   three pieces. A measured fast backup can be asked for the cursor piece as early as
