@@ -169,8 +169,10 @@ Check the stream's `/status` while it stalls:
   while the edge moves on. A small, steady value is normal. Treat a growing value as a reason
   to look at `bitrate` and `recovery` alongside it; it often comes before a drained buffer
   and a stall. From v1.5.0.
-- `recovery.skipped_evicted_gaps` climbing: peers no longer had the pieces Outpace needed, so
-  it skipped ahead. That shows up as a jump or glitch in the picture.
+- `recovery.skipped_evicted_gaps` climbing: Outpace skipped past a piece that peers had already
+  evicted. During playback, it tracks peer windows as they report evictions. If the needed
+  piece falls behind every unchoked peer's window, Outpace waits for the request timeout and
+  skips to the oldest piece still available. A skip can show up as a jump or glitch in the picture.
 - `bitrate` far below `metadata.bitrate`: not enough upload capacity in the swarm.
 - `recovery.signature_rejects` climbing: peers sent pieces that failed the broadcaster's
   signature. Outpace never plays those bytes. It fetches the failed piece again from a single

@@ -9,6 +9,7 @@
 //! [`PEER_JOURNAL_CAPACITY`] entries plus two counters, which the engine's stream log drains
 //! about once a second ([`PeerTable::drain_changes`]). Writing it copies one small entry or
 //! bumps a counter: no allocation, no extra lock.
+use super::support::read_trailing_edge;
 use ace_wire::message::PeerMessage;
 use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -147,11 +148,10 @@ impl PeerStats {
                 let piece = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
                 self.raise_max_piece(u64::from(piece));
             }
-            // Live trailing edge: real peers advance their eviction pointer with this frame,
-            // carrying `min_piece + 1` (docs/protocol/notes/22-live-edge-never-advances.md).
-            PeerMessage::Unknown { id: 10, payload } if payload.len() == 8 => {
-                let piece = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                self.raise_min_piece(u64::from(piece).saturating_sub(1));
+            PeerMessage::Unknown { id: 10, payload } => {
+                if let Some(min_piece) = read_trailing_edge(payload) {
+                    self.raise_min_piece(min_piece);
+                }
             }
             PeerMessage::Choke => self.set_flag(PEER_UNCHOKED, false),
             PeerMessage::Unchoke => self.set_flag(PEER_UNCHOKED, true),

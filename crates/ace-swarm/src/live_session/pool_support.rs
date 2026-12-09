@@ -11,17 +11,29 @@ pub(super) fn record_pool_losses(
     }
 }
 
+/// Apply new bounds monotonically. An advancing peer can supply new pieces even when
+/// another peer already advertised a higher shared head.
 pub(super) fn update_runtime_window(
     peers: &mut BTreeMap<u64, PeerRuntime>,
     continuity: &mut Continuity,
     peer_id: u64,
+    min_piece: u64,
     max_piece: u64,
-) {
-    if let Some(peer) = peers.get_mut(&peer_id) {
-        peer.max_piece = peer.max_piece.max(max_piece);
-        continuity.update_peer_window(peer_id, peer.min_piece, peer.max_piece);
+) -> bool {
+    let Some(peer) = peers.get_mut(&peer_id) else {
+        return false;
+    };
+    let min_piece = peer.min_piece.max(min_piece);
+    let max_piece = peer.max_piece.max(max_piece).max(min_piece);
+    let new_requests_possible = max_piece > peer.max_piece || max_piece > continuity.request_head();
+    continuity.advertised_head = continuity.advertised_head.max(max_piece);
+    if min_piece != peer.min_piece || max_piece != peer.max_piece {
+        peer.min_piece = min_piece;
+        peer.max_piece = max_piece;
+        continuity.update_peer_window(peer_id, min_piece, max_piece);
         continuity.refresh_trusted_head();
     }
+    new_requests_possible
 }
 
 /// How [`send_peer_command`] disposed of a message.
@@ -481,8 +493,8 @@ pub(super) fn poll_closed_peer_event(
     Some(event)
 }
 
-/// Record a peer's advertised `mi` window for the scheduler; returns both bounds when the
-/// payload carried them.
+/// Record a peer's advertised `mi` window for live statistics and return its validated bounds
+/// when the payload carries both.
 pub(super) fn observe_live_window(
     c: &mut Continuity,
     peer: u64,
@@ -501,9 +513,11 @@ pub(super) fn observe_live_window(
             .and_then(ace_wire::bencode::Bencode::as_int)
             .and_then(|value| u64::try_from(value).ok())
     };
-    let bounds = value(b"min_piece").zip(value(b"max_piece"));
+    let bounds = value(b"min_piece")
+        .zip(value(b"max_piece"))
+        .filter(|&(min, max)| min <= max && max <= u64::from(u32::MAX));
     c.active_peers.observe_window(peer, bounds);
-    bounds.filter(|(min, max)| min <= max)
+    bounds
 }
 
 #[cfg(test)]
