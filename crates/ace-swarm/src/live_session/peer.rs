@@ -300,8 +300,9 @@ pub(super) async fn connect_pool_with_cancel(
             // New referrals may join this cohort. Already pending attempts keep
             // their slot and are never restarted by a discovery update. A peer
             // that was already known but cooling is left for the next round.
-            // Sources are dialed before a less-explored stale peer-exchange
-            // cohort, so that cohort cannot occupy every slot.
+            // Within one exploration count, sources are dialed first. A source
+            // does not skip a less-explored peer: that is what lets a fast
+            // unproductive source starve an untouched alternative.
             let mut wave: Vec<SocketAddrV4> = candidates
                 .eligible(Instant::now())
                 .into_iter()
@@ -318,13 +319,12 @@ pub(super) async fn connect_pool_with_cancel(
                 )
             });
             for addr in wave {
-                if set.len() + connected.len() + gossip.as_ref().map_or(0, |jobs| jobs.len())
-                    >= live_recovery.max_parallel_connect
-                {
+                // A stale read keeps its own budget and does not occupy a dial slot,
+                // so the next peer in this cohort is not stuck behind that read.
+                if set.len() + connected.len() >= live_recovery.max_parallel_connect {
                     break;
                 }
-                let source = candidates.kind(addr) == CandidateKind::Source;
-                if (source || candidates.explorations(addr) <= cohort) && attempted.insert(addr) {
+                if candidates.explorations(addr) <= cohort && attempted.insert(addr) {
                     let attempt =
                         connect_upstream_with_policy(addr, infohash, candidates.policy().clone());
                     #[cfg(test)]
@@ -390,11 +390,6 @@ pub(super) async fn connect_pool_with_cancel(
                                     tokio::time::Instant::now() + STALE_GOSSIP_BUDGET,
                                     candidates.policy(),
                                 ));
-                                // A stale socket must not hold the round open until every
-                                // such peer is read. Covering peers still get the grace.
-                                deadline.get_or_insert_with(|| {
-                                    tokio::time::Instant::now() + UPSTREAM_SELECTION_GRACE
-                                });
                                 continue;
                             }
                             connected.push(candidate);
