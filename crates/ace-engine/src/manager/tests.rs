@@ -288,7 +288,7 @@ async fn live_audio_normalization_shares_one_source_for_ts_and_hls_in_both_creat
 }
 
 #[tokio::test]
-async fn shared_audio_both_options_require_fresh_hls_segments_after_recovery() {
+async fn shared_audio_both_options_resume_hls_after_one_fresh_segment() {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::new(FeedProvider(StdMutex::new(Some(rx)))));
@@ -326,23 +326,16 @@ async fn shared_audio_both_options_require_fresh_hls_segments_after_recovery() {
         }
     })
     .await;
-    let middle = media.playlist_snapshot("/synthetic/", false);
+    let playlist = media.playlist_snapshot("/synthetic/seg", false);
     let retained = media.segment(0);
-    tx.send((
-        false,
-        bytes::Bytes::copy_from_slice(&crate::hls_audio::process::test_fixtures::pcr_packet(
-            256, 216_000,
-        )),
-    ))
-    .unwrap();
-    let ready = media.wait_available(Duration::from_secs(2)).await;
     manager.shutdown().await;
     assert_eq!(first, crate::hls::HlsStatus::Ready);
     assert!(old.is_some());
     assert_eq!(progress, Ok(()));
-    assert_eq!(middle, Err(crate::hls::HlsStatus::Recovering));
+    let playlist = playlist.unwrap();
+    assert!(playlist.contains("#EXT-X-DISCONTINUITY\n"));
+    assert!(playlist.ends_with("/synthetic/seg/2.ts\n"));
     assert_eq!(retained, old);
-    assert_eq!(ready, crate::hls::HlsStatus::Ready);
     assert_eq!(manager.admission_status().0, 0);
 }
 
