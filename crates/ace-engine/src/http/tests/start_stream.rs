@@ -50,7 +50,10 @@ impl StreamProvider for GatedProvider {
             }
         }
         // Replays the fixture once, then waits: no timer keeps paused time busy.
-        Ok(Box::new(FixtureSource { pos: 0 }))
+        Ok(Box::new(FixtureSource {
+            bytes: Bytes::from_static(FIXTURE),
+            pos: 0,
+        }))
     }
 }
 

@@ -63,3 +63,9 @@ fn positive_controls_reach_accepted_paths() {
             .is_some_and(|packet| audio.is_adts_access_point(&packet))
     }));
 }
+
+#[test]
+fn replay_mpeg2_gate_fixture() {
+    let mpeg2 = include_bytes!("../../../tests/vectors/media/mpeg2-keyframes.ts");
+    ace_fuzz::media_resync(mpeg2);
+}

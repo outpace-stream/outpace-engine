@@ -60,12 +60,14 @@ const FIXTURE: &[u8] = include_bytes!(concat!(
     "/../../tests/vectors/media/h264-keyframes.ts"
 ));
 
-/// Provider that replays `FIXTURE` from byte `skip` (188-aligned), a few TS packets per
+/// Provider that replays a fixture from byte `skip` (188-aligned), a few TS packets per
 /// chunk — used to prove the per-client keyframe gate on a genuine stream.
 struct FixtureProvider {
+    bytes: Bytes,
     skip: usize,
 }
 struct FixtureSource {
+    bytes: Bytes,
     pos: usize,
 }
 struct PacedFixtureProvider;
@@ -82,12 +84,12 @@ fn fixture_metadata() -> StreamMetadata {
 #[async_trait]
 impl TsSource for FixtureSource {
     async fn next(&mut self) -> Option<Bytes> {
-        if self.pos >= FIXTURE.len() {
+        if self.pos >= self.bytes.len() {
             std::future::pending().await
         }
         tokio::task::yield_now().await;
-        let end = (self.pos + 188 * 3).min(FIXTURE.len());
-        let chunk = Bytes::copy_from_slice(&FIXTURE[self.pos..end]);
+        let end = (self.pos + 188 * 3).min(self.bytes.len());
+        let chunk = self.bytes.slice(self.pos..end);
         self.pos = end;
         Some(chunk)
     }
@@ -112,7 +114,10 @@ impl StreamProvider for FixtureProvider {
         "fix"
     }
     async fn open(&self, _id: &str) -> Result<Box<dyn TsSource>, ProviderError> {
-        Ok(Box::new(FixtureSource { pos: self.skip }))
+        Ok(Box::new(FixtureSource {
+            bytes: self.bytes.clone(),
+            pos: self.skip,
+        }))
     }
 }
 #[async_trait]
@@ -145,8 +150,12 @@ impl StreamProvider for PacedFixtureProvider {
 }
 
 fn fixture_state(skip: usize) -> AppState {
+    ts_fixture_state(Bytes::from_static(FIXTURE), skip)
+}
+
+fn ts_fixture_state(bytes: Bytes, skip: usize) -> AppState {
     let mut r = ProviderRegistry::new();
-    r.register(std::sync::Arc::new(FixtureProvider { skip }));
+    r.register(std::sync::Arc::new(FixtureProvider { bytes, skip }));
     AppState {
         peer_policy: Default::default(),
         manager: StreamManager::with_config(
