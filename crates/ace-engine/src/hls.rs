@@ -68,6 +68,8 @@ struct HlsState {
     generation: GenerationId,
     status: HlsStatus,
     deadline: Option<tokio::time::Instant>,
+    // Keep this across generation changes, even when consecutive gaps interrupt recovery.
+    startup_complete: bool,
     strict: bool,
     source_generation: bool,
     generation_segments: usize,
@@ -137,6 +139,7 @@ impl HlsPackager {
                 generation: GenerationId(0),
                 status: HlsStatus::Starting,
                 deadline: None,
+                startup_complete: false,
                 strict: false,
                 source_generation: false,
                 generation_segments: 0,
@@ -376,8 +379,8 @@ impl HlsPackager {
         Self::reset_partial(&mut st, false);
         st.status = match st.status {
             HlsStatus::Ready => HlsStatus::Ready,
-            // Recovery hides the playlist only until the next access point, which will now
-            // never arrive. Segments published before the gap are complete and final.
+            // No more segments can arrive to reopen the playlist after the gap.
+            // Completed segments are final.
             HlsStatus::Recovering if !st.segments.is_empty() => HlsStatus::Ready,
             _ => HlsStatus::Stopped,
         };
@@ -931,20 +934,26 @@ impl HlsPackager {
             discontinuity,
         });
         st.generation_segments = st.generation_segments.saturating_add(1);
-        let count = if st.strict || st.source_generation {
-            st.generation_segments
-        } else {
-            st.segments.len()
-        };
-        if !was_ready && count >= self.startup_segments {
-            st.status = HlsStatus::Ready;
-            self.ready.notify_waiters();
+        if !was_ready {
+            let count = if st.strict || st.source_generation {
+                st.generation_segments
+            } else {
+                st.segments.len()
+            };
+            // A published playlist can resume at the first complete segment after a gap.
+            // Before initial publication, retained segments cannot satisfy the new generation.
+            let resumed = st.status == HlsStatus::Recovering && st.startup_complete;
+            if resumed || count >= self.startup_segments {
+                st.startup_complete = true;
+                st.status = HlsStatus::Ready;
+                self.ready.notify_waiters();
+            }
         }
         st.max_segment_duration = st.max_segment_duration.max(duration);
         st.scanned_packets = 0;
     }
 
-    /// Whether the configured startup cushion of independently joinable segments is available.
+    /// Whether the playlist is available to serve.
     pub fn is_ready(&self) -> bool {
         self.status() == HlsStatus::Ready
     }
@@ -2284,8 +2293,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_source_coalesced_generation_drops_queued_old_media_and_requires_fresh_cushion()
-    {
+    async fn shared_source_coalesced_generation_drops_queued_old_media() {
         use crate::audio_normalize::PlaybackPublisher;
         let p = HlsPackager::new(
             HlsConfig {
@@ -2340,25 +2348,15 @@ mod tests {
             }
         })
         .await;
-        let middle = p.playlist_snapshot("/synthetic/", false);
+        let playlist = p.playlist_snapshot("/synthetic/seg", false);
         let retained = p.segment(0);
-        tx.send(StreamEvent::NormalizedData {
-            bytes: Bytes::from(video_access_packet(VIDEO_PID, 216_000)),
-            generation: 2,
-        })
-        .unwrap();
-        let ready = p.wait_available(Duration::from_secs(1)).await;
-        let playlist = p.playlist_snapshot("/synthetic/", false);
         cancel.send_replace(true);
         worker.await.unwrap();
         assert_eq!(progress, Ok(()));
-        assert_eq!(middle, Err(HlsStatus::Recovering));
         assert_eq!(retained.as_deref(), Some(old.as_ref()));
-        assert_eq!(ready, HlsStatus::Ready);
-        assert_eq!(
-            playlist.unwrap().matches("#EXT-X-DISCONTINUITY\n").count(),
-            1
-        );
+        assert!(playlist
+            .unwrap()
+            .ends_with("#EXT-X-DISCONTINUITY\n#EXTINF:1.200,\n/synthetic/seg/2.ts\n"));
     }
 
     #[test]
@@ -2375,8 +2373,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn hls_generation_retained_segments_do_not_satisfy_new_startup_count() {
+    #[test]
+    fn normalized_hls_gap_during_startup_still_requires_a_fresh_cushion() {
         let p = HlsPackager::new(
             HlsConfig {
                 segment_packets: 6,
@@ -2386,66 +2384,90 @@ mod tests {
             },
             None,
         );
-        feed_clean_run(&p, 0, 2);
-        assert_eq!(p.status(), HlsStatus::Ready);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        p.begin_generation(GenerationId(1), deadline, false);
+        feed_clean_run_generation(&p, GenerationId(1), 0, 1);
+        assert_eq!(p.status(), HlsStatus::Starting);
         let retained = p.segment(0).expect("old segment retained");
 
-        p.begin_generation(
-            GenerationId(2),
-            tokio::time::Instant::now() + Duration::from_secs(5),
-            true,
-        );
+        p.begin_generation(GenerationId(2), deadline, true);
+        feed_clean_run_generation(&p, GenerationId(2), 0, 1);
 
         assert_eq!(p.segment(0).as_deref(), Some(retained.as_ref()));
-        assert_eq!(p.status(), HlsStatus::Recovering);
         assert_eq!(
-            p.wait_available(Duration::from_millis(1)).await,
-            HlsStatus::Recovering
+            p.playlist_snapshot("/seg", false),
+            Err(HlsStatus::Recovering)
         );
+        p.feed_generation(GenerationId(2), &video_access_packet(VIDEO_PID, 216_000));
+        assert!(p.playlist_snapshot("/seg", false).is_ok());
     }
 
-    #[tokio::test]
-    async fn hls_generation_requires_exact_new_segments_and_marks_only_first_discontinuous() {
-        let p = HlsPackager::new(
-            HlsConfig {
-                segment_packets: 6,
-                segment_duration_ms: 1000,
-                startup_segments: 2,
-                ..HlsConfig::default()
-            },
-            None,
-        );
-        feed_clean_run(&p, 0, 2);
-        assert_eq!(p.status(), HlsStatus::Ready);
-        p.begin_generation(
-            GenerationId(2),
-            tokio::time::Instant::now() + Duration::from_secs(10),
-            true,
-        );
-        feed_clean_run_generation(&p, GenerationId(2), 2_000_000, 1);
-        assert_eq!(
-            p.status(),
-            HlsStatus::Recovering,
-            "one new segment is below the strict threshold"
-        );
-        feed_clean_run_generation(&p, GenerationId(2), 4_000_000, 1);
-        assert_eq!(p.status(), HlsStatus::Ready);
-        let st = p.state.lock().unwrap();
-        assert_eq!(
-            st.segments
-                .iter()
-                .filter(|segment| segment.discontinuity)
-                .count(),
-            1
-        );
-        assert!(
-            st.segments[2].discontinuity,
-            "first segment of the new generation is discontinuous"
-        );
-        assert!(
-            !st.segments[3].discontinuity,
-            "later segments must not repeat the boundary"
-        );
+    #[tokio::test(start_paused = true)]
+    async fn normalized_hls_republishes_after_one_segment_at_live_cadence() {
+        use tokio::time::{advance, Instant};
+
+        let config = HlsConfig::default();
+        let segment_time = Duration::from_millis(config.segment_duration_ms);
+        let deadline = Duration::from_millis(config.startup_timeout_ms);
+        let pcr_step = config.segment_duration_ms * 90;
+        for shared_source in [false, true] {
+            let p = HlsPackager::new(config, None);
+            let begin = |generation| {
+                if shared_source {
+                    p.observe_source_generation(generation);
+                } else {
+                    p.begin_generation(
+                        GenerationId(generation),
+                        Instant::now() + deadline,
+                        generation > 1,
+                    );
+                }
+            };
+            let feed = |generation, packet: &[u8]| {
+                p.feed_generation(GenerationId(generation), packet);
+            };
+            let snapshot = || p.playlist_snapshot("/seg", false);
+
+            begin(1);
+            // Cold startup can receive a burst of segments from the source backlog.
+            feed(1, &pat(PMT_PID));
+            feed(1, &pmt(PMT_PID, VIDEO_PID));
+            for i in 0..config.startup_segments as u64 {
+                feed(1, &video_access_packet(VIDEO_PID, i * pcr_step));
+            }
+            assert_eq!(snapshot(), Err(HlsStatus::Starting));
+            feed(
+                1,
+                &video_access_packet(VIDEO_PID, config.startup_segments as u64 * pcr_step),
+            );
+            assert!(snapshot().is_ok());
+            let old = p.segment(0).unwrap();
+            let first_recovered = config.startup_segments as u64;
+
+            begin(2);
+            // A second gap before any new segment must preserve the recovery policy.
+            begin(3);
+            feed(3, &pat(PMT_PID));
+            feed(3, &pmt(PMT_PID, VIDEO_PID));
+            feed(3, &video_access_packet(VIDEO_PID, 0));
+            assert_eq!(snapshot(), Err(HlsStatus::Recovering));
+            assert!(p.segment(first_recovered).is_none());
+
+            advance(segment_time).await;
+            feed(3, &video_access_packet(VIDEO_PID, pcr_step));
+            let playlist = snapshot().expect("one complete clean segment reopens the playlist");
+            assert!(playlist.ends_with(&format!(
+                "#EXT-X-DISCONTINUITY\n#EXTINF:5.000,\n/seg/{first_recovered}.ts\n"
+            )));
+            assert_eq!(p.segment(0), Some(old));
+
+            advance(segment_time).await;
+            feed(3, &video_access_packet(VIDEO_PID, 2 * pcr_step));
+            let playlist = snapshot().unwrap();
+            assert_eq!(playlist.matches("#EXT-X-DISCONTINUITY\n").count(), 1);
+            advance(deadline).await;
+            assert_eq!(snapshot(), Ok(playlist));
+        }
     }
 
     #[tokio::test]
