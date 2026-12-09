@@ -1738,7 +1738,8 @@ mod tests {
     #[test]
     fn normalization_policy_current_unsupported_evidence_is_unsupported() {
         let mut st = layout_state(&[(0x1b, 257, &[]), (15, 258, &[])]);
-        st.observe(pmt(1, &[(0x1b, 257, &[]), (0x11, 258, &[])]));
+        // 0x11 is LATM-AAC and is supported. 0x1c is MPEG-4 audio and is not.
+        st.observe(pmt(1, &[(0x1b, 257, &[]), (0x1c, 258, &[])]));
         assert_eq!(st.layout(), LayoutDecision::Unsupported);
     }
 
