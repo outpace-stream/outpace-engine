@@ -24,7 +24,7 @@ rather than only their rejection paths.
 | `metadata` | bencode prefix parsing, metainfo decoding | Re-encoding round-trips; piece geometry is consistent and never allocated from advertised sizes |
 | `peer_frames` | peer-wire messages, AceStream and BitTorrent handshakes | Decoded frames re-encode byte-for-byte; a frame is never emitted before its last byte |
 | `peer_extensions` | `ut_metadata`, peer exchange, peer announce, window ranking | Messages round-trip; peer counts are bounded by input size; ranking order is stable |
-| `media_resync` | MPEG-TS resync, PCR timing, HLS segmentation | Output is packet-aligned and identical however the input is chunked; segments concatenate back to the input |
+| `media_resync` | MPEG-TS resync, PCR timing, startup gating, HLS segmentation | Resynced and gated outputs are packet-aligned and independent of chunk size; segments concatenate back to the input |
 
 Inputs are capped at 16 KiB (`ace_fuzz::MAX_INPUT`).
 

@@ -57,6 +57,12 @@ When playback starts with one usable peer, Outpace can prefetch from it while ho
 output for up to one second. Connections already in progress can finish during that
 time and confirm the live position or supply a fresher starting window.
 
+Direct MPEG-TS, including [`/ace/getstream`](#acestream-compatible-api), starts with program
+tables and a video access point for H.264, HEVC, and MPEG-2 video. When the program tables identify
+an audio-only program, playback can start at the next audio packet that begins a PES. This also
+applies when playback resumes after a transport discontinuity. If the gate reaches its
+60,000-packet scan budget, it falls back to passing media through.
+
 ```bash
 vlc "http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567"
 mpv "http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567.m3u8"
