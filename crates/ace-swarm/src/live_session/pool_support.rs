@@ -247,37 +247,14 @@ pub(super) fn spawn_candidate_connect(
     true
 }
 
-// Stale peers are gossip transports only. One deadline covers the whole batch,
-// including our handshake writes; no Interested, media requests or continuity updates.
+// Drain any gossip that was still running when the media pool was selected.
 pub(super) async fn harvest_stale_gossip(
-    upstreams: Vec<ConnectedUpstream>,
-    identity: &Identity,
+    tasks: &mut tokio::task::JoinSet<SessionCandidates>,
     candidates: &mut SessionCandidates,
 ) {
-    harvest_stale_gossip_with_budget(upstreams, identity, candidates, STALE_GOSSIP_BUDGET).await;
-}
-
-pub(super) async fn harvest_stale_gossip_with_budget(
-    upstreams: Vec<ConnectedUpstream>,
-    identity: &Identity,
-    candidates: &mut SessionCandidates,
-    budget: Duration,
-) {
-    let deadline = tokio::time::Instant::now() + budget;
-    let mut tasks = tokio::task::JoinSet::new();
-    for upstream in upstreams {
-        tasks.spawn(stale_gossip_job_with_policy(
-            upstream,
-            identity,
-            deadline,
-            candidates.policy(),
-        ));
-    }
     while let Some(joined) = tasks.join_next().await {
         if let Ok(learned) = joined {
-            for (addr, kind) in learned.into_learned() {
-                candidates.learn(addr, kind);
-            }
+            candidates.learn_gossip(learned);
         }
     }
 }
@@ -285,8 +262,8 @@ pub(super) async fn harvest_stale_gossip_with_budget(
 pub(super) type GossipJob =
     std::pin::Pin<Box<dyn std::future::Future<Output = SessionCandidates> + Send>>;
 
-// Owns the socket and signed bytes, never candidate or actor state. Dropping this
-// future closes IO immediately, including when it has never been polled.
+// Owns the socket and signed bytes, never candidate or actor state. The deadline
+// includes the handshake write. The job never requests media.
 #[cfg(test)]
 pub(super) fn stale_gossip_job(
     upstream: ConnectedUpstream,

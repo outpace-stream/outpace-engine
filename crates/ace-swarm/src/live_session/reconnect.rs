@@ -237,6 +237,12 @@ impl SessionCandidates {
         self.entries.into_iter().map(|c| (c.addr, c.kind)).collect()
     }
 
+    pub(super) fn learn_gossip(&mut self, learned: Self) {
+        for candidate in learned.entries {
+            self.learn(candidate.addr, candidate.kind);
+        }
+    }
+
     pub(super) fn all(&self) -> Vec<SocketAddrV4> {
         self.entries.iter().map(|c| c.addr).collect()
     }

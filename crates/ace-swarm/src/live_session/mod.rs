@@ -74,7 +74,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-/// One total deadline for gossip-only harvesting of a stale connected batch.
+/// Maximum time to read referrals from a stale socket.
 const STALE_GOSSIP_BUDGET: Duration = Duration::from_millis(750);
 
 struct OwnedTask(tokio::task::JoinHandle<()>);
@@ -455,59 +455,37 @@ async fn follow_live_session_inner(
         }
         drain_discovery(rediscovery, &mut candidates);
         let ready = candidates.eligible(Instant::now());
+        let known_before_round: HashSet<SocketAddrV4> = candidates.all().into_iter().collect();
         let (sources, pex) = candidates.learned_counts();
         crate::alog!(
             "[ace] reconnect candidates: eligible={} learned_source={sources} learned_pex={pex}",
             ready.len()
         );
-        let resume = continuity.as_ref().map(Continuity::resume_cursor);
-        let mut upstreams = connect_pool_with_cancel(
+        let reconnect = continuity
+            .as_ref()
+            .map(|c| (c.resume_cursor(), identity.as_ref()));
+        let upstreams = connect_pool_with_cancel(
             info.infohash,
             &mut candidates,
             seed.live_recovery,
             rediscovery,
-            resume,
+            reconnect,
             Some(&tx),
         )
         .await;
         if tx.is_closed() {
             return;
         }
-        if let Some(c) = &continuity {
-            let mut usable = Vec::new();
-            let mut stale = Vec::new();
-            for upstream in upstreams {
-                if c.window_can_resume(&upstream.window) {
-                    usable.push(upstream);
-                } else {
-                    stale.push(upstream);
-                }
-            }
-            if !stale.is_empty() {
-                for upstream in &stale {
-                    crate::alog!(
-                        "[ace] {}: stale advertised window min={} max={} cannot cover next needed piece {}; harvesting gossip only",
-                        seed.peer_policy.log_endpoint(upstream.addr),
-                        upstream.window.min_piece,
-                        upstream.window.max_piece,
-                        c.reasm.next_needed()
-                    );
-                    candidates.explored(upstream.addr);
-                    candidates.failed(upstream.addr, Instant::now());
-                }
-                tokio::select! {
-                    _ = tx.closed() => return,
-                    _ = harvest_stale_gossip(stale,&identity,&mut candidates) => {},
-                }
-            }
-            upstreams = usable;
-        }
         if upstreams.is_empty() {
             peer_count.store(0, Ordering::Relaxed);
-            // Gossip may just have supplied an immediately eligible source. Try it before
-            // rediscovery or waiting, rather than dropping it with the stale relay.
+            // A referral learned during this round can be dialed before rediscovery.
+            // A peer that was already known, and only left cooldown while a stale
+            // socket was read, stays on the rediscovery path.
             let newly_ready = candidates.eligible(Instant::now());
-            if newly_ready.iter().any(|a| !ready.contains(a)) {
+            if newly_ready
+                .iter()
+                .any(|addr| !known_before_round.contains(addr))
+            {
                 continue;
             }
             let delay = candidates
