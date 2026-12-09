@@ -493,6 +493,9 @@ For a VOD using automatic peer discovery, Outpace reuses discovered peers across
 If they cannot supply a piece during playback or a seek, Outpace looks for peers once more and
 tries to resume from that piece. Verified pieces stay in the cache.
 
+A paused VOD response still allows another request to read cached bytes or fetch a disjoint
+range. Requests for the same in-progress pieces share the download.
+
 ```bash
 mpv "http://127.0.0.1:6878/vod/ace/cid:0123456789abcdef0123456789abcdef01234567"
 outpace play --vod acestream://0123456789abcdef0123456789abcdef01234567 > movie.mp4
