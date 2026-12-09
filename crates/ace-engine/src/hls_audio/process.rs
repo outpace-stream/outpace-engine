@@ -476,6 +476,13 @@ pub(super) async fn run_target_child<O: ProcessOutput>(
     run_output_command(command, layout, output, input, cancel, deadline, observer).await
 }
 
+pub(super) fn needs_transcode(codec: AudioCodec) -> bool {
+    matches!(
+        codec,
+        AudioCodec::Ac3 | AudioCodec::Eac3 | AudioCodec::MpegAudio | AudioCodec::LatmAac
+    )
+}
+
 fn valid_source(layout: &TransportLayout) -> bool {
     let elementary = |pid| (32..8191).contains(&pid);
     layout.program_id != 0
@@ -488,7 +495,7 @@ fn valid_source(layout: &TransportLayout) -> bool {
             elementary(a.pid)
                 && a.pid != layout.video_pid
                 && a.pid != layout.pmt_pid
-                && matches!(a.codec, AudioCodec::MpegAudio | AudioCodec::Ac3)
+                && needs_transcode(a.codec)
         })
 }
 
