@@ -304,9 +304,11 @@ objects follow changes that took effect.
 > In this version a change reaches the running engine only for the properties listed under
 > "What takes effect at once" below. Through them a caller can turn off the DNS-rebinding guard
 > (`http.allowed_hosts` set to `*`, or `http.host_check`), add media CORS origins, lift or lower
-> the session cap, change the direct TS startup timeout, and switch the compat, search, cast
-> and metrics routes and the origin-HLS relay on or off. Every other property, including `http.bind`, the peer, broadcast and
-> discovery settings, `stream.audio.ffmpeg_path`, `engine.data_dir` and `store.cache.dir`, is
+> the session cap, change the direct TS startup timeout, switch the compat, search, cast
+> and metrics routes and the origin-HLS relay on or off, raise or lower the inbound peer limits,
+> and change the seed store bounds, the HLS history budget and the VOD disk reserve (which can
+> fill memory or the disk). Every other property, including `http.bind`, the other peer settings,
+> broadcast and discovery settings, `stream.audio.ffmpeg_path`, `engine.data_dir` and `store.cache.dir`, is
 > only stored and reported as pending: nothing applies it now, and a restart discards it unless
 > it was saved.
 >
@@ -380,6 +382,13 @@ embedder's private running configuration). They are the ones with `"applies": "n
 | `cast.enabled` | The `/cast/*` routes. Off, they answer `404`, except `POST /cast/targets/{target}/stop`, so a cast that is already playing can still be stopped. |
 | `diagnostics.metrics.enabled` | `GET /metrics` and request counting. Counts start again from where they stopped. |
 | `stream.origin_hls.managed`, `stream.origin_hls.as_ts` | New origin resolutions and requests. Playback already started keeps going. |
+| `stream.hls.history.total_bytes` | The next segment any HLS source keeps in its history. Lowering it drops nothing at once: each source sheds its own oldest history as it adds segments. |
+| `peer.inbound.max_connections` | The next inbound connection. Lowering it closes none: new ones are refused until fewer are open. |
+| `peer.inbound.max_per_stream` | The next inbound peer admitted to a stream. Peers already admitted stay. |
+| `peer.inbound.max_unchoked` | The next rechoke of each served stream, within 10 seconds. |
+| `store.seed.max_bytes`, `store.seed.retention_secs` | Seed stores created afterwards, including those of broadcasts admitted later. Running streams and broadcasts keep their store's bounds. |
+| `store.seed.ttl_secs` | The idle-entry reaper at once: its next sweep uses the new time. `0` pauses it, and a nonzero value starts it again. |
+| `store.vod_disk_reserve_bytes` | The free-space check of the next VOD start. |
 
 ### Pending changes
 

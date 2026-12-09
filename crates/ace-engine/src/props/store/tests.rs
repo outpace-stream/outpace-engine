@@ -16,6 +16,8 @@ struct Fixture {
     guards: GuardsRx,
     manager: Arc<crate::manager::StreamManager>,
     sessions: Arc<crate::http::AceSessionStore>,
+    seeds: ace_swarm::listen::SeedRegistry,
+    store_policy: Arc<crate::store_policy::StorePolicy>,
     _dir: TestDir,
 }
 
@@ -49,6 +51,9 @@ fn fixture_layers(
     let (guards_tx, guards) = watch::channel(Arc::new(HttpGuards::from_config(&config)));
     let manager = crate::manager::StreamManager::new(crate::provider::ProviderRegistry::new());
     let sessions = Arc::new(crate::http::AceSessionStore::default());
+    let seeds = ace_swarm::listen::SeedRegistry::new();
+    seeds.set_inbound_policy(crate::runtime::inbound_policy_from_config(&config));
+    let store_policy = crate::store_policy::StorePolicy::from_config(&config);
     let store = PropertyStore::new(
         layers,
         config,
@@ -57,6 +62,8 @@ fn fixture_layers(
             guards: Some(guards_tx),
             manager: Some(manager.clone()),
             ace_sessions: Some(sessions.clone()),
+            seeds: Some(seeds.clone()),
+            store: Some(store_policy.clone()),
             ..Targets::default()
         },
     );
@@ -65,6 +72,8 @@ fn fixture_layers(
         guards,
         manager,
         sessions,
+        seeds,
+        store_policy,
         _dir: dir,
     }
 }
@@ -180,6 +189,14 @@ fn wired_properties_are_live_and_applied() {
         (&super::super::STREAM_ORIGIN_HLS_AS_TS, "1"),
         (&super::super::CAST_ENABLED, "1"),
         (&super::super::DIAGNOSTICS_METRICS_ENABLED, "1"),
+        (&super::super::STREAM_HLS_HISTORY_TOTAL_BYTES, "536870912"),
+        (&super::super::PEER_INBOUND_MAX_CONNECTIONS, "10"),
+        (&super::super::PEER_INBOUND_MAX_PER_STREAM, "4"),
+        (&super::super::PEER_INBOUND_MAX_UNCHOKED, "3"),
+        (&super::super::STORE_SEED_MAX_BYTES, "67108864"),
+        (&super::super::STORE_SEED_RETENTION_SECS, "30"),
+        (&super::super::STORE_SEED_TTL_SECS, "600"),
+        (&super::super::STORE_VOD_DISK_RESERVE_BYTES, "1048576"),
     ];
     assert_eq!(values.len(), WIRED.len());
     let mut raw: Vec<Option<OsString>> = vec![None; PROPS.len()];
@@ -1045,4 +1062,73 @@ async fn repeated_unset_paths_are_reported_once_in_order() {
     assert_eq!(errors.len(), 20_000);
     assert_eq!(errors[0]["path"], "no.such.path0");
     assert_eq!(errors[1]["path"], "no.such.path1");
+}
+
+#[tokio::test]
+async fn peer_and_store_policy_apply_live() {
+    let fx = fixture(&[]);
+    let mut ttl = fx.store_policy.seed_ttl();
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {
+            "peer.inbound.max_connections": 10,
+            "peer.inbound.max_per_stream": 0,
+            "peer.inbound.max_unchoked": 2,
+            "store.seed.max_bytes": 67108864,
+            "store.seed.retention_secs": 0,
+            "store.seed.ttl_secs": 0,
+            "store.vod_disk_reserve_bytes": 1048576,
+            "stream.hls.history.total_bytes": 536870912,
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert_eq!(body["applied"].as_array().unwrap().len(), 8, "{body}");
+    assert_eq!(
+        fx.seeds.inbound_policy(),
+        ace_swarm::listen::InboundPolicy {
+            max_inbound: 10,
+            max_per_stream: 0,
+            max_unchoked: 2,
+        }
+    );
+    assert_eq!(fx.store_policy.seed_bytes(), 67108864);
+    assert_eq!(fx.store_policy.seed_retention(), None);
+    assert_eq!(fx.store_policy.vod_disk_reserve(), 1048576);
+    assert!(
+        ttl.has_changed().unwrap(),
+        "the reaper must see the TTL change"
+    );
+    assert_eq!(*ttl.borrow_and_update(), Duration::ZERO);
+    let read = get_json(fx.app(), "/properties/peer.inbound.max_unchoked?meta=true").await;
+    assert_eq!(read["value"], 2, "{read}");
+    assert_eq!(read["meta"]["applies"], "now", "{read}");
+
+    // Unsetting restores the startup values in the running engine.
+    let (status, body) = patch(
+        fx.app(),
+        json!({"unset": [
+            "peer.inbound.max_connections",
+            "peer.inbound.max_per_stream",
+            "peer.inbound.max_unchoked",
+            "store.seed.max_bytes",
+            "store.seed.retention_secs",
+            "store.seed.ttl_secs",
+            "store.vod_disk_reserve_bytes",
+            "stream.hls.history.total_bytes",
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        fx.seeds.inbound_policy(),
+        ace_swarm::listen::InboundPolicy::default()
+    );
+    assert_eq!(fx.store_policy.seed_bytes(), 134_217_728);
+    assert_eq!(
+        fx.store_policy.seed_retention(),
+        Some(Duration::from_secs(45))
+    );
+    assert_eq!(*ttl.borrow_and_update(), Duration::from_secs(300));
 }

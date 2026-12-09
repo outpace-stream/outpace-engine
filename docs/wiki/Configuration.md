@@ -21,8 +21,10 @@ start.
   daemon after changing them. With Docker Compose, recreate the container
   (`docker compose up -d --wait`); a plain `docker compose restart` keeps the old environment.
   (edge) `PATCH /properties` changes a few settings while the daemon runs (the `Host` check,
-  media CORS, the compat, search, cast and metrics routes, managed HLS origins and
-  `OUTPACE_MAX_SESSIONS`) and keeps every other change until the next start. The
+  media CORS, the compat, search, cast and metrics routes, managed HLS origins,
+  `OUTPACE_MAX_SESSIONS`, the inbound peer limits, the seed store bounds and reaper, the
+  shared timeshift budget and the VOD disk reserve) and keeps every other change until the
+  next start. The
   [Property Reference](Property-Reference) marks each property `now` or `restart`.
   `POST /properties/save` writes those changes to the config file, so they apply after a
   restart too, unless an environment variable or `--set` still sets them: those win over the
@@ -71,8 +73,9 @@ These settings decide what the daemon exposes to the network. Change them delibe
 > **Warning:** the HTTP API has no authentication, and (edge) anyone who can reach it can
 > change settings with `PATCH /properties`. In this version that can turn off the `Host`
 > check, change media CORS, the session cap, the direct TS startup timeout, which compat,
-> search, cast and metrics routes are served and whether the origin-HLS relay accepts new
-> requests (the full list is under
+> search, cast and metrics routes are served, whether the origin-HLS relay accepts new
+> requests, the inbound peer limits, and the memory and disk bounds of the seed store,
+> timeshift history and VOD downloads (the full list is under
 > [What takes effect at once](Properties#what-takes-effect-at-once)), and probe whether local
 > files exist. Changes to any other property are stored but not applied, until the caller saves
 > them with `POST /properties/save`: the next start then applies them, which can mean running
