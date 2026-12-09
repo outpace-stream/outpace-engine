@@ -267,6 +267,54 @@ async fn store_is_bounded_by_entry_count_on_disk_and_in_memory() {
     );
 }
 
+/// `discovery.descriptor_fallback_entries` is live (#794): a resize bounds the next write,
+/// `0` disables the store without touching the disk, and a later resize enables it again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_resize_applies_to_the_next_write_and_zero_disables() {
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 0);
+    assert!(!store.is_enabled());
+    store.record(KEY, &info(7));
+    store.settled().await;
+    assert!(!dir.exists(), "a store disabled at start touches no disk");
+
+    store.set_capacity(3);
+    assert!(store.is_enabled());
+    for marker in 1..=3u8 {
+        store.record([marker; 20], &info(marker));
+    }
+    store.settled().await;
+    assert_eq!(store.len_for_test(), 3);
+
+    // A smaller bound prunes at the next write, keeping the most recent entries.
+    store.set_capacity(1);
+    assert_eq!(store.len_for_test(), 3, "nothing is pruned before a write");
+    store.record([4; 20], &info(4));
+    store.settled().await;
+    assert_eq!(store.len_for_test(), 1);
+    assert_eq!(store.lookup([4; 20]).await.unwrap().0, info(4));
+    let bytes = std::fs::read(dir.join(FILE)).unwrap();
+    assert_eq!(parse(&bytes, unix_now()).unwrap().len(), 1);
+
+    // Disabled: nothing is served or written, and the held entry waits for a resize.
+    store.set_capacity(0);
+    assert!(!store.is_enabled());
+    assert!(store.lookup([4; 20]).await.is_none());
+    store.note_catalog_outage(store.outage_epoch());
+    assert_eq!(store.catalog_outage(), Remembered::No);
+    store.set_capacity(MAX_ENTRIES + 1);
+    assert!(store.is_enabled());
+    assert_eq!(store.lookup([4; 20]).await.unwrap().0, info(4));
+
+    // A fresh result while disabled evicts the held one: it can never be served later.
+    store.set_capacity(0);
+    store.record([4; 20], &info(5));
+    store.set_capacity(1);
+    assert!(store.lookup([4; 20]).await.is_none());
+    store.settled().await;
+}
+
 #[tokio::test]
 async fn unrestorable_descriptors_are_never_stored() {
     let dir = temp_dir();
@@ -800,7 +848,7 @@ fn record_transport_measurement() {
         for run in 0..RUNS {
             let store = DescriptorFallback(Some(Arc::new(Inner {
                 path: PathBuf::from("/nonexistent/outpace-measure"),
-                capacity: 8,
+                capacity: AtomicUsize::new(8),
                 state: Mutex::default(),
                 io: Mutex::new(Io::Unavailable(Instant::now())),
                 outage: DownMemory::default(),

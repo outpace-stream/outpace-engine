@@ -16,6 +16,9 @@ struct Fixture {
     guards: GuardsRx,
     manager: Arc<crate::manager::StreamManager>,
     sessions: Arc<crate::http::AceSessionStore>,
+    broadcasts: Arc<crate::broadcast::BroadcastRegistry>,
+    resolvers: crate::resolvers::SharedResolvers,
+    fallback: crate::ace_provider::descriptor_fallback::DescriptorFallback,
     _dir: TestDir,
 }
 
@@ -49,6 +52,16 @@ fn fixture_layers(
     let (guards_tx, guards) = watch::channel(Arc::new(HttpGuards::from_config(&config)));
     let manager = crate::manager::StreamManager::new(crate::provider::ProviderRegistry::new());
     let sessions = Arc::new(crate::http::AceSessionStore::default());
+    let broadcasts =
+        crate::broadcast::BroadcastRegistry::new_with_options(config.broadcast_options.clone())
+            .expect("valid test profiles");
+    let resolvers = crate::resolvers::SharedResolvers::new(Arc::new(
+        crate::resolvers::Resolvers::new(&config.resolvers),
+    ));
+    let fallback = crate::ace_provider::descriptor_fallback::DescriptorFallback::new(
+        &config.descriptor_fallback_dir(),
+        config.descriptor_fallback_entries,
+    );
     let store = PropertyStore::new(
         layers,
         config,
@@ -57,6 +70,9 @@ fn fixture_layers(
             guards: Some(guards_tx),
             manager: Some(manager.clone()),
             ace_sessions: Some(sessions.clone()),
+            broadcasts: Some(broadcasts.clone()),
+            resolvers: Some(resolvers.clone()),
+            descriptor_fallback: Some(fallback.clone()),
             ..Targets::default()
         },
     );
@@ -65,6 +81,9 @@ fn fixture_layers(
         guards,
         manager,
         sessions,
+        broadcasts,
+        resolvers,
+        fallback,
         _dir: dir,
     }
 }
@@ -153,6 +172,9 @@ fn applies_reports_now_for_exactly_the_wired_properties() {
     }
 }
 
+/// A synthetic ed25519 public key (the basepoint), valid as a trusted attester.
+const ATTESTER: &str = "5866666666666666666666666666666666666666666666666666666666666666";
+
 #[test]
 fn wired_properties_are_live_and_applied() {
     let dir = TestDir::new("props-wired");
@@ -180,6 +202,23 @@ fn wired_properties_are_live_and_applied() {
         (&super::super::STREAM_ORIGIN_HLS_AS_TS, "1"),
         (&super::super::CAST_ENABLED, "1"),
         (&super::super::DIAGNOSTICS_METRICS_ENABLED, "1"),
+        (&super::super::DIAGNOSTICS_SEED_DEBUG, ""),
+        (&super::super::DISCOVERY_TRACKER_ALLOW_NON_GLOBAL, "1"),
+        (&super::super::DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL, "1"),
+        (&super::super::DISCOVERY_CATALOG_HOSTS, "192.0.2.10"),
+        (&super::super::DISCOVERY_DESCRIPTOR_FALLBACK_ENTRIES, "8"),
+        (
+            &super::super::DISCOVERY_RESOLVERS,
+            "https://resolver.example.net",
+        ),
+        (&super::super::DISCOVERY_RESOLVER_ATTESTERS, ATTESTER),
+        (&super::super::BROADCAST_SOURCES_ALLOW_NON_GLOBAL, "1"),
+        (
+            &super::super::BROADCAST_OPTIONS,
+            r#"{"my-channel":{"title":"My Channel"}}"#,
+        ),
+        (&super::super::BROADCAST_CATALOG_REGISTER, "1"),
+        (&super::super::BROADCAST_KEY_NAMES, "1"),
     ];
     assert_eq!(values.len(), WIRED.len());
     let mut raw: Vec<Option<OsString>> = vec![None; PROPS.len()];
@@ -202,6 +241,98 @@ fn wired_properties_are_live_and_applied() {
         );
         assert_eq!((prop.get)(&effective), (prop.get)(&next), "{}", prop.path);
     }
+}
+
+/// Step 7 (#794): the discovery and broadcast policy and `diagnostics.seed_debug` apply when
+/// the write returns, each reaching the part of the engine that uses it.
+#[tokio::test]
+async fn discovery_and_broadcast_policy_apply_at_once() {
+    let fx = fixture(&[]);
+    assert!(fx.fallback.is_enabled());
+    assert_eq!(fx.resolvers.current().iter().count(), 0);
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {
+            "discovery.tracker_allow_non_global": true,
+            "discovery.transport_allow_non_global": true,
+            "discovery.catalog_hosts": ["192.0.2.10"],
+            "discovery.descriptor_fallback_entries": 0,
+            "discovery.resolvers": ["https://resolver.example.net"],
+            "broadcast.sources_allow_non_global": true,
+            "broadcast.options": {"my-channel": {"title": "My Channel"}},
+            "broadcast.catalog_register": true,
+            "diagnostics.seed_debug": true,
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert_eq!(body["applied"].as_array().unwrap().len(), 9, "{body}");
+
+    let effective = fx.store.effective();
+    assert!(effective.tracker_allow_non_global && effective.transport_allow_non_global);
+    assert!(effective.seed_debug);
+    assert!(!effective.catalog_hosts.is_built_in());
+    assert_eq!(fx.resolvers.current().iter().count(), 1);
+    assert!(
+        !fx.fallback.is_enabled(),
+        "0 disables the descriptor fallback"
+    );
+    assert!(fx.broadcasts.source_policy().allow_non_global);
+    assert!(fx.broadcasts.catalog_registration());
+    assert!(fx.broadcasts.profiles().contains_key("my-channel"));
+    for path in [
+        "discovery.tracker_allow_non_global",
+        "diagnostics.seed_debug",
+        "broadcast.catalog_register",
+    ] {
+        let read = get_json(fx.app(), &format!("/properties/{path}")).await;
+        assert_eq!(read["value"], true, "{path}: {read}");
+        assert_eq!(read["source"], "api", "{path}: {read}");
+    }
+
+    // A write that leaves the resolvers alone keeps them, with their caches and down-memory.
+    let resolvers = fx.resolvers.current();
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {
+            "engine.max_sessions": 3,
+            "discovery.descriptor_fallback_entries": 2,
+            "discovery.resolver_attesters": [ATTESTER],
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert!(fx.fallback.is_enabled(), "a resize enables it again");
+    let replaced = fx.resolvers.current();
+    assert!(
+        !Arc::ptr_eq(&resolvers, &replaced),
+        "attesters rebuild them"
+    );
+    assert_eq!(replaced.attesters().len(), 1);
+    let (status, _) = patch(fx.app(), json!({"set": {"engine.max_sessions": 4}})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(Arc::ptr_eq(&replaced, &fx.resolvers.current()));
+
+    // Unsetting returns each to its default.
+    let (status, body) = patch(
+        fx.app(),
+        json!({"unset": [
+            "discovery.resolvers",
+            "discovery.resolver_attesters",
+            "broadcast.sources_allow_non_global",
+            "broadcast.options",
+            "broadcast.catalog_register",
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert_eq!(fx.resolvers.current().iter().count(), 0);
+    assert!(!fx.broadcasts.source_policy().allow_non_global);
+    assert!(!fx.broadcasts.catalog_registration());
+    assert!(fx.broadcasts.profiles().is_empty());
 }
 
 #[tokio::test]

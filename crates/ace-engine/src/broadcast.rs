@@ -621,7 +621,9 @@ impl BroadcastEntry {
 
 /// Registry map locks only locate controllers; joins and all filesystem work are per entry.
 pub struct BroadcastRegistry {
-    options: BTreeMap<String, BroadcastOptions>,
+    /// Origination profiles by name (`broadcast.options`), read at identity admission. Live:
+    /// replaced as a whole; minted identities keep the profile they were admitted with.
+    options: StdMutex<Arc<BTreeMap<String, BroadcastOptions>>>,
     by_name: Arc<StdMutex<BTreeMap<String, Arc<BroadcastEntry>>>>,
     closed: Arc<AtomicBool>,
     service_cancel: watch::Sender<bool>,
@@ -788,7 +790,7 @@ impl BroadcastRegistry {
         options: BTreeMap<String, BroadcastOptions>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            options,
+            options: StdMutex::new(Arc::new(options)),
             by_name: Arc::new(StdMutex::new(BTreeMap::new())),
             closed: Arc::new(AtomicBool::new(false)),
             service_cancel: watch::channel(false).0,
@@ -1014,7 +1016,7 @@ impl BroadcastRegistry {
         let key_labels = reserved.then(|| (Arc::clone(&self.key_labels), name.to_owned()));
         let state = entry.state.clone();
         let name = name.to_owned();
-        let mut options = self.options.get(&name).cloned().unwrap_or_default();
+        let mut options = self.options().get(&name).cloned().unwrap_or_default();
         if options.register && !self.catalog_allowed.load(Ordering::SeqCst) {
             // A private-era descriptor must never publish later without a fresh opt-in.
             options.register = false;
@@ -1207,6 +1209,29 @@ impl BroadcastRegistry {
         ))
     }
 
+    /// The origination profiles new identity admissions use.
+    fn options(&self) -> Arc<BTreeMap<String, BroadcastOptions>> {
+        self.options.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn profiles(&self) -> Arc<BTreeMap<String, BroadcastOptions>> {
+        self.options()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_registration(&self) -> bool {
+        self.catalog_registration.load(Ordering::SeqCst)
+    }
+
+    /// Use `options` (validated) for every identity admitted afterwards
+    /// (`broadcast.options`). A minted identity keeps the profile it was admitted with.
+    pub(crate) fn set_options(&self, options: BTreeMap<String, BroadcastOptions>) {
+        *self.options.lock().unwrap() = Arc::new(options);
+    }
+
+    /// The destination policy for source attachments and reconnects that start afterwards
+    /// (`broadcast.sources_allow_non_global`).
     pub(crate) fn set_source_policy(&self, policy: FetchPolicy) {
         *self.source_policy.lock().unwrap() = policy;
     }
@@ -1214,9 +1239,40 @@ impl BroadcastRegistry {
         *self.source_policy.lock().unwrap()
     }
 
-    /// Enable or disable catalog registration for broadcasts that start announcing afterwards.
+    /// Enable or disable catalog registration (`broadcast.catalog_register`). Enabling it
+    /// also starts registering every announcing broadcast not registered yet; disabling it
+    /// stops none that already started, and a broadcast's own saved intent still applies.
     pub(crate) fn set_catalog_registration(&self, enabled: bool) {
-        self.catalog_registration.store(enabled, Ordering::SeqCst);
+        let was = self.catalog_registration.swap(enabled, Ordering::SeqCst);
+        if enabled && !was {
+            self.register_announcing();
+        }
+    }
+
+    /// Start registering every announcing broadcast that is not registered yet.
+    fn register_announcing(&self) {
+        if !self.catalog_allowed.load(Ordering::SeqCst) {
+            return;
+        }
+        let entries: Vec<(String, Arc<BroadcastEntry>)> = self
+            .by_name
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect();
+        for (name, entry) in entries {
+            let data = entry.state.data.lock().unwrap();
+            if !data.announcing || Self::check_entry(&entry.state, &data).is_err() {
+                continue;
+            }
+            let Some(bc) = data.broadcast.clone() else {
+                continue;
+            };
+            let mut tasks = entry.tasks.lock().unwrap();
+            tasks.retain(|task| !task.is_finished());
+            self.start_registration(&entry, &mut tasks, &name, &bc);
+        }
     }
 
     /// Allow catalog registration at all. Off in private peer mode, which also overrides a
@@ -1712,7 +1768,7 @@ impl BroadcastRegistry {
                             error,
                             BroadcastError::StateInvalid | BroadcastError::PieceIndexExhausted
                         )
-                        || self.options.contains_key(&name)
+                        || self.options().contains_key(&name)
                         || configured_sources.contains(&name)
                     {
                         return Err(error);
@@ -1843,7 +1899,8 @@ impl BroadcastRegistry {
     /// The label `name`'s key name uses (`Some(None)` for no label), or `None` when the
     /// broadcast has no key name. The default label is the broadcast name in lowercase.
     fn key_label(&self, name: &str) -> Option<Option<String>> {
-        let profile = self.options.get(name);
+        let options = self.options();
+        let profile = options.get(name);
         let wanted = self.key_names_all.load(Ordering::SeqCst)
             || profile.is_some_and(|options| options.key_name || options.key_label.is_some());
         if !wanted {
@@ -1869,7 +1926,7 @@ impl BroadcastRegistry {
 
     /// Whether `name`'s profile names its label explicitly (`key_label`).
     fn explicit_key_label(&self, name: &str) -> bool {
-        self.options
+        self.options()
             .get(name)
             .is_some_and(|options| options.key_label.is_some())
     }
@@ -1898,7 +1955,7 @@ impl BroadcastRegistry {
         let slot = label.unwrap_or_default();
         let explicit = self.explicit_key_label(name);
         if !explicit {
-            if let Some((owner, _)) = self.options.iter().find(|(other, options)| {
+            if let Some((owner, _)) = self.options().iter().find(|(other, options)| {
                 other.as_str() != name && options.key_label.as_deref() == Some(slot.as_str())
             }) {
                 return Err(owner.clone());
@@ -2333,6 +2390,16 @@ impl std::fmt::Display for BroadcastStartupError {
 }
 impl std::error::Error for BroadcastStartupError {}
 
+/// Whether any broadcast may have a `key:` name: `OUTPACE_BROADCAST_KEY_NAMES` or a profile
+/// with `key_name` or `key_label`.
+fn key_names_wanted(config: &Config) -> bool {
+    config.broadcast_key_names
+        || config
+            .broadcast_options
+            .values()
+            .any(|options| options.key_name || options.key_label.is_some())
+}
+
 /// Load the broadcast key and install the `key:` name publisher when any broadcast may have a
 /// key name: `OUTPACE_BROADCAST_KEY_NAMES` or a profile with `key_name` or `key_label`. A key
 /// that cannot be read or created stops startup. Private peer mode uses no DHT, so it
@@ -2341,12 +2408,7 @@ pub(crate) fn configure_key_names(
     registry: &BroadcastRegistry,
     config: &Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let wanted = config.broadcast_key_names
-        || config
-            .broadcast_options
-            .values()
-            .any(|options| options.key_name || options.key_label.is_some());
-    if !wanted {
+    if !key_names_wanted(config) {
         return Ok(());
     }
     check_key_labels(&config.broadcast_options, config.broadcast_key_names)?;
@@ -2354,6 +2416,34 @@ pub(crate) fn configure_key_names(
         crate::alog!("[keyname] key names need the DHT, which private peer mode does not use: not publishing any");
         return Ok(());
     }
+    let publisher = load_key_publisher(config)?;
+    registry.set_key_publisher(Some(Arc::new(publisher)), config.broadcast_key_names);
+    Ok(())
+}
+
+/// Apply `broadcast.key_names` and the profiles' key-name opt-ins of a running engine to the
+/// identities admitted afterwards. The broadcast key is loaded the first time any broadcast
+/// may have a key name, and kept once loaded; names already published stay published. A key
+/// that cannot be loaded is logged, and broadcasts then get no key name until it can be.
+pub(crate) fn update_key_names(registry: &BroadcastRegistry, config: &Config) {
+    let installed = registry.key_publisher.lock().unwrap().is_some();
+    if !installed && key_names_wanted(config) && !config.peer_policy.is_private() {
+        match load_key_publisher(config) {
+            Ok(publisher) => {
+                registry.set_key_publisher(Some(Arc::new(publisher)), config.broadcast_key_names);
+                return;
+            }
+            Err(error) => crate::alog!("[keyname] key names stay off: {error}"),
+        }
+    }
+    registry
+        .key_names_all
+        .store(config.broadcast_key_names, Ordering::SeqCst);
+}
+
+/// The `key:` name publisher over the broadcast key under `config`'s data directory, created
+/// there on first use.
+fn load_key_publisher(config: &Config) -> Result<crate::key_names::Publisher, String> {
     let seed = crate::key_names::load_or_create_seed(&config.data_dir).map_err(|error| {
         format!(
             "cannot read or create the broadcast key {}: {error}",
@@ -2376,8 +2466,7 @@ pub(crate) fn configure_key_names(
         "[keyname] broadcast key loaded; key names start with key:{}",
         hex::encode(publisher.public_key())
     );
-    registry.set_key_publisher(Some(Arc::new(publisher)), config.broadcast_key_names);
-    Ok(())
+    Ok(publisher)
 }
 
 /// The effective `key:` labels of the configured profiles must not collide: an explicit
@@ -2387,6 +2476,23 @@ pub(crate) fn configure_key_names(
 pub(crate) fn check_key_labels(
     profiles: &BTreeMap<String, BroadcastOptions>,
     all: bool,
+) -> Result<(), String> {
+    key_label_check(profiles, all, true)
+}
+
+/// [`check_key_labels`] for a configuration that is only validated (`PATCH /properties`):
+/// the same refusals, without logging the labels a profile loses.
+pub(crate) fn validate_key_labels(config: &Config) -> Result<(), String> {
+    if !key_names_wanted(config) {
+        return Ok(());
+    }
+    key_label_check(&config.broadcast_options, config.broadcast_key_names, false)
+}
+
+fn key_label_check(
+    profiles: &BTreeMap<String, BroadcastOptions>,
+    all: bool,
+    log: bool,
 ) -> Result<(), String> {
     let explicit: BTreeSet<&str> = profiles
         .values()
@@ -2399,9 +2505,11 @@ pub(crate) fn check_key_labels(
         }
         let label = name.to_ascii_lowercase();
         if explicit.contains(label.as_str()) {
-            crate::alog!(
-                "[keyname] {name}: no key name: another profile names its label explicitly"
-            );
+            if log {
+                crate::alog!(
+                    "[keyname] {name}: no key name: another profile names its label explicitly"
+                );
+            }
             continue;
         }
         if let Some(other) = defaults.insert(label, name) {

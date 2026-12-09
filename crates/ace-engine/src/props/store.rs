@@ -9,9 +9,12 @@
 //! is not installed, and a property reaches the engine only through the targets this store
 //! publishes to.
 //!
-//! In this step the published properties are the `http_guards` scope (Host guard, media CORS,
+//! The published properties ([`WIRED`]) are the `http_guards` scope (Host guard, media CORS,
 //! the compat, search, cast and metrics route gates, `compat.ts_startup_timeout_ms` and the
-//! origin-HLS switches) and `engine.max_sessions` ([`WIRED`]). Every other change is stored
+//! origin-HLS switches), `engine.max_sessions`, the discovery policy (the non-global opt-ins,
+//! catalog hosts, resolvers and attesters, the descriptor fallback bound), the broadcast
+//! policy (source destinations, profiles, catalog registration, key names) and
+//! `diagnostics.seed_debug`. Every other change is stored
 //! and reported as pending until the next start. Before wired changes are published, the
 //! configuration the engine would then run (its effective values with those changes) is
 //! checked too. If that fails, the wired changes are added one at a time, greedily in
@@ -50,6 +53,17 @@ pub static WIRED: &[&Prop] = &[
     &super::STREAM_ORIGIN_HLS_AS_TS,
     &super::CAST_ENABLED,
     &super::DIAGNOSTICS_METRICS_ENABLED,
+    &super::DIAGNOSTICS_SEED_DEBUG,
+    &super::DISCOVERY_TRACKER_ALLOW_NON_GLOBAL,
+    &super::DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL,
+    &super::DISCOVERY_CATALOG_HOSTS,
+    &super::DISCOVERY_DESCRIPTOR_FALLBACK_ENTRIES,
+    &super::DISCOVERY_RESOLVERS,
+    &super::DISCOVERY_RESOLVER_ATTESTERS,
+    &super::BROADCAST_SOURCES_ALLOW_NON_GLOBAL,
+    &super::BROADCAST_OPTIONS,
+    &super::BROADCAST_CATALOG_REGISTER,
+    &super::BROADCAST_KEY_NAMES,
 ];
 
 fn is_wired(prop: &Prop) -> bool {
@@ -95,6 +109,37 @@ fn apply_wired(effective: &mut Config, next: &Config, prop: &Prop) {
         path if path == STREAM_ORIGIN_HLS_AS_TS.path => effective.hls_as_ts = next.hls_as_ts,
         path if path == CAST_ENABLED.path => effective.enable_cast = next.enable_cast,
         path if path == DIAGNOSTICS_METRICS_ENABLED.path => effective.metrics = next.metrics,
+        path if path == DIAGNOSTICS_SEED_DEBUG.path => effective.seed_debug = next.seed_debug,
+        path if path == DISCOVERY_TRACKER_ALLOW_NON_GLOBAL.path => {
+            effective.tracker_allow_non_global = next.tracker_allow_non_global
+        }
+        path if path == DISCOVERY_TRANSPORT_ALLOW_NON_GLOBAL.path => {
+            effective.transport_allow_non_global = next.transport_allow_non_global
+        }
+        path if path == DISCOVERY_CATALOG_HOSTS.path => {
+            effective.catalog_hosts = next.catalog_hosts.clone()
+        }
+        path if path == DISCOVERY_DESCRIPTOR_FALLBACK_ENTRIES.path => {
+            effective.descriptor_fallback_entries = next.descriptor_fallback_entries
+        }
+        path if path == DISCOVERY_RESOLVERS.path => {
+            effective.resolvers.resolvers = next.resolvers.resolvers.clone()
+        }
+        path if path == DISCOVERY_RESOLVER_ATTESTERS.path => {
+            effective.resolvers.attesters = next.resolvers.attesters.clone()
+        }
+        path if path == BROADCAST_SOURCES_ALLOW_NON_GLOBAL.path => {
+            effective.allow_non_global_broadcast_source = next.allow_non_global_broadcast_source
+        }
+        path if path == BROADCAST_OPTIONS.path => {
+            effective.broadcast_options = next.broadcast_options.clone()
+        }
+        path if path == BROADCAST_CATALOG_REGISTER.path => {
+            effective.broadcast_catalog_register = next.broadcast_catalog_register
+        }
+        path if path == BROADCAST_KEY_NAMES.path => {
+            effective.broadcast_key_names = next.broadcast_key_names
+        }
         path => unreachable!("{path} is not wired"),
     }
 }
@@ -107,11 +152,54 @@ pub struct Targets {
     pub origin_hls: Option<Arc<crate::origin_hls::OriginHls>>,
     pub hls_as_ts: Option<Arc<crate::hls_as_ts::HlsAsTs>>,
     pub ace_sessions: Option<Arc<crate::http::AceSessionStore>>,
+    /// The broadcast registry: source policy, profiles, catalog registration, key names.
+    pub broadcasts: Option<Arc<crate::broadcast::BroadcastRegistry>>,
+    /// The playback provider's resolvers, replaced as a whole when they change.
+    pub resolvers: Option<crate::resolvers::SharedResolvers>,
+    /// The playback provider's descriptor fallback store, resized in place.
+    pub(crate) descriptor_fallback:
+        Option<crate::ace_provider::descriptor_fallback::DescriptorFallback>,
+    /// Publish the process-wide settings ([`crate::runtime::publish_process_policy`]): catalog
+    /// hosts, the tracker and transport opt-ins and detailed seeding logs. Off in tests, which
+    /// share one process.
+    pub process: bool,
 }
 
 impl Targets {
-    /// Make the running engine use `config`'s wired values.
-    fn publish(&self, config: &Config) {
+    /// Make the running engine use `config`'s wired values, moving from `previous`. Work that
+    /// rebuilds state (resolvers, profiles, the key-name publisher) runs only when its values
+    /// changed.
+    fn publish(&self, previous: &Config, config: &Config) {
+        if self.process {
+            crate::runtime::publish_process_policy(previous, config);
+        }
+        if let Some(fallback) = &self.descriptor_fallback {
+            fallback.set_capacity(config.descriptor_fallback_entries);
+        }
+        if let Some(resolvers) = &self.resolvers {
+            if previous.resolvers != config.resolvers {
+                let replacement = crate::resolvers::Resolvers::new(&config.resolvers);
+                replacement.log_configuration();
+                resolvers.replace(Arc::new(replacement));
+            }
+        }
+        if let Some(registry) = &self.broadcasts {
+            registry.set_source_policy(ace_swarm::http_fetch::FetchPolicy {
+                allow_non_global: config.allow_non_global_broadcast_source,
+            });
+            if previous.broadcast_options != config.broadcast_options {
+                registry.set_options(config.broadcast_options.clone());
+            }
+            // A private-mode daemon never publishes descriptors to the public catalog.
+            registry.set_catalog_registration(
+                config.broadcast_catalog_register && !config.peer_policy.is_private(),
+            );
+            if previous.broadcast_key_names != config.broadcast_key_names
+                || previous.broadcast_options != config.broadcast_options
+            {
+                crate::broadcast::update_key_names(registry, config);
+            }
+        }
         if let Some(guards) = &self.guards {
             guards.send_replace(Arc::new(HttpGuards::from_config(config)));
         }
@@ -470,7 +558,7 @@ impl PropertyStore {
                 .unwrap_or_else(|poison| poison.into_inner());
             *state = Arc::new(next);
             if publish {
-                self.targets.publish(&effective);
+                self.targets.publish(&current.effective, &effective);
             }
         }
         log_commit(revision, &changed, &pending, &blocked);

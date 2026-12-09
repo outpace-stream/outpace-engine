@@ -456,7 +456,7 @@ fn dht_relay(client: AceProvider) -> Arc<crate::relay::Relay> {
     let settings = crate::relay::RelaySettings::new("127.0.0.1:0".parse().unwrap())
         .with_token("relay-token-0123456789")
         .unwrap();
-    let resolvers = Arc::clone(&client.resolvers);
+    let resolvers = client.resolvers.current();
     let lookup = super::relay_key_lookup(Arc::new(client));
     let relay = crate::relay::Relay::with_dht(&settings, resolvers, None, lookup, None);
     Arc::new(relay)

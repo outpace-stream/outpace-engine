@@ -305,10 +305,21 @@ objects follow changes that took effect.
 > "What takes effect at once" below. Through them a caller can turn off the DNS-rebinding guard
 > (`http.allowed_hosts` set to `*`, or `http.host_check`), add media CORS origins, lift or lower
 > the session cap, change the direct TS startup timeout, and switch the compat, search, cast
-> and metrics routes and the origin-HLS relay on or off. Every other property, including `http.bind`, the peer, broadcast and
-> discovery settings, `stream.audio.ffmpeg_path`, `engine.data_dir` and `store.cache.dir`, is
-> only stored and reported as pending: nothing applies it now, and a restart discards it unless
-> it was saved.
+> and metrics routes and the origin-HLS relay on or off. They can also change discovery and
+> broadcast policy at once:
+>
+> - let trackers, transport-file fetches and broadcast pull sources reach private, loopback and
+>   link-local addresses (the `*_allow_non_global` properties), which turns the engine into a
+>   client for hosts on its own network;
+> - point content-id lookups at other catalog hosts (`discovery.catalog_hosts`) and resolvers
+>   (`discovery.resolvers`). A resolver's `token-env=` and `token-file=` options make the engine
+>   read an environment variable or a local file and send it to the resolver's URL, and a
+>   `file:///` bundle is read from this host, all from the next lookup on;
+> - register every public broadcast with the AceStream catalog (`broadcast.catalog_register`).
+>
+> Every other property, including `http.bind`, the peer settings, `broadcast.sources`,
+> `stream.audio.ffmpeg_path`, `engine.data_dir` and `store.cache.dir`, is only stored and
+> reported as pending: nothing applies it now, and a restart discards it unless it was saved.
 >
 > **Saving makes every change reach the engine at the next start.** `POST /properties/save`
 > writes changes to the config file ([below](#saving-to-the-config-file)), so after a restart a
@@ -380,6 +391,16 @@ embedder's private running configuration). They are the ones with `"applies": "n
 | `cast.enabled` | The `/cast/*` routes. Off, they answer `404`, except `POST /cast/targets/{target}/stop`, so a cast that is already playing can still be stopped. |
 | `diagnostics.metrics.enabled` | `GET /metrics` and request counting. Counts start again from where they stopped. |
 | `stream.origin_hls.managed`, `stream.origin_hls.as_ts` | New origin resolutions and requests. Playback already started keeps going. |
+| `discovery.tracker_allow_non_global` | The next announce or lookup that resolves a tracker list. |
+| `discovery.transport_allow_non_global` | The next transport-file fetch. |
+| `discovery.catalog_hosts` | The next catalog lookup. A lookup already running keeps the hosts it started with. Never contacted in private peer mode. |
+| `discovery.descriptor_fallback_entries` | The saved-descriptor store. A lower bound prunes the oldest entries at the next write; `0` turns the store off (nothing is served or written, and what it holds waits for a later resize); raising it from `0` turns it back on. |
+| `discovery.resolvers`, `discovery.resolver_attesters` | The next lookup during playback. The resolvers are rebuilt, so their caches and down-memory start empty; a lookup already running keeps the old ones. The [resolver relay](Resolvers) keeps the resolvers it started with until the next start. |
+| `broadcast.sources_allow_non_global` | Source attachments and reconnects that start afterwards. A source already connected is not dropped. |
+| `broadcast.options` | Identities admitted afterwards. A broadcast that already has an identity keeps the profile it was minted with. |
+| `broadcast.catalog_register` | Switching it on starts registering every announcing public broadcast that is not registered yet. Switching it off stops no registration already started, and a broadcast's own saved request still applies. Never in private peer mode. |
+| `broadcast.key_names` | Identities admitted afterwards. Turning key names on (here or with a profile's `key_name`) loads or creates the broadcast key the first time; a key name already published stays published. |
+| `diagnostics.seed_debug` | Seeding sessions that start afterwards. |
 
 ### Pending changes
 

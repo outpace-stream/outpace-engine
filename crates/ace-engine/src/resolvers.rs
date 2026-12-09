@@ -480,6 +480,31 @@ impl fmt::Display for Miss {
     }
 }
 
+/// The resolvers playback lookups use, replaced as a whole when `discovery.resolvers` or
+/// `discovery.resolver_attesters` changes. A lookup takes them once as it starts and keeps
+/// them to its end; replacements start with empty caches and down-memory.
+#[derive(Clone, Default)]
+pub struct SharedResolvers(Arc<std::sync::RwLock<Arc<Resolvers>>>);
+
+impl SharedResolvers {
+    pub fn new(resolvers: Arc<Resolvers>) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(resolvers)))
+    }
+
+    /// The resolvers a lookup that starts now uses.
+    pub fn current(&self) -> Arc<Resolvers> {
+        self.0
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// Use `resolvers` for every lookup that starts afterwards.
+    pub fn replace(&self, resolvers: Arc<Resolvers>) {
+        *self.0.write().unwrap_or_else(|poison| poison.into_inner()) = resolvers;
+    }
+}
+
 /// Every configured resolver, and the checker their answers share.
 pub struct Resolvers {
     list: Box<[Resolver]>,

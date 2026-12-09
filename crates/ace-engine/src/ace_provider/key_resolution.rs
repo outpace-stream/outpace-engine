@@ -189,7 +189,8 @@ impl AceProvider {
             ));
         }
         let mut dht = Some(Entry::new(KeySource::Dht(self), Start::Now));
-        let mut listed = self.resolvers.iter();
+        let resolvers = self.resolvers.current();
+        let mut listed = resolvers.iter();
         let mut resolver_index = 0u32;
         let entries: [Option<Entry<KeySource<'_>>>; KEY_SLOTS] = std::array::from_fn(|slot| {
             if slot == 0 {
@@ -205,7 +206,7 @@ impl AceProvider {
             Some(Entry::new(
                 KeySource::Resolver {
                     resolver,
-                    resolvers: &self.resolvers,
+                    resolvers: &resolvers,
                 },
                 start,
             ))
@@ -320,7 +321,8 @@ impl AceProvider {
                 reason: KeyMiss::Dht,
             };
         };
-        let now = self.resolvers.now();
+        let resolvers = self.resolvers.current();
+        let now = resolvers.now();
         let pointer = Pointer {
             // BEP-44 `seq` is non-negative here: the item verified.
             seq: u64::try_from(item.seq).unwrap_or(u64::MAX),
@@ -345,8 +347,7 @@ impl AceProvider {
             }
         };
         // An older pointer than one already accepted: keep using the accepted answer.
-        if self
-            .resolvers
+        if resolvers
             .checker()
             .sequence(name)
             .is_some_and(|held| held > pointer.seq)
@@ -369,13 +370,10 @@ impl AceProvider {
                 hops: 0,
             },
         };
-        let accepted = self.resolvers.checker().accept(
-            name,
-            &set,
-            &TransportRules,
-            now,
-            &SourceTrust::default(),
-        );
+        let accepted =
+            resolvers
+                .checker()
+                .accept(name, &set, &TransportRules, now, &SourceTrust::default());
         match accepted {
             Ok(accepted) => {
                 let set = Arc::new(set);
@@ -409,6 +407,7 @@ impl AceProvider {
     fn held_key_answer(&self, name: &Name, now: u64) -> Option<KeyAnswer> {
         let (set, age) = self.key_names.held(name)?;
         self.resolvers
+            .current()
             .checker()
             .accept(name, &set, &TransportRules, now, &SourceTrust::default())
             .ok()?;
@@ -451,14 +450,15 @@ impl AceProvider {
         // (outpace broadcasts do), whose bytes are SHA-1 bound to the locator.
         type Fetch<'f> =
             std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send + 'f>>;
-        let mut fetches: futures::stream::FuturesUnordered<Fetch<'_>> = self
-            .resolvers
+        let resolvers = self.resolvers.current();
+        let resolvers = &*resolvers;
+        let mut fetches: futures::stream::FuturesUnordered<Fetch<'_>> = resolvers
             .iter()
             .filter(|resolver| from == ContentFrom::Everywhere && resolver.serves_content_hashes())
             .map(|resolver| -> Fetch<'_> {
                 let name = hash.name();
                 Box::pin(async move {
-                    match resolver.resolve(&self.resolvers, &name).await {
+                    match resolver.resolve(resolvers, &name).await {
                         Outcome::Found(answer) => Some(answer.payload),
                         _ => None,
                     }

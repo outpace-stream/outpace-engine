@@ -245,7 +245,9 @@ struct Tasks {
 
 struct Inner {
     path: PathBuf,
-    capacity: usize,
+    /// At most this many descriptors; `0` disables the store until it is resized
+    /// (`discovery.descriptor_fallback_entries` is live).
+    capacity: AtomicUsize,
     state: Mutex<State>,
     io: Mutex<Io>,
     /// Whether the catalog is down for every id (#611). Only a store has something to serve
@@ -254,20 +256,22 @@ struct Inner {
     tasks: Arc<Tasks>,
 }
 
-/// Bounded on-disk store of last-known-good live descriptors. `Default` is disabled.
+/// Bounded on-disk store of last-known-good live descriptors. `Default` is disabled for good;
+/// a store with a directory can be resized, and is disabled while its capacity is zero.
 #[derive(Clone, Default)]
 pub(crate) struct DescriptorFallback(Option<Arc<Inner>>);
 
 impl DescriptorFallback {
     /// A store under `dir` holding at most `capacity` (clamped to [`MAX_ENTRIES`]) descriptors.
-    /// An empty `dir` or a zero `capacity` disables it.
+    /// An empty `dir` disables it for good; a zero `capacity` disables it until
+    /// [`Self::set_capacity`] gives it one. A disabled store touches no file.
     pub(crate) fn new(dir: &Path, capacity: usize) -> Self {
-        if dir.as_os_str().is_empty() || capacity == 0 {
+        if dir.as_os_str().is_empty() {
             return Self(None);
         }
         Self(Some(Arc::new(Inner {
             path: dir.to_owned(),
-            capacity: capacity.min(MAX_ENTRIES),
+            capacity: AtomicUsize::new(capacity.min(MAX_ENTRIES)),
             state: Mutex::default(),
             io: Mutex::new(Io::Unopened),
             outage: DownMemory::default(),
@@ -275,15 +279,44 @@ impl DescriptorFallback {
         })))
     }
 
+    /// The store while its capacity is above zero.
+    fn active(&self) -> Option<&Arc<Inner>> {
+        self.0
+            .as_ref()
+            .filter(|inner| inner.capacity.load(Ordering::Relaxed) > 0)
+    }
+
     #[cfg(test)]
     pub(crate) fn is_enabled(&self) -> bool {
-        self.0.is_some()
+        self.active().is_some()
+    }
+
+    /// Hold at most `capacity` (clamped to [`MAX_ENTRIES`]) descriptors from now on. The next
+    /// write keeps only the most recent ones; `0` disables the store, which then serves
+    /// nothing and writes nothing, and keeps what it holds for a later resize. A store without
+    /// a directory (private mode, or none configured) stays disabled.
+    pub(crate) fn set_capacity(&self, capacity: usize) {
+        let Some(inner) = &self.0 else { return };
+        let capacity = capacity.min(MAX_ENTRIES);
+        let before = inner.capacity.swap(capacity, Ordering::Relaxed);
+        if before == capacity {
+            return;
+        }
+        if capacity == 0 {
+            crate::alog!("[resolve] descriptor fallback disabled");
+        } else {
+            crate::alog!("[resolve] descriptor fallback keeps at most {capacity} descriptors");
+        }
     }
 
     /// Remember a fresh catalog descriptor, replacing any stored one. Descriptors that could not
     /// be restored exactly (not public, invalid geometry, oversized) are not stored.
     pub(crate) fn record(&self, key: [u8; 20], info: &StreamInfo) {
-        let Some(inner) = &self.0 else { return };
+        let Some(inner) = self.active() else {
+            // Disabled: a descriptor held for a later resize must not outlive a fresher one.
+            self.forget(key);
+            return;
+        };
         let time = unix_now();
         let stored = Stored {
             at: time,
@@ -327,14 +360,16 @@ impl DescriptorFallback {
                 }
             }
             state.entries.insert(key, stored);
-            trim(&mut state.entries, inner.capacity);
+            trim(&mut state.entries, inner.capacity.load(Ordering::Relaxed));
         }
         inner.schedule_write();
     }
 
-    /// Drop a stored descriptor after a definitive catalog answer. Runs in the background.
+    /// Drop a stored descriptor after a definitive catalog answer. Runs in the background. A
+    /// disabled store drops it in memory only; its next write, once resized, persists that.
     pub(crate) fn forget(&self, key: [u8; 20]) {
         let Some(inner) = &self.0 else { return };
+        let active = inner.capacity.load(Ordering::Relaxed) > 0;
         let (changed, retry) = {
             let mut state = inner.state.lock().unwrap();
             let removed = state.entries.remove(&key).is_some();
@@ -351,7 +386,12 @@ impl DescriptorFallback {
             // Already evicted in memory, but a blocked or failed write may still owe the disk.
             (changed, !changed && state.write_retry_due())
         };
-        if changed {
+        if !active {
+            if changed {
+                let mut state = inner.state.lock().unwrap();
+                state.revision = state.revision.wrapping_add(1);
+            }
+        } else if changed {
             inner.schedule_write();
         } else if retry {
             inner.start_writer();
@@ -360,7 +400,7 @@ impl DescriptorFallback {
 
     /// The stored descriptor for `key` and its age, loading the file on first use.
     pub(crate) async fn lookup(&self, key: [u8; 20]) -> Option<(StreamInfo, Duration)> {
-        let inner = self.0.as_ref()?;
+        let inner = self.active()?;
         // Load on first use, and retry a store that could not be opened (another process held
         // its lock) once the backoff allows: an outage is exactly when the saved rows matter.
         let load = {
@@ -402,19 +442,18 @@ impl DescriptorFallback {
     /// Whether the catalog is remembered as down; see [`DownMemory::remembered`].
     #[cfg(test)]
     pub(crate) fn catalog_outage(&self) -> Remembered {
-        self.0
-            .as_ref()
+        self.active()
             .map_or(Remembered::No, |inner| inner.outage.remembered())
     }
 
     /// Taken when a catalog lookup starts, for [`Self::note_catalog_outage`].
     pub(crate) fn outage_epoch(&self) -> Option<Epoch> {
-        self.0.as_ref().map(|inner| inner.outage.epoch())
+        self.active().map(|inner| inner.outage.epoch())
     }
 
     /// A lookup that started at `epoch` found every catalog host unavailable.
     pub(crate) fn note_catalog_outage(&self, epoch: Option<Epoch>) {
-        let (Some(inner), Some(epoch)) = (&self.0, epoch) else {
+        let (Some(inner), Some(epoch)) = (self.active(), epoch) else {
             return;
         };
         if inner.outage.note(epoch) {
@@ -427,7 +466,7 @@ impl DescriptorFallback {
 
     /// The catalog answered a lookup, whatever the answer.
     pub(crate) fn note_catalog_answer(&self) {
-        let Some(inner) = &self.0 else { return };
+        let Some(inner) = self.active() else { return };
         if inner.outage.clear() {
             crate::alog!("[resolve] catalog reachable again");
         }
@@ -436,7 +475,7 @@ impl DescriptorFallback {
     /// Run `task` on the runtime as one of the store's tasks, so [`Self::settled`] waits for
     /// it.
     pub(crate) fn spawn_task(&self, task: futures::future::BoxFuture<'static, ()>) {
-        let Some(inner) = &self.0 else { return };
+        let Some(inner) = self.active() else { return };
         /// Ends the task's registration even if the runtime drops it unfinished.
         struct Registered(Arc<Tasks>);
         impl Drop for Registered {
@@ -455,7 +494,7 @@ impl DescriptorFallback {
 
     /// The catalog's down-memory, kept only by an enabled store.
     pub(crate) fn down_memory(&self) -> Option<&DownMemory> {
-        self.0.as_ref().map(|inner| &inner.outage)
+        self.active().map(|inner| &inner.outage)
     }
 
     #[cfg(test)]
@@ -650,7 +689,7 @@ impl Inner {
             }
             state.disk_merged = true;
         }
-        trim(&mut state.entries, self.capacity);
+        trim(&mut state.entries, self.capacity.load(Ordering::Relaxed));
         state.loaded = true;
     }
 
