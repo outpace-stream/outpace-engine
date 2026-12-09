@@ -295,10 +295,19 @@ fn descriptors(mut bytes: &[u8]) -> Option<DescriptorCodecs> {
                 }
                 _ => None,
             },
-            // DVB AAC (0x7c) and extension descriptors (0x7f, including AC-4 and
-            // DTS-HD/UHD) name audio this selector does not decode.
-            0x7c | 0x7f => {
+            // DVB AAC (EN 300 468 tag 0x7c). The tag itself names AAC.
+            0x7c => {
                 unrecognized_audio = true;
+                None
+            }
+            // Extension descriptor (tag 0x7f). The first selector byte is the
+            // extension identifier (EN 300 468 table 109). Only identifiers that
+            // name an audio codec count. 0x20 is TTML subtitles (EN 303 560),
+            // and other extensions are private data.
+            0x7f => {
+                if matches!(body.first().copied(), Some(0x0e | 0x0f | 0x15 | 0x21)) {
+                    unrecognized_audio = true;
+                }
                 None
             }
             0x05 | 0x6a | 0x7a | 0x7b => {
@@ -342,6 +351,9 @@ fn audio_codec(ty: u8, desc: &[u8]) -> Option<DescriptorCodecs> {
     private.invalid_for_normalization |= private
         .first
         .is_some_and(|signal| explicit.is_some_and(|codec| signal != codec));
+    // Opus, AC-4, and DTS-HD registrations do not set `first`, so the comparison
+    // above cannot see them contradict a stream type that already names its codec.
+    private.invalid_for_normalization |= explicit.is_some() && private.unrecognized_audio;
     private.first = explicit;
     Some(private)
 }
@@ -1364,11 +1376,28 @@ mod tests {
     }
 
     #[test]
+    fn normalization_policy_treats_non_audio_extension_descriptors_as_private_data() {
+        // EN 303 560 TTML subtitles are descriptor 0x7f, extension 0x20.
+        // EN 300 468 URI linkage is extension 0x13. Neither names an audio codec.
+        for desc in [&[0x7f, 1, 0x20][..], &[0x7f, 1, 0x13][..]] {
+            let LayoutDecision::Supported(layout) =
+                normalization_policy_layout(&[(0x1b, 257, &[]), (0x06, 258, desc)])
+            else {
+                panic!("{desc:?} is not an audio codec");
+            };
+            assert!(layout.audio.is_none(), "{desc:?}");
+        }
+    }
+
+    #[test]
     fn normalization_policy_rejects_unrecognized_private_audio_when_it_is_the_only_track() {
         let cases: &[(&str, &[u8])] = &[
             ("DVB AAC", &[0x7c, 2, 0x40, 0x15]),
             ("Opus registration", &[0x05, 4, b'O', b'p', b'u', b's']),
-            ("extension audio", &[0x7f, 2, 0x15, 0x00]),
+            ("DTS-HD", &[0x7f, 1, 0x0e]),
+            ("DTS Neural", &[0x7f, 1, 0x0f]),
+            ("AC-4", &[0x7f, 2, 0x15, 0x00]),
+            ("DTS-UHD", &[0x7f, 1, 0x21]),
         ];
         for (label, desc) in cases {
             assert_eq!(
@@ -1651,6 +1680,7 @@ mod tests {
         let eac3 = [0x7a, 1, 0];
         let dts = [0x7b, 5, 0, 0, 0, 0, 0];
         let eac3_registration = [0x05, 4, b'E', b'A', b'C', b'3'];
+        let opus = [0x05, 4, b'O', b'p', b'u', b's'];
         let cases: &[RejectionCase<'_>] = &[
             (
                 "AC3 type, E-AC3 descriptor",
@@ -1676,6 +1706,10 @@ mod tests {
                 "LATM-AAC type, E-AC-3 descriptor",
                 &[(0x1b, 257, &[]), (0x11, 258, &eac3)],
             ),
+            (
+                "LATM-AAC type, Opus registration",
+                &[(0x1b, 257, &[]), (0x11, 258, &opus)],
+            ),
         ];
         for (label, entries) in cases {
             assert_eq!(
@@ -1692,6 +1726,18 @@ mod tests {
             panic!("agreeing E-AC3 signal beside AAC should be supported");
         };
         assert_eq!(layout.audio.map(|a| a.pid), Some(259));
+        let LayoutDecision::Supported(layout) =
+            normalization_policy_layout(&[(0x1b, 257, &[]), (0x11, 258, &[])])
+        else {
+            panic!("LATM without a contradicting registration should be supported");
+        };
+        assert_eq!(
+            layout.audio,
+            Some(SelectedAudio {
+                pid: 258,
+                codec: AudioCodec::LatmAac
+            })
+        );
     }
 
     #[test]
