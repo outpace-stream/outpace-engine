@@ -7,6 +7,7 @@ pub(crate) struct ResumeCursor {
 }
 
 impl ResumeCursor {
+    #[cfg(test)]
     pub(crate) fn new(next_needed: u64, head: u64) -> Self {
         Self { next_needed, head }
     }
