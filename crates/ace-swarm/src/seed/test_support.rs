@@ -21,6 +21,8 @@ pub(super) struct ServeDuplex {
     pub(super) identity: Identity,
     pub(super) peer_ip: [u8; 4],
     pub(super) coordinator: Option<Arc<ServeCoordinator>>,
+    /// Persisted piece a resumed broadcast advertises while its store is still empty.
+    pub(super) broadcast_start: Option<u64>,
 }
 
 impl ServeDuplex {
@@ -38,6 +40,7 @@ impl ServeDuplex {
             identity: Identity::generate(),
             peer_ip: [127, 0, 0, 1],
             coordinator: None,
+            broadcast_start: None,
         }
     }
 
@@ -52,10 +55,11 @@ impl ServeDuplex {
         let (client, server) = tokio::io::duplex(self.capacity);
         let serve = async move {
             let mut session = PeerSession::new(server);
-            SeederSession::serve(
+            SeederSession::serve_with_start(
                 &mut session,
                 self.store,
                 self.metadata,
+                self.broadcast_start,
                 [0u8; 8],
                 &self.identity,
                 self.peer_ip,

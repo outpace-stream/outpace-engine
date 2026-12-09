@@ -19,6 +19,8 @@ pub use piece_window::{
     PieceCounts, PieceState, PieceWindow, PieceWindowCell, PIECE_WINDOW_MAX, PIECE_WINDOW_TRAIL,
 };
 
+#[cfg(test)]
+pub(crate) use continuity::ResumeCursor;
 pub use observation::{LiveCounters, LiveObserver, LivePosition, RecoveryEvent};
 pub use options::{
     LiveRecoveryOptions, MAX_LIVE_RECOVERY_ACTIVE_UPSTREAMS, MAX_LIVE_RECOVERY_PARALLEL_CONNECT,
