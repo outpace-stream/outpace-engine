@@ -6,11 +6,7 @@ use super::*;
 const PREFETCH: u64 = 20;
 
 fn freshness(next_needed: u64, head: u64) -> Freshness {
-    Freshness {
-        next_needed,
-        head,
-        lag: lag_pieces(PREFETCH),
-    }
+    Freshness { next_needed, head }
 }
 
 fn view(id: u64, max_piece: u64) -> UpstreamView {
@@ -32,34 +28,19 @@ fn choking(view: UpstreamView) -> UpstreamView {
 }
 
 #[test]
-fn the_lag_threshold_is_a_quarter_of_the_cushion_within_bounds() {
-    assert_eq!(lag_pieces(0), 2);
-    assert_eq!(lag_pieces(8), 2);
-    assert_eq!(lag_pieces(20), 5);
-    assert_eq!(lag_pieces(32), 8);
-    assert_eq!(lag_pieces(10_000), 64);
-}
-
-#[test]
 fn the_admission_floor_is_stricter_than_the_eviction_floor_and_never_above_the_head() {
     for head in [0u64, 1, 5, 20, 100, 1000] {
         for behind in [0, 1, 4, 5, 9, 10, 20, 40] {
             let next_needed = (head + 1).saturating_sub(behind);
-            for prefetch in [0, 8, 20, 32, 10_000] {
-                let f = Freshness {
-                    next_needed,
-                    head,
-                    lag: lag_pieces(prefetch),
-                };
-                assert!(
-                    f.admission_floor() >= f.eviction_floor(),
-                    "hysteresis: {f:?}"
-                );
-                assert!(
-                    f.admission_floor() <= head,
-                    "a peer at the head is admitted: {f:?}"
-                );
-            }
+            let f = freshness(next_needed, head);
+            assert!(
+                f.admission_floor() >= f.eviction_floor(),
+                "hysteresis: {f:?}"
+            );
+            assert!(
+                f.admission_floor() <= head,
+                "a peer at the head is admitted: {f:?}"
+            );
         }
     }
     // Cursor far behind the head: the cursor lead decides.
@@ -156,78 +137,100 @@ fn failed_probe_rounds_stretch_the_pacing_and_a_swap_resets_it() {
     let mut refresh = UpstreamRefresh::starting(base);
     let first = base + MIN_UPSTREAM_TENURE;
     let check = Duration::from_secs(1);
-    assert!(refresh.due(first, check));
-    refresh.start_probe(first, 4);
+    assert!(refresh.due(first, check, false));
+    refresh.start_probe(first, 4, false);
     refresh.probe.as_mut().unwrap().note_window(true);
     refresh.finish_probe(first, ProbeOutcome::Exhausted);
     assert_eq!(refresh.interval(), EVICTION_INTERVAL * 2);
-    assert!(!refresh.due(first + EVICTION_INTERVAL, check));
+    assert!(!refresh.due(first + EVICTION_INTERVAL, check, false));
 
     let second = first + refresh.interval();
-    assert!(refresh.due(second, check));
-    refresh.start_probe(second, 4);
+    assert!(refresh.due(second, check, false));
+    refresh.start_probe(second, 4, false);
     refresh.probe.as_mut().unwrap().note_window(true);
     refresh.finish_probe(second, ProbeOutcome::Exhausted);
     assert_eq!(refresh.interval(), Duration::from_secs(640));
     let third = second + refresh.interval();
     let mut refresh = UpstreamRefresh::resuming(second, refresh.backoff());
-    assert!(!refresh.due(third - check, check));
-    assert!(refresh.due(third, check));
-    refresh.start_probe(third, 4);
+    assert!(!refresh.due(third - check, check, false));
+    assert!(refresh.due(third, check, false));
+    refresh.start_probe(third, 4, false);
     refresh.finish_probe(third, ProbeOutcome::Swapped);
     assert_eq!(refresh.interval(), EVICTION_INTERVAL);
     assert_eq!(refresh.evictions, 1);
-    assert!(!refresh.due(third + check, check));
+    assert!(!refresh.due(third + check, check, false));
 }
 
 #[test]
 fn abandoning_a_partially_sampled_round_keeps_the_lagging_only_streak() {
     let now = Instant::now();
     let mut refresh = UpstreamRefresh::starting(now);
-    refresh.start_probe(now, 4);
+    refresh.start_probe(now, 4, false);
     refresh.probe.as_mut().unwrap().note_window(true);
     refresh.finish_probe(now, ProbeOutcome::Exhausted);
     let next = now + refresh.interval();
-    refresh.start_probe(next, 4);
+    refresh.start_probe(next, 4, false);
     refresh.probe.as_mut().unwrap().note_window(true);
     refresh.finish_probe(next, ProbeOutcome::Abandoned);
     assert_eq!(refresh.interval(), EVICTION_INTERVAL * 4);
     let last = next + refresh.interval();
-    refresh.start_probe(last, 4);
+    refresh.start_probe(last, 4, false);
     refresh.probe.as_mut().unwrap().note_window(true);
     refresh.finish_probe(last, ProbeOutcome::Exhausted);
     assert_eq!(refresh.interval(), Duration::from_secs(640));
 }
 
 #[test]
+fn exhausted_pool_probes_are_paced_independently_of_normal_failures() {
+    let base = Instant::now();
+    let check = Duration::from_secs(1);
+    let mut refresh = UpstreamRefresh::starting(base);
+    refresh.start_probe(base, 4, false);
+    refresh.finish_probe(base, ProbeOutcome::Exhausted);
+    assert!(!refresh.due(base, check, false));
+
+    let now = base + check;
+    assert!(refresh.due(now, check, true));
+    refresh.start_probe(now, 4, true);
+    refresh.finish_probe(now, ProbeOutcome::Exhausted);
+    assert!(!refresh.due(now + check, check, true));
+    assert!(refresh.due(now + EVICTION_INTERVAL, check, true));
+}
+
+#[test]
 fn a_swap_requires_coverage_and_a_window_beyond_the_hysteresis_floor() {
     let f = freshness(80, 100);
-    assert!(!covers_for_swap(f, 82, &window(81, 100)));
-    assert!(!covers_for_swap(f, 82, &window(0, 89)));
-    assert!(!covers_for_swap(f, 90, &window(0, 90)));
-    assert!(covers_for_swap(f, 82, &window(80, 90)));
+    assert!(!covers_for_swap(f, 82, &window(81, 100), false));
+    assert!(!covers_for_swap(f, 82, &window(0, 89), false));
+    assert!(!covers_for_swap(f, 90, &window(0, 90), false));
+    assert!(covers_for_swap(f, 82, &window(80, 90), false));
     // A window that has only the last piece played may resume at the live edge after a
     // loss, but a voluntary swap always requires availability of the next piece.
-    assert!(!covers_for_swap(freshness(101, 100), 99, &window(0, 100)));
+    assert!(!covers_for_swap(
+        freshness(101, 100),
+        99,
+        &window(0, 100),
+        false
+    ));
 }
 
 #[test]
 fn colluding_hosts_cannot_lift_the_eviction_head_past_the_pieces_we_received() {
     // Two hosts corroborate a head of 1000, but the highest piece anyone delivered is 100:
     // an upstream ending at 100 is not lagging, whatever they claim.
-    let f = Freshness::new(98, 1000, 100, PREFETCH);
+    let f = Freshness::new(98, 1000, 100);
     assert_eq!(f.head, 100);
-    assert_eq!(f.eviction_floor(), 100 + 1 - lag_pieces(PREFETCH), "{f:?}");
+    assert_eq!(f.eviction_floor(), 96, "{f:?}");
     assert!(
         f.admission_floor() <= 100,
         "a peer at the real edge is admitted: {f:?}"
     );
     // An honest head at or below what we received is used as is.
-    assert_eq!(Freshness::new(80, 100, 100, PREFETCH).head, 100);
-    assert_eq!(Freshness::new(80, 100, 120, PREFETCH).head, 100);
-    assert_eq!(Freshness::new(80, 100, 90, PREFETCH).head, 90);
+    assert_eq!(Freshness::new(80, 100, 100).head, 100);
+    assert_eq!(Freshness::new(80, 100, 120).head, 100);
+    assert_eq!(Freshness::new(80, 100, 90).head, 90);
     // Never behind the piece before the cursor.
-    assert_eq!(Freshness::new(200, 100, 50, PREFETCH).head, 199);
+    assert_eq!(Freshness::new(200, 100, 50).head, 199);
 }
 
 #[derive(Clone, Copy)]
@@ -341,7 +344,7 @@ fn simulate(swarm: &[SimPeer], initial: &[usize], replace: bool, secs: u64) -> S
             head = head.max(edges[edges.len() - 2]);
         }
         let next = cursor / 1000;
-        let f = Freshness::new(next, head, received, PREFETCH);
+        let f = Freshness::new(next, head, received);
         if replace {
             let views: Vec<_> = pool
                 .iter()
@@ -351,9 +354,9 @@ fn simulate(swarm: &[SimPeer], initial: &[usize], replace: bool, secs: u64) -> S
                     ..view(s.id, max_of(s.peer))
                 })
                 .collect();
-            if refresh.probe.is_none() && refresh.due(now, Duration::from_secs(1)) {
+            if refresh.probe.is_none() && refresh.due(now, Duration::from_secs(1), false) {
                 if let Some(victim) = refresh.lagging_victim(now, f, &views) {
-                    refresh.start_probe(now, victim);
+                    refresh.start_probe(now, victim, false);
                 }
             }
             // With short synthetic RTTs, four candidates can finish in a one-second tick.
@@ -390,7 +393,7 @@ fn simulate(swarm: &[SimPeer], initial: &[usize], replace: bool, secs: u64) -> S
                 let max = max_of(candidate_index);
                 probe.note_window(max < f.eviction_floor());
                 if !swarm[candidate_index].chokes
-                    && covers_for_swap(f, max_of(pool[victim].peer), &window(0, max))
+                    && covers_for_swap(f, max_of(pool[victim].peer), &window(0, max), false)
                 {
                     let incumbent = &mut pool[victim];
                     candidates.cool_down(sim_addr(incumbent.peer), now + LAGGING_PEER_COOLDOWN);
@@ -758,6 +761,62 @@ async fn full_pool_with_one_transport_slot_uses_the_already_reserved_outbound_re
     assert!(actor.peers.values().any(|peer| peer.addr == CANDIDATE));
     assert_eq!(actor.refresh.evictions, 1);
     shutdown_peer_runtimes(&mut actor.peers).await;
+}
+
+#[tokio::test]
+async fn exhausted_pool_probes_past_cursor_but_keeps_peers_until_delivery() {
+    let mut f = Fixture::new(100, 101, &[(0, 100); 4]);
+    let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    let now = Instant::now();
+    actor.continuity.next_needed_since = actor
+        .continuity
+        .output_clock
+        .now(now - actor.live_recovery.request_timeout());
+    reserve_probe(&mut actor, CANDIDATE);
+    let remote = refill_window(&mut actor, CANDIDATE, window(104, 120), now).await;
+    let mut remote = PeerSession::new(remote);
+    remote.send(&PeerMessage::Unchoke).await.unwrap();
+    let job = actor
+        .activation
+        .as_mut()
+        .expect("proof requested on the probe socket");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), job.write.as_mut())
+            .await
+            .is_err(),
+        "an advertised window and Unchoke alone do not finish the probe"
+    );
+    assert!(actor.refresh.probe.as_ref().unwrap().exhausted_pool);
+    assert_eq!(actor.peers.len(), 4);
+    assert_eq!(actor.continuity.reasm.next_needed(), 101);
+    assert_eq!(actor.refresh.evictions, 0);
+    let serve = async {
+        let chunks = [(0, b"ab"), (1, b"cd")];
+        for (chunk, data) in chunks {
+            loop {
+                let message = remote.read_message().await.unwrap();
+                if matches!(message, PeerMessage::Unknown { id: 6, .. }) {
+                    assert_eq!(message, chunk_request(104, chunk));
+                    break;
+                }
+            }
+            remote
+                .send(&ace_wire::live_codec::build_piece(
+                    0, 104, chunk, [0; 8], data,
+                ))
+                .await
+                .unwrap();
+        }
+    };
+    tokio::join!(finish(&mut actor), serve);
+    assert_eq!(actor.peers.len(), 4);
+    assert_eq!(actor.continuity.reasm.next_needed(), 104);
+    assert_eq!(
+        actor.continuity.reasm.ready_piece(104),
+        Some(b"abcd".as_slice())
+    );
+    assert_eq!(actor.refresh.evictions, 1);
+    pool_support::shutdown_peer_pool(&mut actor.peers, actor.continuity).await;
 }
 
 const LAGGING_POOL: [(u64, u64); 4] = [(0, 100), (0, 100), (0, 84), (0, 82)];
@@ -1433,7 +1492,7 @@ fn upstream_refresh_measurement() {
             let scan = start.elapsed().as_nanos() as f64 / f64::from(ITERS);
             // The per-turn cost on a full pool between scans: inspect round state and due.
             let mut refresh = UpstreamRefresh::starting(base);
-            refresh.due(now, Duration::from_secs(3600));
+            refresh.due(now, Duration::from_secs(3600), false);
             let start = Instant::now();
             for _ in 0..ITERS {
                 if refresh
@@ -1443,7 +1502,7 @@ fn upstream_refresh_measurement() {
                 {
                     refresh.finish_probe(black_box(now), ProbeOutcome::Exhausted);
                 }
-                black_box(refresh.due(black_box(now), check));
+                black_box(refresh.due(black_box(now), check, false));
             }
             let idle = start.elapsed().as_nanos() as f64 / f64::from(ITERS);
             if trial > 0 {
