@@ -34,19 +34,23 @@ jobs:
       EVENT: ${{ github.event.workflow_run.event }}
       HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
       HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
     steps:
       - name: Rerun if every failure is a runner-capacity cancellation
         run: |
           set -euo pipefail
 
-          # A pull request run whose head has moved on is stale; the newer run is what counts.
+          # A run whose pull request or branch has moved on is stale; the newer run is what counts.
+          # The pull request lookup uses the head repository's owner, so fork branches match.
           if [ "$EVENT" = pull_request ]; then
-            current=$(gh api "repos/$REPO/pulls?state=open&head=${REPO%%/*}:$HEAD_BRANCH" \
+            current=$(gh api "repos/$REPO/pulls?state=open&head=$HEAD_OWNER:$HEAD_BRANCH" \
               --jq '.[0].head.sha // empty')
-            if [ "$current" != "$HEAD_SHA" ]; then
-              echo "Run is for $HEAD_SHA but the pull request head is '${current:-none}'; skipping."
-              exit 0
-            fi
+          else
+            current=$(gh api "repos/$REPO/branches/$HEAD_BRANCH" --jq '.commit.sha' 2>/dev/null || true)
+          fi
+          if [ "$current" != "$HEAD_SHA" ]; then
+            echo "Run is for $HEAD_SHA but the head is now '${current:-none}'; skipping."
+            exit 0
           fi
 
           jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
