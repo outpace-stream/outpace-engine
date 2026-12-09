@@ -135,6 +135,7 @@ impl Drop for InboundPermit {
 struct AdmittedSeed {
     store: Option<SharedStore>,
     metadata: Option<SharedMetadata>,
+    broadcast_start: Option<u64>,
     coordinator: Arc<ServeCoordinator>,
     _permit: InboundPermit,
 }
@@ -153,6 +154,8 @@ pub enum OwnerKind {
 struct SeedEntry {
     store: Option<SharedStore>,
     metadata: Option<SharedMetadata>,
+    /// First piece the broadcast will produce, used in handshakes while its store is empty.
+    broadcast_start: Option<u64>,
     /// Number of live `SeedLease`s referencing this key; the entry is removed at zero.
     producers: usize,
     kind: OwnerKind,
@@ -273,13 +276,7 @@ impl SeedRegistry {
                 }
             }
         }
-        let rendezvous = {
-            let mut creating = self.creating.lock().unwrap();
-            creating.entry(infohash).or_default().clone()
-        };
-        let candidate = rendezvous
-            .get_or_init(|| Arc::new(Mutex::new(make())))
-            .clone();
+        let candidate = self.build_store(infohash, make);
         let store = {
             let mut map = self.stores.lock().unwrap();
             let entry = map
@@ -288,10 +285,24 @@ impl SeedRegistry {
             entry.require_canonical(infohash);
             entry.store.get_or_insert_with(|| candidate.clone()).clone()
         };
-        // Removing the rendezvous can drop its final store reference, so do it outside `stores`.
-        let finished = self.creating.lock().unwrap().remove(&infohash);
-        drop(finished);
+        self.finish_store_creation(&infohash);
         store
+    }
+
+    fn build_store(&self, infohash: [u8; 20], make: impl FnOnce() -> PieceStore) -> SharedStore {
+        let rendezvous = {
+            let mut creating = self.creating.lock().unwrap();
+            creating.entry(infohash).or_default().clone()
+        };
+        rendezvous
+            .get_or_init(|| Arc::new(Mutex::new(make())))
+            .clone()
+    }
+
+    fn finish_store_creation(&self, infohash: &[u8; 20]) {
+        // Removing the rendezvous can drop its final store reference, so do it outside `stores`.
+        let finished = self.creating.lock().unwrap().remove(infohash);
+        drop(finished);
     }
 
     /// Acquire a leech producer lease for `infohash`, creating the store via `make` if absent.
@@ -335,7 +346,27 @@ impl SeedRegistry {
         metadata: Vec<u8>,
         make: impl FnOnce() -> PieceStore,
     ) -> (SharedStore, SeedLease) {
-        let candidate = self.get_or_create(infohash, make);
+        self.lease_broadcast_at(infohash, content_id, metadata, 0, make)
+    }
+
+    /// As [`Self::lease_broadcast`], with the starting piece of a resumed broadcast.
+    pub fn lease_broadcast_at(
+        &self,
+        infohash: [u8; 20],
+        content_id: [u8; 20],
+        metadata: Vec<u8>,
+        start_piece: u64,
+        make: impl FnOnce() -> PieceStore,
+    ) -> (SharedStore, SeedLease) {
+        let existing = self
+            .stores
+            .lock()
+            .unwrap()
+            .get(&infohash)
+            .and_then(|entry| entry.store.clone());
+        let creating = existing.is_none();
+        let candidate = existing.unwrap_or_else(|| self.build_store(infohash, make));
+        // Publish the store and cursor together so inbound admission sees both.
         let mut map = self.stores.lock().unwrap();
         let (store, ih_generation) = {
             let entry = map
@@ -344,6 +375,8 @@ impl SeedRegistry {
             entry.associate_broadcast(infohash, content_id);
             entry.producers += 1;
             entry.kind = OwnerKind::Broadcast;
+            entry.last_active = now_millis();
+            entry.broadcast_start = Some(start_piece);
             let store = entry.store.get_or_insert_with(|| candidate.clone()).clone();
             (store, entry.generation)
         };
@@ -362,6 +395,10 @@ impl SeedRegistry {
             registry: Arc::downgrade(&self.stores),
             keys: vec![(infohash, ih_generation), (content_id, cid_generation)],
         };
+        drop(map);
+        if creating {
+            self.finish_store_creation(&infohash);
+        }
         (store, lease)
     }
 
@@ -512,6 +549,7 @@ impl SeedRegistry {
         entry.last_active = now_millis();
         let store = entry.store.clone();
         let metadata = entry.metadata.clone();
+        let broadcast_start = entry.broadcast_start;
         state.counts.insert(canonical, next);
         for alias in aliases {
             state.bindings.insert(alias, canonical);
@@ -529,6 +567,7 @@ impl SeedRegistry {
         Some(AdmittedSeed {
             store,
             metadata,
+            broadcast_start,
             coordinator,
             _permit: InboundPermit {
                 accounting: admission.accounting.clone(),
@@ -955,10 +994,11 @@ async fn handle_inbound<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
     let session = session.as_mut().expect("served session");
-    let result = SeederSession::serve(
+    let result = SeederSession::serve_with_start(
         session,
         snapshot.store.clone(),
         snapshot.metadata.clone(),
+        snapshot.broadcast_start,
         piece_header,
         identity,
         peer_ip,

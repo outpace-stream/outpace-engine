@@ -10,7 +10,7 @@ use ace_peer::Result;
 use ace_wire::bencode::Bencode;
 use ace_wire::extended::{ExtendedHandshake, LivePosition, OutgoingExtendedHandshake};
 use ace_wire::identity::Identity;
-use ace_wire::live_codec::{live_bitfield, live_have};
+use ace_wire::live_codec::{live_bitfield, live_have, live_trailing_edge_frame};
 use ace_wire::message::PeerMessage;
 use protocol::{prepare_reply, ServeProfile};
 use std::collections::HashMap as StdHashMap;
@@ -62,16 +62,44 @@ impl SeederSession {
         peer_ip: [u8; 4],
         coordinator: Option<Arc<ServeCoordinator>>,
     ) -> Result<()> {
+        Self::serve_with_start(
+            session,
+            store,
+            metadata,
+            None,
+            piece_header,
+            identity,
+            peer_ip,
+            coordinator,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn serve_with_start<S: AsyncRead + AsyncWrite + Unpin>(
+        session: &mut PeerSession<S>,
+        store: Option<Arc<Mutex<PieceStore>>>,
+        metadata: Option<Arc<Vec<u8>>>,
+        broadcast_start: Option<u64>,
+        piece_header: [u8; 8],
+        identity: &Identity,
+        peer_ip: [u8; 4],
+        coordinator: Option<Arc<ServeCoordinator>>,
+    ) -> Result<()> {
         let debug = crate::config_env::var_os("OUTPACE_SEED_DEBUG").is_some();
         // Advertise our identity + current live window using the profile observed from an
         // official local source node (note 32). SeederSession backs the standalone inbound
         // listener (S2) today; S1's reciprocal path retains its own connection loop.
-        let (min, max) = if let Some(store) = &store {
-            let guard = store.lock().await;
-            complete_piece_window(&guard).unwrap_or((0, 0))
+        let complete_window = if let Some(store) = &store {
+            let pieces = store.lock().await.have_pieces();
+            piece_window(&pieces)
         } else {
-            (0, 0)
+            None
         };
+        // A resumed broadcaster can tell peers where to start while its store is empty.
+        // Availability still comes from the bitfield and subsequent HAVEs.
+        let window = complete_window.or(broadcast_start.map(|start| (start, start)));
+        let (min, max) = window.unwrap_or((0, 0));
         if debug {
             crate::alog!(
                 "[seed-session] peer={}.{}.{}.{} advertise window min={min} max={max} position={max} distance=-1",
@@ -122,10 +150,12 @@ impl SeederSession {
         // out on the id the peer advertised for `ut_metadata`. A later handshake that omits the
         // mapping keeps the current one; an explicit 0 disables it.
         let mut peer_ut_metadata_id: Option<u8> = None;
-        // Highest piece already advertised to this peer (via the initial `mi`/live bitfield or a
-        // subsequent id=4 HAVE). Set from the same snapshot the bitfield is built from, then
-        // advanced one HAVE per newly completed piece (issue #94).
-        let mut advertised_max: Option<u64> = None;
+        let mut advertised_window = AdvertisedWindow {
+            min: window.map(|(min, _)| min),
+            // The bitfield seeds the highest complete piece we advertised. A handshake
+            // with only a starting cursor must leave room for that piece's first HAVE.
+            max: None,
+        };
         // Poll the shared store for pieces that complete after connect: the serve loop is otherwise
         // purely reactive to inbound frames, so without this a growing broadcast/reseed store would
         // never be advertised past the connect-time window.
@@ -176,7 +206,7 @@ impl SeederSession {
                     session,
                     &store,
                     advertised_bitfields,
-                    &mut advertised_max,
+                    &mut advertised_window,
                     debug,
                 )
                 .await?;
@@ -206,8 +236,12 @@ impl SeederSession {
                             // Seed the live edge from the very snapshot the bitfield advertises,
                             // so a piece that completes between here and the first poll still
                             // gets a HAVE.
-                            advertised_max =
-                                advertise_live_bitfields(session, store, debug).await?;
+                            if let Some((min, max)) =
+                                advertise_live_bitfields(session, store, debug).await?
+                            {
+                                advertised_window.max = Some(max);
+                                advertised_window.advance_min(session, min, debug).await?;
+                            }
                         }
                         advertised_bitfields = true;
                     }
@@ -299,15 +333,13 @@ impl SeederSession {
     }
 }
 
-/// Advertise every complete piece held right now with Acestream's live bitfield (id=5). Returns the
-/// highest piece advertised (the connect-time live edge), or `None` if the store is empty — the
-/// caller seeds `advertised_max` with it so subsequent id=4 HAVEs pick up exactly where the bitfield
-/// left off.
+/// Advertise every complete piece held right now with Acestream's live bitfield (id=5).
+/// Returns the bounds of that snapshot so subsequent updates can pick up where it left off.
 async fn advertise_live_bitfields<S: AsyncRead + AsyncWrite + Unpin>(
     session: &mut PeerSession<S>,
     store: &Arc<Mutex<PieceStore>>,
     debug: bool,
-) -> Result<Option<u64>> {
+) -> Result<Option<(u64, u64)>> {
     let pieces = store.lock().await.have_pieces();
     if debug && !pieces.is_empty() {
         crate::alog!(
@@ -315,7 +347,7 @@ async fn advertise_live_bitfields<S: AsyncRead + AsyncWrite + Unpin>(
             pieces.len()
         );
     }
-    let max = pieces.last().copied();
+    let window = piece_window(&pieces);
     let mut ranges = pieces.into_iter().peekable();
     while let Some(first) = ranges.next() {
         let mut last = first;
@@ -325,20 +357,44 @@ async fn advertise_live_bitfields<S: AsyncRead + AsyncWrite + Unpin>(
         let count = (last - first + 1).min(u32::MAX as u64) as u32;
         session.send(&live_bitfield(first as u32, count)).await?;
     }
-    Ok(max)
+    Ok(window)
 }
 
-/// Advertise pieces that completed after connect as Acestream id=4 live-HAVEs
-/// (`[u32 stream=0][u32 piece]`) — the advancing-head signal a connected consumer needs to keep
-/// requesting past the window it saw at connect (issue #94; the serving-side mirror of note 22). One
-/// HAVE is sent per newly completed piece, in order, and never re-sent: `advertised_max` tracks the
-/// highest piece already advertised (via the initial `mi`/bitfield or a prior HAVE). No-op until the
-/// peer has been bootstrapped with the live bitfield (`advertised`) or when serving without a store.
+struct AdvertisedWindow {
+    min: Option<u64>,
+    max: Option<u64>,
+}
+
+impl AdvertisedWindow {
+    async fn advance_min<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        session: &mut PeerSession<S>,
+        min: u64,
+        debug: bool,
+    ) -> Result<()> {
+        if let Some(previous) = self.min {
+            if min <= previous {
+                return Ok(());
+            }
+            if let Some(frame) = live_trailing_edge_frame(min) {
+                session.send_frame(&frame).await?;
+                if debug {
+                    crate::alog!("[seed-session] -> live trailing edge min={min}");
+                }
+            }
+        }
+        self.min = Some(min);
+        Ok(())
+    }
+}
+
+/// Send id=4 live HAVEs for newly completed pieces beyond the advertised head and id=10 when
+/// the oldest complete piece moves forward. Both edges come from the same store snapshot.
 async fn advance_live_edge<S: AsyncRead + AsyncWrite + Unpin>(
     session: &mut PeerSession<S>,
     store: &Option<Arc<Mutex<PieceStore>>>,
     advertised: bool,
-    advertised_max: &mut Option<u64>,
+    advertised_window: &mut AdvertisedWindow,
     debug: bool,
 ) -> Result<()> {
     let Some(store) = store else { return Ok(()) };
@@ -346,20 +402,23 @@ async fn advance_live_edge<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(());
     }
     let pieces = store.lock().await.have_pieces();
+    let min = pieces.first().copied();
     for piece in pieces {
-        if advertised_max.is_none_or(|max| piece > max) {
+        if advertised_window.max.is_none_or(|max| piece > max) {
             session.send(&live_have(piece as u32)).await?;
-            *advertised_max = Some(piece);
+            advertised_window.max = Some(piece);
             if debug {
                 crate::alog!("[seed-session] -> live HAVE piece={piece}");
             }
         }
     }
+    if let Some(min) = min {
+        advertised_window.advance_min(session, min, debug).await?;
+    }
     Ok(())
 }
 
-fn complete_piece_window(store: &PieceStore) -> Option<(u64, u64)> {
-    let pieces = store.have_pieces();
+fn piece_window(pieces: &[u64]) -> Option<(u64, u64)> {
     Some((*pieces.first()?, *pieces.last()?))
 }
 
@@ -1219,6 +1278,7 @@ mod tests {
             identity: ace_wire::identity::Identity::from_seed([7u8; 32]),
             peer_ip: [127, 0, 0, 1],
             coordinator: None,
+            broadcast_start: None,
         }
         .open();
         let mut client_session = PeerSession::new(client);

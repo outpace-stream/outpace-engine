@@ -1,12 +1,17 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) struct ResumeCursor {
+pub(crate) struct ResumeCursor {
     next_needed: u64,
     head: u64,
 }
 
 impl ResumeCursor {
+    #[cfg(test)]
+    pub(crate) fn new(next_needed: u64, head: u64) -> Self {
+        Self { next_needed, head }
+    }
+
     /// Whether a peer advertising `window` can still serve the piece we need next.
     ///
     /// A window that already covers the piece trivially can. The subtle case is the live edge:
@@ -17,7 +22,7 @@ impl ResumeCursor {
     /// A peer that is current with the live edge is precisely the one to wait on: it delivers the
     /// piece via a live HAVE as soon as the source produces it. A peer whose window ends short of
     /// the edge is genuinely behind and still rejected.
-    pub(super) fn window_can_resume(&self, window: &WireLivePosition) -> bool {
+    pub(crate) fn window_can_resume(&self, window: &WireLivePosition) -> bool {
         let needed = i64::try_from(self.next_needed).unwrap_or(i64::MAX);
         if window.max_piece >= needed {
             return true;
