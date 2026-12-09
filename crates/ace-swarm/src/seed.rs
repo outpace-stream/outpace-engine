@@ -27,6 +27,9 @@ use tokio::sync::Mutex;
 /// cheap locked `have_pieces()` read.
 const LIVE_EDGE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Allow the usual two-minute BitTorrent keep-alive interval plus scheduling slack.
+const INBOUND_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
+
 pub struct SeederSession;
 
 impl SeederSession {
@@ -158,14 +161,15 @@ impl SeederSession {
         // never be advertised past the connect-time window.
         let mut live_edge_poll = tokio::time::interval(LIVE_EDGE_POLL_INTERVAL);
         live_edge_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Persist across reads cancelled by the poll or a coordinator change. Start the window
+        // on the first tick after bootstrap or message handling, keeping clock reads off the
+        // request path.
+        let mut idle_deadline = None;
         loop {
             let msg = if let Some((_, rx)) = coord_rx.as_mut() {
                 tokio::select! {
-                    m = session.read_message() => m?,
-                    _ = live_edge_poll.tick() => {
-                        advance_live_edge(session, &store, advertised_bitfields, &mut advertised_window, debug).await?;
-                        continue;
-                    }
+                    m = session.read_message() => Some(m?),
+                    _ = live_edge_poll.tick() => None,
                     changed = rx.changed() => {
                         // Sender dropped (entry/coordinator gone) → end the session cleanly.
                         if changed.is_err() {
@@ -189,13 +193,26 @@ impl SeederSession {
                 }
             } else {
                 tokio::select! {
-                    m = session.read_message() => m?,
-                    _ = live_edge_poll.tick() => {
-                        advance_live_edge(session, &store, advertised_bitfields, &mut advertised_window, debug).await?;
-                        continue;
-                    }
+                    m = session.read_message() => Some(m?),
+                    _ = live_edge_poll.tick() => None,
                 }
             };
+            let Some(msg) = msg else {
+                let now = tokio::time::Instant::now();
+                if now >= *idle_deadline.get_or_insert_with(|| now + INBOUND_IDLE_TIMEOUT) {
+                    return Ok(());
+                }
+                advance_live_edge(
+                    session,
+                    &store,
+                    advertised_bitfields,
+                    &mut advertised_window,
+                    debug,
+                )
+                .await?;
+                continue;
+            };
+            idle_deadline = None;
             if debug {
                 crate::alog!("[seed-session] <- {}", seed_message_summary(&msg));
             }
