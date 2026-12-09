@@ -19,9 +19,10 @@ Columns:
   on, or by the running configuration itself (an embedded engine in private peer mode holds
   `compat.search.enabled`). The `PATCH` response and `pending` say what actually happened; see
   [Pending changes](Properties#pending-changes). `restart` means the change is kept as
-  pending until the next start. A restart uses only the config file, the environment and
-  `--set`, so the change survives it only when it was saved to the config file and no
-  environment variable or `--set` overrides it (a saved `http.bind` stays overridden while
+  pending until the next start. A value set over HTTP is not kept across a restart: the
+  restarted engine builds its values from the built-in and image defaults, the config file,
+  the environment and `--set`. The change survives only when it was saved to the config file
+  and no environment variable or `--set` overrides it (a saved `http.bind` stays overridden while
   `OUTPACE_BIND` is set). `GET /properties?meta=true` and `outpace config schema`
   report the same value as `applies`.
 - **Planned apply**: the registry's apply class, which says how later versions will apply a
