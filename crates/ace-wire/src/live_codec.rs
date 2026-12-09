@@ -33,9 +33,20 @@ pub fn live_have(piece: u32) -> PeerMessage {
 /// The complete length-prefixed wire frame of [`live_have`], built on the stack. Fan-out
 /// paths announce one piece to many peers with this so no peer costs a heap allocation.
 pub fn live_have_frame(piece: u32) -> [u8; 13] {
+    live_edge_frame(4, piece)
+}
+
+/// Acestream's trailing-edge eviction frame (id=10). Its payload is
+/// `[stream u32=0][first retained piece + 1 as u32]`.
+pub fn live_trailing_edge_frame(first_piece: u64) -> Option<[u8; 13]> {
+    let next = u32::try_from(first_piece).ok()?.checked_add(1)?;
+    Some(live_edge_frame(10, next))
+}
+
+fn live_edge_frame(id: u8, piece: u32) -> [u8; 13] {
     let mut frame = [0u8; 13];
     frame[..4].copy_from_slice(&9u32.to_be_bytes());
-    frame[4] = 4;
+    frame[4] = id;
     // frame[5..9] is the stream index, 0.
     frame[9..].copy_from_slice(&piece.to_be_bytes());
     frame

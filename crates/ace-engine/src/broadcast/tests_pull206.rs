@@ -12,8 +12,13 @@ use crate::broadcast_pull::{
 };
 use crate::config::CacheType;
 use crate::test_dir::TestDir;
+use ace_peer::session::PeerSession;
 use ace_swarm::http_fetch::{FetchError, FetchPolicy};
 use ace_swarm::listen::SeedRegistry;
+use ace_wire::extended::ExtendedHandshake;
+use ace_wire::identity::Identity;
+use ace_wire::live_codec::live_have;
+use ace_wire::message::PeerMessage;
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::path::PathBuf;
@@ -155,7 +160,7 @@ async fn pull206_reservations_survive_repeated_restart() {
 
     let seed2 = SeedRegistry::new();
     let reg2 = BroadcastRegistry::with_persist(&dir, CacheType::Memory, PathBuf::new());
-    let (second, owner2) = reg2
+    let (second, mut owner2) = reg2
         .acquire_producer("alpha", &[], &seed2, 8 << 20, ProducerKind::Pull)
         .await
         .unwrap();
@@ -163,6 +168,61 @@ async fn pull206_reservations_survive_repeated_restart() {
     assert_eq!(second.content_id, first.content_id);
     assert_eq!(second.cursor.start_piece(), CURSOR_PERSIST_INTERVAL);
     assert_eq!(second.cursor.reserved_until(), CURSOR_PERSIST_INTERVAL * 2);
+    assert!(second.store.lock().await.have_pieces().is_empty());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let listener = tokio::spawn(ace_swarm::listen::PeerListener::serve(
+        listener,
+        seed2,
+        [1; 20],
+        [0; 8],
+        8,
+        Arc::new(Identity::from_seed([1; 32])),
+        8,
+        None,
+    ));
+    let mut peer = PeerSession::new(tokio::net::TcpStream::connect(addr).await.unwrap())
+        .with_timeout(Duration::from_secs(2));
+    peer.perform_handshake(second.infohash, [2; 20])
+        .await
+        .unwrap();
+    let PeerMessage::Extended { ext_id: 0, payload } = peer.read_message().await.unwrap() else {
+        panic!("expected the initial signed handshake");
+    };
+    let handshake = ExtendedHandshake::parse(&payload).unwrap();
+    let window = handshake.raw.get(b"mi").unwrap();
+    // A fresh viewer starts at the lower bound. The reconnecting viewer whose
+    // cursor is this piece is asserted in
+    // `empty_broadcast_window_lets_a_reconnecting_viewer_resume`.
+    for field in [b"min_piece".as_slice(), b"max_piece", b"position"] {
+        assert_eq!(
+            window.get(field).and_then(|value| value.as_int()),
+            Some(CURSOR_PERSIST_INTERVAL as i64),
+        );
+    }
+    peer.send(&PeerMessage::Extended {
+        ext_id: 0,
+        payload: b"de".to_vec(),
+    })
+    .await
+    .unwrap();
+    peer.send(&PeerMessage::Interested).await.unwrap();
+    // Unchoke confirms the peer's extended handshake was processed with the store still empty.
+    assert_eq!(peer.read_message().await.unwrap(), PeerMessage::Unchoke);
+    let mut ingest = owner2.open_ingest().unwrap();
+    // TS resync holds one packet back for lookahead.
+    let progress = ingest
+        .push_bytes(&ts(PIECE_LENGTH as usize + ace_media::mpegts::TS_PACKET_LEN))
+        .await
+        .unwrap();
+    assert_eq!(progress.committed_pieces, 1);
+    assert_eq!(
+        peer.read_message().await.unwrap(),
+        live_have(CURSOR_PERSIST_INTERVAL as u32),
+    );
+    drop(ingest);
+    drop(peer);
+    listener.abort();
     drop(owner2);
 
     let seed3 = SeedRegistry::new();
