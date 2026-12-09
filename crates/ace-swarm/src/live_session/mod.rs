@@ -453,6 +453,7 @@ async fn follow_live_session_inner(
         }
         drain_discovery(rediscovery, &mut candidates);
         let ready = candidates.eligible(Instant::now());
+        let known_before_round: HashSet<SocketAddrV4> = candidates.all().into_iter().collect();
         let (sources, pex) = candidates.learned_counts();
         crate::alog!(
             "[ace] reconnect candidates: eligible={} learned_source={sources} learned_pex={pex}",
@@ -475,10 +476,14 @@ async fn follow_live_session_inner(
         }
         if upstreams.is_empty() {
             peer_count.store(0, Ordering::Relaxed);
-            // A candidate may have become eligible after this round attempted it.
-            // Retry before starting discovery or waiting for the next cooldown.
+            // A referral learned during this round can be dialed before rediscovery.
+            // A peer that was already known, and only left cooldown while a stale
+            // socket was read, stays on the rediscovery path.
             let newly_ready = candidates.eligible(Instant::now());
-            if newly_ready.iter().any(|a| !ready.contains(a)) {
+            if newly_ready
+                .iter()
+                .any(|addr| !known_before_round.contains(addr))
+            {
                 continue;
             }
             let delay = candidates
