@@ -273,7 +273,7 @@ See [HLS Output](HLS-Output) for how these interact.
 
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
-| `OUTPACE_HLS_SEGMENT_DURATION_MS`<br>`stream.hls.segment_duration_ms` | `5000` | ms, at least 1 | all | Target segment length. Segments cut on the next keyframe after this time. |
+| `OUTPACE_HLS_SEGMENT_DURATION_MS`<br>`stream.hls.segment_duration_ms` | `5000` | ms, at least 1 | all | Target segment length. Segments normally cut at the next video keyframe or AAC PES start for AAC-only streams. |
 | `OUTPACE_HLS_WINDOW_SEGMENTS`<br>`stream.hls.window_segments` | `8` | at least 1 | all | Segments kept in the live playlist. |
 | `OUTPACE_HLS_STARTUP_SEGMENTS`<br>`stream.hls.startup_segments` | `6` | 0 to the window size (`0` acts as `1`) | all | Completed segments needed before the first playlist is returned. Lower it for faster HLS starts. |
 | `OUTPACE_HLS_STARTUP_TIMEOUT_MS`<br>`stream.hls.startup_timeout_ms` | `45000` | ms, at least the segment duration | all | How long a playlist request waits for startup before returning `503`. Also the startup deadline for audio normalisation. |
@@ -286,7 +286,7 @@ Off by default. Turning either switch on requires FFmpeg; see
 
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
-| `OUTPACE_HLS_AUDIO_NORMALIZE`<br>`stream.audio.hls_normalize` | `false` | boolean | all | Convert AC3 or MPEG audio to AAC for live HLS only. |
+| `OUTPACE_HLS_AUDIO_NORMALIZE`<br>`stream.audio.hls_normalize` | `false` | boolean | all | Convert AC-3 or MPEG audio to ADTS AAC for live HLS only. E-AC-3 and LATM-AAC conversion is edge-only until a numbered release. |
 | `OUTPACE_LIVE_AUDIO_NORMALIZE`<br>`stream.audio.live_normalize` | `false` | boolean | all | Convert once per source, before TS, HLS and support fan-out. Takes over from the HLS-only switch when both are on. |
 | `OUTPACE_FFMPEG_PATH`<br>`stream.audio.ffmpeg_path` | `ffmpeg` | path or name on `PATH` | all | The FFmpeg executable. Resolved once at startup and only used when a switch above is on. |
 

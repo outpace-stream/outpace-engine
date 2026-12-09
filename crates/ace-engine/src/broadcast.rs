@@ -2528,17 +2528,18 @@ fn initialize(
     }
     let infohash = infohash_of_transport(&transport);
     let content_id = transport_file_hash(&transport);
-    let (store, lease) = seeds.lease_broadcast(infohash, content_id, transport.clone(), || {
-        build_piece_store(
-            geometry.piece_length,
-            geometry.chunk_length,
-            store_bytes,
-            None,
-            cache_type,
-            &cache_dir,
-            &infohash,
-        )
-    });
+    let (store, lease) =
+        seeds.lease_broadcast_at(infohash, content_id, transport.clone(), start, || {
+            build_piece_store(
+                geometry.piece_length,
+                geometry.chunk_length,
+                store_bytes,
+                None,
+                cache_type,
+                &cache_dir,
+                &infohash,
+            )
+        });
     let cursor = Arc::new(BroadcastCursor {
         next: AtomicU64::new(start),
         reserved: AtomicU64::new(reserved),

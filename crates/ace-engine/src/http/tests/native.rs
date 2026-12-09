@@ -62,6 +62,72 @@ async fn stream_ts_starts_on_keyframe_when_joining_mid_gop() {
     assert_eq!(first_video, &FIXTURE[KEYFRAME2..KEYFRAME2 + 188]);
 }
 
+#[tokio::test]
+async fn raw_ts_gate_starts_mpeg2_and_aac_only_on_both_routes() {
+    use ace_media::mpegts::{ts_pid, TS_PACKET_LEN};
+    use futures::StreamExt;
+
+    let mpeg2 = Bytes::from_static(include_bytes!(
+        "../../../../../tests/vectors/media/mpeg2-keyframes.ts"
+    ));
+    let aac_pmt = crate::test_media::psi(
+        0x1000,
+        vec![
+            2, 0, 0, 0, 1, 0xc1, 0, 0, 0xe1, 0x00, 0xf0, 0, 0x0f, 0xe1, 0x00, 0xf0, 0,
+        ],
+    );
+    let mut audio = [0xff; TS_PACKET_LEN];
+    // Single AAC-LC silence frame in an audio PES on PID 0x0100.
+    let pes = [
+        0, 0, 1, 0xc0, 0, 14, 0x80, 0, 0, 0xff, 0xf1, 0x4c, 0x40, 0x01, 0x7f, 0xfc, 0, 0, 0x20,
+        0x07,
+    ];
+    let payload = TS_PACKET_LEN - pes.len();
+    audio[..6].copy_from_slice(&[0x47, 0x41, 0, 0x30, (payload - 5) as u8, 0]);
+    audio[payload..].copy_from_slice(&pes);
+    let aac = Bytes::from([crate::test_media::pat(), aac_pmt, audio].concat());
+    for (fixture, skip, first_media_packet) in [
+        (mpeg2, 8, 17), // Join among P-pictures; wait for the next I-picture.
+        (aac, 0, 2),    // PAT and PMT immediately precede the first audio PES.
+    ] {
+        for path in [
+            "/streams/fix/local:fixture.ts",
+            "/ace/getstream?id=local:fixture",
+        ] {
+            let mut state = ts_fixture_state(fixture.clone(), skip * TS_PACKET_LEN);
+            state.experimental_ace_compat = true;
+            let app = router(state.clone());
+            let first = tokio::time::timeout(Duration::from_secs(2), async {
+                let response = send_get(&app, path).await;
+                assert_eq!(response.status(), StatusCode::OK, "{path}");
+                assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp2t");
+                response
+                    .into_body()
+                    .into_data_stream()
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{path} did not serve the fixture"));
+            let (packets, rest) = first.as_chunks::<TS_PACKET_LEN>();
+            assert!(rest.is_empty());
+            assert_eq!(ts_pid(&packets[0]), 0);
+            assert_eq!(ts_pid(&packets[1]), 0x1000);
+            assert_eq!(
+                packets
+                    .iter()
+                    .find(|packet| ts_pid(*packet) == 0x100)
+                    .unwrap(),
+                &fixture[first_media_packet * TS_PACKET_LEN..][..TS_PACKET_LEN],
+                "{path}"
+            );
+            state.manager.shutdown().await;
+        }
+    }
+}
+
 #[test]
 fn stream_ts_resets_keyframe_gate_after_lag() {
     let mut gate = ace_media::mpegts::KeyframeGate::new();
@@ -842,7 +908,10 @@ async fn compat_getstream_mints_urls_for_an_infohash_with_a_verified_descriptor(
 async fn admission_http_native_live_hls_vod_return_503_retry_after() {
     let mut state = fixture_state(0);
     let mut registry = ProviderRegistry::new();
-    registry.register(Arc::new(FixtureProvider { skip: 0 }));
+    registry.register(Arc::new(FixtureProvider {
+        bytes: Bytes::from_static(FIXTURE),
+        skip: 0,
+    }));
     state.manager = StreamManager::with_session_limit(registry, 1);
     let held = state.manager.get_or_start("fix", "held").await.unwrap();
     let app = router(state.clone());

@@ -2,7 +2,8 @@
 //! The same functions replay committed seeds under `cargo test` and run under libFuzzer
 //! from `fuzz/` (see `docs/testing/fuzzing.md`).
 
-use ace_media::mpegts::{self, SelectedPcrClock, TsResync, TS_PACKET_LEN};
+use ace_media::audio::{AudioCodec, LayoutDecision, LiveAudioSelection};
+use ace_media::mpegts::{self, KeyframeGate, SelectedPcrClock, TsResync, TS_PACKET_LEN};
 use ace_wire::bencode::Bencode;
 use ace_wire::handshake::{Handshake, HandshakeProtocol};
 use ace_wire::message::PeerMessage;
@@ -183,6 +184,19 @@ fn resync(data: &[u8], chunk_size: usize) -> Vec<u8> {
     output
 }
 
+fn gate(data: &[u8], chunk_size: usize) -> Vec<u8> {
+    let mut gate = KeyframeGate::with_max_scan_packets(8);
+    let mut output = Vec::new();
+    for piece in data.chunks(chunk_size) {
+        let bytes = gate.push(piece);
+        assert!(bytes.is_empty() || mpegts::is_aligned(&bytes));
+        output.extend(bytes);
+    }
+    // At most one PAT/PMT prefix is inserted by an untitled gate.
+    assert!(output.len() <= data.len() + 2 * TS_PACKET_LEN);
+    output
+}
+
 pub fn media_resync(data: &[u8]) {
     if data.len() > MAX_INPUT {
         return;
@@ -193,16 +207,38 @@ pub fn media_resync(data: &[u8]) {
     assert_eq!(whole, resync(data, chunk_size));
     assert_eq!(whole, resync(data, TS_PACKET_LEN));
     let mut clock = SelectedPcrClock::new();
+    let mut selection = LiveAudioSelection::default();
     for packet in data.as_chunks::<TS_PACKET_LEN>().0 {
         let timing = mpegts::ts_timing(packet);
         assert!(timing.pid < 8192);
         assert!(timing.pcr.is_none_or(|value| value < (1 << 33)));
         clock.observe(timing);
+        if timing.discontinuity {
+            selection.reset();
+        }
+        if let Some(packet) = selection
+            .observe(*packet)
+            .packet
+            .filter(|packet| selection.is_adts_access_point(packet))
+        {
+            assert_eq!(selection.tables().count(), 2);
+            assert_eq!(packet[1] & 0xc0, 0x40);
+            assert_ne!(packet[3] & 0x10, 0);
+        }
+        if let LayoutDecision::Supported(layout) = selection.layout() {
+            assert_ne!(layout.video_pid, layout.pmt_pid);
+            if let Some(audio) = layout.audio {
+                assert_ne!(audio.pid, layout.video_pid);
+                assert_ne!(audio.pid, layout.pmt_pid);
+                assert_ne!(audio.codec, AudioCodec::Dts);
+            }
+        }
     }
     if let Some(elapsed) = clock.elapsed() {
         assert!(elapsed.as_secs() < (1 << 32) / 90_000 + 1);
     }
     if !whole.is_empty() {
+        assert_eq!(gate(&whole, MAX_INPUT), gate(&whole, chunk_size));
         let parts = ace_media::hls::segment(&whole, 1 + chunk_size % 16).unwrap();
         assert!(parts.iter().all(|part| mpegts::is_aligned(part)));
         assert_eq!(parts.concat(), whole);

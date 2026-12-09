@@ -755,7 +755,6 @@ pub(super) async fn stream_session_response(
     let mut gate =
         ace_media::mpegts::KeyframeGate::with_service_name(session.metadata().title.clone());
     if state.is_some() {
-        gate.enable_mpeg2();
         gate.preserve_transport_identity();
     }
     let stream = futures::stream::unfold(
@@ -816,7 +815,6 @@ pub(super) async fn ace_stream_session_response(
     let mut gate =
         ace_media::mpegts::KeyframeGate::with_service_name(session.metadata().title.clone());
     if state.is_some() {
-        gate.enable_mpeg2();
         gate.preserve_transport_identity();
     } else if let Some(language) = audio_language {
         // Shared live normalization already chose this source's audio; otherwise reorder only

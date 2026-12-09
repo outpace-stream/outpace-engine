@@ -4,8 +4,9 @@
 //! tracks PCR timing and discontinuities, and owns startup readiness, the retained segment
 //! window, and live playlist rendering. It uses [`ace_media::mpegts::SelectedPcrClock`] and
 //! [`ace_media::mpegts::VideoAccessPointState`] for pure media analysis. Segments carry cached
-//! PAT/PMT tables and prefer video access-point boundaries; the packet ceiling can force a
-//! mid-GOP continuation once the target duration is reached, or discard an incomplete run.
+//! PAT/PMT tables and prefer video access points or AAC PES starts for audio-only programs.
+//! The packet ceiling can force a continuation once the target duration is reached, or discard
+//! an incomplete run.
 //!
 //! [`crate::manager`] manages shared packagers and session lifecycle. [`crate::http`] handles
 //! HTTP playlist and segment requests, using this module's readiness and media accessors;
@@ -68,6 +69,8 @@ struct HlsState {
     generation: GenerationId,
     status: HlsStatus,
     deadline: Option<tokio::time::Instant>,
+    // Keep this across generation changes, even when consecutive gaps interrupt recovery.
+    startup_complete: bool,
     strict: bool,
     source_generation: bool,
     generation_segments: usize,
@@ -96,8 +99,8 @@ struct HlsState {
     last_access: Option<Instant>,
     access: VideoAccessPointState,
     awaiting_access_point: bool,
-    /// The current run starts at a video access point with fresh tables, so it can begin
-    /// a replay. A forced byte-ceiling continuation may start mid-GOP and cannot.
+    /// The current run starts at an access point with fresh tables and can begin a replay.
+    /// A forced byte-ceiling continuation can start between access points.
     independent_start: bool,
     /// Set when `access` carries a title, so upstream SDT-PID packets must be dropped from
     /// segment bodies to avoid duplicating (or conflicting with) our synthesized SDT.
@@ -137,6 +140,7 @@ impl HlsPackager {
                 generation: GenerationId(0),
                 status: HlsStatus::Starting,
                 deadline: None,
+                startup_complete: false,
                 strict: false,
                 source_generation: false,
                 generation_segments: 0,
@@ -376,8 +380,8 @@ impl HlsPackager {
         Self::reset_partial(&mut st, false);
         st.status = match st.status {
             HlsStatus::Ready => HlsStatus::Ready,
-            // Recovery hides the playlist only until the next access point, which will now
-            // never arrive. Segments published before the gap are complete and final.
+            // No more segments can arrive to reopen the playlist after the gap.
+            // Completed segments are final.
             HlsStatus::Recovering if !st.segments.is_empty() => HlsStatus::Ready,
             _ => HlsStatus::Stopped,
         };
@@ -669,7 +673,7 @@ impl HlsPackager {
             let mut packet = [0; TS_PACKET];
             packet.copy_from_slice(&st.cur[packet_offset..packet_offset + TS_PACKET]);
             let mut timing = ts_timing(&packet);
-            let is_access_point = st.access.observe(&packet);
+            let video_access = st.access.observe(&packet);
             let duplicate_source_marker = timing.discontinuity && st.deduplicate_source_marker;
 
             if timing.discontinuity {
@@ -707,6 +711,7 @@ impl HlsPackager {
             }
 
             if st.awaiting_access_point {
+                let is_access_point = video_access || st.audio.is_adts_access_point(&packet);
                 let Some(prefix) = is_access_point.then(|| st.access.table_prefix()).flatten()
                 else {
                     if duplicate_source_marker {
@@ -757,7 +762,10 @@ impl HlsPackager {
             }
             let elapsed = st.clock.elapsed().map(|duration| duration.as_secs_f32());
             let target_reached = elapsed.is_some_and(|d| d >= self.seg_duration);
-            if packet_offset > 0 && target_reached && is_access_point {
+            if packet_offset > 0
+                && target_reached
+                && (video_access || st.audio.is_adts_access_point(&packet))
+            {
                 let duration = elapsed.unwrap_or(self.seg_duration);
                 self.emit(st, packet_offset, duration);
                 // The next run opens at this access point behind fresh tables.
@@ -765,7 +773,7 @@ impl HlsPackager {
                 let prefix = st
                     .access
                     .table_prefix()
-                    .expect("an observed video access point has PAT/PMT state");
+                    .expect("an observed access point has PAT/PMT state");
                 st.cur.splice(0..0, prefix.iter().copied());
                 st.scanned_packets = prefix.len() / TS_PACKET;
                 st.clock.reset();
@@ -782,7 +790,7 @@ impl HlsPackager {
     /// run; any other packet proves that run cannot end cleanly within its configured bound.
     fn scan_lookahead(&self, st: &mut HlsState, packet: &[u8; TS_PACKET]) {
         let mut timing = ts_timing(packet);
-        let is_access_point = st.access.observe(packet);
+        let is_access_point = st.access.observe(packet) || st.audio.is_adts_access_point(packet);
 
         if timing.discontinuity {
             if st.deduplicate_source_marker {
@@ -826,8 +834,7 @@ impl HlsPackager {
                 .access
                 .table_prefix()
                 .expect("an accumulated run past the ceiling has cached PAT/PMT state");
-            // The boundary packet need not be an access point: then this continuation
-            // starts mid-GOP and is not a replay seek point.
+            // A continuation between access points cannot be used as a replay seek point.
             self.seed_clean_run(st, &prefix, packet, timing, is_access_point);
             st.boundary_timing = boundary_timing;
             st.clock.reset();
@@ -842,7 +849,7 @@ impl HlsPackager {
             let prefix = st
                 .access
                 .table_prefix()
-                .expect("an observed video access point has PAT/PMT state");
+                .expect("an observed access point has PAT/PMT state");
             self.seed_clean_run(st, &prefix, packet, timing, true);
         }
     }
@@ -931,20 +938,26 @@ impl HlsPackager {
             discontinuity,
         });
         st.generation_segments = st.generation_segments.saturating_add(1);
-        let count = if st.strict || st.source_generation {
-            st.generation_segments
-        } else {
-            st.segments.len()
-        };
-        if !was_ready && count >= self.startup_segments {
-            st.status = HlsStatus::Ready;
-            self.ready.notify_waiters();
+        if !was_ready {
+            let count = if st.strict || st.source_generation {
+                st.generation_segments
+            } else {
+                st.segments.len()
+            };
+            // A published playlist can resume at the first complete segment after a gap.
+            // Before initial publication, retained segments cannot satisfy the new generation.
+            let resumed = st.status == HlsStatus::Recovering && st.startup_complete;
+            if resumed || count >= self.startup_segments {
+                st.startup_complete = true;
+                st.status = HlsStatus::Ready;
+                self.ready.notify_waiters();
+            }
         }
         st.max_segment_duration = st.max_segment_duration.max(duration);
         st.scanned_packets = 0;
     }
 
-    /// Whether the configured startup cushion of independently joinable segments is available.
+    /// Whether the playlist is available to serve.
     pub fn is_ready(&self) -> bool {
         self.status() == HlsStatus::Ready
     }
@@ -1407,6 +1420,78 @@ mod tests {
         section.extend_from_slice(&[0; 4]);
         section[2] = (section.len() - 3) as u8;
         valid_crc(psi(PMT_PID, &section))
+    }
+
+    #[test]
+    fn aac_only_live_hls_starts_and_retains_a_bounded_window() {
+        // A synthesized 440 Hz tone encoded as ADTS AAC, with recurring PAT, PMT and PCR.
+        let input = include_bytes!("../../../tests/vectors/media/aac-only.ts");
+        let config = HlsConfig {
+            segment_duration_ms: 500,
+            segment_packets: 96,
+            window_segments: 3,
+            startup_segments: 2,
+            ..HlsConfig::default()
+        };
+        let p = HlsPackager::new(config, None);
+        for chunk in input.chunks(1024) {
+            p.feed(chunk);
+        }
+
+        assert!(p.is_ready(), "AAC-only input should complete startup");
+        let playlist = p.playlist_with_segment_prefix("segment/");
+        assert_eq!(playlist.matches("#EXTINF:").count(), config.window_segments);
+        assert!(!playlist.contains("#EXT-X-ENDLIST"));
+
+        let st = p.state.lock().unwrap();
+        assert!(st.media_seq > 0, "old segments should be evicted");
+        assert_eq!(st.segments.len(), config.window_segments);
+        assert!(st.cur.len() <= p.max_segment_bytes);
+        for segment in &st.segments {
+            assert!(segment.bytes.len() <= p.max_segment_bytes);
+            let (packets, tail) = segment.bytes.as_chunks::<TS_PACKET>();
+            assert!(tail.is_empty());
+            assert_eq!(
+                packets[..3]
+                    .iter()
+                    .map(|pkt| ts_pid(pkt))
+                    .collect::<Vec<_>>(),
+                [0, 0x1000, 0x100]
+            );
+            assert_ne!(packets[2][1] & 0x40, 0, "segment starts at an AAC PES");
+            assert!(packets.iter().any(|packet| ts_timing(packet).pcr.is_some()));
+        }
+    }
+
+    #[test]
+    fn aac_only_ceiling_uses_pes_lookahead_and_video_remap_waits_for_keyframe() {
+        let p = clean_pkg(3);
+        let aac_pes = |pcr| {
+            let mut packet = pcr_packet(AUDIO_PID, pcr, false, false, 0);
+            packet[12..16].copy_from_slice(&[0, 0, 1, 0xc0]);
+            packet
+        };
+        let mut aac_only_pmt = pmt(PMT_PID, AUDIO_PID);
+        aac_only_pmt[17] = 0x0f; // replace the sole stream type with ADTS AAC
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&valid_crc(aac_only_pmt));
+        p.feed(&aac_pes(0));
+        p.feed(&aac_pes(90_000));
+        assert_eq!(
+            p.segment(0).expect("first AAC segment").len(),
+            3 * TS_PACKET
+        );
+
+        p.feed(&audio_pmt(&[0x0f], AUDIO_PID));
+        p.feed(&aac_pes(180_000));
+        p.feed(&aac_pes(270_000));
+        assert!(p.state.lock().unwrap().awaiting_access_point);
+        assert!(p.segment(1).is_none());
+
+        p.feed(&random_access_packet(1));
+        assert!(!p.state.lock().unwrap().awaiting_access_point);
+        let st = p.state.lock().unwrap();
+        assert_eq!(ts_pid(&st.cur[2 * TS_PACKET..]), VIDEO_PID);
     }
 
     #[test]
@@ -2284,8 +2369,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_source_coalesced_generation_drops_queued_old_media_and_requires_fresh_cushion()
-    {
+    async fn shared_source_coalesced_generation_drops_queued_old_media() {
         use crate::audio_normalize::PlaybackPublisher;
         let p = HlsPackager::new(
             HlsConfig {
@@ -2340,25 +2424,15 @@ mod tests {
             }
         })
         .await;
-        let middle = p.playlist_snapshot("/synthetic/", false);
+        let playlist = p.playlist_snapshot("/synthetic/seg", false);
         let retained = p.segment(0);
-        tx.send(StreamEvent::NormalizedData {
-            bytes: Bytes::from(video_access_packet(VIDEO_PID, 216_000)),
-            generation: 2,
-        })
-        .unwrap();
-        let ready = p.wait_available(Duration::from_secs(1)).await;
-        let playlist = p.playlist_snapshot("/synthetic/", false);
         cancel.send_replace(true);
         worker.await.unwrap();
         assert_eq!(progress, Ok(()));
-        assert_eq!(middle, Err(HlsStatus::Recovering));
         assert_eq!(retained.as_deref(), Some(old.as_ref()));
-        assert_eq!(ready, HlsStatus::Ready);
-        assert_eq!(
-            playlist.unwrap().matches("#EXT-X-DISCONTINUITY\n").count(),
-            1
-        );
+        assert!(playlist
+            .unwrap()
+            .ends_with("#EXT-X-DISCONTINUITY\n#EXTINF:1.200,\n/synthetic/seg/2.ts\n"));
     }
 
     #[test]
@@ -2375,8 +2449,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn hls_generation_retained_segments_do_not_satisfy_new_startup_count() {
+    #[test]
+    fn normalized_hls_gap_during_startup_still_requires_a_fresh_cushion() {
         let p = HlsPackager::new(
             HlsConfig {
                 segment_packets: 6,
@@ -2386,66 +2460,90 @@ mod tests {
             },
             None,
         );
-        feed_clean_run(&p, 0, 2);
-        assert_eq!(p.status(), HlsStatus::Ready);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        p.begin_generation(GenerationId(1), deadline, false);
+        feed_clean_run_generation(&p, GenerationId(1), 0, 1);
+        assert_eq!(p.status(), HlsStatus::Starting);
         let retained = p.segment(0).expect("old segment retained");
 
-        p.begin_generation(
-            GenerationId(2),
-            tokio::time::Instant::now() + Duration::from_secs(5),
-            true,
-        );
+        p.begin_generation(GenerationId(2), deadline, true);
+        feed_clean_run_generation(&p, GenerationId(2), 0, 1);
 
         assert_eq!(p.segment(0).as_deref(), Some(retained.as_ref()));
-        assert_eq!(p.status(), HlsStatus::Recovering);
         assert_eq!(
-            p.wait_available(Duration::from_millis(1)).await,
-            HlsStatus::Recovering
+            p.playlist_snapshot("/seg", false),
+            Err(HlsStatus::Recovering)
         );
+        p.feed_generation(GenerationId(2), &video_access_packet(VIDEO_PID, 216_000));
+        assert!(p.playlist_snapshot("/seg", false).is_ok());
     }
 
-    #[tokio::test]
-    async fn hls_generation_requires_exact_new_segments_and_marks_only_first_discontinuous() {
-        let p = HlsPackager::new(
-            HlsConfig {
-                segment_packets: 6,
-                segment_duration_ms: 1000,
-                startup_segments: 2,
-                ..HlsConfig::default()
-            },
-            None,
-        );
-        feed_clean_run(&p, 0, 2);
-        assert_eq!(p.status(), HlsStatus::Ready);
-        p.begin_generation(
-            GenerationId(2),
-            tokio::time::Instant::now() + Duration::from_secs(10),
-            true,
-        );
-        feed_clean_run_generation(&p, GenerationId(2), 2_000_000, 1);
-        assert_eq!(
-            p.status(),
-            HlsStatus::Recovering,
-            "one new segment is below the strict threshold"
-        );
-        feed_clean_run_generation(&p, GenerationId(2), 4_000_000, 1);
-        assert_eq!(p.status(), HlsStatus::Ready);
-        let st = p.state.lock().unwrap();
-        assert_eq!(
-            st.segments
-                .iter()
-                .filter(|segment| segment.discontinuity)
-                .count(),
-            1
-        );
-        assert!(
-            st.segments[2].discontinuity,
-            "first segment of the new generation is discontinuous"
-        );
-        assert!(
-            !st.segments[3].discontinuity,
-            "later segments must not repeat the boundary"
-        );
+    #[tokio::test(start_paused = true)]
+    async fn normalized_hls_republishes_after_one_segment_at_live_cadence() {
+        use tokio::time::{advance, Instant};
+
+        let config = HlsConfig::default();
+        let segment_time = Duration::from_millis(config.segment_duration_ms);
+        let deadline = Duration::from_millis(config.startup_timeout_ms);
+        let pcr_step = config.segment_duration_ms * 90;
+        for shared_source in [false, true] {
+            let p = HlsPackager::new(config, None);
+            let begin = |generation| {
+                if shared_source {
+                    p.observe_source_generation(generation);
+                } else {
+                    p.begin_generation(
+                        GenerationId(generation),
+                        Instant::now() + deadline,
+                        generation > 1,
+                    );
+                }
+            };
+            let feed = |generation, packet: &[u8]| {
+                p.feed_generation(GenerationId(generation), packet);
+            };
+            let snapshot = || p.playlist_snapshot("/seg", false);
+
+            begin(1);
+            // Cold startup can receive a burst of segments from the source backlog.
+            feed(1, &pat(PMT_PID));
+            feed(1, &pmt(PMT_PID, VIDEO_PID));
+            for i in 0..config.startup_segments as u64 {
+                feed(1, &video_access_packet(VIDEO_PID, i * pcr_step));
+            }
+            assert_eq!(snapshot(), Err(HlsStatus::Starting));
+            feed(
+                1,
+                &video_access_packet(VIDEO_PID, config.startup_segments as u64 * pcr_step),
+            );
+            assert!(snapshot().is_ok());
+            let old = p.segment(0).unwrap();
+            let first_recovered = config.startup_segments as u64;
+
+            begin(2);
+            // A second gap before any new segment must preserve the recovery policy.
+            begin(3);
+            feed(3, &pat(PMT_PID));
+            feed(3, &pmt(PMT_PID, VIDEO_PID));
+            feed(3, &video_access_packet(VIDEO_PID, 0));
+            assert_eq!(snapshot(), Err(HlsStatus::Recovering));
+            assert!(p.segment(first_recovered).is_none());
+
+            advance(segment_time).await;
+            feed(3, &video_access_packet(VIDEO_PID, pcr_step));
+            let playlist = snapshot().expect("one complete clean segment reopens the playlist");
+            assert!(playlist.ends_with(&format!(
+                "#EXT-X-DISCONTINUITY\n#EXTINF:5.000,\n/seg/{first_recovered}.ts\n"
+            )));
+            assert_eq!(p.segment(0), Some(old));
+
+            advance(segment_time).await;
+            feed(3, &video_access_packet(VIDEO_PID, 2 * pcr_step));
+            let playlist = snapshot().unwrap();
+            assert_eq!(playlist.matches("#EXT-X-DISCONTINUITY\n").count(), 1);
+            advance(deadline).await;
+            assert_eq!(snapshot(), Ok(playlist));
+        }
     }
 
     #[tokio::test]
