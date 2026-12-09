@@ -24,12 +24,16 @@ that is being shut down still counts until it has stopped.
 
 - Segments target `OUTPACE_HLS_SEGMENT_DURATION_MS` (default 5 seconds) on the stream's own
   clock. Video streams open at a video access point and normally cut on the next keyframe
-  after the target. Native HLS also plays AAC-only swarms with ADTS audio and recurring PAT,
-  PMT and PCR. Those segments open and normally cut at AAC PES boundaries.
+  at or after that target. Native HLS also plays AAC-only swarms with ADTS audio and recurring
+  PAT, PMT and PCR. Those segments open and normally cut at AAC PES boundaries.
 - A segment can never exceed `OUTPACE_HLS_SEGMENT_PACKETS` 188-byte packets (default 65536,
-  about 12.3 MB). This is a memory safety limit. A forced cut can start a continuation between
-  access points. Raise the limit only for very high bitrates, such as 4K HEVC.
-- Streams without usable timing are cut by packet count instead.
+  about 12.3 MB). If the ceiling is reached before the duration target, Outpace cuts a shorter
+  segment at the last buffered access point with positive elapsed time. The next segment starts
+  at that access point. Once the duration target is reached, the ceiling can force the next
+  segment to start between access points. Raise the limit only for very high bitrates, such as
+  4K HEVC.
+- Outpace discards a ceiling-full run if the stream clock has not advanced, or if the run
+  reaches the ceiling before the target without a usable buffered access point.
 - The playlist keeps the last `OUTPACE_HLS_WINDOW_SEGMENTS` (default 8) segments. Older segments
   return `404`. Worst-case memory per packager is about (window + 1) × the segment ceiling. Each
   audio-language packager keeps its own window and, with [timeshift](Timeshift), its own
