@@ -2,7 +2,7 @@
 //! The same functions replay committed seeds under `cargo test` and run under libFuzzer
 //! from `fuzz/` (see `docs/testing/fuzzing.md`).
 
-use ace_media::audio::LiveAudioSelection;
+use ace_media::audio::{AudioCodec, LayoutDecision, LiveAudioSelection};
 use ace_media::mpegts::{self, SelectedPcrClock, TsResync, TS_PACKET_LEN};
 use ace_wire::bencode::Bencode;
 use ace_wire::handshake::{Handshake, HandshakeProtocol};
@@ -194,23 +194,31 @@ pub fn media_resync(data: &[u8]) {
     assert_eq!(whole, resync(data, chunk_size));
     assert_eq!(whole, resync(data, TS_PACKET_LEN));
     let mut clock = SelectedPcrClock::new();
-    let mut audio = LiveAudioSelection::default();
+    let mut selection = LiveAudioSelection::default();
     for packet in data.as_chunks::<TS_PACKET_LEN>().0 {
         let timing = mpegts::ts_timing(packet);
         assert!(timing.pid < 8192);
         assert!(timing.pcr.is_none_or(|value| value < (1 << 33)));
         clock.observe(timing);
         if timing.discontinuity {
-            audio.reset();
+            selection.reset();
         }
-        if let Some(packet) = audio
+        if let Some(packet) = selection
             .observe(*packet)
             .packet
-            .filter(|packet| audio.is_adts_access_point(packet))
+            .filter(|packet| selection.is_adts_access_point(packet))
         {
-            assert_eq!(audio.tables().count(), 2);
+            assert_eq!(selection.tables().count(), 2);
             assert_eq!(packet[1] & 0xc0, 0x40);
             assert_ne!(packet[3] & 0x10, 0);
+        }
+        if let LayoutDecision::Supported(layout) = selection.layout() {
+            assert_ne!(layout.video_pid, layout.pmt_pid);
+            if let Some(audio) = layout.audio {
+                assert_ne!(audio.pid, layout.video_pid);
+                assert_ne!(audio.pid, layout.pmt_pid);
+                assert_ne!(audio.codec, AudioCodec::Dts);
+            }
         }
     }
     if let Some(elapsed) = clock.elapsed() {
