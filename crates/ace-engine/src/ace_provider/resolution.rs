@@ -866,7 +866,7 @@ impl AceProvider {
             announce_peer_port: self.announce_peer_port.clone(),
             store,
             peers: Arc::new(tokio::sync::Mutex::new(None)),
-            range_lock: Arc::new(tokio::sync::Mutex::new(())),
+            downloads: Default::default(),
             no_space: Default::default(),
         }))
     }

@@ -1,5 +1,7 @@
 use super::*;
 use ace_swarm::vod::VodError;
+use std::ops::Range;
+use tokio::sync::{watch, Mutex, Notify};
 
 #[cfg(test)]
 tokio::task_local! {
@@ -19,6 +21,9 @@ async fn discover_vod_peers(info: &VodInfo, announce_port: u16) -> Vec<SocketAdd
     )
     .await
 }
+const RANGE_QUEUE: usize = 64;
+const DOWNLOAD_BATCH: u64 = 64;
+const MAX_RANGE_DOWNLOADS: usize = 2;
 
 /// One whole verified piece from the cache, assembled chunk by chunk. `shared_block` is the
 /// peer-facing API and refuses anything over one 16 KiB BitTorrent request, so asking it for a
@@ -97,9 +102,7 @@ pub(super) struct AceVodContent {
     pub(super) store: (Arc<tokio::sync::Mutex<PieceStore>>, SeedLease),
     /// Nonempty discovery result reused across range reads until those peers fail to supply a piece.
     pub(super) peers: Arc<tokio::sync::Mutex<Option<Vec<SocketAddrV4>>>>,
-    /// Serializes cache inspection plus download streams so overlapping requests never fetch
-    /// and write the same piece concurrently.
-    pub(super) range_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(super) downloads: Arc<RangeDownloads>,
     /// Set when a disk cache write failed because the disk is full. The running range stops,
     /// and every later range open fails with `no_space` until the handle is dropped.
     pub(super) no_space: Arc<std::sync::atomic::AtomicBool>,
@@ -183,11 +186,6 @@ impl VodContent for AceVodContent {
             return Err(no_space_mid_download());
         }
         let piece_length = self.info.piece_length;
-        let range_guard = self.range_lock.clone().lock_owned().await;
-        // A range that held the lock while we waited may have filled the disk.
-        if self.no_space.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(no_space_mid_download());
-        }
         // The contiguous pieces covering [start, end]. `download_vod_pieces` verifies each whole
         // piece against its SHA-1 hash before emitting it, so trimming its output to the range
         // never yields an unverified byte.
@@ -198,9 +196,12 @@ impl VodContent for AceVodContent {
         let (prefix, download_from) =
             cached_prefix(&self.store.0, &self.info, first_piece, end_piece).await;
 
-        let (tx, rx) = mpsc::channel::<Bytes>(64);
+        let (tx, rx) = mpsc::channel(RANGE_QUEUE);
         if download_from < end_piece {
-            let mut peers = self.peers().await;
+            let peers = self.peers().await;
+            if self.no_space.load(Ordering::Acquire) {
+                return Err(no_space_mid_download());
+            }
             crate::alog!(
                 "[ace] open_range [{start}, {end}]: pieces [{download_from}, {end_piece}) \
                  (prefix {} cached), {} peer(s)",
@@ -213,118 +214,26 @@ impl VodContent for AceVodContent {
             if peers.is_empty() {
                 return Err(ProviderError::NoPeers("no VOD peers discovered".into()));
             }
-            let info = self.info.clone();
-            let store = self.store.0.clone();
-            let chunk_length = self.info.chunk_length;
-            // Download the missing suffix, teeing every whole verified piece into the cache as it
-            // streams so a later overlapping read finds it instead of re-downloading. Dropping
-            // `drx` on cancellation also stops the downloader or an in-flight rediscovery.
-            let (dtx, mut drx) = mpsc::channel::<Bytes>(64);
-            let peer_policy = self.peer_policy.clone();
-            let no_space = self.no_space.clone();
-            let discovery = (self.bootstrap_peers.is_empty() && !peer_policy.is_private())
-                .then(|| (self.peers.clone(), self.announce_peer_port.clone()));
-            let download = async move {
-                let mut next_piece = download_from;
-                for retry in [false, true] {
-                    let Err(error) = ace_swarm::vod::download_vod_pieces_with_peer_policy(
-                        info.clone(),
-                        peers,
-                        dtx.clone(),
-                        next_piece,
-                        end_piece,
-                        peer_policy.clone(),
-                    )
-                    .await
-                    else {
-                        break;
-                    };
-                    crate::alog!("[ace] vod range download attempt failed: {error:?}");
-                    let (VodError::Unrecoverable(piece), Some((peer_cache, announce_peer_port))) =
-                        (error, &discovery)
-                    else {
-                        break;
-                    };
-                    *peer_cache.lock().await = None;
-                    if retry {
-                        break;
-                    }
-
-                    let announce_port = announce_peer_port.borrow().unwrap_or(0);
-                    peers = tokio::select! {
-                        biased;
-                        _ = dtx.closed() => break,
-                        peers = discover_vod_peers(&info, announce_port) => peers,
-                    };
-                    if peers.is_empty() {
-                        break;
-                    }
-                    remember_peers(&mut *peer_cache.lock().await, &peers);
-                    // The coordinator already sent the verified prefix on this channel.
-                    next_piece = piece;
-                }
+            let download = RangeDownload {
+                info: self.info.clone(),
+                peers,
+                discovery: (self.bootstrap_peers.is_empty() && !self.peer_policy.is_private())
+                    .then(|| RangePeerDiscovery {
+                        peers: self.peers.clone(),
+                        announce_peer_port: self.announce_peer_port.clone(),
+                    }),
+                #[cfg(test)]
+                discovery_override: VOD_DISCOVERY.try_with(Arc::clone).ok(),
+                store: self.store.0.clone(),
+                peer_policy: self.peer_policy.clone(),
+                no_space: self.no_space.clone(),
             };
-            #[cfg(test)]
-            let download = {
-                let discovery = VOD_DISCOVERY.try_with(Arc::clone).ok();
-                async move {
-                    match discovery {
-                        Some(discovery) => VOD_DISCOVERY.scope(discovery, download).await,
-                        None => download.await,
-                    }
-                }
-            };
-            let downloader = tokio::spawn(download);
-            tokio::spawn(async move {
-                // Keep the range transaction serialized until the downloader has observed
-                // cancellation and exited, not merely until the HTTP consumer drops its source.
-                let _range_guard = range_guard;
-                let mut idx = download_from;
-                loop {
-                    let piece = tokio::select! {
-                        _ = tx.closed() => break,
-                        piece = drx.recv() => match piece {
-                            Some(piece) => piece,
-                            None => break,
-                        },
-                    };
-                    // The downloader emits only whole pieces after SHA-1 verification. Populate
-                    // the shared store only here, never from partial/unverified peer blocks.
-                    let mut disk_full = false;
-                    for (chunk, data) in piece.chunks(chunk_length as usize).enumerate() {
-                        let put = PieceStore::shared_try_put_chunk_with_header(
-                            &store,
-                            idx,
-                            chunk as u16,
-                            [0; 8],
-                            data,
-                        )
-                        .await;
-                        if put.is_err_and(crate::disk_space::is_no_space) {
-                            disk_full = true;
-                            break;
-                        }
-                    }
-                    if disk_full {
-                        // End the download instead of streaming on with a cache that can't
-                        // keep pieces; later opens report `no_space` (#485).
-                        no_space.store(true, std::sync::atomic::Ordering::Release);
-                        crate::alog!("[vod] download stopped at piece {idx}: code=no_space");
-                        break;
-                    }
-                    idx += 1;
-                    if tx.send(piece).await.is_err() {
-                        break;
-                    }
-                }
-                drop(drx);
-                let _ = downloader.await;
-            });
-        } else {
-            drop(range_guard);
+            tokio::spawn(
+                self.downloads
+                    .clone()
+                    .serve(download, download_from..end_piece, tx),
+            );
         }
-        // else: the whole range is cached — `tx` drops here, closing `rx`, so the source emits
-        // only the cached prefix.
 
         // The first covering piece begins at `first_piece * piece_length`; drop the bytes before
         // `start`, then emit exactly the range length.
@@ -404,6 +313,280 @@ impl VodContent for AceVodContent {
         })?;
         preflight.mark(index);
         Ok(())
+    }
+}
+
+/// A batch owns its interval and one of the download slots until the swarm workers exit.
+/// The result buffer is shared by the ranges reading it and fits even when a body stops draining.
+#[derive(Default)]
+pub(super) struct RangeDownloads {
+    active: Mutex<Vec<ActiveBatch>>,
+    changed: Notify,
+}
+
+struct ActiveBatch {
+    pieces: Range<u64>,
+    // Cleared when the last reader cancels, while the slot still belongs to these workers.
+    results: Option<watch::Sender<Vec<Bytes>>>,
+}
+
+enum RangeRead {
+    Cached(Bytes),
+    Batch(Range<u64>, watch::Receiver<Vec<Bytes>>),
+}
+
+#[derive(Clone)]
+struct RangeDownload {
+    info: Arc<VodInfo>,
+    peers: Vec<SocketAddrV4>,
+    discovery: Option<RangePeerDiscovery>,
+    #[cfg(test)]
+    discovery_override: Option<Arc<dyn Fn() -> Vec<SocketAddrV4> + Send + Sync>>,
+    store: Arc<Mutex<PieceStore>>,
+    peer_policy: ace_swarm::peer_policy::PeerPolicy,
+    no_space: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone)]
+struct RangePeerDiscovery {
+    peers: Arc<Mutex<Option<Vec<SocketAddrV4>>>>,
+    announce_peer_port: watch::Receiver<Option<u16>>,
+}
+
+impl RangeDownload {
+    async fn fetch(&self, pieces: Range<u64>, tx: mpsc::Sender<Bytes>) {
+        let mut next_piece = pieces.start;
+        let mut peers = match &self.discovery {
+            Some(discovery) => discovery.peers.lock().await.clone(),
+            None => None,
+        }
+        .unwrap_or_else(|| self.peers.clone());
+
+        for retry in [false, true] {
+            let Err(error) = ace_swarm::vod::download_vod_pieces_with_peer_policy(
+                self.info.clone(),
+                peers.clone(),
+                tx.clone(),
+                next_piece,
+                pieces.end,
+                self.peer_policy.clone(),
+            )
+            .await
+            else {
+                return;
+            };
+            crate::alog!("[ace] vod range download attempt failed: {error:?}");
+            let (VodError::Unrecoverable(piece), Some(discovery)) = (error, &self.discovery) else {
+                return;
+            };
+
+            let refresh = async {
+                let mut cached = discovery.peers.lock().await;
+                // Another download may already have replaced this failed peer list.
+                if let Some(replacement) = cached.as_ref().filter(|cached| **cached != peers) {
+                    return replacement.clone();
+                }
+                *cached = None;
+                if retry {
+                    return Vec::new();
+                }
+                let announce_port = discovery.announce_peer_port.borrow().unwrap_or(0);
+                let replacement = discover_vod_peers(&self.info, announce_port).await;
+                remember_peers(&mut cached, &replacement);
+                replacement
+            };
+            peers = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                peers = refresh => peers,
+            };
+            if peers.is_empty() {
+                return;
+            }
+            // The coordinator already sent the verified prefix on this channel.
+            next_piece = piece;
+        }
+    }
+}
+
+impl RangeDownloads {
+    async fn serve(
+        self: Arc<Self>,
+        download: RangeDownload,
+        pieces: Range<u64>,
+        tx: mpsc::Sender<Bytes>,
+    ) {
+        let mut cursor = pieces.start;
+        while cursor < pieces.end {
+            let read = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                read = self.read(&download, cursor..pieces.end) => read,
+            };
+            match read {
+                Some(RangeRead::Cached(bytes)) => {
+                    if tx.send(bytes).await.is_err() {
+                        return;
+                    }
+                    cursor += 1;
+                }
+                Some(RangeRead::Batch(batch, mut results)) => {
+                    let end = batch.end.min(pieces.end);
+                    while cursor < end {
+                        let offset = (cursor - batch.start) as usize;
+                        let bytes = loop {
+                            if let Some(bytes) = results.borrow_and_update().get(offset).cloned() {
+                                break bytes;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = tx.closed() => return,
+                                change = results.changed() => {
+                                    if change.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        if tx.send(bytes).await.is_err() {
+                            return;
+                        }
+                        cursor += 1;
+                    }
+                }
+                None => return,
+            }
+        }
+    }
+
+    async fn read(
+        self: &Arc<Self>,
+        download: &RangeDownload,
+        pieces: Range<u64>,
+    ) -> Option<RangeRead> {
+        loop {
+            let changed = self.changed.notified();
+            let mut active = self.active.lock().await;
+            if download.no_space.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(batch) = active
+                .iter()
+                .find(|batch| batch.pieces.contains(&pieces.start))
+            {
+                if let Some(results) = &batch.results {
+                    return Some(RangeRead::Batch(batch.pieces.clone(), results.subscribe()));
+                }
+            } else if let Some(bytes) =
+                cached_piece(&download.store, &download.info, pieces.start).await
+            {
+                return Some(RangeRead::Cached(bytes));
+            } else if active.len() < MAX_RANGE_DOWNLOADS {
+                let mut end = pieces.end.min(pieces.start + DOWNLOAD_BATCH);
+                for batch in &*active {
+                    if batch.pieces.start > pieces.start {
+                        end = end.min(batch.pieces.start);
+                    }
+                }
+                // Stop at a cached piece too. A short final piece has fewer chunks than
+                // PieceStore::has_piece expects, so check that one with cached_piece.
+                {
+                    let store = download.store.lock().await;
+                    if let Some(cached) =
+                        (pieces.start + 1..end).find(|piece| store.has_piece(*piece))
+                    {
+                        end = cached;
+                    }
+                }
+                let last = download.info.piece_count() - 1;
+                if pieces.start < last
+                    && last < end
+                    && download.info.piece_size(last) < download.info.piece_length
+                    && cached_piece(&download.store, &download.info, last)
+                        .await
+                        .is_some()
+                {
+                    end = last;
+                }
+                let pieces = pieces.start..end;
+                let (results, reader) =
+                    watch::channel(Vec::with_capacity((pieces.end - pieces.start) as usize));
+                active.push(ActiveBatch {
+                    pieces: pieces.clone(),
+                    results: Some(results.clone()),
+                });
+                tokio::spawn(self.clone().run(download.clone(), pieces.clone(), results));
+                return Some(RangeRead::Batch(pieces, reader));
+            }
+            drop(active);
+            changed.await;
+        }
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        download: RangeDownload,
+        pieces: Range<u64>,
+        results: watch::Sender<Vec<Bytes>>,
+    ) {
+        let (dtx, drx) = mpsc::channel(1);
+        let fetch = download.fetch(pieces.clone(), dtx);
+        #[cfg(test)]
+        let fetch = async {
+            match &download.discovery_override {
+                Some(discover) => VOD_DISCOVERY.scope(discover.clone(), fetch).await,
+                None => fetch.await,
+            }
+        };
+        let publish = async {
+            let mut drx = drx;
+            for index in pieces.clone() {
+                let piece = loop {
+                    tokio::select! {
+                        biased;
+                        _ = results.closed() => {
+                            let mut active = self.active.lock().await;
+                            // A reader may have joined before we took the lock.
+                            if results.receiver_count() == 0 {
+                                let batch = active.iter_mut().find(|batch| batch.pieces == pieces).unwrap();
+                                batch.results = None;
+                                return;
+                            }
+                        }
+                        piece = drx.recv() => match piece {
+                            Some(piece) => break piece,
+                            None => return,
+                        },
+                    }
+                };
+                if download.no_space.load(Ordering::Acquire) {
+                    return;
+                }
+                for (chunk, data) in piece
+                    .chunks(download.info.chunk_length as usize)
+                    .enumerate()
+                {
+                    let put = PieceStore::shared_try_put_chunk_with_header(
+                        &download.store,
+                        index,
+                        chunk as u16,
+                        [0; 8],
+                        data,
+                    )
+                    .await;
+                    if put.is_err_and(crate::disk_space::is_no_space) {
+                        download.no_space.store(true, Ordering::Release);
+                        crate::alog!("[vod] download stopped at piece {index}: code=no_space");
+                        return;
+                    }
+                }
+                results.send_modify(|bytes| bytes.push(piece));
+            }
+        };
+        tokio::join!(fetch, publish);
+        let mut active = self.active.lock().await;
+        active.retain(|batch| batch.pieces != pieces);
+        self.changed.notify_waiters();
     }
 }
 
