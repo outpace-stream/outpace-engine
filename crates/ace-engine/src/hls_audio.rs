@@ -751,7 +751,7 @@ impl<M: WorkerTarget> EnabledWorker<M> {
                 .layout
                 .audio
                 .as_ref()
-                .is_some_and(|a| matches!(a.codec, AudioCodec::Ac3 | AudioCodec::MpegAudio));
+                .is_some_and(|a| process::needs_transcode(a.codec));
             let mut mpeg = classifier.mpeg;
             let mut selector = classifier.selector;
             let layout = opening.layout;
@@ -1394,6 +1394,54 @@ mod task4_tests {
     }
 
     #[test]
+    #[ignore = "bounded synthetic PSI and classifier benchmark; run explicitly in release mode"]
+    fn audio_psi_classification_measurement() {
+        use std::hint::black_box;
+
+        const BATCH: usize = 100_000;
+        let measurements = |name: &str, run: &mut dyn FnMut()| {
+            let mut samples = [0.0; 11];
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                for _ in 0..BATCH {
+                    run();
+                }
+                *sample = start.elapsed().as_secs_f64() * 1e9 / BATCH as f64;
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "{name}: median {:.2} ns/program, min {:.2}, max {:.2}",
+                samples[5], samples[0], samples[10]
+            );
+        };
+        let access = fixtures::video_access_packet(256);
+        for (name, vector) in [
+            ("adts", fixtures::transport_prefix()),
+            (
+                "ac3",
+                include_bytes!("../../../tests/vectors/media/pmt-ac3-atsc.ts").to_vec(),
+            ),
+        ] {
+            let pat: [u8; 188] = vector[..188].try_into().unwrap();
+            let pmt: [u8; 188] = vector[188..376].try_into().unwrap();
+            let table_name = format!("observe_pat_pmt_{name}");
+            measurements(&table_name, &mut || {
+                let mut selector = LiveAudioSelection::default();
+                black_box(selector.observe(black_box(pat)));
+                black_box(selector.observe(black_box(pmt)));
+                black_box(selector);
+            });
+            let classifier_name = format!("classify_opening_{name}");
+            measurements(&classifier_name, &mut || {
+                let mut classifier = Classifier::new();
+                black_box(classifier.observe(black_box(pat)).unwrap());
+                black_box(classifier.observe(black_box(pmt)).unwrap());
+                assert!(black_box(classifier.observe(black_box(access)).unwrap()).is_some());
+            });
+        }
+    }
+
+    #[test]
     fn hls_audio_classification_waits_through_a_long_gop_for_the_next_access_point() {
         // A 2 s GOP at about 7 Mbit/s puts keyframes 1.6-1.8 MB apart. A generation
         // that starts just after one must scan past more than 1 MiB of inter frames.
@@ -1473,7 +1521,7 @@ mod task4_tests {
         let pat = fixtures::psi_packet(0, 0, &fixtures::pat_section(7, 9, 4096));
         let unsupported = fixtures::pmt_packet_with_section(vec![
             0x02, 0xb0, 0x17, 0x00, 0x09, 0xc1, 0, 0, 0xe1, 0x00, 0xf0, 0, 0x1b, 0xe1, 0x00, 0xf0,
-            0, 0x11, 0xe1, 0x01, 0xf0, 0,
+            0, 0x1c, 0xe1, 0x01, 0xf0, 0,
         ]);
         let mut classifier = Classifier::new();
         classifier.observe(pat).unwrap();
