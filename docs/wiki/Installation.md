@@ -489,8 +489,8 @@ on audio normalisation with `OUTPACE_HLS_AUDIO_NORMALIZE` or
 If you turn normalisation on:
 
 - Install an FFmpeg with MPEG-TS mux/demux, the native AAC encoder, MP2/MP3/AC3 decoders and pipe
-  support. E-AC-3 and LATM-AAC sources also need the `eac3` and `aac_latm` decoders, respectively.
-  Distribution packages normally include all of these.
+  support. On `edge` and builds from `main`, E-AC-3 and LATM-AAC sources also need the `eac3`
+  and `aac_latm` decoders, respectively. Distribution packages normally include all of these.
 - Outpace checks the FFmpeg at startup and runs a short test conversion before it opens any
   listener. Startup fails if the check fails.
 - Point `OUTPACE_FFMPEG_PATH` at the executable if it isn't on `PATH`. It must be FFmpeg itself,

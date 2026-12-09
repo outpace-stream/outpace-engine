@@ -284,7 +284,7 @@ Off by default. Turning either switch on requires FFmpeg; see
 
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
-| `OUTPACE_HLS_AUDIO_NORMALIZE`<br>`stream.audio.hls_normalize` | `false` | boolean | all | Convert AC-3, E-AC-3, MPEG audio or LATM-AAC to ADTS AAC for live HLS only. |
+| `OUTPACE_HLS_AUDIO_NORMALIZE`<br>`stream.audio.hls_normalize` | `false` | boolean | all | Convert AC-3 or MPEG audio to ADTS AAC for live HLS only. E-AC-3 and LATM-AAC conversion is edge-only until a numbered release. |
 | `OUTPACE_LIVE_AUDIO_NORMALIZE`<br>`stream.audio.live_normalize` | `false` | boolean | all | Convert once per source, before TS, HLS and support fan-out. Takes over from the HLS-only switch when both are on. |
 | `OUTPACE_FFMPEG_PATH`<br>`stream.audio.ffmpeg_path` | `ffmpeg` | path or name on `PATH` | all | The FFmpeg executable. Resolved once at startup and only used when a switch above is on. |
 

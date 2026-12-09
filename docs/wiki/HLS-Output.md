@@ -118,7 +118,8 @@ With both on, only the shared conversion runs. VOD is never converted, whichever
 ### What conversion does
 
 - Selected AC-3, E-AC-3, MP2, MP3 or LATM-AAC audio becomes
-  **ADTS AAC-LC stereo, 48 kHz, 128 kbit/s**.
+  **ADTS AAC-LC stereo, 48 kHz, 128 kbit/s**. E-AC-3 and LATM-AAC conversion is on
+  current `main` and the `edge` image, not yet in a numbered release.
 - AC-3 and E-AC-3 are recognised as DVB private PES (stream type `0x06` with the matching
   audio descriptor or registration) or ATSC stream types `0x81` and `0x87`, respectively.
   LATM-AAC is stream type `0x11`.
@@ -149,8 +150,10 @@ With both on, only the shared conversion runs. VOD is never converted, whichever
   - simple (single-packet) PAT/PMT tables.
 
 Outpace rejects audio-only streams, multiple programs or video streams, fragmented tables,
-MPEG Layer I, unknown stream types and malformed or conflicting audio descriptors. Outpace skips
-DTS when another supported audio track is available and rejects programs whose only audio is DTS.
+MPEG Layer I, unknown stream types, and conflicting or truncated audio descriptors. A descriptor
+length that overruns its PMT is a bad packet: Outpace drops that packet and keeps the previous
+layout. Outpace skips DTS when another supported audio track is available and rejects programs
+whose only audio is DTS.
 
 ### Errors with normalisation on
 

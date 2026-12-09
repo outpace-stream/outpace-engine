@@ -71,7 +71,7 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_HISTORY_TOTAL_BYTES`](Configuration#timeshift) | `stream.hls.history.total_bytes` | 256 MiB | all | Timeshift memory shared by all sources. |
 | [`OUTPACE_HLS_AS_TS`](Configuration#managed-hls-origins) | `stream.origin_hls.as_ts` | `false` | 1.5.0 | Serve HLS-origin descriptors from `/ace/getstream` as MPEG-TS. |
 | [`OUTPACE_ACE_TS_STARTUP_TIMEOUT_MS`](Configuration#acestream-compatibility-api) | `compat.ts_startup_timeout_ms` | `0` | next | Wait for initial media on direct Ace live TS GET requests. |
-| [`OUTPACE_HLS_AUDIO_NORMALIZE`](Configuration#audio-normalisation) | `stream.audio.hls_normalize` | `false` | all | Convert AC-3, E-AC-3, MPEG audio or LATM-AAC to ADTS AAC for live HLS only. |
+| [`OUTPACE_HLS_AUDIO_NORMALIZE`](Configuration#audio-normalisation) | `stream.audio.hls_normalize` | `false` | all | Convert AC-3 or MPEG audio to ADTS AAC for live HLS only. E-AC-3 and LATM-AAC conversion is edge-only until a numbered release. |
 | [`OUTPACE_HLS_SEGMENT_DURATION_MS`](Configuration#hls) | `stream.hls.segment_duration_ms` | `5000` | all | Target HLS segment length. |
 | [`OUTPACE_HLS_SEGMENT_PACKETS`](Configuration#hls) | `stream.hls.segment_packets` | `65536` | all | Size ceiling per segment, in 188-byte packets. |
 | [`OUTPACE_HLS_STARTUP_SEGMENTS`](Configuration#hls) | `stream.hls.startup_segments` | `6` | all | Segments ready before the first playlist is returned. |
