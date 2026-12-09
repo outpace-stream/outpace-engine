@@ -37,6 +37,10 @@ broadcast.
 The node must be reachable by peers for others to watch. Publish and forward TCP 8621; see
 [NAT and Port Mapping](NAT-and-Port-Mapping).
 
+After a restart, the peer handshake points viewers at the resumed piece number while the
+broadcast waits for its first complete piece. The seeder announces availability as pieces
+complete and tells connected peers when older pieces leave the retained window.
+
 ## Feeding media
 
 The input must be **MPEG-TS** (or RTMP, which Outpace muxes into TS), preferably with H.264 or
