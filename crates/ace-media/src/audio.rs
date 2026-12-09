@@ -421,6 +421,40 @@ fn pid(bytes: &[u8]) -> u16 {
     ((bytes[0] as u16 & 31) << 8) | bytes[1] as u16
 }
 
+pub(crate) fn complete_pat(packet: &[u8]) -> bool {
+    packet
+        .try_into()
+        .is_ok_and(|packet| section(packet, 0x00, 9, None).is_ok())
+}
+
+/// First recognized audio PID in a complete PMT whose entries can all be identified as audio.
+/// An unknown stream type may carry video, so it cannot establish an audio-only program.
+pub(crate) fn audio_only_pmt_pid(packet: &[u8], program: u16) -> Option<u16> {
+    let section = section(packet.try_into().ok()?, 0x02, 13, Some(program)).ok()?;
+    let start = 12 + ((((section[10] & 15) as usize) << 8) | section[11] as usize);
+    let mut entries = section.get(start..section.len() - 4)?;
+    descriptors(&section[12..start])?;
+    let mut audio_pid = None;
+    while !entries.is_empty() {
+        let [ty, pid_hi, pid_lo, len_hi, len_lo, rest @ ..] = entries else {
+            return None;
+        };
+        let len = (((len_hi & 15) as usize) << 8) | *len_lo as usize;
+        let (desc, remaining) = rest.split_at_checked(len)?;
+        let codec = audio_codec(*ty, desc)?;
+        let pid = pid(&[*pid_hi, *pid_lo]);
+        if codec.first.is_none()
+            || codec.invalid_for_normalization
+            || !(0x20..0x1fff).contains(&pid)
+        {
+            return None;
+        }
+        audio_pid.get_or_insert(pid);
+        entries = remaining;
+    }
+    audio_pid
+}
+
 /// Result of observing one source packet. `changed` requires discarding an unfinished HLS run
 /// and refreshing the video/table cache from `tables` before accepting another access point.
 pub struct AudioPacket {
