@@ -93,6 +93,7 @@ impl<'a> PoolActor<'a> {
             loss_count: 0,
             peers,
             initial_connects: None,
+            deferred_initial: Vec::new(),
             learned_pending: HashSet::new(),
             learned_connects: tokio::task::JoinSet::new(),
             inbound: Default::default(),

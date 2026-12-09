@@ -621,6 +621,7 @@ pub(super) async fn follow_peer_pool_with_discovery(
         loss_count,
         peers,
         initial_connects,
+        deferred_initial: Vec::new(),
         learned_pending,
         learned_connects,
         inbound,
