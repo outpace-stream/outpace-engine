@@ -215,6 +215,12 @@ impl HlsPackager {
         media
     }
 
+    /// Whether this packager's worker converts its audio: it was created strict, and only the
+    /// conversion worker opens generations, which also make it strict.
+    pub(crate) fn audio_converted(&self) -> bool {
+        self.state.lock().unwrap().strict
+    }
+
     /// Make this packager carry exactly the audio elementary stream `pid`, for an audio-language
     /// variant. Call before its worker starts; the choice survives every later table reset. If
     /// current tables stop offering `pid` as a recognized audio track, the packager fails

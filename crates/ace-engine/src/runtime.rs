@@ -53,6 +53,8 @@ pub struct EngineRuntime {
     /// entirely absent and the status logger never runs.
     pub reachability: Option<Arc<ace_swarm::reachability::ReachabilityMonitor>>,
     announce_port_tx: tokio::sync::watch::Sender<Option<u16>>,
+    /// Publishes the `session` scope to the provider, the manager and the origin relay.
+    session_policy_tx: tokio::sync::watch::Sender<Arc<crate::session_policy::SessionPolicy>>,
     identity: Arc<ace_wire::identity::Identity>,
     source_configs: BTreeMap<String, ValidatedSourceConfig>,
 
@@ -951,15 +953,18 @@ fn url_host_from_ip(ip: IpAddr) -> String {
 fn ace_provider_from_config(provider: AceProvider, config: &Config) -> AceProvider {
     let resolvers = Arc::new(crate::resolvers::Resolvers::new(&config.resolvers));
     resolvers.log_configuration();
-    ace_provider_with_resolvers(provider, config, resolvers)
+    let policy = crate::session_policy::SessionPolicy::from_config(config, None).fixed();
+    ace_provider_with_resolvers(provider, config, resolvers, policy)
 }
 
 /// [`ace_provider_from_config`] with resolvers the relay (#614) shares: one down-memory, cache
 /// and replay memory per resolver for playback and relaying alike.
+/// New sessions read prefetch, startup buffering and live recovery from `policy`.
 fn ace_provider_with_resolvers(
     provider: AceProvider,
     config: &Config,
     resolvers: Arc<crate::resolvers::Resolvers>,
+    policy: crate::session_policy::SessionPolicyRx,
 ) -> AceProvider {
     provider
         .with_resolvers(resolvers)
@@ -968,9 +973,7 @@ fn ace_provider_with_resolvers(
             config.descriptor_fallback_dir(),
             config.descriptor_fallback_entries,
         )
-        .with_prefetch_pieces(config.prefetch_pieces)
-        .with_startup_buffer(config.startup_buffer)
-        .with_live_recovery(config.live_recovery)
+        .with_session_policy(policy)
 }
 
 /// The checks [`build_runtime`] runs on a [`Config`] that read a property `PATCH /properties`
@@ -981,6 +984,16 @@ pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::e
     config
         .acestream_services
         .validate(config.peer_policy.is_private())?;
+    // The session scope's cross-field rules, which a value set without any layer (an
+    // embedder's `Config`) takes part in too.
+    if config.session_buffer == 0 {
+        return Err("OUTPACE_SESSION_BUFFER must be >= 1".into());
+    }
+    config.startup_buffer.validate()?;
+    config.live_recovery.validate()?;
+    config.hls.validate()?;
+    config.hls_history.validate()?;
+    config.normalization_config().validate()?;
     Ok(())
 }
 
@@ -1001,15 +1014,7 @@ pub async fn build_runtime(
     };
     let source_configs = validate_source_map(&config.broadcast_sources, source_policy)?;
     validate_broadcast_options(&config.broadcast_options)?;
-    if config.session_buffer == 0 {
-        return Err("OUTPACE_SESSION_BUFFER must be >= 1".into());
-    }
     validate_descriptor_fallback_entries(config.descriptor_fallback_entries)?;
-    config.startup_buffer.validate()?;
-    config.live_recovery.validate()?;
-    config.hls.validate()?;
-    config.hls_history.validate()?;
-    config.normalization_config().validate()?;
     validate_cache_budget(&config)?;
     if let Some(relay) = &config.relay {
         relay.validate()?;
@@ -1097,6 +1102,11 @@ pub async fn build_runtime(
         config.cache_dir.clone(),
         config.broadcast_options.clone(),
     )?;
+    // The `session` scope (design 5.1): the provider, the manager and the origin relay read it
+    // when they create a session, packager or lease; `PATCH /properties` publishes to it.
+    let (session_policy_tx, session_policy) = tokio::sync::watch::channel(Arc::new(
+        crate::session_policy::SessionPolicy::from_config(&config, normalizer),
+    ));
     let mut key_lookup = None;
     if config.networks.iter().any(|n| n == "ace") {
         let provider = AceProvider::new(identity.clone(), config.peer_listen.port())
@@ -1112,10 +1122,15 @@ pub async fn build_runtime(
             .with_seed_store_retention(std::time::Duration::from_secs(config.seed_retention_secs))
             .with_cache(config.cache_type, config.cache_dir.clone())
             .with_vod_disk_reserve(config.vod_disk_reserve_bytes);
-        let provider = ace_provider_with_resolvers(provider, &config, Arc::clone(&resolvers))
-            .with_seeding_enabled(config.enable_seeding)
-            .with_inbound_announce_port_receiver(announce_port_rx.clone())
-            .with_reachability(reachability.clone());
+        let provider = ace_provider_with_resolvers(
+            provider,
+            &config,
+            Arc::clone(&resolvers),
+            session_policy.clone(),
+        )
+        .with_seeding_enabled(config.enable_seeding)
+        .with_inbound_announce_port_receiver(announce_port_rx.clone())
+        .with_reachability(reachability.clone());
         let provider = Arc::new(provider);
         key_lookup = Some(crate::ace_provider::relay_key_lookup(Arc::clone(&provider)));
         registry.register(provider);
@@ -1143,19 +1158,7 @@ pub async fn build_runtime(
     });
     let networks: Vec<String> = registry.networks().iter().map(|s| s.to_string()).collect();
 
-    let manager = StreamManager::with_history_and_audio_config(
-        registry,
-        config.session_buffer,
-        config.hls,
-        config.hls_history,
-        config
-            .hls_audio
-            .normalize
-            .then(|| normalizer.clone())
-            .flatten(),
-        config.live_audio_normalize.then_some(normalizer).flatten(),
-        config.max_sessions,
-    );
+    let manager = StreamManager::with_session_policy(registry, session_policy, config.max_sessions);
     manager.spawn_reaper();
     let broadcasts = BroadcastState {
         peer_policy: config.peer_policy.clone(),
@@ -1250,6 +1253,7 @@ pub async fn build_runtime(
         broadcasts,
         reachability,
         announce_port_tx,
+        session_policy_tx,
         identity,
         source_configs,
 
@@ -1392,6 +1396,7 @@ async fn serve_http_inner(
         broadcasts,
         reachability,
         announce_port_tx,
+        session_policy_tx,
         identity,
         source_configs,
 
@@ -1422,8 +1427,11 @@ async fn serve_http_inner(
     // used), so `PATCH /properties` can switch them for new requests through their gates.
     let origin_hls = {
         let (history, budget) = manager.history_context();
-        let relay =
-            crate::origin_hls::OriginHls::new_with_history(FetchPolicy::default(), history, budget);
+        let relay = crate::origin_hls::OriginHls::new_with_session_policy(
+            FetchPolicy::default(),
+            history,
+            budget,
+        );
         relay.set_accepting(config.managed_hls);
         relay
     };
@@ -1457,6 +1465,7 @@ async fn serve_http_inner(
             origin_hls: Some(origin_hls.clone()),
             hls_as_ts: Some(hls_as_ts.clone()),
             ace_sessions: Some(ace_sessions.clone()),
+            session: Some(session_policy_tx),
         },
     );
     let state = AppState {

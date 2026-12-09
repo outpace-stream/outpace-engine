@@ -274,7 +274,8 @@ pub(super) async fn vod_manifest(
         Ok(selection) => selection,
         Err(resp) => return *resp,
     };
-    let layout = crate::hls::VodHlsLayout::new(vod.content_length(), s.manager.hls_config());
+    let hls = s.manager.vod_hls_config(&network, &id).await;
+    let layout = crate::hls::VodHlsLayout::new(vod.content_length(), hls);
     (
         [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
         layout.playlist_for_file(selector),
@@ -297,7 +298,8 @@ pub(super) async fn vod_hls_segment(
         Ok((vod, _)) => vod,
         Err(resp) => return *resp,
     };
-    let layout = crate::hls::VodHlsLayout::new(vod.content_length(), s.manager.hls_config());
+    let hls = s.manager.vod_hls_config(&network, &id).await;
+    let layout = crate::hls::VodHlsLayout::new(vod.content_length(), hls);
     let Some((start, end)) = layout.segment_range(index) else {
         return StatusCode::NOT_FOUND.into_response();
     };

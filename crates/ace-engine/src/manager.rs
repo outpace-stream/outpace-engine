@@ -25,8 +25,10 @@ pub(crate) use hls_variants::MAX_AUDIO_VARIANTS;
 pub use warm::{WarmStart, WARM_HOLD};
 pub(crate) use worker::{shutdown_source, wait_cleanup, CleanupTracker, WorkerControl};
 
-/// A resolved VOD plus its last-access time (for idle expiry), keyed by `(network, id)`.
-type VodCacheEntry = (Arc<dyn VodContent>, Instant);
+/// A resolved VOD (keyed by `(network, id)`), its last access for idle expiry, and the HLS
+/// geometry its playlist was first served with, so a VOD being played keeps its segment layout
+/// when `stream.hls.*` changes.
+type VodCacheEntry = (Arc<dyn VodContent>, Instant, HlsConfig);
 type StreamKey = (String, String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopError {
@@ -175,7 +177,7 @@ impl IdleRetirement {
 }
 
 /// Fan-out depth used when a constructor does not take an explicit buffer.
-const DEFAULT_BUFFER: usize = 256;
+const DEFAULT_BUFFER: usize = crate::session_policy::DEFAULT_SESSION_BUFFER;
 
 /// Every constructor input in one place; public constructors override only what they take.
 struct ManagerOptions {
@@ -186,6 +188,21 @@ struct ManagerOptions {
     live_normalizer: Option<crate::hls_audio::PreparedNormalizer>,
     /// Provider resource cap; zero is unlimited.
     max_sessions: usize,
+}
+
+impl ManagerOptions {
+    /// The fixed session policy these options describe.
+    fn policy(self) -> (crate::session_policy::SessionPolicyRx, usize) {
+        let policy = crate::session_policy::SessionPolicy {
+            session_buffer: self.buffer,
+            hls: self.hls,
+            hls_history: self.history,
+            hls_normalizer: self.normalizer,
+            live_normalizer: self.live_normalizer,
+            ..Default::default()
+        };
+        (policy.fixed(), self.max_sessions)
+    }
 }
 
 impl Default for ManagerOptions {
@@ -226,13 +243,11 @@ pub struct StreamManager {
     vod_cache: Mutex<HashMap<(String, String), VodCacheEntry>>,
     /// Per-key VOD resolution serialization; unrelated provider work remains concurrent.
     vod_resolve_locks: StdMutex<HashMap<StreamKey, Weak<Mutex<()>>>>,
-    buffer: usize,
-    hls: HlsConfig,
-    /// Optional retained-HLS replay policy, charged against one manager-wide budget.
-    hls_history: crate::config::HlsHistoryConfig,
+    /// Fan-out depth, HLS packaging, retained history and audio conversion for new sessions
+    /// and packagers: each takes one snapshot when it is created (see [`Self::session_policy`]).
+    policy: crate::session_policy::SessionPolicyRx,
+    /// One manager-wide budget for retained HLS history, sized at construction.
     hls_history_budget: crate::history::HistoryBudget,
-    normalizer: Option<crate::hls_audio::PreparedNormalizer>,
-    live_normalizer: Option<crate::hls_audio::PreparedNormalizer>,
     grace: Duration,
     cleanup: CleanupTracker,
     reaper: StdMutex<Option<WorkerControl>>,
@@ -468,6 +483,16 @@ impl StreamManager {
         )
     }
 
+    /// A manager whose sessions and packagers read `policy` when they are created, so a
+    /// published policy reaches the next one. Zero `max_sessions` is unlimited.
+    pub fn with_session_policy(
+        registry: ProviderRegistry,
+        policy: crate::session_policy::SessionPolicyRx,
+        max_sessions: usize,
+    ) -> Arc<Self> {
+        Self::from_policy(registry, policy, max_sessions)
+    }
+
     /// Construct a manager with a provider resource cap; zero is unlimited.
     pub fn with_session_limit(registry: ProviderRegistry, max: usize) -> Arc<Self> {
         Self::from_options(
@@ -481,14 +506,16 @@ impl StreamManager {
 
     /// The single construction path behind every public constructor.
     fn from_options(registry: ProviderRegistry, options: ManagerOptions) -> Arc<Self> {
-        let ManagerOptions {
-            buffer,
-            hls,
-            history,
-            normalizer,
-            live_normalizer,
-            max_sessions,
-        } = options;
+        let (policy, max_sessions) = options.policy();
+        Self::from_policy(registry, policy, max_sessions)
+    }
+
+    fn from_policy(
+        registry: ProviderRegistry,
+        policy: crate::session_policy::SessionPolicyRx,
+        max_sessions: usize,
+    ) -> Arc<Self> {
+        let history_total = policy.borrow().hls_history.global_max_bytes;
         Arc::new(StreamManager {
             support_controls: StdMutex::new(Vec::new()),
             registry,
@@ -502,17 +529,8 @@ impl StreamManager {
             session_start_locks: StdMutex::new(HashMap::new()),
             vod_cache: Mutex::new(HashMap::new()),
             vod_resolve_locks: StdMutex::new(HashMap::new()),
-            buffer,
-            hls,
-            hls_history: history,
-            hls_history_budget: crate::history::HistoryBudget::new(history.global_max_bytes),
-            // Shared TS normalization supersedes HLS-only conversion.
-            normalizer: if live_normalizer.is_none() {
-                normalizer
-            } else {
-                None
-            },
-            live_normalizer,
+            policy,
+            hls_history_budget: crate::history::HistoryBudget::new(history_total),
             grace: Duration::from_secs(30),
             cleanup: CleanupTracker::default(),
             reaper: StdMutex::new(None),
@@ -525,39 +543,82 @@ impl StreamManager {
         })
     }
 
-    fn normalize_live_source(&self, source: Box<dyn TsSource>) -> Box<dyn TsSource> {
-        match &self.live_normalizer {
+    /// The policy a new session or packager starts with: one `Arc` clone. Running sessions and
+    /// packagers keep the snapshot they were created with.
+    pub(crate) fn session_policy(&self) -> Arc<crate::session_policy::SessionPolicy> {
+        self.policy.borrow().clone()
+    }
+
+    /// Start the fan-out of a new session under `policy`, converting its audio first when the
+    /// policy's shared TS conversion is on.
+    fn start_session(
+        &self,
+        source: Box<dyn TsSource>,
+        policy: &crate::session_policy::SessionPolicy,
+    ) -> Arc<StreamSession> {
+        let source = match &policy.live_normalizer {
             Some(prepared) => crate::hls_audio::live_source::spawn(
                 source,
                 prepared.clone(),
-                self.hls_startup_timeout(),
+                Duration::from_millis(policy.hls.startup_timeout_ms),
                 &self.cleanup,
             ),
             None => source,
-        }
+        };
+        StreamSession::start_with_cleanup(source, policy.session_buffer, &self.cleanup)
+    }
+
+    /// The default packager of `session` under `policy`. A session whose shared TS audio is
+    /// already converted (it has a playback state) is never converted a second time.
+    fn create_packager(
+        &self,
+        session: &Arc<StreamSession>,
+        policy: &crate::session_policy::SessionPolicy,
+    ) -> HlsEntry {
+        let normalizer = policy
+            .hls_normalizer
+            .clone()
+            .filter(|_| session.playback_state().is_none());
+        let media = HlsPackager::create_with_history(
+            session,
+            policy.hls,
+            normalizer.is_some(),
+            policy.hls_history,
+            self.hls_history_budget.clone(),
+        );
+        let control = crate::hls_audio::spawn_worker(
+            session,
+            media.clone(),
+            policy.hls,
+            normalizer,
+            &self.cleanup,
+        );
+        HlsEntry { media, control }
     }
 
     #[cfg(test)]
     pub(crate) fn buffer(&self) -> usize {
-        self.buffer
+        self.session_policy().session_buffer
     }
 
+    #[cfg(test)]
     pub(crate) fn hls_config(&self) -> HlsConfig {
-        self.hls
+        self.session_policy().hls
     }
 
-    /// Managed origins and native packagers share one configured retention budget.
+    /// Managed origins and native packagers share one retention budget; each origin lease
+    /// reads its history policy from the receiver when it starts.
     pub(crate) fn history_context(
         &self,
     ) -> (
-        crate::config::HlsHistoryConfig,
+        crate::session_policy::SessionPolicyRx,
         crate::history::HistoryBudget,
     ) {
-        (self.hls_history, self.hls_history_budget.clone())
+        (self.policy.clone(), self.hls_history_budget.clone())
     }
 
     pub(crate) fn hls_startup_timeout(&self) -> Duration {
-        Duration::from_millis(self.hls.startup_timeout_ms)
+        Duration::from_millis(self.session_policy().hls.startup_timeout_ms)
     }
 
     /// Offline pre-check that `id` can be opened on `network`; see
@@ -698,10 +759,10 @@ impl StreamManager {
                 _reservation: reservation,
             },
         )));
-        self.vod_cache
-            .lock()
-            .await
-            .insert(key, (vod.clone(), Instant::now()));
+        self.vod_cache.lock().await.insert(
+            key,
+            (vod.clone(), Instant::now(), self.session_policy().hls),
+        );
         Ok(vod)
     }
 
@@ -716,7 +777,7 @@ impl StreamManager {
             let mut cache = self.vod_cache.lock().await;
             if cache
                 .get(&key)
-                .is_some_and(|(cached, _)| Arc::ptr_eq(cached, vod))
+                .is_some_and(|(cached, _, _)| Arc::ptr_eq(cached, vod))
             {
                 cache.remove(&key)
             } else {
@@ -732,11 +793,22 @@ impl StreamManager {
     async fn cached_vod(&self, key: &(String, String)) -> Option<Arc<dyn VodContent>> {
         let mut map = self.vod_cache.lock().await;
         let now = Instant::now();
-        map.retain(|_, (_, at)| now.duration_since(*at) < self.grace);
-        map.get_mut(key).map(|(v, at)| {
+        map.retain(|_, (_, at, _)| now.duration_since(*at) < self.grace);
+        map.get_mut(key).map(|(v, at, _)| {
             *at = now;
             v.clone()
         })
+    }
+
+    /// The HLS geometry of the cached VOD `(network, id)`: the one its handle was resolved
+    /// under, or the current one when it is not cached.
+    pub(crate) async fn vod_hls_config(&self, network: &str, id: &str) -> HlsConfig {
+        let id = &*self.canonical_id(network, id);
+        let key = (network.to_string(), id.to_string());
+        match self.vod_cache.lock().await.get(&key) {
+            Some((_, _, hls)) => *hls,
+            None => self.session_policy().hls,
+        }
     }
 
     fn session_start_lock(&self, key: &StreamKey) -> Arc<Mutex<()>> {
@@ -1172,8 +1244,7 @@ impl StreamManager {
                 ProviderError::NotFound,
             ));
         }
-        let source = self.normalize_live_source(source);
-        let session = StreamSession::start_with_cleanup(source, self.buffer, &self.cleanup);
+        let session = self.start_session(source, &self.session_policy());
         let mut map = self.sessions.lock().await;
         let session = match map.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
@@ -1453,19 +1524,18 @@ impl StreamManager {
             return Err(ProviderError::NotFound);
         }
 
+        // One snapshot for the session and packager this request may create.
+        let policy = self.session_policy();
         let session = {
             let mut sessions = self.sessions.lock().await;
             if let Some(session) = sessions.get(&key) {
                 session.clone()
             } else {
-                let session = StreamSession::start_with_cleanup(
-                    self.normalize_live_source(
-                        source
-                            .take()
-                            .expect("an absent HLS session must have an opened source"),
-                    ),
-                    self.buffer,
-                    &self.cleanup,
+                let session = self.start_session(
+                    source
+                        .take()
+                        .expect("an absent HLS session must have an opened source"),
+                    &policy,
                 );
                 self.publish_started(&key, &session);
                 sessions.insert(key.clone(), session.clone());
@@ -1478,23 +1548,7 @@ impl StreamManager {
             let mut packagers = self.packagers.lock().await;
             packagers
                 .entry(key)
-                .or_insert_with(|| {
-                    let media = HlsPackager::create_with_history(
-                        &session,
-                        self.hls,
-                        self.normalizer.is_some(),
-                        self.hls_history,
-                        self.hls_history_budget.clone(),
-                    );
-                    let control = crate::hls_audio::spawn_worker(
-                        &session,
-                        media.clone(),
-                        self.hls,
-                        self.normalizer.clone(),
-                        &self.cleanup,
-                    );
-                    HlsEntry { media, control }
-                })
+                .or_insert_with(|| self.create_packager(&session, &policy))
                 .media
                 .clone()
         };
@@ -1682,7 +1736,7 @@ impl StreamManager {
             let mut cache = self.vod_cache.lock().await;
             let keys: Vec<_> = cache
                 .iter()
-                .filter(|(_, (_, at))| now.saturating_duration_since(*at) >= self.grace)
+                .filter(|(_, (_, at, _))| now.saturating_duration_since(*at) >= self.grace)
                 .map(|(key, _)| key.clone())
                 .collect();
             keys.into_iter()
