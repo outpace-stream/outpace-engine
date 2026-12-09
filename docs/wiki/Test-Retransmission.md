@@ -185,8 +185,10 @@ Live, the container runs at about 7% of a core for bouncecast and 10% for ffmpeg
   set `OUTPACE_BEP9_CONTENT_ID_FALLBACK=1`. Catalog playback worked after registration in the
   report. To register using a released build, follow step 5.
 - **Playing your own broadcast on the same daemon.** In this test, the engine tried to dial
-  its own peer port and the handshake timed out. Current builds read from the local
-  broadcast store. Use a second daemon or another machine to test delivery to remote peers.
+  its own peer port and the handshake timed out. Current builds read that broadcast from the
+  local store when you open its descriptor content id or its infohash. A different catalog id
+  still resolves through the catalog. Use a second daemon or another machine to test delivery
+  to remote peers.
 - **No HLS for late viewers (fixed after v1.5.1).** With the RTMP feed, the website dashboard
   and any other HLS player stayed on "Waiting for the first HLS segment", while VLC, mpv and the
   Android app played normally. Outpace's RTMP-to-MPEG-TS conversion sent the program tables
