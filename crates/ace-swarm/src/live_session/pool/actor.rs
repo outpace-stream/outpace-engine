@@ -1,4 +1,5 @@
 use super::*;
+use crate::live_session::support::read_trailing_edge;
 #[cfg(test)]
 mod activation_tests;
 #[cfg(test)]
@@ -991,6 +992,24 @@ impl PoolActor<'_> {
         }
     }
 
+    async fn on_runtime_window(&mut self, peer_id: u64, min_piece: u64, max_piece: u64) -> bool {
+        // Only a higher head can make new pieces requestable. The periodic eviction
+        // check sees lower-bound changes immediately through ActivePeers.
+        if !update_runtime_window(
+            &mut self.peers,
+            self.continuity,
+            peer_id,
+            min_piece,
+            max_piece,
+        ) {
+            return false;
+        }
+        let newly_lost =
+            advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece).await;
+        record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
+        true
+    }
+
     async fn on_message(
         &mut self,
         peer_id: u64,
@@ -999,11 +1018,16 @@ impl PoolActor<'_> {
     ) -> Option<FollowEnd> {
         let mut made_activity = false;
         let mut made_output = false;
-        if let PeerMessage::Extended { payload, .. } | PeerMessage::Unknown { payload, .. } = &msg {
-            if let Some((min, max)) = observe_live_window(self.continuity, peer_id, payload) {
-                // A full advertised window (#700); HAVE-only advances are counted by the worker.
-                self.peer_stat(peer_id, |stats| stats.set_window(min, max));
+        let bounds = match &msg {
+            PeerMessage::Unknown { id: 10, .. } => None,
+            PeerMessage::Extended { payload, .. } | PeerMessage::Unknown { payload, .. } => {
+                observe_live_window(self.continuity, peer_id, payload)
             }
+            _ => None,
+        };
+        if let Some((min, max)) = bounds {
+            // A full advertised window (#700); HAVE-only advances are counted by the worker.
+            self.peer_stat(peer_id, |stats| stats.set_window(min, max));
         }
         match msg {
             PeerMessage::Unchoke => {
@@ -1042,34 +1066,12 @@ impl PoolActor<'_> {
             }
             PeerMessage::Have(p) => {
                 let old_head = self.continuity.request_head();
-                self.continuity.advertised_head = self.continuity.advertised_head.max(p as u64);
-                update_runtime_window(&mut self.peers, self.continuity, peer_id, p as u64);
+                update_runtime_window(&mut self.peers, self.continuity, peer_id, 0, u64::from(p));
                 made_activity |= self.continuity.request_head() > old_head;
                 let newly_lost =
                     advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece)
                         .await;
                 record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
-            }
-            PeerMessage::Extended { ref payload, .. } => {
-                if let Some(max_piece) = read_window_max(payload) {
-                    let window_advanced = self
-                        .peers
-                        .get(&peer_id)
-                        .is_some_and(|peer| max_piece > peer.max_piece);
-                    if max_piece > self.continuity.request_head() || window_advanced {
-                        self.continuity.advertised_head =
-                            self.continuity.advertised_head.max(max_piece);
-                        update_runtime_window(&mut self.peers, self.continuity, peer_id, max_piece);
-                        made_activity = true;
-                        let newly_lost = advance_pool_requests(
-                            &mut self.peers,
-                            self.continuity,
-                            self.chunks_per_piece,
-                        )
-                        .await;
-                        record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
-                    }
-                }
             }
             m @ PeerMessage::Piece { .. } => match self.on_piece(peer_id, addr, m).await {
                 PieceOutcome::Skip => return None,
@@ -1083,28 +1085,19 @@ impl PoolActor<'_> {
                 self.queue_reciprocal(peer_id, &payload);
             }
             PeerMessage::Unknown { id: 4, ref payload } if payload.len() == 8 => {
-                let piece =
-                    u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as u64;
-                let window_advanced = self
-                    .peers
-                    .get(&peer_id)
-                    .is_some_and(|peer| piece > peer.max_piece);
-                if piece > self.continuity.request_head() || window_advanced {
-                    // Another upstream can advertise the shared head first. Its gossip
-                    // must not suppress this producer's independently advancing window.
-                    self.continuity.advertised_head = self.continuity.advertised_head.max(piece);
-                    update_runtime_window(&mut self.peers, self.continuity, peer_id, piece);
-                    made_activity = true;
-                    let newly_lost = advance_pool_requests(
-                        &mut self.peers,
-                        self.continuity,
-                        self.chunks_per_piece,
-                    )
-                    .await;
-                    record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
+                let piece = u64::from(u32::from_be_bytes([
+                    payload[4], payload[5], payload[6], payload[7],
+                ]));
+                made_activity = self.on_runtime_window(peer_id, 0, piece).await;
+            }
+            PeerMessage::Unknown {
+                id: 10,
+                ref payload,
+            } => {
+                if let Some(min_piece) = read_trailing_edge(payload) {
+                    made_activity = self.on_runtime_window(peer_id, min_piece, min_piece).await;
                 }
             }
-            PeerMessage::Unknown { id: 10, .. } => {}
             PeerMessage::Unknown {
                 id: 12,
                 ref payload,
@@ -1118,35 +1111,24 @@ impl PoolActor<'_> {
             PeerMessage::Unknown {
                 id: 11 | 13 | 34, ..
             } => {}
-            PeerMessage::Unknown { id, ref payload } => {
-                let max_piece = read_window_max(payload);
-                let window_advanced = max_piece.is_some_and(|max_piece| {
-                    max_piece > self.continuity.request_head()
-                        || self
-                            .peers
-                            .get(&peer_id)
-                            .is_some_and(|peer| max_piece > peer.max_piece)
-                });
-                if let Some(max_piece) = max_piece.filter(|_| window_advanced) {
-                    if max_piece > self.continuity.request_head() {
-                        crate::alog!(
-                            "[ace] {addr}: live window update (msg id={id}) head {} -> {max_piece}",
-                            self.continuity.request_head(),
-                            addr = self.seed.peer_policy.log_endpoint(addr)
-                        );
+            PeerMessage::Extended { ref payload, .. }
+            | PeerMessage::Unknown { ref payload, .. } => {
+                if let Some(max_piece) = bounds
+                    .map(|(_, max)| max)
+                    .or_else(|| read_window_max(payload))
+                {
+                    let old_head = self.continuity.request_head();
+                    let min_piece = bounds.map_or(0, |(min, _)| min);
+                    if let PeerMessage::Unknown { id, .. } = msg {
+                        if max_piece > old_head {
+                            crate::alog!(
+                                "[ace] {addr}: live window update (msg id={id}) head {old_head} -> {max_piece}",
+                                addr = self.seed.peer_policy.log_endpoint(addr)
+                            );
+                        }
                     }
-                    self.continuity.advertised_head =
-                        self.continuity.advertised_head.max(max_piece);
-                    update_runtime_window(&mut self.peers, self.continuity, peer_id, max_piece);
-                    made_activity = true;
-                    let newly_lost = advance_pool_requests(
-                        &mut self.peers,
-                        self.continuity,
-                        self.chunks_per_piece,
-                    )
-                    .await;
-                    record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
-                } else {
+                    made_activity = self.on_runtime_window(peer_id, min_piece, max_piece).await;
+                } else if let PeerMessage::Unknown { id, .. } = msg {
                     let should_log = self
                         .peers
                         .get_mut(&peer_id)
