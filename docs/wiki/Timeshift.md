@@ -115,8 +115,9 @@ Keep in mind:
      accumulated media time since the stream started here; it isn't wall-clock time. Unlike
      `back`, it stays on the same piece of media while live moves on.
    - Pass exactly one of the two.
-   - The start snaps **backwards** to the nearest segment that begins on a keyframe. Read
-     `response.view.snapshot.start_ms` for the actual start.
+   - The start snaps **backwards** to the nearest segment that begins on a video keyframe or,
+     for AAC-only swarms, an AAC PES boundary. Read `response.view.snapshot.start_ms` for the
+     actual start.
 
 4. **Check `error`, then reload.** On success the response has a new `playback_url` and
    `reload_required: true`. Load that URL in the player and remember
