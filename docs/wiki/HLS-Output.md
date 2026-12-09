@@ -105,8 +105,8 @@ must reopen the playlist URL to join the new run.
 ## Audio normalisation
 
 By default Outpace doesn't touch audio. HLS takes the first AAC (ADTS) audio track; streams
-without one keep their audio as it is. Many streams carry AC3 or MPEG audio (MP2/MP3), which
-browsers, Apple devices and many TVs can't play over HLS. Normalisation fixes that.
+without one keep their audio as it is. Opt-in normalisation converts supported formats such
+as AC-3 and MPEG audio (MP2/MP3) for HLS clients that cannot play them directly.
 
 | Setting | Converts | Avail. |
 | --- | --- | --- |
@@ -117,12 +117,22 @@ With both on, only the shared conversion runs. VOD is never converted, whichever
 
 ### What conversion does
 
-- Selected AC3, MP2 or MP3 audio becomes **AAC-LC stereo, 48 kHz, 128 kbit/s**.
-- AC3 is recognised both as DVB signals it (stream type `0x06` with an AC-3 descriptor or
-  `AC-3` registration) and as ATSC stream type `0x81`, which FFmpeg's MPEG-TS muxer writes by
-  default.
+- Selected AC-3, E-AC-3, MP2, MP3 or LATM-AAC audio becomes
+  **ADTS AAC-LC stereo, 48 kHz, 128 kbit/s**. E-AC-3 and LATM-AAC conversion is on
+  current `main` and the `edge` image, not yet in a numbered release.
+- AC-3 and E-AC-3 are recognised as DVB private PES (stream type `0x06` with the matching
+  audio descriptor or registration) or ATSC stream types `0x81` and `0x87`, respectively.
+  LATM-AAC is stream type `0x11`.
+- The first ADTS AAC track passes through. Without ADTS AAC, Outpace chooses the first
+  AC-3 or MPEG audio track, then falls back to the first E-AC-3 or LATM-AAC track in PMT order.
+- Private PES without an audio descriptor, such as DVB subtitles, teletext, and TTML
+  subtitles, can accompany supported audio or video-only streams. A private PES whose
+  descriptor names audio this conversion does not decode, such as DVB AAC, Opus, AC-4
+  or DTS-HD, is not selected when a supported track is present and rejects normalization
+  when it is the only audio. The copied MPEG-TS still carries that private PID. When
+  FFmpeg converts audio, it maps the selected video and audio PIDs.
 - Video is copied, never re-encoded.
-- AAC audio passes through without conversion, and video-only streams start no converter.
+- Video-only streams start no converter.
 - Everyone watching a source gets the same converted audio. There is no per-viewer track or
   language choice: with either switch on, HLS ignores
   [`preferred_audio_language`](#choosing-an-audio-language), and with
@@ -140,10 +150,11 @@ With both on, only the shared conversion runs. VOD is never converted, whichever
   - valid PCR timing;
   - simple (single-packet) PAT/PMT tables.
 
-Audio-only streams, multiple programs or video streams, fragmented tables, MPEG Layer I and
-audio tracks whose codec signals contradict each other are rejected. LATM, E-AC3 (DVB or ATSC
-`0x87`) and DTS tracks are skipped when the stream also has an AAC, AC3 or MPEG audio track, and
-rejected when it doesn't. Turning normalisation on can therefore refuse streams that play fine with it off.
+Outpace rejects audio-only streams, multiple programs or video streams, fragmented tables,
+MPEG Layer I, unknown stream types, and conflicting or truncated audio descriptors. A descriptor
+length that overruns its PMT is a bad packet: Outpace drops that packet and keeps the previous
+layout. Outpace skips DTS when another supported audio track is available and rejects programs
+whose only audio is DTS.
 
 ### Errors with normalisation on
 
