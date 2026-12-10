@@ -838,6 +838,16 @@ async fn exhausted_pool_probes_past_cursor_but_keeps_peers_until_delivery() {
 
 #[tokio::test]
 async fn proof_followed_by_buffered_choke_keeps_the_incumbents() {
+    assert_failed_proof_keeps_incumbents(&[], true).await;
+}
+
+#[tokio::test]
+async fn proof_rejects_control_frames_beyond_probe_budgets() {
+    assert_failed_proof_keeps_incumbents(&[16 * 1024], false).await;
+    assert_failed_proof_keeps_incumbents(&[8 * 1024; 9], false).await;
+}
+
+async fn assert_failed_proof_keeps_incumbents(control_sizes: &[usize], choke: bool) {
     let mut f = Fixture::new(100, 101, &[(0, 100); 4]);
     let mut actor = f.actor(MIN_UPSTREAM_TENURE);
     let now = Instant::now();
@@ -853,7 +863,21 @@ async fn proof_followed_by_buffered_choke_keeps_the_incumbents() {
         while remote.read_message().await.unwrap() != chunk_request(104, 1) {}
         let mut frames = ace_wire::live_codec::build_piece(0, 104, 0, [0; 8], b"ab").encode();
         frames.extend(ace_wire::live_codec::build_piece(0, 104, 1, [0; 8], b"cd").encode());
-        frames.extend(PeerMessage::Choke.encode());
+        if choke {
+            frames.extend(PeerMessage::Choke.encode());
+        }
+        let mut controls = Vec::new();
+        for &size in control_sizes {
+            controls.extend(
+                PeerMessage::Unknown {
+                    id: 36,
+                    payload: vec![0; size],
+                }
+                .encode(),
+            );
+        }
+        controls.extend(frames);
+        let frames = controls;
         remote.send_frame(&frames).await.unwrap();
     };
     tokio::join!(finish(&mut actor), serve);

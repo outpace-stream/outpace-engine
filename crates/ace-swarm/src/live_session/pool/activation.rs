@@ -1,5 +1,10 @@
 use super::*;
+use ace_peer::session::PROBE_CONTROL_FRAME_BYTES;
 use std::{future::Future, pin::Pin};
+// Shared across the initial drain, proof receipt and final drain. Proof chunks
+// are governed separately by the negotiated piece size.
+const PROBE_CONTROL_BYTES: usize = 4 * PROBE_CONTROL_FRAME_BYTES;
+
 pub(in crate::live_session) struct Prepared {
     pub upstream: ConnectedUpstream,
     pub permit: WorkerPermit,
@@ -34,10 +39,13 @@ pub(super) fn await_probe(
     Box::pin(async move {
         let Ok(result) = tokio::time::timeout_at(deadline.into(), async {
             let mut prepared = write.as_mut().await?;
-            drain_probe_control(&mut prepared, true).await?;
+            let mut control_remaining = PROBE_CONTROL_BYTES;
+            drain_probe_control(&mut prepared, true, &mut control_remaining).await?;
             if let Some(delivery) = delivery {
-                delivery.receive(&mut prepared).await?;
-                drain_probe_control(&mut prepared, false).await?;
+                delivery
+                    .receive(&mut prepared, &mut control_remaining)
+                    .await?;
+                drain_probe_control(&mut prepared, false, &mut control_remaining).await?;
             }
             if !prepared.upstream.unchoked || Instant::now() >= deadline {
                 return Err(prepared.upstream.addr);
@@ -56,6 +64,7 @@ pub(super) fn await_probe(
 async fn drain_probe_control(
     prepared: &mut Prepared,
     wait_for_unchoke: bool,
+    control_remaining: &mut usize,
 ) -> Result<(), SocketAddrV4> {
     let addr = prepared.upstream.addr;
     // Same frame count as initial window selection, with a tighter per-frame cap.
@@ -69,13 +78,33 @@ async fn drain_probe_control(
         let Some(message) = message else {
             return Ok(());
         };
-        apply_probe_control(prepared, message)?;
+        apply_probe_control(prepared, message, control_remaining)?;
     }
     Err(addr)
 }
 
-fn apply_probe_control(prepared: &mut Prepared, message: PeerMessage) -> Result<(), SocketAddrV4> {
+fn apply_probe_control(
+    prepared: &mut Prepared,
+    message: PeerMessage,
+    control_remaining: &mut usize,
+) -> Result<(), SocketAddrV4> {
     let upstream = &mut prepared.upstream;
+    let wire_bytes = match &message {
+        PeerMessage::KeepAlive => 4,
+        PeerMessage::Choke
+        | PeerMessage::Unchoke
+        | PeerMessage::Interested
+        | PeerMessage::NotInterested => 5,
+        PeerMessage::Have(_) => 9,
+        PeerMessage::Request { .. } | PeerMessage::Cancel { .. } => 17,
+        PeerMessage::Bitfield(payload) | PeerMessage::Unknown { payload, .. } => 5 + payload.len(),
+        PeerMessage::Extended { payload, .. } => 6 + payload.len(),
+        PeerMessage::Piece { block, .. } => 13 + block.len(),
+    };
+    if wire_bytes > PROBE_CONTROL_FRAME_BYTES || wire_bytes > *control_remaining {
+        return Err(upstream.addr);
+    }
+    *control_remaining -= wire_bytes;
     match message {
         PeerMessage::Unchoke => upstream.unchoked = true,
         PeerMessage::Choke => upstream.unchoked = false,
@@ -105,7 +134,11 @@ pub(super) struct ProbeDelivery {
 }
 
 impl ProbeDelivery {
-    async fn receive(self, prepared: &mut Prepared) -> Result<(), SocketAddrV4> {
+    async fn receive(
+        self,
+        prepared: &mut Prepared,
+        control_remaining: &mut usize,
+    ) -> Result<(), SocketAddrV4> {
         let upstream = &mut prepared.upstream;
         let addr = upstream.addr;
         let piece = self.cursor.max(upstream.window.min_piece.max(0) as u64);
@@ -175,7 +208,7 @@ impl ProbeDelivery {
                         .ok_or(addr);
                 }
             } else {
-                apply_probe_control(prepared, message)?;
+                apply_probe_control(prepared, message, control_remaining)?;
             }
         }
         Err(addr)
