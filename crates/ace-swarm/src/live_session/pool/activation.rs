@@ -34,46 +34,15 @@ pub(super) fn await_probe(
     Box::pin(async move {
         let Ok(result) = tokio::time::timeout_at(deadline.into(), async {
             let mut prepared = write.as_mut().await?;
-            let upstream = &mut prepared.upstream;
-            // Same frame count as initial window selection, with a tighter per-frame cap.
-            for _ in 0..32 {
-                let message = upstream
-                    .session
-                    .read_probe_message(!upstream.unchoked)
-                    .await
-                    .map_err(|_| upstream.addr)?;
-                match message {
-                    None if Instant::now() < deadline => {
-                        if let Some(delivery) = delivery {
-                            delivery.receive(&mut prepared).await?;
-                        }
-                        return Ok(prepared);
-                    }
-                    None => return Err(upstream.addr),
-                    Some(PeerMessage::Unchoke) => upstream.unchoked = true,
-                    Some(PeerMessage::Choke) => upstream.unchoked = false,
-                    // Only interest the peer still holds is replayed on admission.
-                    Some(PeerMessage::NotInterested) => prepared
-                        .deferred
-                        .retain(|message| !matches!(message, PeerMessage::Interested)),
-                    Some(
-                        message @ (PeerMessage::Interested
-                        | PeerMessage::Unknown { id: 12 | 36, .. }),
-                    ) => {
-                        prepared.deferred.push(message);
-                    }
-                    Some(
-                        PeerMessage::Extended { payload, .. }
-                        | PeerMessage::Unknown { payload, .. },
-                    ) => {
-                        if !update_probe_window(&mut upstream.window, &payload) {
-                            return Err(upstream.addr);
-                        }
-                    }
-                    Some(_) => (),
-                }
+            drain_probe_control(&mut prepared, true).await?;
+            if let Some(delivery) = delivery {
+                delivery.receive(&mut prepared).await?;
+                drain_probe_control(&mut prepared, false).await?;
             }
-            Err(upstream.addr)
+            if !prepared.upstream.unchoked || Instant::now() >= deadline {
+                return Err(prepared.upstream.addr);
+            }
+            Ok(prepared)
         })
         .await
         else {
@@ -83,6 +52,49 @@ pub(super) fn await_probe(
         result
     })
 }
+/// Drain complete control frames, waiting for partial frames within the activation deadline.
+async fn drain_probe_control(
+    prepared: &mut Prepared,
+    wait_for_unchoke: bool,
+) -> Result<(), SocketAddrV4> {
+    let addr = prepared.upstream.addr;
+    // Same frame count as initial window selection, with a tighter per-frame cap.
+    for _ in 0..32 {
+        let upstream = &mut prepared.upstream;
+        let message = upstream
+            .session
+            .read_probe_message(wait_for_unchoke && !upstream.unchoked)
+            .await
+            .map_err(|_| addr)?;
+        let Some(message) = message else {
+            return Ok(());
+        };
+        apply_probe_control(prepared, message)?;
+    }
+    Err(addr)
+}
+
+fn apply_probe_control(prepared: &mut Prepared, message: PeerMessage) -> Result<(), SocketAddrV4> {
+    let upstream = &mut prepared.upstream;
+    match message {
+        PeerMessage::Unchoke => upstream.unchoked = true,
+        PeerMessage::Choke => upstream.unchoked = false,
+        PeerMessage::NotInterested => prepared
+            .deferred
+            .retain(|message| !matches!(message, PeerMessage::Interested)),
+        message @ (PeerMessage::Interested | PeerMessage::Unknown { id: 12 | 36, .. }) => {
+            prepared.deferred.push(message);
+        }
+        PeerMessage::Extended { payload, .. } | PeerMessage::Unknown { payload, .. }
+            if !update_probe_window(&mut upstream.window, &payload) =>
+        {
+            return Err(upstream.addr);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// An exhausted pool can skip a missing range only after receiving one complete
 /// piece on the candidate socket. Reuse normal live reassembly and authentication.
 pub(super) struct ProbeDelivery {
@@ -121,7 +133,12 @@ impl ProbeDelivery {
         // A noisy candidate cannot consume an unbounded number of frames or retain
         // duplicates. The outer activation deadline also bounds stalled reads/writes.
         for _ in 0..(2 * usize::from(chunks_per_piece) + 32) {
-            let message = upstream.session.read_message().await.map_err(|_| addr)?;
+            let message = prepared
+                .upstream
+                .session
+                .read_message()
+                .await
+                .map_err(|_| addr)?;
             if matches!(message, PeerMessage::Choke) {
                 return Err(addr);
             }
@@ -157,6 +174,8 @@ impl ProbeDelivery {
                         .map(|_| ())
                         .ok_or(addr);
                 }
+            } else {
+                apply_probe_control(prepared, message)?;
             }
         }
         Err(addr)

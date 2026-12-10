@@ -774,6 +774,8 @@ async fn full_pool_with_one_transport_slot_uses_the_already_reserved_outbound_re
 #[tokio::test]
 async fn exhausted_pool_probes_past_cursor_but_keeps_peers_until_delivery() {
     let mut f = Fixture::new(100, 101, &[(0, 100); 4]);
+    f.seed.enabled = true;
+    assert!(f.continuity.solo.mark(104));
     let mut actor = f.actor(MIN_UPSTREAM_TENURE);
     let now = Instant::now();
     actor.continuity.next_needed_since = actor
@@ -808,6 +810,9 @@ async fn exhausted_pool_probes_past_cursor_but_keeps_peers_until_delivery() {
                     break;
                 }
             }
+            if chunk == 1 {
+                remote.send(&PeerMessage::Interested).await.unwrap();
+            }
             remote
                 .send(&ace_wire::live_codec::build_piece(
                     0, 104, chunk, [0; 8], data,
@@ -823,7 +828,38 @@ async fn exhausted_pool_probes_past_cursor_but_keeps_peers_until_delivery() {
         actor.continuity.reasm.ready_piece(104),
         Some(b"abcd".as_slice())
     );
+    assert!(actor
+        .peers
+        .values()
+        .any(|peer| peer.addr == CANDIDATE && peer.unchoked_peer));
     assert_eq!(actor.refresh.evictions, 1);
+    pool_support::shutdown_peer_pool(&mut actor.peers, actor.continuity).await;
+}
+
+#[tokio::test]
+async fn proof_followed_by_buffered_choke_keeps_the_incumbents() {
+    let mut f = Fixture::new(100, 101, &[(0, 100); 4]);
+    let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    let now = Instant::now();
+    actor.continuity.next_needed_since = actor
+        .continuity
+        .output_clock
+        .now(now - actor.live_recovery.request_timeout());
+    reserve_probe(&mut actor, CANDIDATE);
+    let mut remote =
+        PeerSession::new(refill_window(&mut actor, CANDIDATE, window(104, 120), now).await);
+    remote.send(&PeerMessage::Unchoke).await.unwrap();
+    let serve = async {
+        while remote.read_message().await.unwrap() != chunk_request(104, 1) {}
+        let mut frames = ace_wire::live_codec::build_piece(0, 104, 0, [0; 8], b"ab").encode();
+        frames.extend(ace_wire::live_codec::build_piece(0, 104, 1, [0; 8], b"cd").encode());
+        frames.extend(PeerMessage::Choke.encode());
+        remote.send_frame(&frames).await.unwrap();
+    };
+    tokio::join!(finish(&mut actor), serve);
+    assert_eq!(actor.peers.len(), 4);
+    assert_eq!(actor.refresh.evictions, 0);
+    assert_eq!(actor.continuity.reasm.next_needed(), 101);
     pool_support::shutdown_peer_pool(&mut actor.peers, actor.continuity).await;
 }
 
@@ -1538,7 +1574,7 @@ async fn silent_covering_pool_recovers_before_teardown() {
     let mut f = Fixture::with_info(
         100,
         98,
-        &[(0, 100); 4],
+        &[(0, 100), (0, 100), (0, 100), (0, 1000)],
         StreamInfo {
             piece_length: payload.len() as u64,
             chunk_length: (payload.len() / 2) as u64,
@@ -1557,7 +1593,7 @@ async fn silent_covering_pool_recovers_before_teardown() {
         let (stream, _) = listener.accept().await.unwrap();
         let mut peer = PeerSession::new(stream);
         peer.accept_handshake([0; 20], |_| true).await.unwrap();
-        peer.send_extended_handshake(&candidate_handshake(window(0, 120)))
+        peer.send_extended_handshake(&candidate_handshake(window(0, 1001)))
             .await
             .unwrap();
         peer.send(&PeerMessage::Unchoke).await.unwrap();

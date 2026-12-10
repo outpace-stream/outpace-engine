@@ -970,6 +970,7 @@ impl PoolActor<'_> {
                         replacing: replacement.map(|id| (&mut self.peers, id)),
                     },
                     permit,
+                    None,
                 );
                 Some((runtime, corroborates))
             },

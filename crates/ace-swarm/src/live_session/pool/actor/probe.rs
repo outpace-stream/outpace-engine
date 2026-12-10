@@ -429,6 +429,7 @@ impl PoolActor<'_> {
                 replacing: Some((&mut self.peers, victim)),
             },
             permit,
+            recovery_piece,
         );
         let addr = replaced.expect("probe victim rechecked in this turn");
         self.candidates
@@ -451,6 +452,12 @@ impl PoolActor<'_> {
             // The probe supplied a complete piece on one socket. Clear any unsolicited
             // partial chunks for it before replaying the verified sequence.
             self.continuity.release_rejected_piece(piece);
+            self.continuity.solo.assign(
+                piece,
+                job.peer_id,
+                job.addr,
+                self.continuity.output_clock.now(now),
+            );
             self.continuity.scheduler.hold_request(piece);
         }
         // Replay reciprocal/discovery messages and the piece received by a stalled
