@@ -186,13 +186,17 @@ fn a_failed_key_load_leaves_key_names_off_until_the_next_change() {
     std::fs::write(&seed, "not a seed").unwrap();
     super::update_key_names(&registry, &config);
     assert!(registry.key_publisher.lock().unwrap().is_none());
-    assert_eq!(registry.key_label("my-channel"), None, "key names stay off");
+    assert_eq!(
+        registry.key_label("my-channel", None),
+        None,
+        "key names stay off"
+    );
 
     std::fs::remove_file(&seed).unwrap();
     super::update_key_names(&registry, &config);
     assert!(registry.key_publisher.lock().unwrap().is_some());
     assert_eq!(
-        registry.key_label("my-channel"),
+        registry.key_label("my-channel", None),
         Some(Some("my-channel".to_owned()))
     );
 }
