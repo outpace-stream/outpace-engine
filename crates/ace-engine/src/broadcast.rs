@@ -2424,17 +2424,20 @@ pub(crate) fn configure_key_names(
 /// Apply `broadcast.key_names` and the profiles' key-name opt-ins of a running engine to the
 /// identities admitted afterwards. The broadcast key is loaded the first time any broadcast
 /// may have a key name, and kept once loaded; names already published stay published. A key
-/// that cannot be loaded is logged, and broadcasts then get no key name until it can be.
+/// that cannot be loaded is logged and broadcasts get no key name; the next change to
+/// `broadcast.key_names` or the profiles tries to load it again.
 pub(crate) fn update_key_names(registry: &BroadcastRegistry, config: &Config) {
     let installed = registry.key_publisher.lock().unwrap().is_some();
     if !installed && key_names_wanted(config) && !config.peer_policy.is_private() {
         match load_key_publisher(config) {
             Ok(publisher) => {
                 registry.set_key_publisher(Some(Arc::new(publisher)), config.broadcast_key_names);
-                return;
             }
-            Err(error) => crate::alog!("[keyname] key names stay off: {error}"),
+            Err(error) => crate::alog!(
+                "[keyname] key names stay off until broadcast.key_names or broadcast.options changes again: {error}"
+            ),
         }
+        return;
     }
     registry
         .key_names_all

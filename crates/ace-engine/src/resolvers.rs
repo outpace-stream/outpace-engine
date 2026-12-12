@@ -482,7 +482,8 @@ impl fmt::Display for Miss {
 
 /// The resolvers playback lookups use, replaced as a whole when `discovery.resolvers` or
 /// `discovery.resolver_attesters` changes. A lookup takes them once as it starts and keeps
-/// them to its end; replacements start with empty caches and down-memory.
+/// them to its end; replacements start with empty caches and down-memory but keep the replay
+/// and sequence memory ([`Resolvers::replacing`]).
 #[derive(Clone, Default)]
 pub struct SharedResolvers(Arc<std::sync::RwLock<Arc<Resolvers>>>);
 
@@ -575,6 +576,18 @@ impl Resolvers {
             bundle_work: Arc::new(tokio::sync::Semaphore::new(BUNDLE_WORK)),
             clock: unix_now,
         }
+    }
+
+    /// Resolvers for `settings` that take over from `previous`: their caches and down-memory
+    /// start empty, but the checker shares `previous`'s replay and sequence memory (and so the
+    /// relay's, which runs on the startup resolvers), and bundle reads share one bound. A
+    /// configuration change never lets an older `key:` pointer or attestation through.
+    pub fn replacing(settings: &ResolverSettings, previous: &Resolvers) -> Self {
+        let mut resolvers = Self::new(settings);
+        resolvers.checker = previous.checker.with_attesters(settings.attesters.clone());
+        resolvers.bundle_work = Arc::clone(&previous.bundle_work);
+        resolvers.clock = previous.clock;
+        resolvers
     }
 
     /// Use `clock` (Unix seconds) for expiry checks.

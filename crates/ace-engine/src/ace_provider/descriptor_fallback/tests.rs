@@ -271,7 +271,7 @@ async fn store_is_bounded_by_entry_count_on_disk_and_in_memory() {
 /// `0` disables the store without touching the disk, and a later resize enables it again.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_resize_applies_to_the_next_write_and_zero_disables() {
+async fn a_resize_applies_at_once_and_zero_disables() {
     let dir = temp_dir();
     let store = DescriptorFallback::new(&dir, 0);
     assert!(!store.is_enabled());
@@ -287,9 +287,18 @@ async fn a_resize_applies_to_the_next_write_and_zero_disables() {
     store.settled().await;
     assert_eq!(store.len_for_test(), 3);
 
-    // A smaller bound prunes at the next write, keeping the most recent entries.
+    // A smaller bound prunes at once, in memory and on disk, and holds for the next record.
+    store.set_capacity(2);
+    assert_eq!(store.len_for_test(), 2, "pruned before any record");
+    let mut served = 0;
+    for marker in 1..=3u8 {
+        served += usize::from(store.lookup([marker; 20]).await.is_some());
+    }
+    assert_eq!(served, 2);
+    store.settled().await;
+    let bytes = std::fs::read(dir.join(FILE)).unwrap();
+    assert_eq!(parse(&bytes, unix_now()).unwrap().len(), 2);
     store.set_capacity(1);
-    assert_eq!(store.len_for_test(), 3, "nothing is pruned before a write");
     store.record([4; 20], &info(4));
     store.settled().await;
     assert_eq!(store.len_for_test(), 1);
@@ -313,6 +322,61 @@ async fn a_resize_applies_to_the_next_write_and_zero_disables() {
     store.set_capacity(1);
     assert!(store.lookup([4; 20]).await.is_none());
     store.settled().await;
+}
+
+/// A bound lowered before the first use also covers the rows already on disk.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lower_bound_prunes_a_file_not_loaded_yet() {
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 3);
+    for marker in 1..=3u8 {
+        store.record([marker; 20], &info(marker));
+    }
+    store.settled().await;
+    drop(store);
+    let saved = || {
+        parse(&std::fs::read(dir.join(FILE)).unwrap(), unix_now())
+            .unwrap()
+            .len()
+    };
+    assert_eq!(saved(), 3);
+
+    let store = DescriptorFallback::new(&dir, 3);
+    store.set_capacity(1);
+    store.settled().await;
+    assert_eq!((store.len_for_test(), saved()), (1, 1));
+}
+
+/// Disabling keeps what the store holds, even with a write still to run, and forgets the
+/// catalog outage; enabling it with a lower bound prunes to that bound.
+#[cfg(unix)]
+#[tokio::test]
+async fn disabling_keeps_the_entries_and_forgets_the_outage() {
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 4);
+    for marker in 1..=3u8 {
+        store.record([marker; 20], &info(marker));
+    }
+    let stale = store.outage_epoch();
+    store.note_catalog_outage(store.outage_epoch());
+    assert_eq!(store.catalog_outage(), Remembered::Outage);
+    store.set_capacity(0);
+    store.settled().await;
+    assert_eq!(store.len_for_test(), 3);
+
+    store.set_capacity(2);
+    assert_eq!(store.len_for_test(), 2);
+    assert_eq!(store.catalog_outage(), Remembered::No);
+    store.note_catalog_outage(stale);
+    assert_eq!(
+        store.catalog_outage(),
+        Remembered::No,
+        "a lookup from before the store was disabled cannot bring the outage back"
+    );
+    store.settled().await;
+    let bytes = std::fs::read(dir.join(FILE)).unwrap();
+    assert_eq!(parse(&bytes, unix_now()).unwrap().len(), 2);
 }
 
 #[tokio::test]

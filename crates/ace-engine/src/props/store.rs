@@ -70,10 +70,50 @@ fn is_wired(prop: &Prop) -> bool {
     WIRED.iter().any(|wired| wired.path == prop.path)
 }
 
+/// Whether the configured `discovery.resolvers` value waits for a restart although the
+/// property is wired: it names a `token-file` or `token-env` and either comes from the API
+/// layer or differs from the value the engine started with (an API value saved to the config
+/// file, then unset). Applied at once, it would send the named local file or variable (the
+/// broadcast key's seed file, say) as a bearer token to a resolver an API caller picked. Such a
+/// value stays pending, as every change did before resolvers applied live: only a restart
+/// applies it. The value from the config file, the environment or `--set` that the engine
+/// started with applies again at once.
+fn token_held(
+    layers: &Layers,
+    configured_raw: &[Option<OsString>],
+    startup: &Option<OsString>,
+) -> bool {
+    let prop = &super::DISCOVERY_RESOLVERS;
+    let configured = &configured_raw[index_of(prop)];
+    configured
+        .as_ref()
+        .is_some_and(|raw| names_token_source(&raw.to_string_lossy()))
+        && (layers.api.contains_key(prop.path) || configured != startup)
+}
+
+/// Whether a `discovery.resolvers` value has a `token-file=` or `token-env=` option.
+fn names_token_source(raw: &str) -> bool {
+    raw.split(',').any(|entry| {
+        entry.split_ascii_whitespace().skip(1).any(|option| {
+            option
+                .split_once('=')
+                .is_some_and(|(key, _)| matches!(key, "token-file" | "token-env"))
+        })
+    })
+}
+
+/// Whether a change to `prop` applies to the running engine: wired, and not held by
+/// [`token_held`] (`held`).
+fn applies_now(prop: &Prop, held: bool) -> bool {
+    is_wired(prop) && !(held && prop.path == super::DISCOVERY_RESOLVERS.path)
+}
+
 /// How a change to `prop` applies in this build, derived from [`WIRED`]: `"now"` for a
 /// property a `PATCH /properties` applies to the running engine, `"restart"` for one whose
 /// change stays pending until the next start. The registry's `apply` class is the planned
-/// behaviour; this is the current one.
+/// behaviour; this is the current one. One value of a `"now"` property can still wait for a
+/// restart: a `discovery.resolvers` value set through the API that names a token source
+/// ([`token_held`]).
 pub fn applies(prop: &Prop) -> &'static str {
     if is_wired(prop) {
         "now"
@@ -178,7 +218,8 @@ impl Targets {
         }
         if let Some(resolvers) = &self.resolvers {
             if previous.resolvers != config.resolvers {
-                let replacement = crate::resolvers::Resolvers::new(&config.resolvers);
+                let replacement =
+                    crate::resolvers::Resolvers::replacing(&config.resolvers, &resolvers.current());
                 replacement.log_configuration();
                 resolvers.replace(Arc::new(replacement));
             }
@@ -291,6 +332,10 @@ struct State {
     /// The API-layer value each property was last saved with ([`save`]). Cleared by any
     /// write to the property, so a secret reads `saved` only for a value this process saved.
     saved: BTreeMap<&'static str, Option<OsString>>,
+    /// The `discovery.resolvers` value the engine started with, for [`token_held`].
+    startup_resolvers: Option<OsString>,
+    /// Whether [`token_held`] holds the configured `discovery.resolvers` value.
+    token_held: bool,
 }
 
 /// One consistent view of a committed revision.
@@ -312,7 +357,19 @@ impl State {
             || (matches!(prop.default, DefaultValue::Derived(_))
                 && self.configured_raw[index].is_none()
                 && (prop.get)(&self.configured) != (prop.get)(&self.effective))
-            || (prop.flags.secret() && !is_wired(prop) && self.layers.api.contains_key(prop.path))
+            || (prop.flags.secret()
+                && !applies_now(prop, self.token_held)
+                && self.layers.api.contains_key(prop.path))
+    }
+
+    /// The pending fields of `prop` ([`pending_fields`]), with `"reason": "token_source"` for a
+    /// value held by [`token_held`].
+    fn pending_fields(&self, prop: &Prop) -> Map<String, JsonValue> {
+        let mut entry = pending_fields(prop, self.blocked_by(prop));
+        if !applies_now(prop, self.token_held) && is_wired(prop) {
+            entry.insert("reason".into(), "token_source".into());
+        }
+        entry
     }
 
     /// What held wired property `prop` waits for: empty when it is not held.
@@ -326,7 +383,7 @@ impl State {
             return None;
         }
         let prop = PROPS[index];
-        let mut entry = pending_fields(prop, self.blocked_by(prop));
+        let mut entry = self.pending_fields(prop);
         if prop.flags.secret() {
             entry.insert("effective".into(), JsonValue::Null);
             entry.insert(
@@ -393,6 +450,7 @@ impl PropertyStore {
         file_io: save::FileIo,
     ) -> Arc<Self> {
         let raw = raws(&layers, &env);
+        let startup_resolvers = raw[index_of(&super::DISCOVERY_RESOLVERS)].clone();
         let config = Arc::new(config);
         let mut state = State {
             revision: 0,
@@ -404,6 +462,8 @@ impl PropertyStore {
             snapshot: Arc::new(Snapshot::empty()),
             blocked: BTreeMap::new(),
             saved: BTreeMap::new(),
+            startup_resolvers,
+            token_held: false,
         };
         state.build_snapshot(&env);
         Arc::new(Self {
@@ -522,7 +582,7 @@ impl PropertyStore {
             let mut entry = Map::new();
             entry.insert("path".into(), prop.path.into());
             if next.pending(index) {
-                entry.extend(pending_fields(prop, next.blocked_by(prop)));
+                entry.extend(next.pending_fields(prop));
                 pending.push(JsonValue::Object(entry));
             } else {
                 apply_fields(prop, &mut entry, "unit");
@@ -549,18 +609,17 @@ impl PropertyStore {
         let effective = next.effective.clone();
         let revision = next.revision;
         let blocked = next.blocked.clone();
-        {
-            // Publish under the state lock: a reader that sees this revision also sees the
-            // engine running it (an admission after `GET /properties` uses the new cap).
-            let mut state = self
-                .state
-                .write()
-                .unwrap_or_else(|poison| poison.into_inner());
-            *state = Arc::new(next);
-            if publish {
-                self.targets.publish(&current.effective, &effective);
-            }
+        // Publish before the revision becomes visible: a reader that sees it also sees the engine
+        // running it (an admission after `GET /properties` uses the new cap). The writer lock
+        // keeps concurrent writes in order, and the state lock is not held, so reads never wait
+        // for the key files a publish can load.
+        if publish {
+            self.targets.publish(&current.effective, &effective);
         }
+        *self
+            .state
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = Arc::new(next);
         log_commit(revision, &changed, &pending, &blocked);
         Ok(PatchOutcome {
             revision,
@@ -662,22 +721,23 @@ fn evaluate(
     let scrub = scrub_values(&layers, env, current, &configured_raw, supplied);
     let configured = check(&configured_raw)
         .map_err(|error| PatchError::Validation(vec![error_json(&*error, &scrub)]))?;
+    let held = token_held(&layers, &configured_raw, &current.startup_resolvers);
     let mut next_raw = current.effective_raw.clone();
     for (index, prop) in PROPS.iter().enumerate() {
-        if is_wired(prop) {
+        if applies_now(prop, held) {
             next_raw[index] = configured_raw[index].clone();
         }
     }
     let applied = if next_raw == current.effective_raw {
         None
     } else {
-        runnable(next_raw, current).or_else(|| apply_each(&configured_raw, current))
+        runnable(next_raw, current).or_else(|| apply_each(held, &configured_raw, current))
     };
     let (effective_raw, effective) = match applied {
         Some((raw, effective)) => (raw, Arc::new(effective)),
         None => (current.effective_raw.clone(), current.effective.clone()),
     };
-    let blocked = blockers(&configured_raw, &effective_raw);
+    let blocked = blockers(held, &configured_raw, &effective_raw);
     Ok(State {
         revision: current.revision,
         layers: Arc::new(layers),
@@ -688,6 +748,8 @@ fn evaluate(
         snapshot: current.snapshot.clone(),
         blocked,
         saved: current.saved.clone(),
+        startup_resolvers: current.startup_resolvers.clone(),
+        token_held: held,
     })
 }
 
@@ -741,12 +803,15 @@ const MAX_BLOCKER_TRIALS: usize = 64;
 /// at once), or the trial budget runs out, every other pending property is listed, so the field
 /// is never empty and never omits a dependency.
 fn blockers(
+    held_token: bool,
     configured_raw: &[Option<OsString>],
     effective_raw: &[Option<OsString>],
 ) -> BTreeMap<&'static str, Vec<&'static str>> {
     let differs = |index: usize| configured_raw[index] != effective_raw[index];
+    // A value held for its token source waits for a restart whatever else is pending.
     let held: Vec<usize> = WIRED
         .iter()
+        .filter(|prop| applies_now(prop, held_token))
         .map(|prop| index_of(prop))
         .filter(|&index| differs(index))
         .collect();
@@ -783,11 +848,12 @@ fn blockers(
 /// accepted early is kept even when it makes a later one fail that would have run without it;
 /// that later one is then held until restart.
 fn apply_each(
+    held_token: bool,
     configured_raw: &[Option<OsString>],
     current: &State,
 ) -> Option<(Vec<Option<OsString>>, Config)> {
     let mut accepted: Option<(Vec<Option<OsString>>, Config)> = None;
-    for prop in WIRED {
+    for prop in WIRED.iter().filter(|prop| applies_now(prop, held_token)) {
         let index = index_of(prop);
         let raw = accepted
             .as_ref()

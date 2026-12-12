@@ -291,21 +291,34 @@ impl DescriptorFallback {
         self.active().is_some()
     }
 
-    /// Hold at most `capacity` (clamped to [`MAX_ENTRIES`]) descriptors from now on. The next
-    /// write keeps only the most recent ones; `0` disables the store, which then serves
-    /// nothing and writes nothing, and keeps what it holds for a later resize. A store without
-    /// a directory (private mode, or none configured) stays disabled.
+    /// Hold at most `capacity` (clamped to [`MAX_ENTRIES`]) descriptors from now on. Entries
+    /// over a non-zero bound are dropped before this returns, oldest first, and the files are
+    /// rewritten in the background. `0` disables the store, which then serves nothing, starts
+    /// no write and forgets a remembered catalog outage, but keeps what it holds for a later
+    /// resize. A store without a directory (private mode, or none configured) stays disabled.
     pub(crate) fn set_capacity(&self, capacity: usize) {
         let Some(inner) = &self.0 else { return };
         let capacity = capacity.min(MAX_ENTRIES);
-        let before = inner.capacity.swap(capacity, Ordering::Relaxed);
-        if before == capacity {
+        let shrunk = {
+            let mut state = inner.state.lock().unwrap();
+            let before = inner.capacity.swap(capacity, Ordering::Relaxed);
+            if before == capacity {
+                return;
+            }
+            let held = state.entries.len();
+            inner.trim(&mut state);
+            // A lower bound also covers a file that is not loaded yet: the write loads it first.
+            // A store enabled again can hold more than its new bound.
+            capacity < before || state.entries.len() < held
+        };
+        if capacity == 0 {
+            inner.outage.clear();
+            crate::alog!("[resolve] descriptor fallback disabled");
             return;
         }
-        if capacity == 0 {
-            crate::alog!("[resolve] descriptor fallback disabled");
-        } else {
-            crate::alog!("[resolve] descriptor fallback keeps at most {capacity} descriptors");
+        crate::alog!("[resolve] descriptor fallback keeps at most {capacity} descriptors");
+        if shrunk {
+            inner.schedule_write();
         }
     }
 
@@ -360,7 +373,7 @@ impl DescriptorFallback {
                 }
             }
             state.entries.insert(key, stored);
-            trim(&mut state.entries, inner.capacity.load(Ordering::Relaxed));
+            inner.trim(&mut state);
         }
         inner.schedule_write();
     }
@@ -555,6 +568,15 @@ impl Inner {
         }
     }
 
+    /// Drop the oldest entries over the capacity. A disabled store keeps what it holds, so a
+    /// write or load still running when it was disabled loses nothing.
+    fn trim(&self, state: &mut State) {
+        let capacity = self.capacity.load(Ordering::Relaxed);
+        if capacity > 0 {
+            trim(&mut state.entries, capacity);
+        }
+    }
+
     fn schedule_write(self: &Arc<Self>) {
         {
             let mut state = self.state.lock().unwrap();
@@ -689,7 +711,7 @@ impl Inner {
             }
             state.disk_merged = true;
         }
-        trim(&mut state.entries, self.capacity.load(Ordering::Relaxed));
+        self.trim(&mut state);
         state.loaded = true;
     }
 
