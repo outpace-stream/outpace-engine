@@ -97,6 +97,14 @@ pub struct ResolverConfig {
     bundles: Box<[BundleConfig]>,
 }
 
+#[cfg(test)]
+impl ResolverConfig {
+    /// The base URL and whether requests carry a token.
+    pub(crate) fn target_for_test(&self) -> (&str, bool) {
+        (&self.base, self.token.is_some())
+    }
+}
+
 impl fmt::Debug for ResolverConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolverConfig")

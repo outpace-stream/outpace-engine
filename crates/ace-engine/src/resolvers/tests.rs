@@ -755,8 +755,7 @@ fn replaced_resolvers_keep_the_sequence_memory() {
         )
     };
     accept(&first, &seq7).unwrap();
-    let settings =
-        ResolverSettings::parse(None, Some(RESOLVER_KEY), &|_| None, &|_| None).unwrap();
+    let settings = ResolverSettings::parse(None, Some(RESOLVER_KEY), &|_| None, &|_| None).unwrap();
     let second = Resolvers::replacing(&settings, &first);
     assert_eq!(second.attesters(), settings.attesters.as_slice());
     assert_eq!(second.now(), NOW, "the clock carries over");

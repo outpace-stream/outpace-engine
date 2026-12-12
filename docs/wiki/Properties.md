@@ -312,9 +312,10 @@ objects follow changes that took effect.
 >   link-local addresses (the `*_allow_non_global` properties), which turns the engine into a
 >   client for hosts on its own network;
 > - point content-id lookups at other catalog hosts (`discovery.catalog_hosts`) and resolvers
->   (`discovery.resolvers`). A resolver's `token-env=` and `token-file=` options make the engine
->   read an environment variable or a local file and send it to the resolver's URL, and a
->   `file:///` bundle is read from this host, all from the next lookup on;
+>   (`discovery.resolvers`), from the next lookup on. A `file:///` bundle is read from this host.
+>   A resolver's `token-env=` and `token-file=` options make the engine send an environment
+>   variable or a local file to the resolver's URL, so a value with one of them, set over HTTP,
+>   waits for a restart ([below](#pending-changes));
 > - register every public broadcast with the AceStream catalog (`broadcast.catalog_register`).
 >
 > Every other property, including `http.bind`, the peer settings, `broadcast.sources`,
@@ -394,12 +395,12 @@ embedder's private running configuration). They are the ones with `"applies": "n
 | `discovery.tracker_allow_non_global` | The next announce or lookup that resolves a tracker list. |
 | `discovery.transport_allow_non_global` | The next transport-file fetch. |
 | `discovery.catalog_hosts` | The next catalog lookup. A lookup already running keeps the hosts it started with. Never contacted in private peer mode. |
-| `discovery.descriptor_fallback_entries` | The saved-descriptor store. A lower bound prunes the oldest entries at the next write; `0` turns the store off (nothing is served or written, and what it holds waits for a later resize); raising it from `0` turns it back on. |
-| `discovery.resolvers`, `discovery.resolver_attesters` | The next lookup during playback. The resolvers are rebuilt, so their caches and down-memory start empty; a lookup already running keeps the old ones. The [resolver relay](Resolvers) keeps the resolvers it started with until the next start. |
+| `discovery.descriptor_fallback_entries` | The saved-descriptor store. A lower bound drops the oldest entries at once, in memory and on disk; `0` turns the store off (nothing is served or written, a remembered catalog outage is forgotten, and what it holds waits for a later resize); raising it from `0` turns it back on. |
+| `discovery.resolvers`, `discovery.resolver_attesters` | The next lookup during playback. The resolvers are rebuilt, so their caches and down-memory start empty, but the newest key-name pointer and attestation accepted for each name are remembered; a lookup already running keeps the old ones. A `discovery.resolvers` value with `token-file=` or `token-env=` set over HTTP [waits for a restart](#pending-changes). The [resolver relay](Resolvers) keeps the resolvers it started with until the next start. |
 | `broadcast.sources_allow_non_global` | Source attachments and reconnects that start afterwards. A source already connected is not dropped. |
 | `broadcast.options` | Identities admitted afterwards. A broadcast that already has an identity keeps the profile it was minted with. |
 | `broadcast.catalog_register` | Switching it on starts registering every announcing public broadcast that is not registered yet. Switching it off stops no registration already started, and a broadcast's own saved request still applies. Never in private peer mode. |
-| `broadcast.key_names` | Identities admitted afterwards. Turning key names on (here or with a profile's `key_name`) loads or creates the broadcast key the first time; a key name already published stays published. |
+| `broadcast.key_names` | Identities admitted afterwards. Turning key names on (here or with a profile's `key_name`) loads or creates the broadcast key the first time (a key that can't be loaded is logged, key names stay off, and the next change to `broadcast.key_names` or `broadcast.options` tries again); a key name already published stays published. |
 | `diagnostics.seed_debug` | Seeding sessions that start afterwards. |
 
 ### Pending changes
@@ -426,6 +427,15 @@ Such an entry usually has no `blocked_by`, since there is no pending property to
 `blocked_by` is worked out from the configured values, not from an embedder's private
 configuration, so in that case it can also name another pending property that is not the
 actual cause.
+
+A `discovery.resolvers` value set over HTTP with a `token-file=` or `token-env=` option in any
+entry is always held until a restart, and its pending entry has `"reason": "token_source"`.
+Applied at once, it would let a caller send a local file, such as the
+[broadcast key](Broadcasting#key-names), to a server of their choice. Saving it to the config
+file doesn't apply it either, even if the `api` value is then unset: the engine uses it from the
+next start. A value without those options applies at once, and so does unsetting the `api` value
+to return to the resolvers the engine started with, tokens included. While a value is held, the
+engine keeps using the resolvers it has.
 
 A pending entry for a property whose `apply` class is `reload` also has `unit`, the part of
 the engine a later version will reload for it.

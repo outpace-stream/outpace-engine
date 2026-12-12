@@ -465,10 +465,7 @@ mod tests {
 
     #[test]
     fn a_checker_with_new_attesters_keeps_the_replay_memory() {
-        let (seq6, seq7) = (
-            set(crate::record::tests::KEY_DEMO_SEQ6),
-            set(KEY_DEMO),
-        );
+        let (seq6, seq7) = (set(crate::record::tests::KEY_DEMO_SEQ6), set(KEY_DEMO));
         let checker = Checker::default();
         assert!(checker
             .accept(&seq7.name, &seq7, &VectorRules, NOW, &untrusted())

@@ -172,6 +172,31 @@ async fn enabling_registers_broadcasts_already_announcing() {
     registry.shutdown().await.unwrap();
 }
 
+/// A broadcast key that cannot be loaded leaves key names off, and the next change loads it.
+#[test]
+fn a_failed_key_load_leaves_key_names_off_until_the_next_change() {
+    let dir = temp_dir();
+    let registry = BroadcastRegistry::with_persist(&dir, CacheType::Memory, PathBuf::new());
+    let config = crate::config::Config {
+        data_dir: dir.to_path_buf(),
+        broadcast_key_names: true,
+        ..Default::default()
+    };
+    let seed = crate::key_names::seed_path(&dir);
+    std::fs::write(&seed, "not a seed").unwrap();
+    super::update_key_names(&registry, &config);
+    assert!(registry.key_publisher.lock().unwrap().is_none());
+    assert_eq!(registry.key_label("my-channel"), None, "key names stay off");
+
+    std::fs::remove_file(&seed).unwrap();
+    super::update_key_names(&registry, &config);
+    assert!(registry.key_publisher.lock().unwrap().is_some());
+    assert_eq!(
+        registry.key_label("my-channel"),
+        Some(Some("my-channel".to_owned()))
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn shutdown_cancels_a_pending_retry() {
     let dir = temp_dir();

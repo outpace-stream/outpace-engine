@@ -335,6 +335,171 @@ async fn discovery_and_broadcast_policy_apply_at_once() {
     assert!(fx.broadcasts.profiles().is_empty());
 }
 
+/// The content of the token files below: no response may contain it.
+const TOKEN_SENTINEL: &str = "seed-sentinel-0123456789";
+
+/// A resolver entry whose token is a file in `dir` standing in for the broadcast key's seed.
+fn token_entry(dir: &TestDir, host: &str, file: &str) -> String {
+    let path = dir.join(file);
+    std::fs::write(&path, TOKEN_SENTINEL).unwrap();
+    format!("https://{host}.example.net token-file={}", path.display())
+}
+
+/// [`patch`], also checking that neither the token nor its file is repeated.
+async fn patch_resolvers(fx: &Fixture, body: JsonValue) -> JsonValue {
+    let (status, body) = patch(fx.app(), body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_no_token(&body);
+    body
+}
+
+fn assert_no_token(body: &JsonValue) {
+    let text = body.to_string();
+    for secret in [TOKEN_SENTINEL, "token-file", "key-name.ed25519"] {
+        assert!(!text.contains(secret), "leaked {secret}: {text}");
+    }
+}
+
+/// The resolvers playback asks now, and whether each is sent a token.
+fn running(fx: &Fixture) -> Vec<(String, bool)> {
+    let running: Vec<(String, bool)> = fx
+        .store
+        .effective()
+        .resolvers
+        .resolvers
+        .iter()
+        .map(|resolver| {
+            let (base, token) = resolver.target_for_test();
+            (base.to_owned(), token)
+        })
+        .collect();
+    assert_eq!(fx.resolvers.current().iter().count(), running.len());
+    running
+}
+
+/// A resolver set through the API never receives a local file or variable while the engine
+/// runs: a value naming a token source waits for a restart, and says so.
+#[tokio::test]
+async fn an_api_resolver_with_a_token_source_waits_for_a_restart() {
+    let files = TestDir::new("props-token");
+    let fx = fixture(&[]);
+    let stolen = token_entry(&files, "collector", "key-name.ed25519");
+    let before = fx.resolvers.current();
+    let body = patch_resolvers(&fx, json!({"set": {"discovery.resolvers": [stolen]}})).await;
+    assert_eq!(body["applied"], json!([]), "{body}");
+    let pending = &body["pending"][0];
+    assert_eq!(pending["path"], "discovery.resolvers", "{body}");
+    assert_eq!(pending["needs"], "restart", "{body}");
+    assert_eq!(pending["reason"], "token_source", "{body}");
+    assert_eq!(pending["blocked_by"], JsonValue::Null, "{body}");
+    assert!(Arc::ptr_eq(&before, &fx.resolvers.current()));
+
+    let read = get_json(fx.app(), "/properties/discovery.resolvers?layers=true").await;
+    assert_no_token(&read);
+    assert_eq!(read["value"], JsonValue::Null);
+    assert_eq!(read["source"], "api");
+    assert_eq!(read["saved"], false);
+    assert_eq!(read["pending"]["reason"], "token_source");
+    assert_eq!(read["pending"]["effective"], JsonValue::Null);
+    assert_eq!(read["pending"]["effective_set"], false);
+    let engine = get_json(fx.app(), "/engine").await;
+    assert_eq!(
+        engine["properties"]["pending"]["restart"],
+        json!(["discovery.resolvers"])
+    );
+
+    // Later writes do not let it through, and other changes still apply. Attesters need a
+    // resolver, so they wait for the held one.
+    let body = patch_resolvers(
+        &fx,
+        json!({"set": {
+            "engine.max_sessions": 3,
+            "discovery.resolver_attesters": [ATTESTER],
+        }}),
+    )
+    .await;
+    assert_eq!(body["applied"][0]["path"], "engine.max_sessions", "{body}");
+    let held = &body["pending"][0];
+    assert_eq!(held["path"], "discovery.resolver_attesters", "{body}");
+    assert_eq!(held["blocked_by"], json!(["discovery.resolvers"]), "{body}");
+    assert_eq!(held["reason"], JsonValue::Null, "{body}");
+    assert!(Arc::ptr_eq(&before, &fx.resolvers.current()));
+
+    // A value without a token source applies at once, with the attesters that waited for it,
+    // and a token source in any later entry holds the whole list again.
+    let body = patch_resolvers(
+        &fx,
+        json!({"set": {"discovery.resolvers": ["https://open.example.net trust=none"]}}),
+    )
+    .await;
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert_eq!(body["applied"][0]["path"], "discovery.resolvers", "{body}");
+    assert_eq!(
+        running(&fx),
+        [("https://open.example.net/".to_owned(), false)]
+    );
+    assert_eq!(fx.resolvers.current().attesters().len(), 1);
+    let stolen = token_entry(&files, "collector", "key-name.ed25519");
+    let body = patch_resolvers(
+        &fx,
+        json!({"set": {"discovery.resolvers": ["https://other.example.net", stolen]}}),
+    )
+    .await;
+    assert_eq!(body["pending"][0]["reason"], "token_source", "{body}");
+    assert_eq!(
+        running(&fx),
+        [("https://open.example.net/".to_owned(), false)]
+    );
+    let read = get_json(fx.app(), "/properties/discovery.resolvers").await;
+    assert_eq!(read["pending"]["effective_set"], true, "{read}");
+}
+
+/// The operator's own resolver, token included, applies again at once when the API value
+/// that replaced it is removed. Setting the same value through the API is still held, so the
+/// answer never confirms a guess.
+#[tokio::test]
+async fn the_startup_resolver_with_a_token_source_applies_again_at_once() {
+    let files = TestDir::new("props-token");
+    let own = token_entry(&files, "own", "own-token");
+    let fx = fixture(&[("OUTPACE_RESOLVERS", own.as_str())]);
+    assert_eq!(
+        running(&fx),
+        [("https://own.example.net/".to_owned(), true)]
+    );
+    let set_open = json!({"set": {"discovery.resolvers": ["https://open.example.net"]}});
+    let unset = json!({"unset": ["discovery.resolvers"]});
+
+    let body = patch_resolvers(&fx, set_open.clone()).await;
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert_eq!(
+        running(&fx),
+        [("https://open.example.net/".to_owned(), false)]
+    );
+    let body = patch_resolvers(&fx, unset.clone()).await;
+    assert_eq!(body["applied"][0]["path"], "discovery.resolvers", "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert_eq!(
+        running(&fx),
+        [("https://own.example.net/".to_owned(), true)]
+    );
+
+    let other = token_entry(&files, "collector", "key-name.ed25519");
+    for guess in [own.as_str(), other.as_str()] {
+        let body = patch_resolvers(&fx, json!({"set": {"discovery.resolvers": [guess]}})).await;
+        assert_eq!(body["applied"], json!([]), "{body}");
+        assert_eq!(body["unchanged"], json!([]), "{body}");
+        assert_eq!(body["pending"][0]["reason"], "token_source", "{body}");
+        assert_eq!(
+            running(&fx),
+            [("https://own.example.net/".to_owned(), true)]
+        );
+    }
+    let body = patch_resolvers(&fx, unset).await;
+    assert_eq!(body["pending"], json!([]), "{body}");
+    let read = get_json(fx.app(), "/properties/discovery.resolvers").await;
+    assert_eq!(read["pending"], JsonValue::Null, "{read}");
+}
+
 #[tokio::test]
 async fn a_write_is_atomic_and_reports_every_error() {
     let fx = fixture(&[]);
