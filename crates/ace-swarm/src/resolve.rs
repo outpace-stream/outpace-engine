@@ -1308,7 +1308,8 @@ pub fn set_transport_allow_non_global(allow: bool) {
     TRANSPORT_ALLOW_NON_GLOBAL.store(allow, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn allow_non_global_transport() -> bool {
+/// Whether the process allows transport-file fetches from non-global hosts now.
+pub fn allow_non_global_transport() -> bool {
     TRANSPORT_ALLOW_NON_GLOBAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 

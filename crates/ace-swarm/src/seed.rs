@@ -30,7 +30,8 @@ pub fn set_seed_debug(enabled: bool) {
     SEED_DEBUG.store(enabled, Ordering::Relaxed);
 }
 
-fn seed_debug() -> bool {
+/// Whether detailed seeding logs are on now.
+pub fn seed_debug() -> bool {
     SEED_DEBUG.load(Ordering::Relaxed)
 }
 

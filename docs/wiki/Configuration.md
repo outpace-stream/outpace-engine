@@ -568,9 +568,10 @@ OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
   so a slow connection attempt may use the time available to subsequent addresses.
 - The daemon and `outpace play` both read the list, and their startup log shows the number
   of configured hosts. Private peer mode skips the list because it never contacts the catalog.
-- The first custom list installed at startup applies to the whole process. Restart Outpace
-  to change or remove it. When embedding Outpace, later runtime instances share that list,
-  even if created with the default configuration.
+- A custom list applies to the whole process. Restart Outpace to change or remove it, or
+  (edge) change `discovery.catalog_hosts` with `PATCH /properties`
+  ([Properties](Properties#what-takes-effect-at-once)). When embedding Outpace, later runtime
+  instances share that list, even if created with the default configuration.
 - Stream search and broadcast catalog registration use other services and ignore it.
 - If every host fails, a readable HTTP `200` reply that fails catalog validation, an
   authenticated malformed descriptor or a mismatched swarm counts as a rejection. For a live

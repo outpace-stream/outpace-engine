@@ -1036,6 +1036,79 @@ async fn a_live_change_the_running_config_rejects_is_held() {
     assert!(!fx.guards.borrow().search);
 }
 
+/// An embedder runs with key names on although no layer says so: profiles whose default labels
+/// clash are valid as configured but cannot run, so they are held, not applied.
+#[tokio::test]
+async fn colliding_labels_are_checked_against_the_running_key_names() {
+    let fx = fixture_with(&[], |config| config.broadcast_key_names = true);
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {
+            "broadcast.options": {"Foo": {}, "foo": {}},
+            "engine.max_sessions": 3,
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"][0]["path"], "engine.max_sessions", "{body}");
+    assert_eq!(body["pending"][0]["path"], "broadcast.options", "{body}");
+    assert!(fx.broadcasts.profiles().is_empty());
+    assert!(fx.store.effective().broadcast_options.is_empty());
+
+    // Turning key names off explicitly lets both run.
+    let (status, body) = patch(fx.app(), json!({"set": {"broadcast.key_names": false}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"][0]["path"], "broadcast.key_names", "{body}");
+    assert_eq!(fx.broadcasts.profiles().len(), 2);
+}
+
+/// An explicit value that repeats what the layers give still replaces one the embedder runs
+/// with, and waits like any other change when it cannot run.
+#[tokio::test]
+async fn an_explicit_value_overrides_one_only_the_embedder_set() {
+    let fx = fixture_with(&[], |config| {
+        config.tracker_allow_non_global = true;
+        config.max_sessions = 5;
+    });
+    let path = "/properties/discovery.tracker_allow_non_global";
+    let read = get_json(fx.app(), path).await;
+    assert_eq!(read["value"], true, "{read}");
+    let off = json!({"set": {"discovery.tracker_allow_non_global": false}});
+    let (status, body) = patch(fx.app(), off.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["unchanged"], json!([]), "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    assert!(!fx.store.effective().tracker_allow_non_global);
+    let read = get_json(fx.app(), path).await;
+    assert_eq!(read["value"], false, "{read}");
+    assert_eq!(read["source"], "api", "{read}");
+    // Only the named property moved, and repeating it changes nothing.
+    assert_eq!(fx.store.effective().max_sessions, 5);
+    let (_, body) = patch(fx.app(), off).await;
+    assert_eq!(
+        body["unchanged"],
+        json!(["discovery.tracker_allow_non_global"])
+    );
+
+    // The environment turns key names on, the embedder runs without them, and its profiles
+    // could not share their labels: the explicit `true` is held.
+    let fx = fixture_with(&[("OUTPACE_BROADCAST_KEY_NAMES", "1")], |config| {
+        config.broadcast_key_names = false;
+        config.broadcast_options = ["Foo", "foo"]
+            .map(|name| (name.to_owned(), Default::default()))
+            .into();
+    });
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {"broadcast.key_names": true, "discovery.tracker_allow_non_global": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"][0]["path"], "broadcast.key_names", "{body}");
+    assert!(!fx.store.effective().broadcast_key_names);
+    assert!(fx.store.effective().tracker_allow_non_global);
+}
+
 #[tokio::test]
 async fn compound_settings_are_validated_with_the_candidate() {
     let fx = fixture(&[]);

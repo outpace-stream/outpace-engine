@@ -988,21 +988,29 @@ fn ace_provider_with_resolvers(
 /// library defaults, before any lookup: the catalog hosts (never in private mode, which
 /// contacts no catalog), the tracker and transport-fetch opt-ins and detailed seeding logs. A
 /// setting left at its default is not written, so a fresh process starts from the library
-/// defaults and an embedder's own setting is kept. `PATCH /properties` replaces them later
-/// through [`publish_process_policy`].
-pub(crate) fn install_process_policy(config: &Config) {
+/// defaults and an embedder's own setting is kept. Each field of `config` then holds what the
+/// process uses, inherited settings included, so the property store reports them and moves
+/// from them. `PATCH /properties` replaces them later through [`publish_process_policy`].
+pub(crate) fn install_process_policy(config: &mut Config) {
     if !config.peer_policy.is_private() {
-        ace_swarm::catalog_hosts::install(&config.catalog_hosts);
+        if !config.catalog_hosts.is_built_in() {
+            ace_swarm::catalog_hosts::install(&config.catalog_hosts);
+        }
+        config.catalog_hosts = ace_swarm::catalog_hosts::current();
     }
     if config.tracker_allow_non_global {
         ace_swarm::discover::set_tracker_allow_non_global(true);
     }
+    config.tracker_allow_non_global =
+        ace_swarm::discover::TrackerPolicy::current().allow_non_global;
     if config.transport_allow_non_global {
         ace_swarm::resolve::set_transport_allow_non_global(true);
     }
+    config.transport_allow_non_global = ace_swarm::resolve::allow_non_global_transport();
     if config.seed_debug {
         ace_swarm::seed::set_seed_debug(true);
     }
+    config.seed_debug = ace_swarm::seed::seed_debug();
 }
 
 /// Move the process-wide settings of [`install_process_policy`] from `previous` to `config`,
@@ -1031,6 +1039,7 @@ pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::e
     config
         .acestream_services
         .validate(config.peer_policy.is_private())?;
+    crate::broadcast::validate_key_labels(config)?;
     Ok(())
 }
 
@@ -1079,7 +1088,7 @@ pub async fn build_runtime(
     crate::engine_identity::apply(&config)?;
     // Before any provider, listener or announcer opens a socket.
     ace_swarm::proxy::install(&config.proxy);
-    install_process_policy(&config);
+    install_process_policy(&mut config);
 
     // Fail fast on a misconfigured disk cache, and start from a clean slate: wipe the cache root
     // so per-infohash dirs orphaned by a hard crash (no `Drop` ran) don't survive a restart. The

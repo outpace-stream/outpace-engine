@@ -122,9 +122,26 @@ pub fn applies(prop: &Prop) -> &'static str {
     }
 }
 
+/// Whether the API layer sets wired property `prop` while `effective` runs a value the layers do
+/// not describe (an embedder's [`Config`], or a process-wide setting it installed). The
+/// environment forms can be equal then, `false` and unset for one, so they alone would miss that
+/// the explicit value still has to be applied.
+fn overrides_inherited(
+    prop: &Prop,
+    held: bool,
+    layers: &Layers,
+    configured: &Config,
+    effective: &Config,
+) -> bool {
+    applies_now(prop, held)
+        && layers.api.contains_key(prop.path)
+        && (prop.get)(configured) != (prop.get)(effective)
+}
+
 /// Copy [`WIRED`] property `prop`'s field from `next` into `effective`. Only a property whose
-/// value changes is copied, so a field the running configuration set without any layer (an
-/// embedder's [`Config`]) is never reset to what the environment parses to.
+/// value changes, or that the API sets explicitly ([`overrides_inherited`]), is copied, so a
+/// field the running configuration set without any layer (an embedder's [`Config`]) is never
+/// reset to what the environment parses to.
 fn apply_wired(effective: &mut Config, next: &Config, prop: &Prop) {
     use super::*;
     match prop.path {
@@ -357,6 +374,13 @@ impl State {
             || (matches!(prop.default, DefaultValue::Derived(_))
                 && self.configured_raw[index].is_none()
                 && (prop.get)(&self.configured) != (prop.get)(&self.effective))
+            || overrides_inherited(
+                prop,
+                self.token_held,
+                &self.layers,
+                &self.configured,
+                &self.effective,
+            )
             || (prop.flags.secret()
                 && !applies_now(prop, self.token_held)
                 && self.layers.api.contains_key(prop.path))
@@ -519,6 +543,29 @@ impl PropertyStore {
         self.state().effective.clone()
     }
 
+    /// The configuration `current`'s layers describe, parsed only when `set` repeats a wired
+    /// value they already give: the one case that needs it to tell an unchanged value from an
+    /// inherited one.
+    async fn described(
+        &self,
+        current: &State,
+        set: &[(&'static Prop, Setting)],
+    ) -> Result<Option<Config>, PatchError> {
+        let repeats = set.iter().any(|(prop, setting)| {
+            is_wired(prop)
+                && !prop.flags.secret()
+                && !current.layers.api.contains_key(prop.path)
+                && setting.raw == current.configured_raw[index_of(prop)]
+        });
+        if !repeats {
+            return Ok(None);
+        }
+        let raw = current.configured_raw.clone();
+        tokio::task::spawn_blocking(move || check(&raw).ok())
+            .await
+            .map_err(|_| PatchError::Internal)
+    }
+
     /// Apply `request` to the API layer: validate the whole candidate, then commit all of it
     /// or nothing. With `dry_run`, report without committing.
     pub async fn patch(&self, request: PatchRequest) -> Result<PatchOutcome, PatchError> {
@@ -533,11 +580,24 @@ impl PropertyStore {
         let mut changed: Vec<&'static Prop> = Vec::new();
         let mut unchanged: Vec<&'static str> = Vec::new();
         let mut supplied: Vec<OsString> = Vec::new();
+        let described = self.described(&current, &request.set).await?;
+        // An explicit value the layers already describe still applies when the engine runs
+        // another one, inherited from its embedder.
+        let inherited = |prop: &Prop| {
+            described.as_ref().is_some_and(|described| {
+                is_wired(prop)
+                    && !current.layers.api.contains_key(prop.path)
+                    && (prop.get)(described) != (prop.get)(&current.effective)
+            })
+        };
         for (prop, setting) in request.set {
             let index = index_of(prop);
             supplied.extend(setting.raw.clone());
             // A secret is never reported unchanged: that would confirm a guessed value.
-            if !prop.flags.secret() && setting.raw == current.configured_raw[index] {
+            if !prop.flags.secret()
+                && setting.raw == current.configured_raw[index]
+                && !inherited(prop)
+            {
                 unchanged.push(prop.path);
                 continue;
             }
@@ -728,10 +788,16 @@ fn evaluate(
             next_raw[index] = configured_raw[index].clone();
         }
     }
-    let applied = if next_raw == current.effective_raw {
+    let inherited: Vec<&Prop> = WIRED
+        .iter()
+        .copied()
+        .filter(|prop| overrides_inherited(prop, held, &layers, &configured, &current.effective))
+        .collect();
+    let applied = if next_raw == current.effective_raw && inherited.is_empty() {
         None
     } else {
-        runnable(next_raw, current).or_else(|| apply_each(held, &configured_raw, current))
+        runnable(next_raw, &inherited, current)
+            .or_else(|| apply_each(held, &configured_raw, &inherited, current))
     };
     let (effective_raw, effective) = match applied {
         Some((raw, effective)) => (raw, Arc::new(effective)),
@@ -850,39 +916,52 @@ fn blockers(
 fn apply_each(
     held_token: bool,
     configured_raw: &[Option<OsString>],
+    inherited: &[&Prop],
     current: &State,
 ) -> Option<(Vec<Option<OsString>>, Config)> {
+    let mut overridden: Vec<&Prop> = Vec::new();
     let mut accepted: Option<(Vec<Option<OsString>>, Config)> = None;
     for prop in WIRED.iter().filter(|prop| applies_now(prop, held_token)) {
         let index = index_of(prop);
         let raw = accepted
             .as_ref()
             .map_or(&current.effective_raw, |(raw, _)| raw);
-        if raw[index] == configured_raw[index] {
+        let overrides = inherited.iter().any(|other| other.path == prop.path);
+        if raw[index] == configured_raw[index] && !overrides {
             continue;
         }
         let mut trial = raw.clone();
         trial[index] = configured_raw[index].clone();
-        if let Some(next) = runnable(trial, current) {
+        if overrides {
+            overridden.push(prop);
+        }
+        if let Some(next) = runnable(trial, &overridden, current) {
             accepted = Some(next);
+        } else if overrides {
+            overridden.pop();
         }
     }
     accepted
 }
 
 /// The configuration the engine would run with the wired values of `raw`: the running
-/// configuration with each wired field `raw` changes copied in. `None` unless `raw` passes the
+/// configuration with each wired field `raw` changes, and each of `inherited`
+/// ([`overrides_inherited`]), copied in. `None` unless `raw` passes the
 /// startup checks and the result passes the checks startup runs on a whole [`Config`]
 /// ([`crate::runtime::validate_live_fields`]). The second matters when the running `Config`
 /// differs from what the environment parses to, as an embedder's private-mode one does.
 fn runnable(
     raw: Vec<Option<OsString>>,
+    inherited: &[&Prop],
     current: &State,
 ) -> Option<(Vec<Option<OsString>>, Config)> {
     let next = check(&raw).ok()?;
     let mut effective = (*current.effective).clone();
     for (index, prop) in PROPS.iter().enumerate() {
-        if is_wired(prop) && raw[index] != current.effective_raw[index] {
+        if is_wired(prop)
+            && (raw[index] != current.effective_raw[index]
+                || inherited.iter().any(|other| other.path == prop.path))
+        {
             apply_wired(&mut effective, &next, prop);
         }
     }

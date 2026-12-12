@@ -873,13 +873,13 @@ async fn run_play(args: PlayArgs) -> Result<(), Box<dyn std::error::Error>> {
         PlaybackTarget::parse(&args.input)
     }
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let config = crate::runtime::config_from_env()?;
+    let mut config = crate::runtime::config_from_env()?;
     let mut peers = crate::runtime::bootstrap_peers_from_env();
     peers.extend(args.peers);
     crate::private_network::validate_private_config(&config, &peers)?;
     crate::outbound_proxy::validate_proxy_config(&config)?;
     ace_swarm::proxy::install(&config.proxy);
-    crate::runtime::install_process_policy(&config);
+    crate::runtime::install_process_policy(&mut config);
     let local_descriptors = config.private_descriptors.load()?;
 
     let identity = std::sync::Arc::new(crate::config::load_or_create_identity(&config.data_dir)?);
