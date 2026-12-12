@@ -1243,3 +1243,49 @@ async fn turning_audio_conversion_on_publishes_the_prepared_ffmpeg() {
         policy.hls_normalizer.as_ref().map(|n| &n.executable)
     );
 }
+
+/// An embedder's running `Config` names its own FFmpeg, so the configured one differs from it
+/// for good. A write to another property does not run the configured one, before or after the
+/// first revision; a write that changes the configured conversion still does.
+#[tokio::test]
+async fn an_unrelated_write_does_not_probe_unchanged_configured_audio() {
+    let dir = TestDir::new("props-ffmpeg-embedder");
+    let configured = dir.join("configured-ffmpeg");
+    let embedded = dir.join("embedded-ffmpeg");
+    let extra = [
+        ("OUTPACE_HLS_AUDIO_NORMALIZE", "1"),
+        ("OUTPACE_FFMPEG_PATH", configured.to_str().unwrap()),
+    ];
+    let embed = |config: &mut Config| config.hls_audio.ffmpeg_path = embedded.clone();
+
+    let fx = fixture_with(&extra, embed);
+    for (revision, max) in [(1, 3), (2, 4)] {
+        let (status, body) = patch(fx.app(), json!({"set": {"engine.max_sessions": max}})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(fx.store.revision(), revision);
+        assert_eq!(fx.store.effective().hls_audio.ffmpeg_path, embedded);
+    }
+    // The audio the engine would run next is still probed.
+    let other = dir.join("other-ffmpeg");
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {"stream.audio.ffmpeg_path": other.to_str().unwrap()}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(fx.store.revision(), 2);
+
+    // So is a changed configured conversion when the one that would run stays the same.
+    let fx = fixture_with(&extra, embed);
+    let (status, body) = patch(
+        fx.app(),
+        json!({"set": {"stream.audio.live_normalize": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"]["errors"][0]["path"], "stream.audio.ffmpeg_path",
+        "{body}"
+    );
+    assert_eq!(fx.store.revision(), 0);
+}

@@ -199,7 +199,7 @@ playlists are absolute and built from the request's `Host` header.
 
 Native playlists use relative segment URLs (`./<id>/seg/<n>.ts` in `/streams/ace/<id>.m3u8`),
 so players resolve them against the playlist URL. They work through a reverse proxy on the same
-host name and under a sub-path. VOD playlists (`./seg/<n>.ts`) and
+host name and under a sub-path. VOD playlists (`./seg/<n>.ts?segment_packets=<p>`) and
 [managed origin](Managed-HLS-Origins#managed-relay) playlists do the same.
 
 ### Choosing an audio language

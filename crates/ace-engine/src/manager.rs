@@ -26,8 +26,8 @@ pub use warm::{WarmStart, WARM_HOLD};
 pub(crate) use worker::{shutdown_source, wait_cleanup, CleanupTracker, WorkerControl};
 
 /// A resolved VOD (keyed by `(network, id)`), its last access for idle expiry, and the HLS
-/// geometry its playlist was first served with, so a VOD being played keeps its segment layout
-/// when `stream.hls.*` changes.
+/// geometry it was resolved under. Playlists name that geometry in their segment URLs, so a VOD
+/// being played keeps its layout even after this entry expires.
 type VodCacheEntry = (Arc<dyn VodContent>, Instant, HlsConfig);
 type StreamKey = (String, String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -706,6 +706,17 @@ impl StreamManager {
         network: &str,
         id: &str,
     ) -> Result<Arc<dyn VodContent>, ProviderError> {
+        let (vod, _) = self.resolve_vod_with_hls(network, id).await?;
+        Ok(vod)
+    }
+
+    /// [`Self::resolve_vod`], with the HLS geometry the handle was resolved under. Both come from
+    /// one cache entry, so a handle is never paired with the geometry of a later one.
+    pub(crate) async fn resolve_vod_with_hls(
+        &self,
+        network: &str,
+        id: &str,
+    ) -> Result<(Arc<dyn VodContent>, HlsConfig), ProviderError> {
         let id = &*self.canonical_id(network, id);
         self.check_openable(network, id)?;
         let key = (network.to_string(), id.to_string());
@@ -759,11 +770,12 @@ impl StreamManager {
                 _reservation: reservation,
             },
         )));
-        self.vod_cache.lock().await.insert(
-            key,
-            (vod.clone(), Instant::now(), self.session_policy().hls),
-        );
-        Ok(vod)
+        let hls = self.session_policy().hls;
+        self.vod_cache
+            .lock()
+            .await
+            .insert(key, (vod.clone(), Instant::now(), hls));
+        Ok((vod, hls))
     }
 
     /// Drop the cached VOD handle for `(network, id)` if it is still `vod`. Reads already in
@@ -788,27 +800,16 @@ impl StreamManager {
         drop(removed);
     }
 
-    /// A live (non-expired) cached VOD for `key`, refreshing its access time. Sweeps entries idle
+    /// A live (non-expired) cached VOD for `key` and its HLS geometry, refreshing its access time. Sweeps entries idle
     /// longer than `grace` on the way, so the cache is bounded to VODs read within the last `grace`.
-    async fn cached_vod(&self, key: &(String, String)) -> Option<Arc<dyn VodContent>> {
+    async fn cached_vod(&self, key: &StreamKey) -> Option<(Arc<dyn VodContent>, HlsConfig)> {
         let mut map = self.vod_cache.lock().await;
         let now = Instant::now();
         map.retain(|_, (_, at, _)| now.duration_since(*at) < self.grace);
-        map.get_mut(key).map(|(v, at, _)| {
+        map.get_mut(key).map(|(v, at, hls)| {
             *at = now;
-            v.clone()
+            (v.clone(), *hls)
         })
-    }
-
-    /// The HLS geometry of the cached VOD `(network, id)`: the one its handle was resolved
-    /// under, or the current one when it is not cached.
-    pub(crate) async fn vod_hls_config(&self, network: &str, id: &str) -> HlsConfig {
-        let id = &*self.canonical_id(network, id);
-        let key = (network.to_string(), id.to_string());
-        match self.vod_cache.lock().await.get(&key) {
-            Some((_, _, hls)) => *hls,
-            None => self.session_policy().hls,
-        }
     }
 
     fn session_start_lock(&self, key: &StreamKey) -> Arc<Mutex<()>> {

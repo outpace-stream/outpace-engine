@@ -599,9 +599,9 @@ impl PropertyStore {
 }
 
 /// Run the FFmpeg preflight (bounded by its own timeout) for the audio conversion `next` would
-/// run, when it is on and differs from the running one, and for the configured one when that
-/// differs again: a broken executable is a validation error, never a half-applied change. The
-/// result is the prepared FFmpeg to publish with `next`.
+/// run, when it is on and differs from the running one, and for the configured one when this
+/// write changes it and it differs again: a broken executable is a validation error, never a
+/// half-applied change. The result is the prepared FFmpeg to publish with `next`.
 async fn preflight_audio(current: &State, next: &State) -> Result<NormalizerChange, PatchError> {
     let running = current.effective.normalization_config();
     let applied = next.effective.normalization_config();
@@ -610,10 +610,30 @@ async fn preflight_audio(current: &State, next: &State) -> Result<NormalizerChan
     if applied != running {
         change = Some(preflight(&applied).await?);
     }
-    if configured.normalize && configured != applied && configured != running {
+    if configured.normalize
+        && configured != applied
+        && configured != running
+        && configured_audio_changes(current, next)
+    {
         preflight(&configured).await?;
     }
     Ok(change)
+}
+
+/// Whether `next` configures another audio conversion than `current` does. An embedder's
+/// running [`Config`] can keep the two apart from the effective one for good, and a write to
+/// another property must not run the configured FFmpeg again. The raw values are compared too:
+/// before the first write, `current.configured` is the running `Config`, not what the layers say.
+fn configured_audio_changes(current: &State, next: &State) -> bool {
+    [
+        &super::STREAM_AUDIO_HLS_NORMALIZE,
+        &super::STREAM_AUDIO_LIVE_NORMALIZE,
+        &super::STREAM_AUDIO_FFMPEG_PATH,
+    ]
+    .into_iter()
+    .map(index_of)
+    .any(|index| current.configured_raw[index] != next.configured_raw[index])
+        && current.configured.normalization_config() != next.configured.normalization_config()
 }
 
 async fn preflight(

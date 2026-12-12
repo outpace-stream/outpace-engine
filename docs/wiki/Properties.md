@@ -374,7 +374,8 @@ and changes nothing; a secret is never reported as unchanged.
 These properties apply as soon as `PATCH` returns, unless the change is held (see
 [Pending changes](#pending-changes): behind another pending change it depends on, or by an
 embedder's private running configuration). They are the ones with `"applies": "now"` in
-`GET /properties?meta=true` and `now` in the [Property Reference](Property-Reference):
+`GET /properties?meta=true` and `now` in the [Property Reference](Property-Reference), which adds
+`(new …)` to those that reach only what starts afterwards:
 
 | Property | Effect |
 | --- | --- |
@@ -388,7 +389,7 @@ embedder's private running configuration). They are the ones with `"applies": "n
 | `diagnostics.metrics.enabled` | `GET /metrics` and request counting. Counts start again from where they stopped. |
 | `stream.origin_hls.managed`, `stream.origin_hls.as_ts` | New origin resolutions and requests. Playback already started keeps going. |
 | `stream.session_buffer`, `stream.prefetch_pieces`, `stream.prebuffer.*`, `stream.recovery.*` | Streams started afterwards. A running stream keeps the values it started with. |
-| `stream.hls.segment_packets`, `window_segments`, `segment_duration_ms`, `startup_segments`, `startup_timeout_ms` | HLS packagers started afterwards, and VOD files first opened afterwards. A running packager keeps its segment geometry, and so does a VOD that is being played. The startup timeout also applies to later requests that wait for a packager. |
+| `stream.hls.segment_packets`, `window_segments`, `segment_duration_ms`, `startup_segments`, `startup_timeout_ms` | HLS packagers started afterwards, and VOD files first opened afterwards. A running packager keeps its segment geometry. A VOD playlist also keeps the segment size it was made with for as long as a player uses it, because its [segment URLs name that size](Playing-Streams#live-and-vod). The startup timeout also applies to later requests that wait for a packager. |
 | `stream.hls.history.max_seconds`, `stream.hls.history.max_bytes` | Timeshift history of HLS packagers and origin-HLS relay playbacks started afterwards. `stream.hls.history.total_bytes` still needs a restart. |
 | `stream.audio.hls_normalize`, `stream.audio.live_normalize`, `stream.audio.ffmpeg_path` | Streams started afterwards. Turning conversion on, or changing the path while it is on, runs the FFmpeg check first, so a path that is not a working FFmpeg is refused with `422 validation_failed` and nothing changes. A stream that was started with shared TS conversion keeps it, and its HLS is never converted a second time. |
 

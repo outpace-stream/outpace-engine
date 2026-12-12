@@ -74,7 +74,7 @@ outpace broadcast sports --public-host stream.example
 | `DELETE /origin-hls/<token>` | `204` | Stops one managed origin-HLS viewer; `404` if unknown, expired or already stopped. |
 | `GET /vod/<network>/<id>` | `200` or `206` streaming body | Verified single-file VOD. Supports one byte range and advertises `Accept-Ranges: bytes`; an unsatisfiable range returns `416`. |
 | `GET /vod/<network>/<id>/manifest.m3u8` | `200 application/vnd.apple.mpegurl` | Static VOD HLS playlist. |
-| `GET /vod/<network>/<id>/seg/<n>.ts` | `200 video/mp2t` | Verified VOD HLS segment. |
+| `GET /vod/<network>/<id>/seg/<n>.ts` | `200 video/mp2t` | Verified VOD HLS segment. The playlist adds `segment_packets=<p>`, the segment size it was made with, to each URL; without it the size the VOD was opened with applies. A malformed or out-of-bounds value is `400` `invalid_segment_packets`. |
 | `PUT /broadcast/<name>` | `200 application/json` | Exclusively admits raw MPEG-TS ingest. Returns `name`, `content_id`, `infohash`, and `catalog_content_id` immediately while an owned task consumes the request body. `catalog_content_id` is `null` unless `OUTPACE_BROADCAST_CATALOG_REGISTER=1` registration has already succeeded. |
 | `PUT /broadcast/<name>/source` | `202 application/json` | Attaches one managed HTTP(S) MPEG-TS source; returns `name`, `content_id`, `infohash`, `source`. Acceptance is independent of upstream health. |
 | `GET /broadcast/<name>/source` | `200 application/json` | Returns exactly `name`, `source`; never creates a broadcast. |
