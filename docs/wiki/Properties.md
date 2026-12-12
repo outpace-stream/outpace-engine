@@ -389,7 +389,7 @@ embedder's private running configuration). They are the ones with `"applies": "n
 | `store.seed.max_bytes` | Seed stores created afterwards, including those of broadcasts admitted later. Running streams and broadcasts keep their store's bounds. |
 | `store.seed.retention_secs` | In-memory live stream stores created afterwards. Running streams keep their window. Broadcasts, VODs and disk stores have no age limit, only the byte cap. |
 | `store.seed.ttl_secs` | The idle-entry reaper at once: its next sweep uses the new time. `0` pauses it, and a nonzero value starts it again. |
-| `store.vod_disk_reserve_bytes` | The free-space check of the next VOD start, or of the next file started in a multi-file VOD. |
+| `store.vod_disk_reserve_bytes` | The free-space check of the next VOD start, or of the next file started in a multi-file VOD. A file that already passed is not checked again while its VOD stays loaded. |
 
 ### Pending changes
 
