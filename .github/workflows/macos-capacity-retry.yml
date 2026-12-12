@@ -16,6 +16,7 @@ on:
 permissions:
   actions: write
   checks: read
+  contents: read
   pull-requests: read
 
 jobs:
@@ -40,13 +41,16 @@ jobs:
         run: |
           set -euo pipefail
 
-          # A run whose pull request or branch has moved on is stale; the newer run is what counts.
-          # The pull request lookup uses the head repository's owner, so fork branches match.
+          # A run whose pull request or ref has moved on is stale; the newer run is what counts.
+          # The pull request lookup uses the head repository's owner, so fork branches match. The
+          # commits lookup takes a branch or a tag (a manual run can be on either). `-f` encodes
+          # the names.
           if [ "$EVENT" = pull_request ]; then
-            current=$(gh api "repos/$REPO/pulls?state=open&head=$HEAD_OWNER:$HEAD_BRANCH" \
-              --jq '.[0].head.sha // empty')
+            current=$(gh api -X GET "repos/$REPO/pulls" -f state=open \
+              -f head="$HEAD_OWNER:$HEAD_BRANCH" --jq '.[0].head.sha // empty')
           else
-            current=$(gh api "repos/$REPO/branches/$HEAD_BRANCH" --jq '.commit.sha' 2>/dev/null || true)
+            current=$(gh api -X GET "repos/$REPO/commits" -f sha="$HEAD_BRANCH" -f per_page=1 \
+              --jq '.[0].sha // empty') || current= # deleted ref
           fi
           if [ "$current" != "$HEAD_SHA" ]; then
             echo "Run is for $HEAD_SHA but the head is now '${current:-none}'; skipping."
