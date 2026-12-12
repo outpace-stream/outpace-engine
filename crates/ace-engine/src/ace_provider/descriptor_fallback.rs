@@ -295,11 +295,11 @@ impl DescriptorFallback {
     /// over a non-zero bound are dropped before this returns, oldest first, and the files are
     /// rewritten in the background. `0` disables the store, which then serves nothing, starts
     /// no write and forgets a remembered catalog outage, but keeps what it holds for a later
-    /// resize. A store without a directory (private mode, or none configured) stays disabled.
+    /// resize. Enabling it again writes the evictions it deferred meanwhile. A store without a directory (private mode, or none configured) stays disabled.
     pub(crate) fn set_capacity(&self, capacity: usize) {
         let Some(inner) = &self.0 else { return };
         let capacity = capacity.min(MAX_ENTRIES);
-        let shrunk = {
+        let (shrunk, owed) = {
             let mut state = inner.state.lock().unwrap();
             let before = inner.capacity.swap(capacity, Ordering::Relaxed);
             if before == capacity {
@@ -309,7 +309,8 @@ impl DescriptorFallback {
             inner.trim(&mut state);
             // A lower bound also covers a file that is not loaded yet: the write loads it first.
             // A store enabled again can hold more than its new bound.
-            capacity < before || state.entries.len() < held
+            let shrunk = capacity < before || state.entries.len() < held;
+            (shrunk, state.persisted != state.revision)
         };
         if capacity == 0 {
             inner.outage.clear();
@@ -319,6 +320,8 @@ impl DescriptorFallback {
         crate::alog!("[resolve] descriptor fallback keeps at most {capacity} descriptors");
         if shrunk {
             inner.schedule_write();
+        } else if owed {
+            inner.start_writer();
         }
     }
 
@@ -379,12 +382,15 @@ impl DescriptorFallback {
     }
 
     /// Drop a stored descriptor after a definitive catalog answer. Runs in the background. A
-    /// disabled store drops it in memory only; its next write, once resized, persists that.
+    /// disabled store drops it in memory only and owes the disk that eviction until
+    /// [`Self::set_capacity`] enables it again.
     pub(crate) fn forget(&self, key: [u8; 20]) {
         let Some(inner) = &self.0 else { return };
-        let active = inner.capacity.load(Ordering::Relaxed) > 0;
-        let (changed, retry) = {
+        let write = {
             let mut state = inner.state.lock().unwrap();
+            // Read and noted under one lock with the capacity, so a resize running now either
+            // sees this eviction as owed or is seen here.
+            let active = inner.capacity.load(Ordering::Relaxed) > 0;
             let removed = state.entries.remove(&key).is_some();
             // The file's rows are not merged yet: the entry may exist only on disk, so the merge
             // skips it. Bounded: past the bound the merge keeps no disk row, and the merge that
@@ -396,17 +402,13 @@ impl DescriptorFallback {
                     !std::mem::replace(&mut state.forgotten_overflow, true)
                 };
             let changed = removed || pending;
-            // Already evicted in memory, but a blocked or failed write may still owe the disk.
-            (changed, !changed && state.write_retry_due())
-        };
-        if !active {
             if changed {
-                let mut state = inner.state.lock().unwrap();
                 state.revision = state.revision.wrapping_add(1);
             }
-        } else if changed {
-            inner.schedule_write();
-        } else if retry {
+            // Already evicted in memory, but a blocked or failed write may still owe the disk.
+            active && (changed || state.write_retry_due())
+        };
+        if write {
             inner.start_writer();
         }
     }
@@ -447,6 +449,10 @@ impl DescriptorFallback {
             .ok()?;
         }
         let state = inner.state.lock().unwrap();
+        // Disabled while the file loaded: what it holds waits for a later resize.
+        if inner.capacity.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         let stored = state.entries.get(&key)?;
         let age = unix_now().saturating_sub(stored.at);
         (age <= MAX_AGE_SECS).then(|| (stored.info.clone(), Duration::from_secs(age)))

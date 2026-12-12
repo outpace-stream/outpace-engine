@@ -379,6 +379,63 @@ async fn disabling_keeps_the_entries_and_forgets_the_outage() {
     assert_eq!(parse(&bytes, unix_now()).unwrap().len(), 2);
 }
 
+/// An eviction deferred while the store was disabled reaches the disk when it is enabled again,
+/// even at the same size: a restart never brings the evicted row back.
+#[cfg(unix)]
+#[tokio::test]
+async fn enabling_writes_the_evictions_a_disabled_store_deferred() {
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 4);
+    for marker in 1..=2u8 {
+        store.record([marker; 20], &info(marker));
+    }
+    store.settled().await;
+    let saved = || parse(&std::fs::read(dir.join(FILE)).unwrap(), unix_now()).unwrap();
+
+    store.set_capacity(0);
+    store.forget([1; 20]);
+    store.settled().await;
+    assert_eq!(saved().len(), 2, "a disabled store writes nothing");
+    store.set_capacity(4);
+    store.settled().await;
+    assert_eq!(saved().into_keys().collect::<Vec<_>>(), [[2; 20]]);
+
+    // Also one deferred before the file was ever loaded.
+    drop(store);
+    let store = DescriptorFallback::new(&dir, 0);
+    store.forget([2; 20]);
+    store.set_capacity(4);
+    store.settled().await;
+    assert!(saved().is_empty());
+}
+
+/// A store disabled while a lookup loads the file serves nothing to that lookup, and keeps what
+/// the load found for a later resize.
+#[cfg(unix)]
+#[tokio::test]
+async fn disabling_during_the_first_load_serves_nothing() {
+    use futures::FutureExt;
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 4);
+    store.record(KEY, &info(1));
+    store.settled().await;
+    drop(store);
+
+    let store = DescriptorFallback::new(&dir, 4);
+    let mut lookup = Box::pin(store.lookup(KEY));
+    {
+        // The load waits for this lock.
+        let _io = store.0.as_ref().unwrap().io.lock().unwrap();
+        assert!((&mut lookup).now_or_never().is_none());
+        store.set_capacity(0);
+    }
+    assert!(lookup.await.is_none());
+    store.settled().await;
+    assert_eq!(store.len_for_test(), 1);
+    store.set_capacity(4);
+    assert!(store.lookup(KEY).await.is_some());
+}
+
 #[tokio::test]
 async fn unrestorable_descriptors_are_never_stored() {
     let dir = temp_dir();
