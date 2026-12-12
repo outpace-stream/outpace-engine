@@ -492,9 +492,9 @@ impl DescriptorFallback {
     }
 
     /// Run `task` on the runtime as one of the store's tasks, so [`Self::settled`] waits for
-    /// it.
+    /// it. A store disabled meanwhile still runs it: a start waits for the catalog's answer.
     pub(crate) fn spawn_task(&self, task: futures::future::BoxFuture<'static, ()>) {
-        let Some(inner) = self.active() else { return };
+        let Some(inner) = &self.0 else { return };
         /// Ends the task's registration even if the runtime drops it unfinished.
         struct Registered(Arc<Tasks>);
         impl Drop for Registered {
@@ -591,11 +591,12 @@ impl Inner {
         self.start_writer();
     }
 
-    /// Start the single writer unless it is already running.
+    /// Start the single writer unless it is already running. A disabled store starts none: what
+    /// it owes the disk is written when [`DescriptorFallback::set_capacity`] enables it again.
     fn start_writer(self: &Arc<Self>) {
         {
             let mut state = self.state.lock().unwrap();
-            if state.writing {
+            if state.writing || self.capacity.load(Ordering::Relaxed) == 0 {
                 return;
             }
             state.writing = true;

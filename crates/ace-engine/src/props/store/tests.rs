@@ -1109,6 +1109,68 @@ async fn an_explicit_value_overrides_one_only_the_embedder_set() {
     assert!(fx.store.effective().tracker_allow_non_global);
 }
 
+/// A list or map the embedder set is told apart from another non-empty one the layers already
+/// describe: repeating the configured value applies it, and repeating it again changes nothing.
+#[tokio::test]
+async fn an_explicit_list_or_map_overrides_an_inherited_one() {
+    let parsed = |vars: &[(&'static str, &str)]| (*fixture(vars).store.effective()).clone();
+    let ours = [
+        ("OUTPACE_RESOLVERS", "https://a.example.com"),
+        ("OUTPACE_CATALOG_HOSTS", "a.example.com"),
+        ("OUTPACE_ALLOWED_HOSTS", "a.example.com"),
+        ("OUTPACE_MEDIA_CORS_ORIGINS", "https://a.example.com"),
+    ];
+    let theirs = parsed(&[
+        ("OUTPACE_RESOLVERS", "https://b.example.com"),
+        ("OUTPACE_CATALOG_HOSTS", "b.example.com"),
+        ("OUTPACE_ALLOWED_HOSTS", "b.example.com"),
+        ("OUTPACE_MEDIA_CORS_ORIGINS", "https://b.example.com"),
+    ]);
+    let expected = parsed(&ours);
+    let fx = fixture_with(&ours, |config| {
+        config.resolvers = theirs.resolvers.clone();
+        config.catalog_hosts = theirs.catalog_hosts.clone();
+        config.allowed_hosts = theirs.allowed_hosts.clone();
+        config.media_cors_origins = theirs.media_cors_origins.clone();
+    });
+    let set = json!({"set": {
+        "discovery.resolvers": ["https://a.example.com"],
+        "discovery.catalog_hosts": ["a.example.com"],
+        "http.allowed_hosts": ["a.example.com"],
+        "http.media_cors_origins": ["https://a.example.com"],
+    }});
+    let (status, body) = patch(fx.app(), set.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["unchanged"], json!([]), "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    let effective = fx.store.effective();
+    assert_eq!(effective.resolvers.resolvers, expected.resolvers.resolvers);
+    assert_eq!(effective.catalog_hosts, expected.catalog_hosts);
+    assert_eq!(effective.allowed_hosts, expected.allowed_hosts);
+    assert_eq!(effective.media_cors_origins, expected.media_cors_origins);
+    let (_, body) = patch(fx.app(), set).await;
+    assert_eq!(
+        body["unchanged"].as_array().unwrap().len(),
+        3,
+        "a secret is never confirmed: {body}"
+    );
+
+    let options = r#"{"synthetic":{"key_label":"held"}}"#;
+    let fx = fixture_with(&[("OUTPACE_BROADCAST_OPTIONS", options)], |config| {
+        config.broadcast_options = [("inherited".to_owned(), Default::default())].into();
+    });
+    let set = json!({"set": {"broadcast.options": {"synthetic": {"key_label": "held"}}}});
+    let (status, body) = patch(fx.app(), set).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["pending"], json!([]), "{body}");
+    let effective = fx.store.effective();
+    assert_eq!(
+        effective.broadcast_options.keys().collect::<Vec<_>>(),
+        ["synthetic"]
+    );
+}
+
 #[tokio::test]
 async fn compound_settings_are_validated_with_the_candidate() {
     let fx = fixture(&[]);

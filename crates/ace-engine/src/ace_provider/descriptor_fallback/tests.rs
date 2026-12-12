@@ -436,6 +436,54 @@ async fn disabling_during_the_first_load_serves_nothing() {
     assert!(store.lookup(KEY).await.is_some());
 }
 
+/// A store disabled while a lookup reopens the file keeps the write it owes until it is enabled
+/// again.
+#[cfg(unix)]
+#[tokio::test]
+async fn disabling_during_a_load_defers_the_write_it_owes() {
+    use futures::FutureExt;
+    let dir = temp_dir();
+    let store = DescriptorFallback::new(&dir, 4);
+    for marker in 1..=2u8 {
+        store.record([marker; 20], &info(marker));
+    }
+    store.settled().await;
+    drop(store);
+    let saved = || parse(&std::fs::read(dir.join(FILE)).unwrap(), unix_now()).unwrap();
+
+    // The eviction is owed before the file is loaded; nothing writes it while disabled.
+    let store = DescriptorFallback::new(&dir, 0);
+    store.forget([1; 20]);
+    let inner = store.0.as_ref().unwrap();
+    inner.capacity.store(4, Ordering::Relaxed);
+    let mut lookup = Box::pin(store.lookup([2; 20]));
+    {
+        // The load waits for this lock.
+        let _io = inner.io.lock().unwrap();
+        assert!((&mut lookup).now_or_never().is_none());
+        store.set_capacity(0);
+    }
+    assert!(lookup.await.is_none());
+    store.settled().await;
+    assert_eq!(saved().len(), 2, "a disabled store writes nothing");
+    store.set_capacity(4);
+    store.settled().await;
+    assert_eq!(saved().into_keys().collect::<Vec<_>>(), [[2; 20]]);
+}
+
+/// A task handed to a store that was just disabled still runs: a start waits for its answer.
+#[tokio::test]
+async fn a_disabled_store_still_runs_a_task() {
+    let store = DescriptorFallback::new(&temp_dir(), 4);
+    store.set_capacity(0);
+    let (reply, received) = tokio::sync::oneshot::channel();
+    store.spawn_task(Box::pin(async move {
+        let _ = reply.send(());
+    }));
+    received.await.expect("the task ran");
+    store.settled().await;
+}
+
 #[tokio::test]
 async fn unrestorable_descriptors_are_never_stored() {
     let dir = temp_dir();

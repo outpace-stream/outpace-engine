@@ -135,7 +135,26 @@ fn overrides_inherited(
 ) -> bool {
     applies_now(prop, held)
         && layers.api.contains_key(prop.path)
-        && (prop.get)(configured) != (prop.get)(effective)
+        && differs(prop, configured, effective)
+}
+
+/// Whether wired property `prop` differs between `a` and `b`. The registry's `get` reports a
+/// non-empty list or map only as set, so those compare the fields [`apply_wired`] copies.
+fn differs(prop: &Prop, a: &Config, b: &Config) -> bool {
+    use super::*;
+    match prop.path {
+        path if path == HTTP_ALLOWED_HOSTS.path => a.allowed_hosts != b.allowed_hosts,
+        path if path == HTTP_MEDIA_CORS_ORIGINS.path => {
+            a.media_cors_origins != b.media_cors_origins
+        }
+        path if path == DISCOVERY_CATALOG_HOSTS.path => a.catalog_hosts != b.catalog_hosts,
+        path if path == DISCOVERY_RESOLVERS.path => a.resolvers.resolvers != b.resolvers.resolvers,
+        path if path == DISCOVERY_RESOLVER_ATTESTERS.path => {
+            a.resolvers.attesters != b.resolvers.attesters
+        }
+        path if path == BROADCAST_OPTIONS.path => a.broadcast_options != b.broadcast_options,
+        _ => (prop.get)(a) != (prop.get)(b),
+    }
 }
 
 /// Copy [`WIRED`] property `prop`'s field from `next` into `effective`. Only a property whose
@@ -587,7 +606,7 @@ impl PropertyStore {
             described.as_ref().is_some_and(|described| {
                 is_wired(prop)
                     && !current.layers.api.contains_key(prop.path)
-                    && (prop.get)(described) != (prop.get)(&current.effective)
+                    && differs(prop, described, &current.effective)
             })
         };
         for (prop, setting) in request.set {

@@ -2068,22 +2068,17 @@ impl BroadcastRegistry {
                 return;
             }
         };
-        let label = (!slot.is_empty()).then(|| slot.clone());
+        let label = (!slot.is_empty()).then_some(slot);
         crate::alog!(
             "[keyname] {name}: publishing {}",
             publisher.name(label.as_deref())
         );
-        let labels = Arc::clone(&self.key_labels);
-        let holder = name.to_owned();
         let run = Arc::clone(&publisher).run(
             name.to_owned(),
+            claim.token,
             label,
             Arc::clone(&bc.transport_bytes),
             Some(bc.infohash),
-            Box::new(move || {
-                let labels = labels.lock().unwrap();
-                labels.get(&slot).is_some_and(|held| held.holder == holder)
-            }),
         );
         let mut cancel = entry.state.cancel.subscribe();
         let task = tokio::spawn(async move {
