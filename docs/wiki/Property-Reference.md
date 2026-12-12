@@ -18,13 +18,16 @@ Columns:
   takes effect when the request returns, unless it is held: behind a pending change it depends
   on, or by the running configuration itself (an embedded engine in private peer mode holds
   `compat.search.enabled`). The `PATCH` response and `pending` say what actually happened; see
-  [Pending changes](Properties#pending-changes). `restart` means the change is kept as
+  [Pending changes](Properties#pending-changes). `now (new …)` means the change takes effect at
+  once, but only for what the parentheses name: a stream, HLS packager or request that is already
+  running keeps the values it started with (see
+  [What takes effect at once](Properties#what-takes-effect-at-once)). `restart` means the change is kept as
   pending until the next start. A value set over HTTP is not kept across a restart: the
   restarted engine builds its values from the built-in and image defaults, the config file,
   the environment and `--set`. The change survives only when it was saved to the config file
   and no environment variable or `--set` overrides it (a saved `http.bind` stays overridden while
   `OUTPACE_BIND` is set). `GET /properties?meta=true` and `outpace config schema`
-  report the same value as `applies`.
+  report `now` or `restart` as `applies`, and what a change affects as `effect`.
 - **Planned apply**: the registry's apply class, which says how later versions will apply a
   change: `live` (with what it affects), `reload` (with the part of the engine restarted) or
   `restart`. It is the `apply` field of `GET /properties?meta=true` and `outpace config schema`.
@@ -41,7 +44,7 @@ Columns:
 | `http.host_check` | `OUTPACE_HOST_CHECK` | `enum(default, strict)` | `"default"` | now | live (now) |  | `strict` stops trusting single-label and local-suffix Host names. |
 | `http.media_cors_origins` | `OUTPACE_MEDIA_CORS_ORIGINS` | `list<origin>` | `[]` | now | live (now) |  | Browser origins allowed to read the native media routes cross-origin. |
 | `compat.enabled` | `OUTPACE_ACE_COMPAT`, `OUTPACE_EXPERIMENTAL_ACE_COMPAT` (deprecated) | `bool` | `true` | now | live (now) |  | Serve the AceStream-compatible HTTP subset. |
-| `compat.ts_startup_timeout_ms` | `OUTPACE_ACE_TS_STARTUP_TIMEOUT_MS` | `uint (ms)` | `0` | now | live (new requests) |  | First-media deadline for direct Ace live TS requests; 0 is off. |
+| `compat.ts_startup_timeout_ms` | `OUTPACE_ACE_TS_STARTUP_TIMEOUT_MS` | `uint (ms)` | `0` | now (new requests) | live (new requests) |  | First-media deadline for direct Ace live TS requests; 0 is off. |
 | `compat.search.enabled` | `OUTPACE_COMPAT_ACESTREAM_SERVICES` | `bool` | `false` | now | live (now) |  | Native external search through the AceStream services. |
 | `identity.acestream.enabled` | `OUTPACE_ACESTREAM_IDENTITY` | `bool` | `false` | restart | restart |  | Present the engine as an AceStream engine. |
 | `identity.acestream.version` | `OUTPACE_ACESTREAM_IDENTITY_VERSION` | `string` | `"3.2.11"` | restart | restart |  | AceStream engine version claimed by the identity. |
@@ -51,31 +54,31 @@ Columns:
 | `identity.acestream.asn` | `OUTPACE_ACESTREAM_IDENTITY_ASN` | `string` | looked up | restart | restart |  | Autonomous system number claimed by the identity. |
 | `identity.acestream.country` | `OUTPACE_ACESTREAM_IDENTITY_COUNTRY` | `string` | looked up | restart | restart |  | Country code claimed by the identity. |
 | `identity.acestream.user_agent` | `OUTPACE_ACESTREAM_IDENTITY_USER_AGENT` | `string` | the engine's user agent | restart | restart | secret | HTTP user agent claimed by the identity. |
-| `stream.session_buffer` | `OUTPACE_SESSION_BUFFER` | `uint (messages)` | `256` | restart | live (new sessions) |  | Depth of each session's fan-out channel. |
-| `stream.prefetch_pieces` | `OUTPACE_PREFETCH_PIECES` | `uint (pieces)` | `(unset)` | restart | live (new sessions) |  | Pieces behind the live edge to start at; unset derives it. |
-| `stream.prebuffer.duration_ms` | `OUTPACE_PREBUFFER_MS` | `uint (ms)` | `30000` | restart | live (new sessions) |  | Media duration buffered before playback starts; 0 disables. |
-| `stream.prebuffer.max_bytes` | `OUTPACE_PREBUFFER_BYTES` | `uint (bytes)` | `134217728` | restart | live (new sessions) |  | Byte ceiling of the startup buffer. |
-| `stream.prebuffer.timeout_ms` | `OUTPACE_PREBUFFER_TIMEOUT_MS` | `uint (ms)` | `15000` | restart | live (new sessions) |  | Longest wait for the startup buffer to fill. |
-| `stream.recovery.request_timeout_ms` | `OUTPACE_REQUEST_TIMEOUT_MS` | `uint (ms)` | `1500` | restart | live (new sessions) |  | Age at which an unanswered piece request is retried elsewhere. |
-| `stream.recovery.stale_upstream_timeout_ms` | `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS` | `uint (ms)` | `12000` | restart | live (new sessions) |  | Silence after which an upstream peer is replaced. |
-| `stream.recovery.request_check_interval_ms` | `OUTPACE_REQUEST_CHECK_INTERVAL_MS` | `uint (ms)` | `1000` | restart | live (new sessions) |  | How often outstanding requests are checked for timeouts. |
-| `stream.recovery.max_active_upstreams` | `OUTPACE_MAX_ACTIVE_UPSTREAMS` | `uint (peers)` | `4` | restart | live (new sessions) |  | Upstream peers a live session downloads from at once. |
-| `stream.recovery.max_parallel_connect` | `OUTPACE_MAX_PARALLEL_CONNECT` | `uint (peers)` | `12` | restart | live (new sessions) |  | Peer connection attempts a live session runs in parallel. |
-| `stream.recovery.max_piece_advance` | `OUTPACE_MAX_PIECE_ADVANCE` | `uint (pieces)` | `256` | restart | live (new sessions) |  | How far ahead of playback a live session requests pieces. |
-| `stream.recovery.max_reasm_pieces_ahead` | `OUTPACE_MAX_REASM_PIECES_AHEAD` | `uint (pieces)` | `512` | restart | live (new sessions) |  | Pieces the reassembler holds ahead of the next one it needs. |
-| `stream.hls.segment_packets` | `OUTPACE_HLS_SEGMENT_PACKETS` | `uint (188-byte packets)` | `65536` | restart | live (new HLS packagers) |  | Largest HLS segment, in TS packets. |
-| `stream.hls.window_segments` | `OUTPACE_HLS_WINDOW_SEGMENTS` | `uint (segments)` | `8` | restart | live (new HLS packagers) |  | Segments kept in the live playlist. |
-| `stream.hls.segment_duration_ms` | `OUTPACE_HLS_SEGMENT_DURATION_MS` | `uint (ms)` | `5000` | restart | live (new HLS packagers) |  | Target HLS segment duration. |
-| `stream.hls.startup_segments` | `OUTPACE_HLS_STARTUP_SEGMENTS` | `uint (segments)` | `6` | restart | live (new HLS packagers) |  | Segments buffered before the first playlist is served. |
-| `stream.hls.startup_timeout_ms` | `OUTPACE_HLS_STARTUP_TIMEOUT_MS` | `uint (ms)` | `45000` | restart | live (new HLS packagers) |  | Longest wait for the startup segments. |
-| `stream.hls.history.max_seconds` | `OUTPACE_HISTORY_SECONDS` | `uint (s)` | `0` | restart | live (new HLS packagers) |  | Retained HLS history (timeshift) per source; 0 is off. |
-| `stream.hls.history.max_bytes` | `OUTPACE_HISTORY_BYTES` | `uint (bytes)` | `134217728` | restart | live (new HLS packagers) |  | History byte budget per HLS source. |
+| `stream.session_buffer` | `OUTPACE_SESSION_BUFFER` | `uint (messages)` | `256` | now (new sessions) | live (new sessions) |  | Depth of each session's fan-out channel. |
+| `stream.prefetch_pieces` | `OUTPACE_PREFETCH_PIECES` | `uint (pieces)` | `(unset)` | now (new sessions) | live (new sessions) |  | Pieces behind the live edge to start at; unset derives it. |
+| `stream.prebuffer.duration_ms` | `OUTPACE_PREBUFFER_MS` | `uint (ms)` | `30000` | now (new sessions) | live (new sessions) |  | Media duration buffered before playback starts; 0 disables. |
+| `stream.prebuffer.max_bytes` | `OUTPACE_PREBUFFER_BYTES` | `uint (bytes)` | `134217728` | now (new sessions) | live (new sessions) |  | Byte ceiling of the startup buffer. |
+| `stream.prebuffer.timeout_ms` | `OUTPACE_PREBUFFER_TIMEOUT_MS` | `uint (ms)` | `15000` | now (new sessions) | live (new sessions) |  | Longest wait for the startup buffer to fill. |
+| `stream.recovery.request_timeout_ms` | `OUTPACE_REQUEST_TIMEOUT_MS` | `uint (ms)` | `1500` | now (new sessions) | live (new sessions) |  | Age at which an unanswered piece request is retried elsewhere. |
+| `stream.recovery.stale_upstream_timeout_ms` | `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS` | `uint (ms)` | `12000` | now (new sessions) | live (new sessions) |  | Silence after which an upstream peer is replaced. |
+| `stream.recovery.request_check_interval_ms` | `OUTPACE_REQUEST_CHECK_INTERVAL_MS` | `uint (ms)` | `1000` | now (new sessions) | live (new sessions) |  | How often outstanding requests are checked for timeouts. |
+| `stream.recovery.max_active_upstreams` | `OUTPACE_MAX_ACTIVE_UPSTREAMS` | `uint (peers)` | `4` | now (new sessions) | live (new sessions) |  | Upstream peers a live session downloads from at once. |
+| `stream.recovery.max_parallel_connect` | `OUTPACE_MAX_PARALLEL_CONNECT` | `uint (peers)` | `12` | now (new sessions) | live (new sessions) |  | Peer connection attempts a live session runs in parallel. |
+| `stream.recovery.max_piece_advance` | `OUTPACE_MAX_PIECE_ADVANCE` | `uint (pieces)` | `256` | now (new sessions) | live (new sessions) |  | How far ahead of playback a live session requests pieces. |
+| `stream.recovery.max_reasm_pieces_ahead` | `OUTPACE_MAX_REASM_PIECES_AHEAD` | `uint (pieces)` | `512` | now (new sessions) | live (new sessions) |  | Pieces the reassembler holds ahead of the next one it needs. |
+| `stream.hls.segment_packets` | `OUTPACE_HLS_SEGMENT_PACKETS` | `uint (188-byte packets)` | `65536` | now (new HLS packagers) | live (new HLS packagers) |  | Largest HLS segment, in TS packets. |
+| `stream.hls.window_segments` | `OUTPACE_HLS_WINDOW_SEGMENTS` | `uint (segments)` | `8` | now (new HLS packagers) | live (new HLS packagers) |  | Segments kept in the live playlist. |
+| `stream.hls.segment_duration_ms` | `OUTPACE_HLS_SEGMENT_DURATION_MS` | `uint (ms)` | `5000` | now (new HLS packagers) | live (new HLS packagers) |  | Target HLS segment duration. |
+| `stream.hls.startup_segments` | `OUTPACE_HLS_STARTUP_SEGMENTS` | `uint (segments)` | `6` | now (new HLS packagers) | live (new HLS packagers) |  | Segments buffered before the first playlist is served. |
+| `stream.hls.startup_timeout_ms` | `OUTPACE_HLS_STARTUP_TIMEOUT_MS` | `uint (ms)` | `45000` | now (new HLS packagers) | live (new HLS packagers) |  | Longest wait for the startup segments. |
+| `stream.hls.history.max_seconds` | `OUTPACE_HISTORY_SECONDS` | `uint (s)` | `0` | now (new HLS packagers) | live (new HLS packagers) |  | Retained HLS history (timeshift) per source; 0 is off. |
+| `stream.hls.history.max_bytes` | `OUTPACE_HISTORY_BYTES` | `uint (bytes)` | `134217728` | now (new HLS packagers) | live (new HLS packagers) |  | History byte budget per HLS source. |
 | `stream.hls.history.total_bytes` | `OUTPACE_HISTORY_TOTAL_BYTES` | `uint (bytes)` | `268435456` | restart | live (now) |  | History byte budget shared by every HLS source. |
-| `stream.audio.hls_normalize` | `OUTPACE_HLS_AUDIO_NORMALIZE` | `bool` | `false` | restart | live (new sessions) |  | Convert HLS audio to the fixed AAC profile. |
-| `stream.audio.live_normalize` | `OUTPACE_LIVE_AUDIO_NORMALIZE` | `bool` | `false` | restart | live (new sessions) |  | Convert shared live TS audio to the fixed AAC profile. |
-| `stream.audio.ffmpeg_path` | `OUTPACE_FFMPEG_PATH` | `path` | `"ffmpeg"` | restart | live (new sessions) | local-access | FFmpeg executable used for audio conversion. |
-| `stream.origin_hls.managed` | `OUTPACE_MANAGED_HLS` | `bool` | `false` | now | live (new resolutions) |  | Serve origin HLS through a bounded local relay. |
-| `stream.origin_hls.as_ts` | `OUTPACE_HLS_AS_TS` | `bool` | `false` | now | live (new requests) |  | Serve origin HLS from `/ace/getstream` as one MPEG-TS body. |
+| `stream.audio.hls_normalize` | `OUTPACE_HLS_AUDIO_NORMALIZE` | `bool` | `false` | now (new sessions) | live (new sessions) |  | Convert HLS audio to the fixed AAC profile. |
+| `stream.audio.live_normalize` | `OUTPACE_LIVE_AUDIO_NORMALIZE` | `bool` | `false` | now (new sessions) | live (new sessions) |  | Convert shared live TS audio to the fixed AAC profile. |
+| `stream.audio.ffmpeg_path` | `OUTPACE_FFMPEG_PATH` | `path` | `"ffmpeg"` | now (new sessions) | live (new sessions) | local-access | FFmpeg executable used for audio conversion. |
+| `stream.origin_hls.managed` | `OUTPACE_MANAGED_HLS` | `bool` | `false` | now (new resolutions) | live (new resolutions) |  | Serve origin HLS through a bounded local relay. |
+| `stream.origin_hls.as_ts` | `OUTPACE_HLS_AS_TS` | `bool` | `false` | now (new requests) | live (new requests) |  | Serve origin HLS from `/ace/getstream` as one MPEG-TS body. |
 | `peer.listen` | `OUTPACE_PEER_LISTEN` | `addr` | `"0.0.0.0:8621"` | restart | reload (peer) |  | Address the peer-protocol listener binds to. |
 | `peer.seeding.enabled` | `OUTPACE_ENABLE_SEEDING` | `bool` | `true` | restart | live (new sessions) |  | Upload to peers over connections the engine opens. |
 | `peer.inbound.enabled` | `OUTPACE_ENABLE_INBOUND` | `bool` | `true` | restart | reload (peer) |  | Accept inbound peer connections and seed them. |
