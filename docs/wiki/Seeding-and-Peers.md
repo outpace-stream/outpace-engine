@@ -74,9 +74,10 @@ Outpace keeps recently downloaded pieces of each stream so it can serve them to 
 A stream's store is released when the stream is torn down, about 30 seconds after its last
 viewer leaves.
 
-(edge) `store.seed.max_bytes` and `store.seed.retention_secs` changed with `PATCH /properties`
-apply to stores created afterwards (streams and broadcasts that start later); `store.seed.ttl_secs`
-applies at the reaper's next sweep, and `0` pauses it. See
+(edge) `store.seed.max_bytes` changed with `PATCH /properties` applies to stores created afterwards
+(streams and broadcasts that start later). `store.seed.retention_secs` applies to in-memory live
+stream stores created afterwards; broadcasts, VODs and disk stores have no age limit.
+`store.seed.ttl_secs` applies at the reaper's next sweep, and `0` pauses it. See
 [What takes effect at once](Properties#what-takes-effect-at-once).
 
 ### Memory or disk

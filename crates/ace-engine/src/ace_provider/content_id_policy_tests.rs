@@ -900,6 +900,10 @@ async fn multi_file_disk_preflight_runs_per_selected_file_not_for_the_torrent() 
                     ProviderError::NoSpace(_)
                 ))
             ));
+            // The resolved handle follows a live change: the file was not started yet.
+            p.store_policy.set_vod_disk_reserve(0);
+            let selected = crate::vod_select::select(vod.clone(), Some(2)).await;
+            assert_eq!(selected.unwrap().content_length(), 16_385);
         } else {
             assert_eq!(selected.unwrap().content_length(), 16_385);
         }

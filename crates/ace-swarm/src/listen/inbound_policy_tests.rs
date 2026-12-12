@@ -1204,5 +1204,21 @@ fn rechoke_applies_a_live_unchoke_count() {
     });
     registry.rechoke_all();
     assert_eq!(unchoked(&peers), 1);
+
+    // The last producer stops while the peers stay connected: they still follow the policy.
+    registry.remove(&key);
+    registry.set_inbound_policy(InboundPolicy {
+        max_inbound: 8,
+        max_per_stream: 0,
+        max_unchoked: 3,
+    });
+    registry.rechoke_all();
+    assert_eq!(unchoked(&peers), 4);
+
+    // Once its sessions end, the coordinator is no longer tracked.
+    drop(peers);
     drop(seeds);
+    drop(coordinator);
+    registry.rechoke_all();
+    assert!(registry.coordinators.lock().unwrap().is_empty());
 }

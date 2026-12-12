@@ -288,16 +288,16 @@ impl AceProvider {
     fn store_factory(&self, info: &StreamInfo) -> ace_swarm::live_session::StoreFactory {
         let piece_length = info.piece_length;
         let chunk_length = info.chunk_length;
-        let max_bytes = self.store_policy.seed_bytes();
-        let retention = self.store_policy.seed_retention();
+        // Read when the store is created, not here: a start can spend a while before that.
+        let policy = self.store_policy.clone();
         let cache_type = self.cache_type;
         let cache_dir = self.cache_dir.clone();
         Arc::new(move |infohash| {
             build_piece_store(
                 piece_length,
                 chunk_length,
-                max_bytes,
-                retention,
+                policy.seed_bytes(),
+                policy.seed_retention(),
                 cache_type,
                 &cache_dir,
                 &infohash,

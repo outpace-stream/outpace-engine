@@ -850,7 +850,7 @@ impl AceProvider {
             Some(files) => Some(super::vod::FilePreflight::new(
                 files.len(),
                 self.cache_dir.clone(),
-                self.store_policy.vod_disk_reserve(),
+                self.store_policy.clone(),
             )),
             None => {
                 self.check_vod_disk_space(&store.0, info.total_length, info.chunk_length)

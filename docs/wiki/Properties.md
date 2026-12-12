@@ -386,9 +386,10 @@ embedder's private running configuration). They are the ones with `"applies": "n
 | `peer.inbound.max_connections` | The next inbound connection. Lowering it closes none: new ones are refused until fewer are open. |
 | `peer.inbound.max_per_stream` | The next inbound peer admitted to a stream. Peers already admitted stay. |
 | `peer.inbound.max_unchoked` | The next rechoke of each served stream, within 10 seconds. |
-| `store.seed.max_bytes`, `store.seed.retention_secs` | Seed stores created afterwards, including those of broadcasts admitted later. Running streams and broadcasts keep their store's bounds. |
+| `store.seed.max_bytes` | Seed stores created afterwards, including those of broadcasts admitted later. Running streams and broadcasts keep their store's bounds. |
+| `store.seed.retention_secs` | In-memory live stream stores created afterwards. Running streams keep their window. Broadcasts, VODs and disk stores have no age limit, only the byte cap. |
 | `store.seed.ttl_secs` | The idle-entry reaper at once: its next sweep uses the new time. `0` pauses it, and a nonzero value starts it again. |
-| `store.vod_disk_reserve_bytes` | The free-space check of the next VOD start. |
+| `store.vod_disk_reserve_bytes` | The free-space check of the next VOD start, or of the next file started in a multi-file VOD. |
 
 ### Pending changes
 

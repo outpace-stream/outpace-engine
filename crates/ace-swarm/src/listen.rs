@@ -323,6 +323,10 @@ pub struct SeedRegistry {
     inbound_ports: Arc<crate::live_session::inbound::InboundPorts>,
     /// The inbound limits of every admission domain built by [`Self::admission`].
     inbound_limits: Arc<InboundLimits>,
+    /// Every coordinator created here that is still alive. Inbound sessions can outlive the
+    /// entry they were admitted under (its last producer stopped), and they still need the
+    /// periodic rechoke. Dead ones are dropped on each rechoke and each registration.
+    coordinators: Arc<StdMutex<Vec<std::sync::Weak<ServeCoordinator>>>>,
 }
 
 impl SeedRegistry {
@@ -670,7 +674,9 @@ impl SeedRegistry {
         let coordinator = entry
             .coordinator
             .get_or_insert_with(|| {
-                ServeCoordinator::with_max_unchoked(admission.limits.max_unchoked.clone())
+                self.track(ServeCoordinator::with_max_unchoked(
+                    admission.limits.max_unchoked.clone(),
+                ))
             })
             .clone();
         entry.last_active = now_millis();
@@ -716,7 +722,7 @@ impl SeedRegistry {
         Some(
             entry
                 .coordinator
-                .get_or_insert_with(|| ServeCoordinator::new(max_unchoked))
+                .get_or_insert_with(|| self.track(ServeCoordinator::new(max_unchoked)))
                 .clone(),
         )
     }
@@ -779,12 +785,22 @@ impl SeedRegistry {
             .sum()
     }
 
-    /// Advance every live coordinator's optimistic-unchoke rotation. Called by the listener's
-    /// periodic rechoke ticker.
+    /// Remember a new coordinator for [`Self::rechoke_all`].
+    fn track(&self, coordinator: Arc<ServeCoordinator>) -> Arc<ServeCoordinator> {
+        let mut tracked = self.coordinators.lock().unwrap();
+        tracked.retain(|known| known.strong_count() != 0);
+        tracked.push(Arc::downgrade(&coordinator));
+        coordinator
+    }
+
+    /// Advance every live coordinator's optimistic-unchoke rotation, those whose entry is gone
+    /// but whose sessions are still connected included. Called by the listener's periodic
+    /// rechoke ticker.
     pub fn rechoke_all(&self) {
         let coords: Vec<_> = {
-            let map = self.stores.lock().unwrap();
-            map.values().filter_map(|e| e.coordinator.clone()).collect()
+            let mut tracked = self.coordinators.lock().unwrap();
+            tracked.retain(|known| known.strong_count() != 0);
+            tracked.iter().filter_map(|known| known.upgrade()).collect()
         };
         for c in coords {
             c.rechoke();
