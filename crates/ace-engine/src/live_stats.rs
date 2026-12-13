@@ -1,5 +1,5 @@
 //! Small, independently readable live metrics. No source lock is held by readers.
-use crate::provider::{LivePositionStats, PeerStatsRow, SourceStats, StatsReader};
+use crate::provider::{LivePositionStats, PeerStatsRow, PieceDuration, SourceStats, StatsReader};
 use ace_swarm::live_session::{PeerSnapshot, PeerTable, PieceWindowCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 const WINDOW: Duration = Duration::from_secs(5);
+const PIECE_DURATION_MAX_AGE: Duration = Duration::from_secs(30);
 
 struct RateMeter {
     samples: VecDeque<(Instant, u64)>,
@@ -65,6 +66,7 @@ struct Measurement {
     up: RateMeter,
     position: Option<LivePositionStats>,
     buffer_ms: u64,
+    piece_duration: Option<(Instant, PieceDuration)>,
     recovery: crate::provider::LiveRecoveryStats,
     /// Down and up meters per connected peer key, pruned when the peer leaves.
     peer_rates: HashMap<u64, (RateMeter, RateMeter)>,
@@ -102,6 +104,7 @@ impl LiveMetrics {
             up: RateMeter::new(now, uploaded.load(Ordering::Relaxed)),
             position: None,
             buffer_ms: 0,
+            piece_duration: None,
             recovery: Default::default(),
             peer_rates: HashMap::new(),
         });
@@ -126,6 +129,27 @@ impl LiveMetrics {
     }
     pub(crate) fn publish_position(&self, position: Option<LivePositionStats>, buffer_ms: u64) {
         let mut measured = self.measured.lock().unwrap();
+        if let Some(position) = &position {
+            if buffer_ms > 0
+                && position.buffer_complete
+                && position.buffer_pieces > 0
+                && measured.position.as_ref().is_none_or(|last| {
+                    last.pos != position.pos
+                        || last.buffer_pieces != position.buffer_pieces
+                        || last.buffer_pieces_ms != position.buffer_pieces_ms
+                })
+            {
+                measured.piece_duration = Some((
+                    Instant::now(),
+                    PieceDuration {
+                        duration_ms: buffer_ms,
+                        pieces: position.buffer_pieces,
+                    },
+                ));
+            }
+        } else {
+            measured.piece_duration = None;
+        }
         measured.position = position;
         measured.buffer_ms = buffer_ms;
     }
@@ -254,6 +278,10 @@ impl ace_swarm::live_session::LiveObserver for LiveMetrics {
         Some(self.piece_window.clone())
     }
 
+    fn discontinuity(&self) {
+        self.measured.lock().unwrap().piece_duration = None;
+    }
+
     fn clear_active_coverage(&self) {
         let mut measured = self.measured.lock().unwrap();
         if let Some(position) = &mut measured.position {
@@ -264,6 +292,7 @@ impl ace_swarm::live_session::LiveObserver for LiveMetrics {
             position.buffer_complete = false;
         }
         measured.buffer_ms = 0;
+        measured.piece_duration = None;
         measured.recovery.active_upstreams = 0;
     }
 }
@@ -285,6 +314,10 @@ impl StatsReader for LiveMetrics {
             download_rate,
             upload_rate: measured.up.rate(now, self.uploaded.load(Ordering::Relaxed)),
             livepos: measured.position.clone(),
+            startup_prebuffer: None,
+            recent_piece_duration: measured.piece_duration.and_then(|(at, timing)| {
+                (now.saturating_duration_since(at) < PIECE_DURATION_MAX_AGE).then_some(timing)
+            }),
             recovery: Some(measured.recovery.clone()),
         }
     }
@@ -498,6 +531,77 @@ mod tests {
         LiveObserver::publish_position(metrics.as_ref(), None, 0);
         LiveObserver::clear_active_coverage(metrics.as_ref());
         assert!(metrics.snapshot().livepos.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recent_piece_duration_survives_draining_and_expires_or_resets() {
+        use ace_swarm::live_session::{LiveObserver, LivePosition};
+
+        let metrics = LiveMetrics::new(
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        );
+        let publish = |position, buffer_ms| {
+            LiveObserver::publish_position(metrics.as_ref(), Some(position), buffer_ms);
+        };
+        let ready = LivePosition {
+            pos: Some(5),
+            buffer_complete: true,
+            buffer_pieces: 2,
+            delivered: None,
+            last: None,
+            head: None,
+            live_first: None,
+            live_last: None,
+        };
+        let drained = LivePosition {
+            pos: Some(7),
+            buffer_pieces: 0,
+            ..ready.clone()
+        };
+        assert_eq!(metrics.snapshot().recent_piece_duration, None);
+        publish(ready.clone(), 1001);
+        publish(drained.clone(), 0);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.buffer_ms, 0);
+        assert_eq!(
+            snapshot.recent_piece_duration,
+            Some(PieceDuration {
+                duration_ms: 1001,
+                pieces: 2,
+            })
+        );
+        tokio::time::advance(PIECE_DURATION_MAX_AGE).await;
+        assert_eq!(metrics.snapshot().recent_piece_duration, None);
+
+        publish(ready.clone(), 1001);
+        publish(drained.clone(), 0);
+        assert!(metrics.snapshot().recent_piece_duration.is_some());
+        metrics.discontinuity();
+        assert_eq!(metrics.snapshot().recent_piece_duration, None);
+        publish(drained.clone(), 0);
+        assert_eq!(metrics.snapshot().recent_piece_duration, None);
+
+        let next = LivePosition {
+            pos: Some(7),
+            ..ready
+        };
+        publish(next.clone(), 750);
+        assert_eq!(
+            metrics.snapshot().recent_piece_duration,
+            Some(PieceDuration {
+                duration_ms: 750,
+                pieces: 2
+            })
+        );
+        tokio::time::advance(PIECE_DURATION_MAX_AGE / 2).await;
+        publish(next, 750);
+        tokio::time::advance(PIECE_DURATION_MAX_AGE / 2).await;
+        publish(drained, 0);
+        assert_eq!(metrics.snapshot().recent_piece_duration, None);
     }
 
     #[test]

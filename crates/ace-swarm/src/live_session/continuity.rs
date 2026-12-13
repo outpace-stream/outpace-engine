@@ -278,6 +278,7 @@ impl Continuity {
                 resume - 1, addr = policy.log_endpoint(addr)
             );
             self.recovery_event(RecoveryEvent::SkippedEvictedGap);
+            self.note_discontinuity_for_stats();
             self.reasm.skip_to(resume);
             self.invalidate_stats();
             self.publication.retain(|&piece, _| piece >= resume);
@@ -518,6 +519,7 @@ impl Continuity {
         // Workers may still hold queued whole-piece requests below the new cursor; stop
         // their remaining chunks, as a live-head skip does.
         self.request_floor.fetch_max(floor, Ordering::Relaxed);
+        self.note_discontinuity_for_stats();
         self.reasm.skip_to(floor);
         self.invalidate_stats();
         self.publication.retain(|&piece, _| piece >= floor);
@@ -547,6 +549,7 @@ impl Continuity {
             return None;
         }
         let target = self.head.saturating_sub(self.prefetch);
+        self.note_discontinuity_for_stats();
         self.reasm.skip_to(target);
         self.invalidate_stats();
         self.publication.retain(|&piece, _| piece >= target);
@@ -565,6 +568,12 @@ impl Continuity {
         self.solo.prune_below(target);
         self.next_needed_since = now;
         Some(target)
+    }
+
+    fn note_discontinuity_for_stats(&self) {
+        if let Some(observer) = &self.observer {
+            observer.discontinuity();
+        }
     }
 
     pub(super) fn arm_output_gate(&mut self) {
@@ -701,6 +710,7 @@ impl Continuity {
             recovery.discarded_bytes += boundary.discarded_bytes;
             recovery.loss_events += 1;
             self.output_gate.rearm_for_discontinuity();
+            self.note_discontinuity_for_stats();
             self.discontinuity_pending = true;
             start = boundary.output_offset;
         }

@@ -95,7 +95,13 @@ A status response looks like this:
   "download_bps": 2450000,
   "upload_bps": 800000,
   "outputs": ["ts", "hls"],
-  "buffer_ms": 6200,
+  "buffer_ms": 0,
+  "cushion": {
+    "startup": {"phase": "released", "reservoir_ms": 0, "target_ms": 30000},
+    "reassembler": {"buffer_pieces": 0, "buffer_pieces_ms": 0, "buffer_complete": true},
+    "hls": {"retained_ms": 12000},
+    "ts_ring": null
+  },
   "uploaded": 1048576,
   "peers_served": 2,
   "recovery": {"upstream_reconnects": 0, "stale_teardowns": 0,
@@ -120,13 +126,21 @@ A status response looks like this:
 | `bitrate` | Measured incoming media rate in bits per second, over about five seconds. |
 | `download_bps`, `upload_bps` | Measured download and upload rates of the stream in bits per second, over the same five seconds. `download_bps` equals `bitrate`; `upload_bps` is what Outpace serves back to other peers. `0` in the short record replies. Available in `edge`. |
 | `outputs` | How the stream is being watched right now, from `ts` (a direct MPEG-TS player), `hls` (native HLS fetched in the last 30 seconds, or a compatibility HLS lease on the live edge), `timeshift` (a compatibility HLS lease [replaying history](Timeshift)) and `cast` (a [cast](Casting) renderer). Empty when nothing is attached, for example a stream [started without a viewer](#starting-a-stream-without-a-viewer). VOD and HLS-as-TS playback are not live sessions and never appear. Available in `edge`. |
-| `buffer_ms` | Media queued on the **server**. It isn't the player's buffer and can correctly be near zero. |
+| `buffer_ms` | Estimated media duration in the server's startup reservoir during collection and draining, then at the reassembler cursor. It can correctly be zero during healthy playback. |
+| `cushion` | Separate server observations for the startup reservoir, ready pieces, and the HLS playlist window. Each branch is `null` if unavailable. Attempt and retirement records without a session report `cushion: null`. `ts_ring` currently returns `null` and is reserved for shared TS metrics. |
 | `uploaded`, `peers_served` | What you have uploaded to other peers. |
 | `recovery` | Counters for reconnects, pool rebuilds, skipped gaps and rejected pieces. Rising numbers mean a struggling swarm. |
-| `lag` | How far behind the live edge the stream is, for live streams. `head_pieces` counts pieces between what Outpace needs next (`cursor`) and the live edge its peers agree on (`head`; before playback starts a single peer's claim can set it); `request_pieces` does the same for the furthest piece it may ask for (`request_head`). `head_ms` turns `head_pieces` into an estimated duration, or is `null` until one can be measured. `lag` is `null` until the stream has a live position. From v1.5.0. |
+| `lag` | How far behind the live edge the stream is, for live streams. `head_pieces` counts pieces between what Outpace needs next (`cursor`) and the live edge its peers agree on (`head`; before playback starts a single peer's claim can set it); `request_pieces` does the same for the furthest piece it may ask for (`request_head`). `head_ms` estimates the duration of `head_pieces`. It can reuse a measurement for up to 30 seconds when the reassembler drains. It returns `null` when no eligible measurement exists, including after a discontinuity until a fresh one is available. `lag` is `null` until the stream has a live position. From v1.5.0. |
 | `metadata` | Title, advertised bitrate (bits/s) and categories from the descriptor, or `null`, `null` and `[]`. |
 | `resolution` | Where the stream's descriptor came from. `source` is `catalog` (the AceStream catalog, or descriptors it gave earlier), `peer` (the opt-in [raw-hash peer fallback](Configuration#discovery-trackers-and-resolution)), `resolver` (an [open resolver](Resolvers) you configured), `bundle` (a [bundle](Resolvers#bundles) you imported or listed), `broadcast` (your own broadcast), `local` (a `local:` descriptor) or `transport-url`. `namespace` is `acestream` for a content id, `btih` for an infohash, or `null`. `saved_age_s` is set when the catalog was unreachable and Outpace used the descriptor it saved for this id that many seconds ago; otherwise `null`. `resolution` is only in replies from a running session, where it is present from the start, also while the stream is still connecting or buffering. It is absent from the short record replies: while the stream resolves, while the start is still connecting before a session exists, after a failed start, and after the stream has [ended](#after-a-stream-ends). From v1.5.0. |
 | `normalization` | Audio-conversion state when [live audio normalisation](HLS-Output#audio-normalisation) is on, otherwise `null`. |
+
+`cushion.startup` has `phase` (`collecting`, `draining`, `released`, or `disabled`),
+`reservoir_ms`, and `target_ms`. `cushion.reassembler` has `buffer_pieces`,
+`buffer_pieces_ms`, and `buffer_complete`, which distinguishes a measured empty
+queue from a scan still in progress. `cushion.hls.retained_ms` is the duration of
+the completed segments retained in the shared live playlist. These observations
+can overlap and do not measure a player's internal buffer.
 
 #### Start phase
 

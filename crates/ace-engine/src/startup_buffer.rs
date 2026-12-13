@@ -1,5 +1,7 @@
 use crate::config::StartupBufferConfig;
-use crate::provider::{SourceStats, StatsHandle, StatsReader, TsSource};
+use crate::provider::{
+    SourceStats, StartupPrebufferPhase, StartupPrebufferStats, StatsHandle, StatsReader, TsSource,
+};
 use ace_media::mpegts::{ts_timing, ClockObservation, SelectedPcrClock, TsTiming, TS_PACKET_LEN};
 use ace_swarm::types::StreamMetadata;
 use async_trait::async_trait;
@@ -336,21 +338,37 @@ impl StartupReservoir {
 struct StartupObservation {
     cached: SourceStats,
     reservoir_ms: Option<u64>,
+    phase: Phase,
 }
 struct StartupStatsReader {
     inner: Option<StatsHandle>,
     observed: Mutex<StartupObservation>,
+    target_ms: u64,
 }
 impl StatsReader for StartupStatsReader {
     fn snapshot(&self) -> SourceStats {
-        let (cached, reservoir_ms) = {
+        let (cached, reservoir_ms, phase) = {
             let observed = self.observed.lock().unwrap();
-            (observed.cached.clone(), observed.reservoir_ms)
+            (
+                observed.cached.clone(),
+                observed.reservoir_ms,
+                observed.phase,
+            )
         };
         let mut stats = self.inner.as_ref().map_or(cached, |inner| inner.snapshot());
         if let Some(duration) = reservoir_ms {
             stats.buffer_ms = duration;
         }
+        stats.startup_prebuffer = Some(StartupPrebufferStats {
+            phase: match phase {
+                _ if self.target_ms == 0 => StartupPrebufferPhase::Disabled,
+                Phase::Collecting => StartupPrebufferPhase::Collecting,
+                Phase::Draining(_) => StartupPrebufferPhase::Draining,
+                Phase::Released => StartupPrebufferPhase::Released,
+            },
+            reservoir_ms: reservoir_ms.unwrap_or_default(),
+            target_ms: self.target_ms,
+        });
         stats
     }
     fn peers(&self) -> Vec<crate::provider::PeerStatsRow> {
@@ -432,17 +450,20 @@ impl StartupBufferedSource {
     }
 
     fn wrap(inner: Box<dyn TsSource>, config: StartupBufferConfig, bitrate: Option<u64>) -> Self {
+        let reservoir = StartupReservoir::new(config, bitrate);
         let stats = Arc::new(StartupStatsReader {
             inner: inner.stats_handle(),
             observed: Mutex::new(StartupObservation {
                 cached: inner.stats(),
                 reservoir_ms: Some(0),
+                phase: reservoir.phase,
             }),
+            target_ms: config.target_ms,
         });
         Self {
             inner,
             stats,
-            reservoir: StartupReservoir::new(config, bitrate),
+            reservoir,
             pending_discontinuity: false,
             released_chunk_discontinuity: false,
             resolution: None,
@@ -459,6 +480,7 @@ impl StartupBufferedSource {
         *self.stats.observed.lock().unwrap() = StartupObservation {
             cached,
             reservoir_ms,
+            phase: self.reservoir.phase,
         };
     }
 
@@ -561,7 +583,11 @@ impl TsSource for StartupBufferedSource {
                 }
                 Phase::Released => {
                     let next = self.inner.next().await;
-                    self.publish_stats();
+                    // Independent readers already see the current source stats. Only sources
+                    // without one still need a refreshed cache after the reservoir releases.
+                    if self.stats.inner.is_none() {
+                        self.publish_stats();
+                    }
                     if next.as_ref().is_some_and(Bytes::is_empty) {
                         // Never hand an empty chunk downstream; carry its gap to the next
                         // real payload, and stay cooperative for always-ready sources.
@@ -790,7 +816,16 @@ mod tests {
         let mut subscription = session.subscribe();
         tokio::task::yield_now().await;
         assert_eq!(session.stats().await.bitrate, 8192);
-        assert_eq!(session.stats().await.buffer_ms, 1000);
+        let snapshot = session.stats().await;
+        assert_eq!(snapshot.buffer_ms, 1000);
+        assert_eq!(
+            snapshot.startup_prebuffer,
+            Some(crate::provider::StartupPrebufferStats {
+                phase: crate::provider::StartupPrebufferPhase::Collecting,
+                reservoir_ms: 1000,
+                target_ms: 10000,
+            })
+        );
         assert!(matches!(
             subscription.rx.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
@@ -831,11 +866,29 @@ mod tests {
             .stats_handle()
             .expect("independent reservoir reader");
         assert!(buffered.next().await.is_some());
-        assert_eq!(reader.snapshot().buffer_ms, 500);
+        let snapshot = reader.snapshot();
+        assert_eq!(snapshot.buffer_ms, 500);
+        assert_eq!(
+            snapshot.startup_prebuffer,
+            Some(crate::provider::StartupPrebufferStats {
+                phase: crate::provider::StartupPrebufferPhase::Draining,
+                reservoir_ms: 500,
+                target_ms: 1000,
+            })
+        );
         assert!(buffered.next().await.is_some());
         assert_eq!(reader.snapshot().buffer_ms, 0);
         assert!(buffered.next().await.is_none());
-        assert_eq!(reader.snapshot().buffer_ms, 19);
+        let snapshot = reader.snapshot();
+        assert_eq!(snapshot.buffer_ms, 19);
+        assert_eq!(
+            snapshot.startup_prebuffer,
+            Some(crate::provider::StartupPrebufferStats {
+                phase: crate::provider::StartupPrebufferPhase::Released,
+                reservoir_ms: 0,
+                target_ms: 1000,
+            })
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -951,6 +1004,87 @@ mod tests {
             None,
         );
         assert_eq!(buffered.next().await.unwrap()[20], b'a');
+        assert_eq!(
+            buffered.stats().startup_prebuffer,
+            Some(StartupPrebufferStats {
+                phase: StartupPrebufferPhase::Disabled,
+                reservoir_ms: 0,
+                target_ms: 0,
+            })
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "bounded steady-state metrics measurement; run explicitly in release mode"]
+    async fn steady_live_stats_measurement() {
+        use ace_swarm::live_session::{LiveObserver, LivePosition};
+        use std::hint::black_box;
+
+        struct MeasuredSource {
+            metrics: Arc<crate::live_stats::LiveMetrics>,
+            index: u64,
+        }
+
+        #[async_trait]
+        impl TsSource for MeasuredSource {
+            async fn next(&mut self) -> Option<Bytes> {
+                let ready = LivePosition {
+                    pos: Some(self.index),
+                    buffer_pieces: 1,
+                    buffer_complete: true,
+                    delivered: None,
+                    last: None,
+                    head: None,
+                    live_first: None,
+                    live_last: None,
+                };
+                self.index += 1;
+                let drained = LivePosition {
+                    pos: Some(self.index),
+                    buffer_pieces: 0,
+                    ..ready
+                };
+                LiveObserver::publish_position(self.metrics.as_ref(), Some(ready), 1000);
+                LiveObserver::publish_position(self.metrics.as_ref(), Some(drained), 0);
+                Some(Bytes::from_static(&[0x47; 188]))
+            }
+
+            fn stats(&self) -> SourceStats {
+                self.metrics.snapshot()
+            }
+
+            fn stats_handle(&self) -> Option<StatsHandle> {
+                Some(self.metrics.clone())
+            }
+        }
+
+        const CHUNKS: u64 = 500_000;
+        for trial in 0..=5 {
+            let metrics = crate::live_stats::LiveMetrics::new(
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+                Arc::default(),
+            );
+            let inner = MeasuredSource { metrics, index: 0 };
+            let mut source =
+                StartupBufferedSource::new(Box::new(inner), config(0, 4096, 30000), None);
+            black_box(source.next().await.unwrap());
+            let start = std::time::Instant::now();
+            for index in 0..CHUNKS {
+                black_box(source.next().await.unwrap());
+                if index % 1024 == 0 {
+                    black_box(source.stats());
+                }
+            }
+            if trial != 0 {
+                println!(
+                    r#"{{"trial":{trial},"chunks":{CHUNKS},"ns_per_chunk":{:.1}}}"#,
+                    start.elapsed().as_secs_f64() * 1e9 / CHUNKS as f64
+                );
+            }
+        }
     }
 
     #[tokio::test]

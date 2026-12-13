@@ -118,7 +118,8 @@ Sent right after the first `snapshot`, then once per second, for each stream you
 
 `status` is exactly the body of
 [`GET /streams/<network>/<id>/status`](Playing-Streams#watching-a-streams-status), or `null`
-where that route answers `404`. `peers` is the `peers` list of
+where that route answers `404`. It includes the server-side `cushion` breakdown
+when a session exists. `peers` is the `peers` list of
 [`GET /streams/<network>/<id>/peers`](Playing-Streams#connected-peers), empty while the stream
 isn't running. In [private peer mode](Private-Peer-Mode) every `address` is `null`.
 

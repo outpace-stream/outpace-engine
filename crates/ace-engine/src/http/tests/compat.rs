@@ -1067,6 +1067,20 @@ async fn measured_stats_schema_reports_units_positions_and_null_timestamps() {
     assert_eq!(native["lag"]["request_pieces"], 4);
     assert_eq!(native["lag"]["head_ms"], 4_500);
     assert!(json["response"].get("lag").is_none());
+    assert!(json["response"].get("cushion").is_none());
+    assert_eq!(
+        native["cushion"],
+        serde_json::json!({
+            "startup": null,
+            "reassembler": {
+                "buffer_pieces": 1,
+                "buffer_pieces_ms": 1500,
+                "buffer_complete": true,
+            },
+            "hls": null,
+            "ts_ring": null,
+        })
+    );
     assert_eq!(native["recovery"]["upstream_reconnects"], 2);
     assert_eq!(native["recovery"]["stale_teardowns"], 3);
     assert_eq!(native["recovery"]["skipped_evicted_gaps"], 4);
