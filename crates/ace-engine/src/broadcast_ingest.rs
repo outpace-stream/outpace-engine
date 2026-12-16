@@ -263,9 +263,9 @@ impl BroadcastIngest {
                 let _publication = publication;
                 if let Some(piece) = published {
                     if piece.wire_len < broadcast.geometry.piece_length as usize {
-                        let oldest = broadcast.store.lock().await.window().map(|(oldest, _)| oldest);
+                        let window = broadcast.store.lock().await.window();
                         broadcast.cursor.published.send_modify(|published| {
-                            published.record_short_piece(piece, oldest);
+                            published.record_short_piece(piece, window);
                             published.latest = Some(piece);
                         });
                     } else {

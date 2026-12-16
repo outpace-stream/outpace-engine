@@ -416,10 +416,10 @@ impl BroadcastPublication {
         self.short_lengths.get(&index).copied()
     }
 
-    pub(crate) fn record_short_piece(&mut self, piece: PublishedPiece, oldest: Option<u64>) {
+    pub(crate) fn record_short_piece(&mut self, piece: PublishedPiece, window: Option<(u64, u64)>) {
         // The store evicts from the lowest index. Pruning on each short publish
         // bounds the map by the store budget without involving full-piece writes.
-        if let Some(oldest) = oldest {
+        if let Some((oldest, newest)) = window {
             while self
                 .short_lengths
                 .first_key_value()
@@ -427,7 +427,11 @@ impl BroadcastPublication {
             {
                 self.short_lengths.pop_first();
             }
-            self.short_lengths.insert(piece.index, piece.wire_len);
+            // Publication indices increase under the producer fence. If this
+            // write retained any bytes, its piece must be at the store edge.
+            if piece.index == newest {
+                self.short_lengths.insert(piece.index, piece.wire_len);
+            }
         } else {
             self.short_lengths.clear();
         }

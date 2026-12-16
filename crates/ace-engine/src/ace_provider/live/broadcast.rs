@@ -160,6 +160,35 @@ mod tests {
         bytes
     }
 
+    #[test]
+    fn short_publication_history_excludes_failed_writes() {
+        use crate::broadcast::PublishedPiece;
+
+        let mut published = BroadcastPublication::default();
+        for index in 1..=4 {
+            published.record_short_piece(
+                PublishedPiece {
+                    index,
+                    wire_len: 512,
+                },
+                Some((1, 1)),
+            );
+        }
+        assert_eq!(published.short_length(1), Some(512));
+        for index in 2..=4 {
+            assert_eq!(published.short_length(index), None);
+        }
+        published.record_short_piece(
+            PublishedPiece {
+                index: 5,
+                wire_len: 512,
+            },
+            Some((5, 5)),
+        );
+        assert_eq!(published.short_length(1), None);
+        assert_eq!(published.short_length(5), Some(512));
+    }
+
     #[tokio::test]
     async fn lagging_reader_delivers_short_piece_after_producer_reattaches() {
         let registry = BroadcastRegistry::new();
