@@ -26,6 +26,8 @@ mod reciprocal;
 pub(in crate::live_session) mod refresh;
 #[cfg(test)]
 mod refresh_tests;
+#[cfg(test)]
+mod repeat_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod scheduling_bench;
 #[cfg(test)]
@@ -129,7 +131,7 @@ pub(super) struct PoolActor<'a> {
     pub(super) store: &'a Arc<tokio::sync::Mutex<PieceStore>>,
     pub(super) candidates: &'a mut SessionCandidates,
     pub(super) peer_count: &'a Arc<AtomicU32>,
-    pub(super) reachability: Option<&'a Arc<ReachabilityMonitor>>,
+    pub(super) reachability: Option<&'a MonitorReceiver>,
     pub(super) discovery_run: &'a mut Option<DiscoveryRun>,
     pub(super) continuity: &'a mut Continuity,
 }
@@ -970,6 +972,7 @@ impl PoolActor<'_> {
                         replacing: replacement.map(|id| (&mut self.peers, id)),
                     },
                     permit,
+                    None,
                 );
                 Some((runtime, corroborates))
             },
@@ -1041,9 +1044,12 @@ impl PoolActor<'_> {
 
     async fn on_peer_event(&mut self, event: PeerEvent) -> Option<FollowEnd> {
         let (peer_id, addr, msg) = match event {
-            PeerEvent::Lost { peer_id, .. } => {
+            PeerEvent::Lost {
+                peer_id, reason, ..
+            } => {
                 if handle_pool_peer_loss(
                     peer_id,
+                    reason,
                     &mut self.peers,
                     self.continuity,
                     self.chunks_per_piece,
@@ -1304,8 +1310,8 @@ impl PoolActor<'_> {
         let made_output = false;
 
         if let Some(lc) = LiveChunk::borrow_from_message(&m) {
-            self.continuity
-                .skip_far_behind_live(self.continuity.output_clock.now(Instant::now()));
+            let received_at = self.continuity.output_clock.now(Instant::now());
+            self.continuity.skip_far_behind_live(received_at);
             let piece = lc.piece as u64;
             if self
                 .continuity
@@ -1383,6 +1389,17 @@ impl PoolActor<'_> {
                         ace_wire::reassembly::LiveAcceptance::SourceVerified
                             | ace_wire::reassembly::LiveAcceptance::UnsignedAssemblyAccepted
                     ) {
+                        if self.continuity.hedged_cursor != Some(piece)
+                            && self.continuity.single_source(piece, addr)
+                        {
+                            if let Some(&started) = self.continuity.requested_at.get(&piece) {
+                                self.continuity.active_peers.note_delivery(
+                                    peer_id,
+                                    piece,
+                                    received_at.duration_since(started),
+                                );
+                            }
+                        }
                         self.continuity
                             .publication
                             .entry(piece)
@@ -1473,6 +1490,7 @@ impl PoolActor<'_> {
         // last producer goes; an empty pool ends after this message is handled.
         handle_pool_peer_loss(
             peer_id,
+            PeerLossReason::SignatureRejected,
             &mut self.peers,
             self.continuity,
             self.chunks_per_piece,
@@ -1616,6 +1634,12 @@ fn finish_output_step(
         if continuity.pending_output.is_empty() {
             // Nothing of this piece is left to send.
             continuity.note_output_sent();
+            if continuity.repeats.as_ref().is_some_and(|r| r.skipping()) {
+                // The upstreams delivered; the emitter only sent again what already played.
+                let now = continuity.output_clock.now(Instant::now());
+                continuity.last_progress = now;
+                continuity.next_needed_since = now;
+            }
             continuity.output_ceiling = None;
             continuity.output_clock.end(Instant::now());
             return None;

@@ -107,6 +107,23 @@ The `reason` on the `[prebuffer]` line tells you why playback started:
 | `EndOfStream` | The source ended during startup. |
 | `Disabled` | Prebuffering is off. |
 
+## The same scene plays twice
+
+(edge) Some broadcasters, after their own source stalls, send the last seconds of the stream
+again and then carry on. Outpace recognises the copy, leaves it out and logs:
+
+```text
+[ace] left out a repeat by the emitter: back_ms=27640 frames=691
+```
+
+This is on by default. Check that [`OUTPACE_SKIP_REPEATS`](Configuration#playback-and-startup-buffering)
+isn't set to `0`. Only exact copies from the last 60 seconds are left out: a broadcaster that
+encodes the same scene again, or goes back further, still shows it twice. A stream that keeps
+repeating itself for more than 30 seconds is treated as a loop and shown as it is.
+
+Leaving out a repeat can turn it into a short pause, because the copy was hiding the
+broadcaster's stall. A larger `OUTPACE_PREBUFFER_MS` covers longer stalls.
+
 ## HLS returns 503 during startup
 
 The playlist request waited `OUTPACE_HLS_STARTUP_TIMEOUT_MS` (45 seconds) and fewer than
@@ -139,6 +156,10 @@ Check the stream's `/status` while it stalls:
   Open the stream again.
 - `peers` dropping, or `recovery.upstream_reconnects` and `recovery.stale_teardowns` climbing:
   Outpace is rebuilding the pool after peers disconnected or stopped delivering contiguous media.
+  Each `upstream peer lost (<reason>)` line names the failing phase and cause: `read/...` or
+  `write/...` followed by `closed`, `timeout`, `io(<ErrorKind>)`, `wire`, `protocol` or
+  `infohash_mismatch`; `worker_closed` marks a loss synthesized after the worker exited;
+  `signature_rejected` marks a peer the pool disconnected after a failed source-signature fetch.
 - `harvesting gossip only` during a reconnect means a peer's advertised window ends before the
   resume point. Outpace briefly reads peer and source referrals from that connection, then closes
   it. When no current peer is available, Outpace tries eligible referrals before waiting on
@@ -154,16 +175,23 @@ Check the stream's `/status` while it stalls:
   spare slot. Private peer mode does not do this. The pass is not started when a peer drops
   partway through a pool that is already running.
 - `lagging upstream ... replaced after unchoked probe` marks a successful swap in a full pool.
-  Outpace keeps its current upstreams while checking candidates one at a time. It uses
-  the fresher connection once the candidate has unchoked Outpace and its window covers
-  the next piece. Another upstream that has already delivered media must still cover
-  that piece. The test for lag uses the live edge independent upstreams agree on,
-  capped at the newest piece Outpace has received.
-  Each round checks up to 16 candidates for up to 15 seconds. After a successful swap,
-  Outpace waits at least 10 seconds before probing again. Failed rounds increase the
-  wait across pool rebuilds. When successive rounds only see lagging windows, the
-  wait grows to about 11 minutes, then 16 minutes. If a slot opens during a probe,
-  ordinary refill takes priority. From v1.5.0.
+  Outpace checks candidates one at a time while the current upstreams keep serving.
+  A regular swap requires a fresher, unchoked candidate and another proven upstream
+  that still covers the next piece. The lag threshold is five pieces. The decision uses
+  the edge independent upstreams agree on, capped at the newest piece Outpace has received.
+  If the next piece stays outstanding for two request timeouts without output, Outpace
+  can probe a fresher candidate even while the current windows still cover that piece.
+  The candidate must deliver the next piece before it replaces an upstream.
+  If every active window ends before the stalled cursor, Outpace can resume from a
+  candidate that delivers a complete piece. A skip from this probe is limited by
+  `OUTPACE_MAX_PIECE_ADVANCE`. For signed streams, Outpace verifies the piece before swapping.
+  Each round checks up to 16 candidates for up to 15 seconds. Regular rounds wait
+  10 seconds after a swap. Repeated rounds that only find lagging windows can
+  extend the wait to 16 minutes. A stalled pool can probe independently of
+  that wait, at most once every 10 seconds. If a slot opens, ordinary refill takes priority.
+- Outpace favors peers with shorter recent whole-piece delivery times for the next
+  three pieces. A measured fast backup can be asked for the cursor piece as early as
+  250 ms with the default timeout. Later pieces use available slots and window coverage.
 - `lag.head_pieces` climbing steadily: Outpace is falling further behind the live edge.
   Its peers may be slow to deliver, or the cursor may be stuck waiting for a missing piece
   while the edge moves on. A small, steady value is normal. Treat a growing value as a reason
