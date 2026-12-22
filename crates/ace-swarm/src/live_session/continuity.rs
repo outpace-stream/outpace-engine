@@ -888,6 +888,10 @@ impl Continuity {
     ) -> Vec<LiveOutput> {
         self.resync_credit.add(bytes.len(), credit);
         let report = self.resync.push_report(bytes);
+        // The repeat filter can hide a source loss from the output boundaries.
+        if report.discarded_bytes > 0 && self.repeats.is_some() {
+            self.note_discontinuity_for_stats();
+        }
         let spans = self.resync_credit.settle(&report.selected, report.consumed);
         let mut start = 0;
         let (bytes, mut boundaries, spans) = match &mut self.repeats {

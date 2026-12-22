@@ -157,8 +157,8 @@ can overlap and do not measure a player's internal buffer.
 
 The status route answers from the moment a playback URL is opened, before the stream exists.
 While it is still `resolving` or `connecting` and no session exists yet, and for about 60 seconds after a start
-`failed`, the response is a short record that carries only `network`, `id`, `phase`, `error`, `clients` (`0`),
-`client_list` (`[]`) and `peers` (`0`):
+`failed`, the response is a short record. Client and peer counts and transfer rates are zero,
+`outputs` is empty, and `cushion` is `null`:
 
 ```json
 {
@@ -166,9 +166,17 @@ While it is still `resolving` or `connecting` and no session exists yet, and for
   "id": "cid:0123456789abcdef0123456789abcdef01234567",
   "phase": "failed",
   "error": { "code": "no_peers", "message": "no peer is sharing this stream" },
+  "reason": null,
+  "idle_ms": null,
+  "stalled": false,
   "clients": 0,
   "client_list": [],
-  "peers": 0
+  "peers": 0,
+  "network_path": "direct",
+  "download_bps": 0,
+  "upload_bps": 0,
+  "outputs": [],
+  "cushion": null
 }
 ```
 
@@ -192,7 +200,12 @@ the same short response, `"phase": "ended"` and a `reason`, before it returns `4
   "stalled": false,
   "clients": 0,
   "client_list": [],
-  "peers": 0
+  "peers": 0,
+  "network_path": "direct",
+  "download_bps": 0,
+  "upload_bps": 0,
+  "outputs": [],
+  "cushion": null
 }
 ```
 
