@@ -1,5 +1,12 @@
 use super::*;
 
+/// How many `(piece, peer)` chunk times are kept: about one piece per admitted peer. Past it the
+/// oldest is forgotten, which at worst asks a piece again as before.
+const CHUNK_CLOCKS: usize = 64;
+/// The fewest of the newest chunk times a chunk looks through for its own entry; a pool with
+/// more admitted peers searches one per peer, up to the whole list.
+const CHUNK_CLOCK_SEARCH: usize = 8;
+
 #[derive(Clone, Copy)]
 pub(crate) struct ResumeCursor {
     next_needed: u64,
@@ -182,10 +189,11 @@ impl Continuity {
                 pending_credit: Default::default(),
                 output_piece: None,
                 delivered: None,
-                resync_credit: Vec::new(),
-                resync_tail: 0,
+                resync_credit: CreditTrack::default(),
+                repeat_credit: CreditTrack::default(),
                 output_ceiling: None,
                 last_progress: output_clock.now(now),
+                last_chunk: None,
                 first_output: FirstOutput::AwaitCorroboration,
                 output_clock,
                 stats_scan: pool_support::BufferScan::new(),
@@ -199,7 +207,9 @@ impl Continuity {
                 live_recovery,
                 reasm,
                 resync: ace_media::mpegts::TsResync::new(),
+                repeats: None,
                 output_gate: ace_media::mpegts::KeyframeGate::new_passthrough(),
+                interrupted_gate: None,
                 transport_recovery: None,
                 discontinuity_pending: false,
                 scheduler: Scheduler::new(live_recovery.max_piece_advance as usize),
@@ -210,7 +220,11 @@ impl Continuity {
                 #[cfg(test)]
                 contribution_observer: None,
                 requested_at: HashMap::new(),
+                chunk_at: std::collections::VecDeque::with_capacity(CHUNK_CLOCKS),
+                solo_high_water: BTreeMap::new(),
                 hedged_cursor: None,
+                cursor_hedges: 0,
+                cursor_hedge_at: None,
                 next_needed_since: EffectiveInstant(now),
                 head: max_piece,
                 advertised_head: max_piece,
@@ -256,6 +270,8 @@ impl Continuity {
         self.advance_trusted_head(max_piece, None);
         self.scheduler.clear_in_flight();
         self.active_peers = ActivePeers::new();
+        self.chunk_at.clear();
+        self.solo_high_water.clear();
         self.received_chunks.clear();
         // Peer ids restart with each pool, so no solo owner survives; its partial goes too.
         for piece in self.solo.release_all() {
@@ -391,6 +407,13 @@ impl Continuity {
     /// fetches every chunk itself, and requeue it. Peer slots are left to the caller,
     /// so a silent owner's held slot steers the retry to another peer.
     pub(super) fn restart_solo_piece(&mut self, piece: u64) {
+        let next_needed = self.reasm.next_needed();
+        self.solo_high_water.retain(|&p, _| p >= next_needed);
+        let held = self.reasm.partial_blocks(piece);
+        if held > 0 {
+            let high = self.solo_high_water.entry(piece).or_insert(0);
+            *high = (*high).max(held);
+        }
         self.reasm.discard_partial(piece);
         self.received_chunks.remove(&piece);
         self.piece_producers.remove(&piece);
@@ -465,23 +488,197 @@ impl Continuity {
         }
     }
 
-    pub(super) fn cursor_hedge_request(&self) -> Option<(u64, EffectiveInstant)> {
+    /// Maximum backup requests sent for a single cursor piece before waiting for timeout.
+    pub(super) const MAX_CURSOR_HEDGES: u8 = 2;
+
+    /// Return `(piece, started, hedge_base)` when the cursor is eligible for another hedge.
+    /// The first hedge waits from `started`; a follow-up hedge waits one `hedge_delay` from
+    /// the later of the previous hedge and `started`.
+    pub(super) fn cursor_hedge_request(&self) -> Option<(u64, EffectiveInstant, EffectiveInstant)> {
         let piece = self.reasm.next_needed();
-        if self.hedged_cursor == Some(piece) || (!self.solo.is_empty() && self.solo.owned(piece)) {
+        if !self.solo.is_empty() && self.solo.owned(piece) {
             return None;
         }
-        self.requested_at
-            .get(&piece)
-            .map(|&started| (piece, started))
+        let started = *self.requested_at.get(&piece)?;
+        if self.hedged_cursor == Some(piece) {
+            if self.cursor_hedges >= Self::MAX_CURSOR_HEDGES {
+                return None;
+            }
+            let base = self.cursor_hedge_at.map_or(started, |at| at.max(started));
+            Some((piece, started, base))
+        } else {
+            Some((piece, started, started))
+        }
     }
 
-    /// Wake at the half-timeout even when no peer is sending. After the deadline
+    /// Wake at the hedge deadline even when no peer is sending. After the deadline
     /// the regular wake or a peer event can retry admission if no slot was free.
     pub(super) fn cursor_hedge_wait(&self, now: Instant) -> Option<Duration> {
-        let (_, started) = self.cursor_hedge_request()?;
-        let deadline = started + self.live_recovery.request_timeout() / 2;
+        let (piece, started, hedge_base) = self.cursor_hedge_request()?;
+        let timeout = self.live_recovery.request_timeout();
+        let deadline = hedge_base
+            + self
+                .active_peers
+                .hedge_delay(piece, &self.scheduler, timeout);
+        if deadline >= started + timeout {
+            return None;
+        }
         let remaining = deadline.duration_since(self.output_clock.now(now));
         (!remaining.is_zero() && !self.playback_hold()).then_some(remaining)
+    }
+
+    /// A new chunk of `piece` came from `peer_id`. That peer is delivering `piece` and works
+    /// through what it has queued behind it, so `piece` and the pieces above it that the peer
+    /// holds are not asked of it again for one more request timeout, and the pool is not
+    /// stale. A piece below `piece` that the peer holds gets nothing from this chunk: a peer
+    /// that keeps sending other pieces may never send it. Output alone no longer decides either.
+    pub(super) fn note_peer_chunk(&mut self, peer_id: u64, piece: u64, now: EffectiveInstant) {
+        // The piece being received is nearly always the newest entry, and otherwise one of the
+        // few that the other admitted peers are sending: a peer sends its pieces one after
+        // another, so about one entry per admitted peer is active at once. Only that many of
+        // the newest are searched, so a chunk costs a few comparisons. A renewed entry moves
+        // to the back, so the list stays in order of last chunk and a full list forgets the
+        // entry quiet longest. Only more interleaved pieces than that leave an older copy of
+        // an entry behind, which takes a place in the list until it is forgotten.
+        if let Some(newest) = self
+            .chunk_at
+            .back_mut()
+            .filter(|newest| newest.0 == piece && newest.1 == peer_id)
+        {
+            newest.2 = now;
+        } else {
+            let is_entry =
+                |entry: &(u64, u64, EffectiveInstant)| entry.0 == piece && entry.1 == peer_id;
+            let older = self
+                .chunk_at
+                .iter()
+                .rev()
+                .take(CHUNK_CLOCK_SEARCH)
+                .position(is_entry)
+                .or_else(|| {
+                    // Only a pool of more peers than that looks further.
+                    let width = self.live_recovery.max_active_upstreams.min(CHUNK_CLOCKS);
+                    (width > CHUNK_CLOCK_SEARCH)
+                        .then(|| {
+                            self.chunk_at
+                                .iter()
+                                .rev()
+                                .take(width)
+                                .skip(CHUNK_CLOCK_SEARCH)
+                                .position(is_entry)
+                                .map(|at| at + CHUNK_CLOCK_SEARCH)
+                        })
+                        .flatten()
+                });
+            if let Some(back) = older {
+                let at = self.chunk_at.len() - 1 - back;
+                self.chunk_at.remove(at);
+            } else if self.chunk_at.len() >= CHUNK_CLOCKS {
+                self.chunk_at.pop_front();
+            }
+            self.chunk_at.push_back((piece, peer_id, now));
+        }
+        // A restarted solo piece's new owner first sends again what an earlier owner sent.
+        let replay = !self.solo_high_water.is_empty()
+            && self.solo_high_water.get(&piece).is_some_and(|&high| {
+                // A piece the chunk completed holds no partial: that is progress.
+                let held = self.reasm.partial_blocks(piece);
+                held != 0 && held <= high
+            });
+        if !replay {
+            self.last_chunk = Some(now);
+        }
+    }
+
+    /// Whether a peer that holds `piece` delivered a chunk of `piece`, or of a lower piece,
+    /// within the request timeout.
+    fn piece_is_arriving(&self, piece: u64, now: EffectiveInstant) -> bool {
+        let timeout = self.live_recovery.request_timeout();
+        self.chunk_at.iter().any(|&(received, id, at)| {
+            received <= piece
+                && now.duration_since(at) < timeout
+                && self.active_peers.has_in_flight(id, piece)
+        })
+    }
+
+    /// A due piece whose holder is still delivering chunks is slow, not silent: asking that peer
+    /// again for the whole piece only repeats the transfer (#824). Leave such a piece alone,
+    /// unless another peer can take it, which keeps the cross-peer retry. `queue_room` is how
+    /// many more requests a peer can be sent. The scheduler places the due pieces lowest
+    /// first, and each placement uses one slot of its peer, so the pieces are taken in that
+    /// order, each given the peer the scheduler would choose for its distance from the
+    /// cursor, and a peer's room is spent across the whole batch: a piece no other peer has
+    /// room for stays with its holder, and the scheduler's last-resort request to the holder
+    /// does not come.
+    pub(super) fn leave_arriving_pieces(
+        &self,
+        due: &mut Vec<u64>,
+        now: EffectiveInstant,
+        queue_room: impl Fn(u64) -> usize,
+    ) {
+        if self.chunk_at.is_empty() || !due.iter().any(|&piece| self.piece_is_arriving(piece, now))
+        {
+            return;
+        }
+        let head = self.request_head();
+        let next_needed = self.reasm.next_needed();
+        due.sort_unstable();
+        let mut reserved = BTreeMap::new();
+        // A parked solo piece is placed with its owner before any retry, so its slot is spoken
+        // for first, with the same checks that placement makes.
+        if !self.solo.is_empty() {
+            for (piece, owner) in self.solo.owned_peers() {
+                if piece < next_needed || piece > head {
+                    continue;
+                }
+                let taken = reserved.get(&owner).copied().unwrap_or(0);
+                if queue_room(owner) > taken
+                    && self
+                        .active_peers
+                        .can_claim(owner, piece, &self.scheduler, taken)
+                {
+                    reserved.insert(owner, taken + 1);
+                }
+            }
+        }
+        let mut pending = self
+            .active_peers
+            .pending_retries(&self.scheduler, next_needed)
+            .peekable();
+        let mut reserve = |piece| {
+            let backup = self.active_peers.backup_peer_reserving(
+                piece,
+                &self.scheduler,
+                next_needed,
+                head,
+                &reserved,
+                |id, taken| queue_room(id) > taken,
+            );
+            if let Some(id) = backup {
+                *reserved.entry(id).or_insert(0) += 1;
+            }
+            backup.is_some()
+        };
+        due.retain(|&piece| {
+            // Merge the two sorted streams without allocating a second batch. An
+            // older retry has no timer, but still gets first choice of backup slots.
+            // A due piece that is also a pending retry (its holder left after a
+            // retry) takes one slot, not two.
+            let mut pending_retry = false;
+            while let Some(earlier) = pending.next_if(|&p| p <= piece) {
+                if earlier == piece {
+                    pending_retry = true;
+                } else {
+                    reserve(earlier);
+                }
+            }
+            // A due piece nobody holds and no retry remembers is placed by plain
+            // assignment after every retry, so it takes no retry's slot.
+            if !pending_retry && self.active_peers.in_flight_peers(piece) == 0 {
+                return true;
+            }
+            reserve(piece) || !self.piece_is_arriving(piece, now)
+        });
     }
 
     /// Pieces still outstanding past the configured request timeout — candidates to re-request.
@@ -489,12 +686,22 @@ impl Continuity {
     pub(super) fn timed_out_requests(&mut self, now: EffectiveInstant) -> Vec<u64> {
         let next = self.reasm.next_needed();
         self.requested_at.retain(|&p, _| p >= next);
-        self.requested_at
+        let timeout = self.live_recovery.request_timeout();
+        let due: Vec<u64> = self
+            .requested_at
             .iter()
-            .filter(|(_, &at)| now.duration_since(at) >= self.live_recovery.request_timeout())
+            .filter(|(_, &at)| now.duration_since(at) >= timeout)
             .map(|(&p, _)| p)
             .filter(|&p| self.solo.is_empty() || !self.solo.owned(p))
-            .collect()
+            .collect();
+        // This runs on every turn of the pool, but only a due piece reads the chunk times, and
+        // each read checks the age itself. Pruning the list only when a piece is due keeps it
+        // off the hot path.
+        if !due.is_empty() {
+            self.chunk_at
+                .retain(|&(_, _, at)| now.duration_since(at) < timeout);
+        }
+        due
     }
 
     /// If the cursor has been stuck past the configured request timeout on a piece no unchoked
@@ -515,6 +722,11 @@ impl Continuity {
         if floor <= next {
             return None;
         }
+        self.skip_evicted_gap_to(floor, now);
+        Some(floor)
+    }
+
+    pub(super) fn skip_evicted_gap_to(&mut self, floor: u64, now: EffectiveInstant) {
         self.recovery_event(RecoveryEvent::SkippedEvictedGap);
         // Workers may still hold queued whole-piece requests below the new cursor; stop
         // their remaining chunks, as a live-head skip does.
@@ -527,10 +739,10 @@ impl Continuity {
         self.active_peers.prune_below(floor);
         self.requested_at.retain(|&p, _| p >= floor);
         self.received_chunks.retain(|&p, _| p >= floor);
+        self.solo_high_water.retain(|&p, _| p >= floor);
         self.piece_producers.retain(|&p, _| p >= floor);
         self.solo.prune_below(floor);
         self.next_needed_since = now;
-        Some(floor)
     }
 
     /// Enforce the configured live cushion immediately, before requests or publication.
@@ -557,13 +769,12 @@ impl Continuity {
             self.arm_output_gate();
         } else {
             // No published stream exists to mark discontinuous at provisional startup.
-            self.resync = ace_media::mpegts::TsResync::new();
-            self.resync_credit.clear();
-            self.resync_tail = 0;
+            self.reset_alignment();
         }
         self.active_peers.prune_below(target);
         self.requested_at.retain(|&p, _| p >= target);
         self.received_chunks.retain(|&p, _| p >= target);
+        self.solo_high_water.retain(|&p, _| p >= target);
         self.piece_producers.retain(|&p, _| p >= target);
         self.solo.prune_below(target);
         self.next_needed_since = now;
@@ -586,11 +797,37 @@ impl Continuity {
                 recovery.loss_events
             );
         }
-        self.output_gate = ace_media::mpegts::KeyframeGate::new();
-        self.resync = ace_media::mpegts::TsResync::new();
-        self.resync_credit.clear();
-        self.resync_tail = 0;
+        let gate = std::mem::replace(
+            &mut self.output_gate,
+            ace_media::mpegts::KeyframeGate::new(),
+        );
+        if gate.is_locked() {
+            self.interrupted_gate = self
+                .repeats
+                .is_some()
+                .then_some((gate, self.discontinuity_pending));
+        } else if !self.repeats.as_ref().is_some_and(|r| r.interrupted()) {
+            // Video that never got out has passed the filter since.
+            self.interrupted_gate = None;
+        }
+        self.reset_alignment();
         self.discontinuity_pending = true;
+    }
+
+    /// Leave out what the emitter sends again (#826).
+    pub(super) fn skip_repeats(&mut self) {
+        let timeout = self.live_recovery.stale_upstream_timeout();
+        self.repeats = Some(ace_media::repeat::RepeatFilter::with_stale_timeout(timeout));
+    }
+
+    /// Drop partial packets and held media: the next piece does not follow the last one.
+    fn reset_alignment(&mut self) {
+        self.resync = ace_media::mpegts::TsResync::new();
+        self.resync_credit = CreditTrack::default();
+        if let Some(repeats) = &mut self.repeats {
+            repeats.reset();
+        }
+        self.repeat_credit = CreditTrack::default();
     }
 
     fn filter_output_after_discontinuity(
@@ -603,6 +840,7 @@ impl Continuity {
             recovery.withheld_bytes += output.withheld_bytes;
         }
         if let Some(reason) = output.resumed {
+            self.interrupted_gate = None;
             if let Some(recovery) = self.transport_recovery.take() {
                 crate::alog!(
                     "[mpegts] transport recovery resumed: reason={reason:?} discarded_bytes={} withheld_bytes={} duration_ms={} loss_events={}",
@@ -648,50 +886,51 @@ impl Continuity {
         bytes: &[u8],
         credit: Option<Arc<OutputCredit>>,
     ) -> Vec<LiveOutput> {
-        if let Some(credit) = credit.filter(|_| !bytes.is_empty()) {
-            self.resync_credit
-                .push((self.resync_tail..self.resync_tail + bytes.len(), credit));
-        }
-        let total = self.resync_tail + bytes.len();
-        let output = self.resync.push_report(bytes);
-        let mut spans = Vec::new();
-        let mut at = 0;
-        let mut offset = 0;
-        for range in &output.selected {
-            while at < self.resync_credit.len() && self.resync_credit[at].0.end <= range.start {
-                at += 1;
-            }
-            let mut j = at;
-            while j < self.resync_credit.len() && self.resync_credit[j].0.start < range.end {
-                let (source, credit) = &self.resync_credit[j];
-                let start = source.start.max(range.start);
-                let end = source.end.min(range.end);
-                spans.push((
-                    offset + start - range.start..offset + end - range.start,
-                    credit.clone(),
-                ));
-                j += 1;
-            }
-            offset += range.len();
-        }
-        self.resync_credit.retain_mut(|(range, _)| {
-            if range.end <= output.consumed {
-                return false;
-            }
-            *range = range.start.saturating_sub(output.consumed)..range.end - output.consumed;
-            true
-        });
-        self.resync_tail = total - output.consumed;
-        let mut chunks = Vec::new();
+        self.resync_credit.add(bytes.len(), credit);
+        let report = self.resync.push_report(bytes);
+        let spans = self.resync_credit.settle(&report.selected, report.consumed);
         let mut start = 0;
+        let (bytes, mut boundaries, spans) = match &mut self.repeats {
+            None => (report.bytes, report.boundaries, spans),
+            Some(repeats) => {
+                self.repeat_credit.add_spans(report.bytes.len(), spans);
+                let output = repeats.push(report, Instant::now());
+                for repeat in &output.skipped {
+                    crate::alog!(
+                        "[ace] left out a repeat by the emitter: back_ms={} frames={}",
+                        repeat.duration.as_millis(),
+                        repeat.frames
+                    );
+                }
+                let spans = self.repeat_credit.settle(&output.selected, output.consumed);
+                let gate = output.rejoined.and_then(|_| self.interrupted_gate.take());
+                if let Some((at, gate)) = output.rejoined.zip(gate) {
+                    // What came between the piece skip and the copy belongs to the copy.
+                    (self.output_gate, self.discontinuity_pending) = gate;
+                    self.transport_recovery = None;
+                    start = at;
+                }
+                (output.bytes, output.boundaries, spans)
+            }
+        };
+        boundaries.retain(|boundary| start == 0 || boundary.output_offset > start);
+        let mut chunks = Vec::new();
         let mut emitted = self.emitted;
-        for boundary in output.boundaries {
+        for boundary in boundaries {
             if let Some(prefix) = self.filter_output_after_discontinuity(
-                &output.bytes[start..boundary.output_offset],
+                &bytes[start..boundary.output_offset],
                 &slice_credit(&spans, start..boundary.output_offset),
             ) {
                 emitted += prefix.bytes.len() as u64;
                 chunks.push(prefix);
+            }
+            self.output_gate.rearm_for_discontinuity();
+            self.note_discontinuity_for_stats();
+            self.discontinuity_pending = true;
+            start = boundary.output_offset;
+            if boundary.discarded_bytes == 0 {
+                // Media goes on elsewhere after a repeat; no bytes were lost.
+                continue;
             }
             crate::alog!(
                 "[mpegts] transport resync discarded boundary bytes: discarded_bytes={} batch_aligned_offset={} stream_output_offset={}",
@@ -709,14 +948,10 @@ impl Continuity {
                 });
             recovery.discarded_bytes += boundary.discarded_bytes;
             recovery.loss_events += 1;
-            self.output_gate.rearm_for_discontinuity();
-            self.note_discontinuity_for_stats();
-            self.discontinuity_pending = true;
-            start = boundary.output_offset;
         }
         if let Some(suffix) = self.filter_output_after_discontinuity(
-            &output.bytes[start..],
-            &slice_credit(&spans, start..output.bytes.len()),
+            &bytes[start..],
+            &slice_credit(&spans, start..bytes.len()),
         ) {
             chunks.push(suffix);
         }
@@ -781,6 +1016,69 @@ impl Continuity {
 
     pub(super) fn update_peer_window(&mut self, id: u64, min_piece: u64, max_piece: u64) {
         self.active_peers.update_window(id, min_piece, max_piece);
+    }
+}
+
+type CreditSpan = (std::ops::Range<usize>, Arc<OutputCredit>);
+
+/// Which producer each undecided byte of a filtering stage came from.
+#[derive(Default)]
+pub(super) struct CreditTrack {
+    pub(super) spans: Vec<CreditSpan>,
+    /// Undecided bytes, credited or not.
+    len: usize,
+}
+
+impl CreditTrack {
+    fn add(&mut self, len: usize, credit: Option<Arc<OutputCredit>>) {
+        if let Some(credit) = credit.filter(|_| len > 0) {
+            self.spans.push((self.len..self.len + len, credit));
+        }
+        self.len += len;
+    }
+
+    fn add_spans(&mut self, len: usize, spans: Vec<CreditSpan>) {
+        let base = self.len;
+        self.spans.extend(
+            spans
+                .into_iter()
+                .map(|(range, credit)| (base + range.start..base + range.end, credit)),
+        );
+        self.len += len;
+    }
+
+    /// The credit of the `selected` ranges, positioned in their concatenation. Drops what
+    /// belongs to the `consumed` prefix.
+    fn settle(&mut self, selected: &[std::ops::Range<usize>], consumed: usize) -> Vec<CreditSpan> {
+        let mut spans = Vec::new();
+        let mut at = 0;
+        let mut offset = 0;
+        for range in selected {
+            while at < self.spans.len() && self.spans[at].0.end <= range.start {
+                at += 1;
+            }
+            let mut j = at;
+            while j < self.spans.len() && self.spans[j].0.start < range.end {
+                let (source, credit) = &self.spans[j];
+                let start = source.start.max(range.start);
+                let end = source.end.min(range.end);
+                spans.push((
+                    offset + start - range.start..offset + end - range.start,
+                    credit.clone(),
+                ));
+                j += 1;
+            }
+            offset += range.len();
+        }
+        self.spans.retain_mut(|(range, _)| {
+            if range.end <= consumed {
+                return false;
+            }
+            *range = range.start.saturating_sub(consumed)..range.end - consumed;
+            true
+        });
+        self.len -= consumed;
+        spans
     }
 }
 

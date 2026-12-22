@@ -1,5 +1,142 @@
 use super::*;
 
+struct WriteFails;
+
+impl tokio::io::AsyncRead for WriteFails {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+impl tokio::io::AsyncWrite for WriteFails {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "write fails",
+        )))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn peer_loss_reason_classifies_every_peer_error() {
+    use std::io::{Error, ErrorKind};
+
+    let cases = [
+        (ace_peer::PeerError::Closed, "closed"),
+        (ace_peer::PeerError::Timeout, "timeout"),
+        (
+            ace_peer::PeerError::Io(Error::from(ErrorKind::ConnectionReset)),
+            "io(ConnectionReset)",
+        ),
+        (
+            ace_peer::PeerError::Wire(ace_wire::WireError::Truncated),
+            "wire",
+        ),
+        (ace_peer::PeerError::Protocol("bad exchange"), "protocol"),
+        (ace_peer::PeerError::InfohashMismatch, "infohash_mismatch"),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(PeerLossCause::of(&error).to_string(), expected);
+    }
+    assert_eq!(
+        PeerLossReason::read(&ace_peer::PeerError::Timeout).to_string(),
+        "read/timeout"
+    );
+    assert_eq!(
+        PeerLossReason::read(&ace_peer::PeerError::Closed),
+        PeerLossReason::Read(PeerLossCause::Closed)
+    );
+    assert_eq!(
+        PeerLossReason::write(&ace_peer::PeerError::Closed).to_string(),
+        "write/closed"
+    );
+    assert_eq!(PeerLossReason::WorkerClosed.to_string(), "worker_closed");
+}
+
+#[tokio::test]
+async fn peer_worker_reports_read_closed_reason() {
+    let (client, remote) = tokio::io::duplex(64);
+    drop(remote);
+    let addr: SocketAddrV4 = "127.0.0.1:8691".parse().unwrap();
+    let (events, mut event_rx) = mpsc::channel(8);
+    let (_commands, command_rx) = mpsc::channel(8);
+    let worker = tokio::spawn(peer_worker(
+        9,
+        addr,
+        PeerSession::new(client),
+        command_rx,
+        events,
+        Arc::new(AtomicU64::new(1)),
+    ));
+    let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("worker event")
+        .expect("event");
+    match event {
+        PeerEvent::Lost { reason, .. } => assert_eq!(
+            reason,
+            PeerLossReason::Read(PeerLossCause::Closed),
+            "an EOF on the read path must keep its phase and cause"
+        ),
+        other => panic!("expected a loss event, got {other:?}"),
+    }
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_worker_reports_write_io_reason() {
+    let addr: SocketAddrV4 = "127.0.0.1:8692".parse().unwrap();
+    let (events, mut event_rx) = mpsc::channel(8);
+    let (commands, command_rx) = mpsc::channel(8);
+    let worker = tokio::spawn(peer_worker(
+        10,
+        addr,
+        PeerSession::new(WriteFails),
+        command_rx,
+        events,
+        Arc::new(AtomicU64::new(1)),
+    ));
+    commands
+        .send(PeerCommand::Send(PeerMessage::KeepAlive))
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("worker event")
+        .expect("event");
+    match event {
+        PeerEvent::Lost { reason, .. } => assert_eq!(
+            reason,
+            PeerLossReason::Write(PeerLossCause::Io(std::io::ErrorKind::BrokenPipe)),
+            "a write failure must keep its phase and ErrorKind"
+        ),
+        other => panic!("expected a loss event, got {other:?}"),
+    }
+    worker.await.unwrap();
+}
+
 struct PendingWriteIo<S> {
     inner: S,
     pending_writes: Arc<AtomicU64>,
@@ -643,6 +780,8 @@ async fn closed_peer_waits_for_synthetic_terminal_without_clearing_other_state()
             Some(PeerEvent::Lost {
                 peer_id: 1,
                 addr,
+                reason: PeerLossReason::WorkerClosed,
+                ..
             }) if *addr == a_addr
         );
     let mut candidates = SessionCandidates::default();
@@ -652,6 +791,7 @@ async fn closed_peer_waits_for_synthetic_terminal_without_clearing_other_state()
     let pool_empty = if terminal_current {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             2,
@@ -666,6 +806,7 @@ async fn closed_peer_waits_for_synthetic_terminal_without_clearing_other_state()
     let stale_duplicate = PeerEvent::Lost {
         peer_id: 1,
         addr: a_addr,
+        reason: PeerLossReason::WorkerClosed,
     };
     let duplicate_current = stale_duplicate.is_current(&peers);
     let pending_after_terminal = poll_closed_peer_event(&peers, &mut events, &mut closed_prefix);
@@ -892,6 +1033,8 @@ async fn missing_lost_fallback_drains_bounded_prefix_while_healthy_events_contin
             Some(PeerEvent::Lost {
                 peer_id: 1,
                 addr,
+                reason: PeerLossReason::WorkerClosed,
+                ..
             }) if *addr == a_addr
         );
     let mut candidates = SessionCandidates::default();
@@ -901,6 +1044,7 @@ async fn missing_lost_fallback_drains_bounded_prefix_while_healthy_events_contin
     let pool_empty = if terminal_is_a_lost {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             1,
@@ -1016,6 +1160,7 @@ async fn reserved_event_permit_blocks_fallback_and_replacement_prunes_old_genera
     let stale_old_event = PeerEvent::Lost {
         peer_id: 1,
         addr: old_addr,
+        reason: PeerLossReason::WorkerClosed,
     };
     event_tx.send(stale_old_event).await.unwrap();
     let stale_received = events.recv().await.unwrap();
@@ -1247,11 +1392,13 @@ async fn queued_worker_message_remains_current_before_terminal_loss_is_drained()
             Some(PeerEvent::Lost {
                 peer_id: 1,
                 addr: event_addr,
+                ..
             }) if *event_addr == addr
         );
     let pool_empty = if terminal_is_current_lost {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             1,
@@ -1265,7 +1412,11 @@ async fn queued_worker_message_remains_current_before_terminal_loss_is_drained()
     };
     let pending_after_terminal = poll_closed_peer_event(&peers, &mut event_rx, &mut closed_prefix);
     let event_queue_empty = event_rx.is_empty();
-    let stale_duplicate = PeerEvent::Lost { peer_id: 1, addr };
+    let stale_duplicate = PeerEvent::Lost {
+        peer_id: 1,
+        addr,
+        reason: PeerLossReason::WorkerClosed,
+    };
     let duplicate_is_stale = !stale_duplicate.is_current(&peers);
     let loss_accounted_once = loss_count == 1
         && !candidates.eligible(Instant::now()).contains(&addr)
@@ -1480,6 +1631,7 @@ async fn another_verified_producer_suppresses_stale_source_refresh() {
     let terminal = PeerEvent::Lost {
         peer_id: 1,
         addr: producer,
+        reason: PeerLossReason::WorkerClosed,
     };
     let terminal_current = terminal.is_current(&peers);
     let mut loss_count = 0;
@@ -1487,6 +1639,7 @@ async fn another_verified_producer_suppresses_stale_source_refresh() {
     let pool_empty = if terminal_current {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             1,
@@ -1509,6 +1662,7 @@ async fn another_verified_producer_suppresses_stale_source_refresh() {
     let stale_duplicate = PeerEvent::Lost {
         peer_id: 1,
         addr: producer,
+        reason: PeerLossReason::WorkerClosed,
     };
     let duplicate_is_stale = !stale_duplicate.is_current(&peers);
 
@@ -1706,12 +1860,14 @@ async fn a_full_send_queue_drops_the_message_and_keeps_the_peer() {
             Some(PeerEvent::Lost {
                 peer_id: 1,
                 addr,
+                ..
             }) if *addr == a_addr
         );
     let peer_count = AtomicU32::new(2);
     let pool_empty = if terminal_current {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             1,
@@ -1865,12 +2021,14 @@ async fn a_send_closed_marker_defers_loss_until_terminal_event() {
             Some(PeerEvent::Lost {
                 peer_id: 1,
                 addr,
+                ..
             }) if *addr == a_addr
         );
     let peer_count = AtomicU32::new(2);
     let pool_empty = if terminal_current {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             1,
@@ -1887,6 +2045,7 @@ async fn a_send_closed_marker_defers_loss_until_terminal_event() {
     let duplicate_current = PeerEvent::Lost {
         peer_id: 1,
         addr: a_addr,
+        reason: PeerLossReason::WorkerClosed,
     }
     .is_current(&peers);
     let pending_after_terminal = poll_closed_peer_event(&peers, &mut events, &mut closed_prefix);
@@ -2122,6 +2281,8 @@ async fn saturated_send_enqueue_does_not_stall_other_peer_commands() {
             Some(PeerEvent::Lost {
                 peer_id: 1,
                 addr,
+                reason: PeerLossReason::WorkerClosed,
+                ..
             }) if *addr == a_addr
         );
     let mut candidates = SessionCandidates::default();
@@ -2131,6 +2292,7 @@ async fn saturated_send_enqueue_does_not_stall_other_peer_commands() {
     let pool_empty = if terminal_is_current {
         handle_pool_peer_loss(
             1,
+            PeerLossReason::WorkerClosed,
             &mut peers,
             &mut continuity,
             1,
@@ -3255,4 +3417,439 @@ fn prefetch_floor_stays_armed_until_a_media_byte_is_emitted() {
     c.emitted = 1;
     c.settle_prefetch_floor();
     assert!(!c.startup_prefetch);
+}
+
+#[tokio::test]
+async fn a_candidate_the_pool_cannot_dial_yet_is_no_reason_to_cool_down_a_choked_peer() {
+    let (mut c, _) = Continuity::fresh(&info(), 7, 10, 3, default_live_recovery());
+    let addr1 = SocketAddrV4::new([198, 51, 100, 1].into(), 8622);
+    let addr2 = SocketAddrV4::new([198, 51, 100, 2].into(), 8622);
+    let deferred = SocketAddrV4::new([198, 51, 100, 3].into(), 8622);
+    let (peer1, _rx1) = test_pool_peer(addr1);
+    let (peer2, _rx2) = test_pool_peer(addr2);
+    let mut peers = BTreeMap::from([(1, peer1), (2, peer2)]);
+    c.register_active_peer(1, addr1, live_pos(7, 10));
+    c.register_active_peer(2, addr2, live_pos(7, 10));
+    c.set_peer_unchoked(2, true);
+    let mut candidates = SessionCandidates::default();
+    for addr in [addr1, addr2, deferred] {
+        candidates.learn(addr, CandidateKind::Pex);
+    }
+    let mut loss_count = 0;
+    let peer_count = AtomicU32::new(2);
+    // The only other candidate is an admission still deferred (or an activation's socket).
+    handle_pool_peer_loss_with(
+        1,
+        PeerLossReason::WorkerClosed,
+        &mut peers,
+        &mut c,
+        1,
+        &mut candidates,
+        &mut loss_count,
+        &peer_count,
+        |addr| addr == deferred,
+    )
+    .await;
+    let (_, retry_at) = candidates.failure_snapshot(addr1).unwrap();
+    assert!(
+        retry_at < Instant::now() + reconnect::CHOKED_DROP_COOLDOWN / 2,
+        "only the ordinary failure backoff applies"
+    );
+}
+
+#[tokio::test]
+async fn choked_zero_output_drop_receives_cooldown_surviving_productive_output() {
+    let (mut c, _) = Continuity::fresh(&info(), 7, 10, 3, default_live_recovery());
+    let addr1 = SocketAddrV4::new([198, 51, 100, 1].into(), 8622);
+    let addr2 = SocketAddrV4::new([198, 51, 100, 2].into(), 8622);
+    let addr3 = SocketAddrV4::new([198, 51, 100, 3].into(), 8622);
+    let (peer1, _rx1) = test_pool_peer(addr1);
+    let (peer2, _rx2) = test_pool_peer(addr2);
+    let mut peers = BTreeMap::from([(1, peer1), (2, peer2)]);
+    c.register_active_peer(1, addr1, live_pos(7, 10));
+    c.register_active_peer(2, addr2, live_pos(7, 10));
+    c.set_peer_unchoked(2, true);
+    let mut candidates = SessionCandidates::default();
+    candidates.learn(addr1, CandidateKind::Pex);
+    candidates.learn(addr2, CandidateKind::Pex);
+    candidates.learn(addr3, CandidateKind::Pex);
+    let mut loss_count = 0;
+    let peer_count = AtomicU32::new(2);
+    let before = Instant::now();
+
+    handle_pool_peer_loss(
+        1,
+        PeerLossReason::WorkerClosed,
+        &mut peers,
+        &mut c,
+        1,
+        &mut candidates,
+        &mut loss_count,
+        &peer_count,
+    )
+    .await;
+
+    let (failures, retry_at) = candidates.failure_snapshot(addr1).unwrap();
+    assert_eq!(failures, 1);
+    assert!(retry_at >= before + reconnect::CHOKED_DROP_COOLDOWN);
+    candidates.productive(addr2);
+    let eligible = candidates.eligible(before + Duration::from_secs(10));
+    assert!(
+        !eligible.contains(&addr1),
+        "cooldown must survive productive()"
+    );
+    assert!(eligible.contains(&addr3));
+    shutdown_peer_runtimes(&mut peers).await;
+}
+
+#[tokio::test]
+async fn choked_zero_output_drop_does_not_starve_sole_or_all_held_swarm() {
+    // Case 1: sole candidate gets normal failed() backoff, not CHOKED_DROP_COOLDOWN.
+    let (mut c, _) = Continuity::fresh(&info(), 7, 10, 3, default_live_recovery());
+    let addr1 = SocketAddrV4::new([198, 51, 100, 11].into(), 8622);
+    let (peer1, _rx1) = test_pool_peer(addr1);
+    let mut peers = BTreeMap::from([(1, peer1)]);
+    c.register_active_peer(1, addr1, live_pos(7, 10));
+    let mut candidates = SessionCandidates::default();
+    candidates.learn(addr1, CandidateKind::Pex);
+    let mut loss_count = 0;
+    let peer_count = AtomicU32::new(1);
+    let before = Instant::now();
+    handle_pool_peer_loss(
+        1,
+        PeerLossReason::WorkerClosed,
+        &mut peers,
+        &mut c,
+        1,
+        &mut candidates,
+        &mut loss_count,
+        &peer_count,
+    )
+    .await;
+    let (_, retry_at) = candidates.failure_snapshot(addr1).unwrap();
+    assert!(retry_at < before + Duration::from_secs(5));
+
+    // Case 2: only other candidate is already cooled down -> normal failed() backoff.
+    let (mut c, _) = Continuity::fresh(&info(), 7, 10, 3, default_live_recovery());
+    let addr2 = SocketAddrV4::new([198, 51, 100, 12].into(), 8622);
+    let (peer1, _rx1) = test_pool_peer(addr1);
+    let mut peers = BTreeMap::from([(1, peer1)]);
+    c.register_active_peer(1, addr1, live_pos(7, 10));
+    let mut candidates = SessionCandidates::default();
+    candidates.learn(addr1, CandidateKind::Pex);
+    candidates.learn(addr2, CandidateKind::Pex);
+    let before = Instant::now();
+    candidates.cool_down(addr2, before + Duration::from_secs(30));
+    let mut loss_count = 0;
+    let peer_count = AtomicU32::new(1);
+    handle_pool_peer_loss(
+        1,
+        PeerLossReason::WorkerClosed,
+        &mut peers,
+        &mut c,
+        1,
+        &mut candidates,
+        &mut loss_count,
+        &peer_count,
+    )
+    .await;
+    let (_, retry_at) = candidates.failure_snapshot(addr1).unwrap();
+    assert!(retry_at < before + Duration::from_secs(5));
+
+    // Case 3: only other candidate is in failure backoff (retry_at > now, held_until == None)
+    // -> normal failed() backoff, not CHOKED_DROP_COOLDOWN (R4-001).
+    let (mut c, _) = Continuity::fresh(&info(), 7, 10, 3, default_live_recovery());
+    let addr3 = SocketAddrV4::new([198, 51, 100, 13].into(), 8622);
+    let (peer1, _rx1) = test_pool_peer(addr1);
+    let mut peers = BTreeMap::from([(1, peer1)]);
+    c.register_active_peer(1, addr1, live_pos(7, 10));
+    let mut candidates = SessionCandidates::default();
+    candidates.learn(addr1, CandidateKind::Pex);
+    candidates.learn(addr3, CandidateKind::Pex);
+    let before = Instant::now();
+    candidates.failed(addr3, before);
+    let (_, alt_retry_at) = candidates.failure_snapshot(addr3).unwrap();
+    assert!(alt_retry_at > before);
+    let mut loss_count = 0;
+    let peer_count = AtomicU32::new(1);
+    handle_pool_peer_loss(
+        1,
+        PeerLossReason::WorkerClosed,
+        &mut peers,
+        &mut c,
+        1,
+        &mut candidates,
+        &mut loss_count,
+        &peer_count,
+    )
+    .await;
+    let (_, retry_at) = candidates.failure_snapshot(addr1).unwrap();
+    assert!(
+        retry_at < before + Duration::from_secs(5),
+        "failing alternative without held_until must not trigger CHOKED_DROP_COOLDOWN"
+    );
+}
+
+#[tokio::test]
+async fn unchoked_or_productive_drop_keeps_normal_failed_backoff() {
+    // Subcase A: peer was unchoked once, then choked again before dropping.
+    let (mut c, _) = Continuity::fresh(&info(), 7, 10, 3, default_live_recovery());
+    let addr1 = SocketAddrV4::new([198, 51, 100, 21].into(), 8622);
+    let addr2 = SocketAddrV4::new([198, 51, 100, 22].into(), 8622);
+    let (peer1, _rx1) = test_pool_peer(addr1);
+    let mut peers = BTreeMap::from([(1, peer1)]);
+    c.register_active_peer(1, addr1, live_pos(7, 10));
+    c.set_peer_unchoked(1, true);
+    c.set_peer_unchoked(1, false);
+    let mut candidates = SessionCandidates::default();
+    candidates.learn(addr1, CandidateKind::Pex);
+    candidates.learn(addr2, CandidateKind::Pex);
+    let mut loss_count = 0;
+    let peer_count = AtomicU32::new(1);
+    let before = Instant::now();
+    handle_pool_peer_loss(
+        1,
+        PeerLossReason::WorkerClosed,
+        &mut peers,
+        &mut c,
+        1,
+        &mut candidates,
+        &mut loss_count,
+        &peer_count,
+    )
+    .await;
+    let (_, retry_at) = candidates.failure_snapshot(addr1).unwrap();
+    assert!(retry_at < before + Duration::from_secs(5));
+
+    // Subcase B: peer produced output even without unchoke history.
+    let (mut c, _) = Continuity::fresh(&info(), 7, 10, 3, default_live_recovery());
+    let (mut peer1, _rx1) = test_pool_peer(addr1);
+    peer1.produced_output = true;
+    let mut peers = BTreeMap::from([(1, peer1)]);
+    c.register_active_peer(1, addr1, live_pos(7, 10));
+    let mut candidates = SessionCandidates::default();
+    candidates.learn(addr1, CandidateKind::Pex);
+    candidates.learn(addr2, CandidateKind::Pex);
+    let mut loss_count = 0;
+    let peer_count = AtomicU32::new(1);
+    let before = Instant::now();
+    handle_pool_peer_loss(
+        1,
+        PeerLossReason::WorkerClosed,
+        &mut peers,
+        &mut c,
+        1,
+        &mut candidates,
+        &mut loss_count,
+        &peer_count,
+    )
+    .await;
+    let (_, retry_at) = candidates.failure_snapshot(addr1).unwrap();
+    assert!(retry_at < before + Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn adaptive_cursor_hedge_rehedges_once_on_second_distinct_backup_and_stops() {
+    let policy = LiveRecoveryConfig {
+        max_piece_advance: 4,
+        ..default_live_recovery()
+    };
+    let (mut c, _) = Continuity::fresh(&info(), 7, 10, 3, policy);
+    let (mut peers, mut commands) = (BTreeMap::new(), Vec::new());
+    for id in 1..=4u64 {
+        let addr = SocketAddrV4::new([127, 0, 0, 1].into(), id as u16);
+        let (peer, rx) = test_pool_peer(addr);
+        peers.insert(id, peer);
+        commands.push(rx);
+        c.register_active_peer(id, addr, live_pos(7, 110));
+        c.set_peer_unchoked(id, true);
+    }
+    // Seed 250 ms measured delivery on all four peers, then narrow back to 7..=10.
+    for id in 1..=4u64 {
+        let sample_piece = 100 + id;
+        assert!(c.active_peers.claim(id, sample_piece, &mut c.scheduler));
+        c.active_peers
+            .note_delivery(id, sample_piece, Duration::from_millis(250));
+        c.active_peers.complete_everywhere(sample_piece);
+        c.scheduler.on_drop(sample_piece);
+        c.active_peers.update_window(id, 7, 10);
+    }
+    advance_pool_requests(&mut peers, &mut c, 32).await;
+    // Drain initial assignments.
+    for rx in &mut commands {
+        while rx.try_recv().is_ok() {}
+    }
+    let started = c.requested_at[&7];
+    // Before 500 ms: no hedge.
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (started + Duration::from_millis(499)).0,
+    )
+    .await;
+    assert!(commands.iter_mut().all(|rx| rx.try_recv().is_err()));
+
+    // At 500 ms: first hedge fires on a distinct backup (2 holders total).
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (started + Duration::from_millis(500)).0,
+    )
+    .await;
+    let first_hedge_peers: Vec<usize> = commands
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, rx)| match rx.try_recv() {
+            Ok(PeerCommand::RequestPiece { piece: 7, .. }) => Some(i + 1),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(first_hedge_peers.len(), 1);
+    assert_eq!(c.active_peers.in_flight_peers(7), 2);
+    assert_eq!(c.cursor_hedges, 1);
+
+    // Before 1000 ms: no second hedge.
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (started + Duration::from_millis(999)).0,
+    )
+    .await;
+    assert!(commands.iter_mut().all(|rx| rx.try_recv().is_err()));
+
+    // At 1000 ms: second hedge fires on a second distinct backup (3 holders total).
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (started + Duration::from_millis(1000)).0,
+    )
+    .await;
+    let second_hedge_peers: Vec<usize> = commands
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, rx)| match rx.try_recv() {
+            Ok(PeerCommand::RequestPiece { piece: 7, .. }) => Some(i + 1),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(second_hedge_peers.len(), 1);
+    assert_ne!(second_hedge_peers[0], first_hedge_peers[0]);
+    assert_eq!(c.active_peers.in_flight_peers(7), 3);
+    assert_eq!(c.cursor_hedges, 2);
+
+    // At 1499 ms: cap reached, no third hedge even though a fourth peer has room.
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (started + Duration::from_millis(1499)).0,
+    )
+    .await;
+    assert!(commands.iter_mut().all(|rx| rx.try_recv().is_err()));
+    assert_eq!(c.active_peers.in_flight_peers(7), 3);
+    assert_eq!(
+        c.cursor_hedge_wait((started + Duration::from_millis(1499)).0),
+        None
+    );
+
+    shutdown_peer_runtimes(&mut peers).await;
+}
+
+#[tokio::test]
+async fn adaptive_cursor_hedge_rehedge_waits_full_delay_after_timeout_retransmit() {
+    let policy = LiveRecoveryConfig {
+        max_piece_advance: 4,
+        ..default_live_recovery()
+    };
+    let (mut c, _) = Continuity::fresh(&info(), 7, 10, 3, policy);
+    let (mut peers, mut commands) = (BTreeMap::new(), Vec::new());
+    for id in 1..=4u64 {
+        let addr = SocketAddrV4::new([127, 0, 0, 1].into(), id as u16);
+        let (peer, rx) = test_pool_peer(addr);
+        peers.insert(id, peer);
+        commands.push(rx);
+        c.register_active_peer(id, addr, live_pos(7, 110));
+        c.set_peer_unchoked(id, true);
+    }
+    for id in 1..=4u64 {
+        let sample_piece = 100 + id;
+        assert!(c.active_peers.claim(id, sample_piece, &mut c.scheduler));
+        c.active_peers
+            .note_delivery(id, sample_piece, Duration::from_millis(250));
+        c.active_peers.complete_everywhere(sample_piece);
+        c.scheduler.on_drop(sample_piece);
+        c.active_peers.update_window(id, 7, 10);
+    }
+    advance_pool_requests(&mut peers, &mut c, 32).await;
+    for rx in &mut commands {
+        while rx.try_recv().is_ok() {}
+    }
+    let started = c.requested_at[&7];
+    let hedge1_at = started + Duration::from_millis(500);
+    retransmit_stalled_requests(&mut peers, &mut c, 32, hedge1_at.0).await;
+    let first_hedge_peers: Vec<usize> = commands
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, rx)| match rx.try_recv() {
+            Ok(PeerCommand::RequestPiece { piece: 7, .. }) => Some(i + 1),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(first_hedge_peers.len(), 1);
+    assert_eq!(c.cursor_hedges, 1);
+    assert_eq!(c.cursor_hedge_at, Some(hedge1_at));
+
+    // Simulate a timeout retransmit advancing requested_at[7] past cursor_hedge_at
+    // (and keep prefetch pieces fresh so only cursor hedge timing is observed).
+    let new_started = hedge1_at + Duration::from_millis(800);
+    for at in c.requested_at.values_mut() {
+        *at = new_started;
+    }
+    assert_eq!(
+        c.cursor_hedge_request(),
+        Some((7, new_started, new_started))
+    );
+    assert_eq!(
+        c.cursor_hedge_wait((new_started + Duration::from_millis(200)).0),
+        Some(Duration::from_millis(300)),
+    );
+
+    // Without clamping base to started, elapsed >= 500 ms from hedge1_at would fire immediately.
+    retransmit_stalled_requests(&mut peers, &mut c, 32, new_started.0).await;
+    assert!(commands.iter_mut().all(|rx| rx.try_recv().is_err()));
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (new_started + Duration::from_millis(499)).0,
+    )
+    .await;
+    assert!(commands.iter_mut().all(|rx| rx.try_recv().is_err()));
+    assert_eq!(c.cursor_hedges, 1);
+
+    // After one full hedge_delay from new_started, the second hedge fires on a distinct backup.
+    retransmit_stalled_requests(
+        &mut peers,
+        &mut c,
+        32,
+        (new_started + Duration::from_millis(500)).0,
+    )
+    .await;
+    let second_hedge_peers: Vec<usize> = commands
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(i, rx)| match rx.try_recv() {
+            Ok(PeerCommand::RequestPiece { piece: 7, .. }) => Some(i + 1),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(second_hedge_peers.len(), 1);
+    assert_ne!(second_hedge_peers[0], first_hedge_peers[0]);
+    assert_eq!(c.cursor_hedges, 2);
+
+    shutdown_peer_runtimes(&mut peers).await;
 }

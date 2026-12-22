@@ -38,7 +38,7 @@ pub type StoreFactory = std::sync::Arc<dyn Fn([u8; 20]) -> crate::store::PieceSt
 
 use crate::discover::{DiscoveryOptions, MAX_DISCOVERY_PEERS};
 use crate::listen::SeedRegistry;
-use crate::reachability::ReachabilityMonitor;
+use crate::reachability::MonitorReceiver;
 #[cfg(test)]
 use crate::scheduler::PeerAssignment;
 use crate::scheduler::{ActivePeers, Scheduler};
@@ -111,7 +111,9 @@ fn drain_discovery(run: &mut Option<DiscoveryRun>, candidates: &mut SessionCandi
     };
     loop {
         match discovery.receiver.try_recv() {
-            Ok(peer) => candidates.learn(peer, CandidateKind::Discovered),
+            Ok(peer) => {
+                candidates.learn(peer, CandidateKind::Discovered);
+            }
             Err(mpsc::error::TryRecvError::Empty) => return,
             // The terminal async poll owns the worker join; a closed channel alone
             // does not mean that the producer's resources have been destroyed.
@@ -147,6 +149,8 @@ pub struct LiveSeedOptions {
     pub store_factory: StoreFactory,
     pub enabled: bool,
     pub prefetch_pieces: u64,
+    /// Leave out stretches the emitter sent before (#826).
+    pub skip_repeats: bool,
     pub live_recovery: LiveRecoveryOptions,
     pub warm_peers: WarmPeerCache,
 }
@@ -197,7 +201,7 @@ pub(crate) mod inbound;
 
 mod reconnect;
 mod solo;
-use reconnect::{CandidateKind, SessionCandidates};
+use reconnect::{referral_allowed, CandidateKind, SessionCandidates};
 mod warm_peers;
 pub use warm_peers::WarmPeerCache;
 pub(super) struct ConnectedUpstream {
@@ -247,6 +251,75 @@ pub(super) enum PeerCommand {
     Stop,
 }
 
+/// Classification of the `PeerError` that ended a peer session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PeerLossCause {
+    Closed,
+    Timeout,
+    Io(std::io::ErrorKind),
+    Wire,
+    Protocol,
+    InfohashMismatch,
+}
+
+impl PeerLossCause {
+    fn of(error: &ace_peer::PeerError) -> Self {
+        match error {
+            ace_peer::PeerError::Closed => Self::Closed,
+            ace_peer::PeerError::Timeout => Self::Timeout,
+            ace_peer::PeerError::Io(error) => Self::Io(error.kind()),
+            ace_peer::PeerError::Wire(_) => Self::Wire,
+            ace_peer::PeerError::Protocol(_) => Self::Protocol,
+            ace_peer::PeerError::InfohashMismatch => Self::InfohashMismatch,
+        }
+    }
+}
+
+impl std::fmt::Display for PeerLossCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("closed"),
+            Self::Timeout => f.write_str("timeout"),
+            Self::Io(kind) => write!(f, "io({kind:?})"),
+            Self::Wire => f.write_str("wire"),
+            Self::Protocol => f.write_str("protocol"),
+            Self::InfohashMismatch => f.write_str("infohash_mismatch"),
+        }
+    }
+}
+
+/// Why a peer session ended: the failing phase plus the error classification, or a
+/// loss synthesized from a worker that exited or was aborted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PeerLossReason {
+    Read(PeerLossCause),
+    Write(PeerLossCause),
+    WorkerClosed,
+    /// The pool disconnected a peer itself after a failed source-signature fetch.
+    SignatureRejected,
+}
+
+impl PeerLossReason {
+    pub(super) fn read(error: &ace_peer::PeerError) -> Self {
+        Self::Read(PeerLossCause::of(error))
+    }
+
+    pub(super) fn write(error: &ace_peer::PeerError) -> Self {
+        Self::Write(PeerLossCause::of(error))
+    }
+}
+
+impl std::fmt::Display for PeerLossReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(cause) => write!(f, "read/{cause}"),
+            Self::Write(cause) => write!(f, "write/{cause}"),
+            Self::WorkerClosed => f.write_str("worker_closed"),
+            Self::SignatureRejected => f.write_str("signature_rejected"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum PeerEvent {
     Message {
@@ -257,13 +330,16 @@ pub(super) enum PeerEvent {
     Lost {
         peer_id: u64,
         addr: SocketAddrV4,
+        reason: PeerLossReason,
     },
 }
 
 impl PeerEvent {
     pub(super) fn is_current(&self, peers: &BTreeMap<u64, PeerRuntime>) -> bool {
         let (peer_id, addr) = match self {
-            Self::Message { peer_id, addr, .. } | Self::Lost { peer_id, addr } => (peer_id, addr),
+            Self::Message { peer_id, addr, .. } | Self::Lost { peer_id, addr, .. } => {
+                (peer_id, addr)
+            }
         };
         peers.get(peer_id).is_some_and(|peer| peer.addr == *addr)
     }
@@ -307,7 +383,7 @@ pub struct LiveSessionInputs {
     pub counters: LiveCounters,
     pub seed: LiveSeedOptions,
     pub discovery: PeerDiscovery,
-    pub reachability: Option<Arc<ReachabilityMonitor>>,
+    pub reachability: Option<MonitorReceiver>,
     pub initial_run: Option<DiscoveryRun>,
 }
 
@@ -329,7 +405,7 @@ pub(super) async fn follow_live_session(
     peers_served: Arc<AtomicU32>,
     seed: SeedConfig,
     discovery: PeerDiscovery,
-    reachability: Option<Arc<ReachabilityMonitor>>,
+    reachability: Option<MonitorReceiver>,
 ) {
     follow_live_session_with_run(LiveSessionInputs {
         info,
@@ -454,6 +530,11 @@ async fn follow_live_session_inner(
             }
         }
         drain_discovery(rediscovery, &mut candidates);
+        // With no pool left, a choked peer's cooldown has no alternative to wait for once
+        // nothing else is ready to dial: lift it, as refill does inside a pool.
+        if candidates.eligible(Instant::now()).is_empty() {
+            candidates.release_choked_holds(Instant::now());
+        }
         let ready = candidates.eligible(Instant::now());
         let known_before_round: HashSet<SocketAddrV4> = candidates.all().into_iter().collect();
         let (sources, pex) = candidates.learned_counts();
@@ -490,6 +571,11 @@ async fn follow_live_session_inner(
                 .any(|addr| !known_before_round.contains(addr))
             {
                 continue;
+            }
+            // A failed round leaves its candidates backing off; a choked peer's hold must not
+            // outlast them when it is all that is left.
+            if newly_ready.is_empty() {
+                candidates.release_choked_holds(Instant::now());
             }
             let delay = candidates
                 .retry_delay(Instant::now())
@@ -667,12 +753,16 @@ pub(super) struct Continuity {
     /// Delivery cursor: every piece before it has had all of its output sent to the
     /// source channel. Lags `reasm.next_needed()` while output is still in the actor.
     delivered: Option<u64>,
-    resync_credit: Vec<(std::ops::Range<usize>, Arc<OutputCredit>)>,
-    resync_tail: usize,
+    resync_credit: continuity::CreditTrack,
+    repeat_credit: continuity::CreditTrack,
     output_ceiling: Option<u64>,
     output_clock: OutputBudgetClock,
     first_output: FirstOutput,
     last_progress: EffectiveInstant,
+    /// When the pool last accepted a new chunk of media (`None` before the first). It keeps the
+    /// stale clock from rebuilding a pool whose new chunks arrive within the stale timeout;
+    /// output alone refreshes `last_progress`, which other decisions read.
+    last_chunk: Option<EffectiveInstant>,
     stats_scan: pool_support::BufferScan,
     publication: BTreeMap<u64, PublicationStatus>,
     observer: Option<Arc<dyn LiveObserver>>,
@@ -686,7 +776,12 @@ pub(super) struct Continuity {
     pub(super) live_recovery: LiveRecoveryConfig,
     pub(super) reasm: PieceReassembler,
     pub(super) resync: ace_media::mpegts::TsResync,
+    /// Leaves out what the emitter sends again (#826); `None` passes it on.
+    pub(super) repeats: Option<ace_media::repeat::RepeatFilter>,
     output_gate: ace_media::mpegts::KeyframeGate,
+    /// The open gate, and its unreported discontinuity, from before a piece skip. It comes
+    /// back if an emitter's repeat leads to where the output stopped.
+    interrupted_gate: Option<(ace_media::mpegts::KeyframeGate, bool)>,
     pub(super) transport_recovery: Option<TransportRecovery>,
     discontinuity_pending: bool,
     pub(super) scheduler: Scheduler,
@@ -701,9 +796,24 @@ pub(super) struct Continuity {
     /// When each still-outstanding piece was (re-)requested — drives per-piece retransmission
     /// independent of the whole-pool stale timer.
     requested_at: HashMap<u64, EffectiveInstant>,
-    /// The cursor piece that already received its one backup, even if a holder left.
+    /// When a peer last delivered a new chunk of a piece, as `(piece, peer, time)`, newest last.
+    /// A chunk of piece Y from a peer shows that peer is working through Y and what it has
+    /// queued behind it, so those pieces are not asked of it again for one request timeout
+    /// (#824). Capped, and pruned of entries older than the request timeout on every timeout
+    /// sweep. An entry outlives the cursor passing its piece: the pieces queued behind it are
+    /// still on their way.
+    chunk_at: std::collections::VecDeque<(u64, u64, EffectiveInstant)>,
+    /// For each solo piece restarted after its owner went silent or left, the most distinct
+    /// chunks any owner had delivered before its bytes were discarded. The next owner sends
+    /// that prefix again; until it goes past this mark its chunks are not new progress for
+    /// the stale clock, so repeated handovers cannot keep a stuck pool alive. Pruned with
+    /// the cursor and cleared with the pool.
+    solo_high_water: BTreeMap<u64, usize>,
+    /// The cursor piece currently being hedged and how many backups were sent for it.
     /// It is not cleared: playback only moves forward, so the next cursor is another piece.
     hedged_cursor: Option<u64>,
+    cursor_hedges: u8,
+    cursor_hedge_at: Option<EffectiveInstant>,
     /// When the playback cursor (`reasm.next_needed()`) last advanced. If it stays put past the
     /// configured request timeout and no upstream window still covers it, the piece was evicted
     /// and we skip forward rather than freeze.

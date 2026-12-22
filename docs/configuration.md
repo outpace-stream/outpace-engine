@@ -159,6 +159,8 @@ Other environment variables parsed by the daemon include:
 - `OUTPACE_PREFETCH_PIECES` - optional exact number of pieces behind the live edge to start at.
   When unset, Outpace derives the depth from the startup target and advertised bitrate, falling
   back to `32` pieces when the bitrate is unavailable.
+- `OUTPACE_SKIP_REPEATS` - leave out live video that the emitter sends a second time, default `1`.
+  Only exact copies of the last 60 seconds are left out. `0` passes them on to the player.
 - `OUTPACE_SESSION_BUFFER` - per-client fan-out channel depth, default `256`;
   must be at least `1`.
 - `OUTPACE_PREBUFFER_MS` - target server-resident live startup queue duration, default `30000`.
@@ -174,11 +176,16 @@ Other environment variables parsed by the daemon include:
   releasing the available queue; it does not turn a short advertised live window into a playback
   failure.
 - `OUTPACE_REQUEST_TIMEOUT_MS` - per-piece request timeout before re-requesting or skipping an
-  evicted gap, default `1500`; must be lower than `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS`. A live
+  evicted gap, default `1500`; must be lower than `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS`. It counts
+  silence per piece: a new chunk of a piece keeps the peer that holds it from being asked again
+  for that piece and for the pieces above it that it holds, for one timeout after the chunk. It
+  does not protect the pieces below that chunk. A live
   player drains in realtime, so raising this leaves a stuck piece to be healed by the much slower
   `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS` pool teardown instead, which is a visible playback gap.
 - `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS` - whole-upstream no-progress timeout before reconnecting,
-  default `12000`.
+  default `12000`. After first output, output and new chunks from peers working on their assigned pieces
+  count as progress. Unsolicited chunks do not restart this timer.
+  Before first output, a new chunk does not extend the first-output deadline.
 - `OUTPACE_REQUEST_CHECK_INTERVAL_MS` - request timeout sweep interval, default `1000`; must be
   lower than or equal to `OUTPACE_REQUEST_TIMEOUT_MS`.
 - `OUTPACE_MAX_ACTIVE_UPSTREAMS` - active upstream peer cap for one live follower, default `4`;

@@ -7,11 +7,15 @@ use crate::live_session::continuity::within_received;
 
 /// Allow new upstreams time to unchoke and deliver.
 pub(super) const MIN_UPSTREAM_TENURE: Duration = Duration::from_secs(20);
+/// Grace period before a peer that has never unchoked us or produced output may
+/// be replaced when the pool is full and another producing peer covers the cursor.
+pub(super) const CHOKED_REPLACE_GRACE: Duration = Duration::from_secs(6);
 pub(super) const EVICTION_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_EVICTION_INTERVAL: Duration = Duration::from_secs(320);
 const STRETCHED_EVICTION_INTERVALS: [Duration; 2] =
     [Duration::from_secs(640), Duration::from_secs(960)];
 const NOTHING_FRESHER_STREAK: u8 = 2;
+const LAG_PIECES: u64 = 5;
 pub(super) const LAGGING_PEER_COOLDOWN: Duration = Duration::from_secs(30);
 /// Bound a round even if every candidate is quickly rejected. A dial has its own cap;
 /// the shorter control budget starts once we have its window and are writing Interested.
@@ -19,19 +23,12 @@ pub(super) const PROBE_ROUND_BUDGET: Duration = Duration::from_secs(15);
 pub(super) const PROBE_CONTROL_BUDGET: Duration = Duration::from_secs(2);
 pub(super) const MAX_PROBE_ATTEMPTS: usize = 16;
 
-/// The lag threshold in pieces: a quarter of the live cushion (`prefetch`, derived from
-/// the startup buffer, about 30 s by default), at least 2 and at most 64 pieces.
-pub(super) fn lag_pieces(prefetch: u64) -> u64 {
-    (prefetch / 4).clamp(2, 64)
-}
-
 /// The cursor and corroborated head one decision is made against.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Freshness {
     pub(super) next_needed: u64,
     /// [`Continuity::trusted_head`], never the single highest claim.
     pub(super) head: u64,
-    pub(super) lag: u64,
 }
 
 impl Freshness {
@@ -40,7 +37,6 @@ impl Freshness {
             continuity.reasm.next_needed(),
             continuity.trusted_head(),
             continuity.received_edge(),
-            continuity.prefetch,
         )
     }
 
@@ -50,18 +46,11 @@ impl Freshness {
     /// upstreams at the real edge evicted (#606). Requests already run up to each window's
     /// end, so in a working pool the highest received piece is close to the real edge.
     /// Never behind the piece before our cursor, as the trusted head itself.
-    pub(super) fn new(
-        next_needed: u64,
-        trusted_head: u64,
-        received_edge: u64,
-        prefetch: u64,
-    ) -> Self {
-        let lag = lag_pieces(prefetch);
+    pub(super) fn new(next_needed: u64, trusted_head: u64, received_edge: u64) -> Self {
         Self {
             next_needed,
             head: within_received(trusted_head, received_edge, 0)
                 .max(next_needed.saturating_sub(1)),
-            lag,
         }
     }
 
@@ -69,8 +58,8 @@ impl Freshness {
     /// past our cursor, or less than `lag` pieces behind the corroborated head.
     pub(super) fn eviction_floor(&self) -> u64 {
         self.next_needed
-            .saturating_add(self.lag)
-            .min(self.head.saturating_add(1).saturating_sub(self.lag))
+            .saturating_add(LAG_PIECES)
+            .min(self.head.saturating_add(1).saturating_sub(LAG_PIECES))
     }
 
     /// The lowest window end a replacement must reach: twice the cursor lead, or half the
@@ -78,12 +67,8 @@ impl Freshness {
     /// head either, so a peer at the corroborated edge is always admitted.
     pub(super) fn admission_floor(&self) -> u64 {
         self.next_needed
-            .saturating_add(self.lag.saturating_mul(2))
-            .min(
-                self.head
-                    .saturating_add(1)
-                    .saturating_sub((self.lag / 2).max(1)),
-            )
+            .saturating_add(LAG_PIECES * 2)
+            .min(self.head.saturating_add(1).saturating_sub(LAG_PIECES / 2))
     }
 }
 
@@ -96,11 +81,17 @@ pub(super) struct UpstreamView {
     pub(super) in_flight: usize,
     /// The peer has unchoked us.
     pub(super) unchoked: bool,
+    /// The peer has ever unchoked us during this admission.
+    pub(super) ever_unchoked: bool,
     /// The peer has contributed to our contiguous output.
     pub(super) produced_output: bool,
 }
 
 impl UpstreamView {
+    pub(super) fn is_choked_zero_output(&self) -> bool {
+        !self.ever_unchoked && !self.produced_output
+    }
+
     pub(super) fn covers(self, freshness: Freshness) -> bool {
         self.covers_at(freshness.next_needed, freshness.eviction_floor())
     }
@@ -119,6 +110,7 @@ impl UpstreamView {
 pub(crate) struct RefreshBackoff {
     last_round: Option<Instant>,
     interval: Duration,
+    last_stalled_round: Option<Instant>,
     nothing_fresher: u8,
 }
 
@@ -127,6 +119,7 @@ impl Default for RefreshBackoff {
         Self {
             last_round: None,
             interval: EVICTION_INTERVAL,
+            last_stalled_round: None,
             nothing_fresher: 0,
         }
     }
@@ -172,6 +165,7 @@ pub(super) struct ProbeRound {
     /// The round owns a new dial itself so expiry cannot leave a receipt queued after
     /// a full actor stops reading. Existing ordinary receipts stay under their owner.
     pub(super) dial: Option<super::probe::Dial>,
+    pub(super) stalled_pool: bool,
     all_lagging: Option<bool>,
 }
 
@@ -234,25 +228,35 @@ impl UpstreamRefresh {
         self.admitted.push((id, now));
     }
 
+    pub(super) fn check_due(&self, now: Instant) -> bool {
+        now >= self.next_check
+    }
+
     /// Scan no more often than one request-check interval, and respect probe pacing.
-    pub(super) fn due(&mut self, now: Instant, check: Duration) -> bool {
+    pub(super) fn due(&mut self, now: Instant, check: Duration, stalled_pool: bool) -> bool {
         if now < self.next_check {
             return false;
         }
         self.next_check = now + check;
-        self.backoff
-            .last_round
-            .is_none_or(|last| now.saturating_duration_since(last) >= self.backoff.interval)
+        let (last_round, interval) = if stalled_pool {
+            (self.backoff.last_stalled_round, EVICTION_INTERVAL)
+        } else {
+            (self.backoff.last_round, self.backoff.interval)
+        };
+        last_round.is_none_or(|last| now.saturating_duration_since(last) >= interval)
     }
 
-    pub(super) fn start_probe(&mut self, now: Instant, victim: u64) {
-        self.backoff.last_round = Some(now);
+    pub(super) fn start_probe(&mut self, now: Instant, victim: u64, stalled_pool: bool) {
+        if stalled_pool {
+            self.backoff.last_stalled_round = Some(now);
+        }
         self.probe = Some(ProbeRound {
             victim,
             started: now,
             deadline: now + PROBE_ROUND_BUDGET,
             attempts: 0,
             dial: None,
+            stalled_pool,
             all_lagging: None,
         });
     }
@@ -261,18 +265,32 @@ impl UpstreamRefresh {
         let Some(probe) = self.probe.take() else {
             return;
         };
-        self.backoff.last_round = Some(now);
+        if probe.stalled_pool {
+            self.backoff.last_stalled_round = Some(now);
+        } else {
+            self.backoff.last_round = Some(now);
+        }
         match outcome {
             ProbeOutcome::Swapped => {
+                self.backoff.last_round = Some(now);
                 self.backoff.reset();
                 #[cfg(test)]
                 {
                     self.evictions += 1;
                 }
             }
-            ProbeOutcome::Exhausted => self.backoff.back_off(probe.all_lagging),
-            ProbeOutcome::Abandoned => self.backoff.back_off(None),
+            ProbeOutcome::Exhausted if !probe.stalled_pool => {
+                self.backoff.back_off(probe.all_lagging)
+            }
+            ProbeOutcome::Abandoned if !probe.stalled_pool => self.backoff.back_off(None),
+            ProbeOutcome::Exhausted | ProbeOutcome::Abandoned => (),
         }
+    }
+
+    fn eligible_victim(&self, now: Instant, floor: u64, peer: &UpstreamView) -> bool {
+        let tenure = now.saturating_duration_since(self.tenure_start(peer.id));
+        (peer.max_piece < floor && tenure >= MIN_UPSTREAM_TENURE)
+            || (peer.is_choked_zero_output() && tenure >= CHOKED_REPLACE_GRACE)
     }
 
     pub(super) fn victim_lags(
@@ -281,8 +299,7 @@ impl UpstreamRefresh {
         freshness: Freshness,
         victim: &UpstreamView,
     ) -> bool {
-        victim.max_piece < freshness.eviction_floor()
-            && now.saturating_duration_since(self.tenure_start(victim.id)) >= MIN_UPSTREAM_TENURE
+        self.eligible_victim(now, freshness.eviction_floor(), victim)
     }
 
     fn tenure_start(&self, id: u64) -> Instant {
@@ -309,12 +326,10 @@ impl UpstreamRefresh {
         let floor = freshness.eviction_floor();
         let victim = peers
             .iter()
-            .filter(|peer| peer.max_piece < floor)
-            .filter(|peer| {
-                now.saturating_duration_since(self.tenure_start(peer.id)) >= MIN_UPSTREAM_TENURE
-            })
+            .filter(|peer| self.eligible_victim(now, floor, peer))
             .min_by_key(|peer| {
                 (
+                    !peer.is_choked_zero_output(),
                     peer.unchoked,
                     peer.in_flight > 0,
                     peer.max_piece,
@@ -329,12 +344,26 @@ impl UpstreamRefresh {
     }
 }
 
-/// A probe must be genuinely fresher than the incumbent and able to serve the cursor.
-/// The ordinary live-edge resume exception does not apply to a voluntary replacement.
+/// Choose a victim for a stalled pool, retaining at least one existing outbound upstream.
+pub(super) fn stalled_victim(peers: &[UpstreamView], inbound: Option<u64>) -> Option<u64> {
+    peers
+        .iter()
+        .filter(|peer| {
+            peers
+                .iter()
+                .any(|other| other.id != peer.id && Some(other.id) != inbound)
+        })
+        .min_by_key(|peer| (peer.unchoked, peer.max_piece, peer.id))
+        .map(|peer| peer.id)
+}
+
+/// A replacement must offer a newer window. For an exhausted pool its window can
+/// start ahead of the cursor, but admission still requires a complete piece.
 pub(super) fn covers_for_swap(
     freshness: Freshness,
     victim_max: u64,
     window: &WireLivePosition,
+    can_skip: bool,
 ) -> bool {
     let (Ok(min), Ok(max)) = (
         u64::try_from(window.min_piece),
@@ -342,8 +371,25 @@ pub(super) fn covers_for_swap(
     ) else {
         return false;
     };
-    min <= freshness.next_needed
+    min <= max
+        && (can_skip || min <= freshness.next_needed)
         && max >= freshness.next_needed.max(freshness.admission_floor())
         && max > victim_max
+        && max <= u32::MAX as u64
+}
+
+/// Check whether a probed replacement may take over a persistent choked zero-output slot.
+/// Unlike a lagging incumbent, a choked peer never unchoked to serve its advertised window,
+/// so the replacement only needs to cover the cursor and reach the admission floor.
+pub(super) fn covers_for_choked_swap(freshness: Freshness, window: &WireLivePosition) -> bool {
+    let (Ok(min), Ok(max)) = (
+        u64::try_from(window.min_piece),
+        u64::try_from(window.max_piece),
+    ) else {
+        return false;
+    };
+    min <= max
+        && min <= freshness.next_needed
+        && max >= freshness.next_needed.max(freshness.admission_floor())
         && max <= u32::MAX as u64
 }

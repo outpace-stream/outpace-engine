@@ -74,7 +74,7 @@ fn test_broadcast_state(
         registry,
         seed_registry: SeedRegistry::new(),
         trackers: vec![],
-        store_bytes: 4 << 20,
+        store: crate::store_policy::StorePolicy::with_seed_bytes(4 << 20),
         inbound_peer_port: watch::channel(None).1,
     }
 }
@@ -738,7 +738,7 @@ async fn pull206_actual_persistence_failure_is_terminal_and_keeps_failed_claim()
                     "persist-failure",
                     &[],
                     &state.seed_registry,
-                    state.store_bytes,
+                    state.store_bytes(),
                     kind
                 )
                 .await
@@ -862,7 +862,7 @@ async fn pull206_detach_timeout_keeps_claim_and_io_fence_until_real_disk_gate_re
                     "disk-gated-detach",
                     &[],
                     &state.seed_registry,
-                    state.store_bytes,
+                    state.store_bytes(),
                     kind
                 )
                 .await
@@ -893,7 +893,7 @@ async fn pull206_detach_timeout_keeps_claim_and_io_fence_until_real_disk_gate_re
             "disk-gated-detach",
             &[],
             &state.seed_registry,
-            state.store_bytes,
+            state.store_bytes(),
             ProducerKind::RawPut,
         )
         .await
@@ -1126,4 +1126,46 @@ async fn pull206_queued_http_attach_returns_503_while_detach_holds_real_disk_fen
         response_json,
         serde_json::json!({"error":{"code":"broadcast_service_stopping"}})
     );
+}
+
+#[tokio::test]
+async fn a_failed_identity_save_can_be_retried() {
+    let dir = temp_dir();
+    let observer = persistence_observer();
+    let registry = BroadcastRegistry::with_test_persist(BroadcastPersist::with_test_io(
+        &dir,
+        observer.clone(),
+    ));
+    let seed = SeedRegistry::new();
+
+    observer.fail_next(PersistOperation::FileSync);
+    assert!(matches!(
+        registry.mint("retry-save", &[], &seed, 2 << 20).await,
+        Err(BroadcastError::PersistenceFailed)
+    ));
+    let minted = registry
+        .mint("retry-save", &[], &seed, 2 << 20)
+        .await
+        .expect("a new identity is minted once the save works");
+    let reserved = minted.cursor.reserved_until();
+    let identity = minted.infohash;
+    registry.shutdown().await.unwrap();
+
+    // A resumed identity whose reservation save fails keeps its saved fence on retry.
+    let observer = persistence_observer();
+    let resumed = BroadcastRegistry::with_test_persist(BroadcastPersist::with_test_io(
+        &dir,
+        observer.clone(),
+    ));
+    observer.fail_next(PersistOperation::FileSync);
+    assert!(matches!(
+        resumed.mint("retry-save", &[], &seed, 2 << 20).await,
+        Err(BroadcastError::PersistenceFailed)
+    ));
+    let again = resumed
+        .mint("retry-save", &[], &seed, 2 << 20)
+        .await
+        .expect("the saved identity resumes once the save works");
+    assert_eq!(again.infohash, identity);
+    assert!(again.cursor.start_piece() >= reserved);
 }

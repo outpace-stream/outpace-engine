@@ -215,6 +215,12 @@ impl HlsPackager {
         media
     }
 
+    /// Whether this packager's worker converts its audio: it was created strict, and only the
+    /// conversion worker opens generations, which also make it strict.
+    pub(crate) fn audio_converted(&self) -> bool {
+        self.state.lock().unwrap().strict
+    }
+
     /// Make this packager carry exactly the audio elementary stream `pid`, for an audio-language
     /// variant. Call before its worker starts; the choice survives every later table reset. If
     /// current tables stop offering `pid` as a recognized audio track, the packager fails
@@ -653,9 +659,13 @@ impl HlsPackager {
             }
             if result.changed {
                 let pending = st.discontinuity_pending || !st.awaiting_access_point;
+                // Tables learned while still waiting for the first access point after a reset
+                // are no new discontinuity: the source marker that follows stays recognised.
+                let keep_marker = st.deduplicate_source_marker && st.awaiting_access_point;
                 st.access.reset();
                 self.discard_incomplete_run(st);
                 st.discontinuity_pending = pending;
+                st.deduplicate_source_marker = keep_marker;
                 let tables: Vec<_> = st.audio.tables().copied().collect();
                 for table in tables {
                     st.access.observe(&table);
@@ -663,7 +673,11 @@ impl HlsPackager {
             }
             if let Some(packet) = result.packet {
                 self.feed_packet(st, &packet);
-            } else if ts_timing(&packet).discontinuity {
+            } else if ts_timing(&packet).discontinuity
+                && !(st.awaiting_access_point
+                    && ts_pid(&packet) != SDT_PID
+                    && (packet[3] >> 4) & 0x03 == 0b10)
+            {
                 st.deduplicate_source_marker = false;
             }
         }
@@ -726,7 +740,9 @@ impl HlsPackager {
                 let is_access_point = video_access || st.audio.is_adts_access_point(&packet);
                 let Some(prefix) = is_access_point.then(|| st.access.table_prefix()).flatten()
                 else {
-                    if duplicate_source_marker {
+                    if duplicate_source_marker
+                        && !(ts_pid(&packet) != SDT_PID && (packet[3] >> 4) & 0x03 == 0b10)
+                    {
                         st.deduplicate_source_marker = false;
                     }
                     st.cur.drain(..packet_offset + TS_PACKET);
@@ -1206,6 +1222,10 @@ pub struct VodHlsLayout {
     seg_duration: f32,
 }
 
+/// The VOD segment URL parameter holding the segment size, in TS packets, of the playlist that
+/// listed the segment.
+pub(crate) const SEGMENT_PACKETS_PARAM: &str = "segment_packets";
+
 impl VodHlsLayout {
     pub fn new(total: u64, config: HlsConfig) -> VodHlsLayout {
         VodHlsLayout {
@@ -1235,19 +1255,23 @@ impl VodHlsLayout {
     /// Render the VOD media playlist: a static `#EXT-X-PLAYLIST-TYPE:VOD` list of every segment,
     /// terminated by `#EXT-X-ENDLIST`. Per-segment `#EXTINF` durations are the nominal segment
     /// duration, with the trailing partial segment scaled by its byte fraction. Segment URIs
-    /// (`./seg/{n}.ts`) are relative to `/vod/{network}/{id}/manifest.m3u8`, so they resolve
-    /// under any reverse-proxy path prefix.
+    /// (`./seg/{n}.ts?segment_packets=P`) are relative to `/vod/{network}/{id}/manifest.m3u8`, so
+    /// they resolve under any reverse-proxy path prefix. `P` is this layout's segment size, which
+    /// the segment route cuts by: the playlist stays valid after the VOD's cache entry expires and
+    /// `stream.hls.segment_packets` changes.
     pub fn playlist(&self) -> String {
         self.playlist_for_file(None)
     }
 
-    /// [`Self::playlist`] for an explicitly selected file: every segment URL carries the same
-    /// `?index=N`, so each segment request selects that file again. `None` renders exactly
+    /// [`Self::playlist`] for an explicitly selected file: every segment URL also carries the
+    /// same `index=N`, so each segment request selects that file again. `None` renders exactly
     /// the selector-free playlist.
     pub fn playlist_for_file(&self, index: Option<u32>) -> String {
-        let selector = index
-            .map(|index| format!("?index={index}"))
-            .unwrap_or_default();
+        let packets = self.seg_bytes / TS_PACKET as u64;
+        let query = match index {
+            Some(index) => format!("?index={index}&{SEGMENT_PACKETS_PARAM}={packets}"),
+            None => format!("?{SEGMENT_PACKETS_PARAM}={packets}"),
+        };
         let count = self.segment_count();
         let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n");
         out.push_str(&format!(
@@ -1259,7 +1283,7 @@ impl VodHlsLayout {
             let (start, end) = self.segment_range(i).expect("i < count");
             let dur = self.seg_duration * (end - start + 1) as f32 / self.seg_bytes as f32;
             out.push_str(&format!("#EXTINF:{dur:.3},\n"));
-            out.push_str(&format!("./seg/{i}.ts{selector}\n"));
+            out.push_str(&format!("./seg/{i}.ts{query}\n"));
         }
         out.push_str("#EXT-X-ENDLIST\n");
         out
@@ -3378,7 +3402,10 @@ mod tests {
         use crate::test_url::resolve;
         let layout = VodHlsLayout::new(1500, vod_config());
         let id = "cid:0123456789abcdef0123456789abcdef01234567";
-        for (index, query) in [(None, ""), (Some(3), "?index=3")] {
+        for (index, query, segment_query) in [
+            (None, "", "?segment_packets=3"),
+            (Some(3), "?index=3", "?index=3&segment_packets=3"),
+        ] {
             let pl = layout.playlist_for_file(index);
             let uris: Vec<_> = pl.lines().filter(|l| !l.starts_with('#')).collect();
             assert_eq!(uris.len(), 3);
@@ -3388,7 +3415,7 @@ mod tests {
                     assert!(uri.starts_with("./"), "{uri}");
                     assert_eq!(
                         resolve(&manifest, uri),
-                        format!("http://h{prefix}/vod/ace/{id}/seg/{i}.ts{query}")
+                        format!("http://h{prefix}/vod/ace/{id}/seg/{i}.ts{segment_query}")
                     );
                 }
             }
@@ -3562,8 +3589,8 @@ mod tests {
         assert!(pl.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
         assert!(pl.contains("#EXT-X-TARGETDURATION:2"));
         assert!(pl.contains("#EXT-X-MEDIA-SEQUENCE:0"));
-        assert!(pl.contains("\n./seg/0.ts\n"));
-        assert!(pl.contains("\n./seg/2.ts\n"));
+        assert!(pl.contains("\n./seg/0.ts?segment_packets=3\n"));
+        assert!(pl.contains("\n./seg/2.ts?segment_packets=3\n"));
         assert!(!pl.contains("seg/3.ts"));
         assert!(pl.trim_end().ends_with("#EXT-X-ENDLIST"));
         // Full segments advertise the nominal 2.0s; the trailing partial is scaled by bytes.
@@ -4030,5 +4057,129 @@ mod tests {
         let p = clean_pkg(65_536);
         p.feed(&ts[join..]);
         assert!(p.is_ready(), "a late joiner must get a complete segment");
+    }
+
+    fn adaptation_only_discontinuity(pid: u16, cc: u8) -> Vec<u8> {
+        let mut packet = vec![0xff; TS_PACKET];
+        packet[0] = 0x47;
+        packet[1] = ((pid >> 8) as u8) & 0x1f;
+        packet[2] = pid as u8;
+        packet[3] = 0x20 | (cc & 0x0f);
+        packet[4] = 183;
+        packet[5] = 0x80;
+        packet
+    }
+
+    #[test]
+    fn adaptation_only_non_sdt_discontinuity_dropped_by_audio_keeps_dedup_token() {
+        let p = timed_pkg(1000);
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&audio_pmt(&[3, 15], VIDEO_PID));
+        // Arm dedup token after PMT is settled (so result.changed does not discard it).
+        {
+            let mut st = p.state.lock().unwrap();
+            st.awaiting_access_point = true;
+            st.deduplicate_source_marker = true;
+            // Confirm PID 0x0102 (non-selected MPEG audio track) is dropped by audio filter.
+            assert!(st
+                .audio
+                .observe(adaptation_only_discontinuity(0x0102, 1).try_into().unwrap())
+                .packet
+                .is_none());
+        }
+        p.feed(&adaptation_only_discontinuity(0x0102, 1));
+        let st = p.state.lock().unwrap();
+        assert!(st.awaiting_access_point);
+        assert!(
+            st.deduplicate_source_marker,
+            "adaptation-only non-SDT discontinuity dropped by audio filter must preserve dedup token"
+        );
+    }
+
+    #[test]
+    fn adaptation_only_non_sdt_discontinuity_in_scan_keeps_dedup_token() {
+        let p = timed_pkg(1000);
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&pmt(PMT_PID, VIDEO_PID));
+        p.reset_for_gap(true);
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&pmt(PMT_PID, VIDEO_PID));
+        p.feed(&adaptation_only_discontinuity(VIDEO_PID, 2));
+        let st = p.state.lock().unwrap();
+        assert!(st.awaiting_access_point);
+        assert!(
+            st.deduplicate_source_marker,
+            "adaptation-only non-SDT discontinuity in scan() must preserve dedup token"
+        );
+    }
+
+    #[test]
+    fn an_audio_pmt_learned_after_a_gap_keeps_the_dedup_token() {
+        // An audio variant's PMT after the reset reports changed tables. Learning them before
+        // the first access point is no new discontinuity, so the marked access point that
+        // follows must still be recognised as the source's own marker.
+        for audio in [false, true] {
+            let p = timed_pkg(1000);
+            let table = |p: &HlsPackager| {
+                if audio {
+                    p.feed(&audio_pmt(&[3, 15], VIDEO_PID));
+                } else {
+                    p.feed(&pmt(PMT_PID, VIDEO_PID));
+                }
+            };
+            p.feed(&valid_crc(pat(PMT_PID)));
+            table(&p);
+            p.reset_for_gap(true);
+            p.feed(&valid_crc(pat(PMT_PID)));
+            table(&p);
+            let st = p.state.lock().unwrap();
+            assert!(st.awaiting_access_point);
+            assert!(st.deduplicate_source_marker, "audio variant: {audio}");
+        }
+    }
+
+    #[test]
+    fn sdt_and_payload_discontinuities_clear_dedup_token() {
+        // Negative case 1: SDT adaptation-only discontinuity in scan() clears dedup token.
+        let p = timed_pkg(1000);
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&pmt(PMT_PID, VIDEO_PID));
+        p.reset_for_gap(true);
+        p.feed(&adaptation_only_discontinuity(SDT_PID, 3));
+        assert!(
+            !p.state.lock().unwrap().deduplicate_source_marker,
+            "SDT discontinuity must clear dedup token"
+        );
+
+        // Negative case 2: payload-bearing (afc == 0b11) discontinuity in scan() clears dedup token.
+        let p = timed_pkg(1000);
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&pmt(PMT_PID, VIDEO_PID));
+        p.reset_for_gap(true);
+        p.feed(&pcr_packet(VIDEO_PID, 0, false, true, 0));
+        assert!(
+            !p.state.lock().unwrap().deduplicate_source_marker,
+            "payload-bearing non-access-point discontinuity in scan() must clear dedup token"
+        );
+
+        // Negative case 3: payload-bearing discontinuity dropped by audio filter clears dedup token.
+        let p = timed_pkg(1000);
+        p.feed(&valid_crc(pat(PMT_PID)));
+        p.feed(&audio_pmt(&[3, 15], VIDEO_PID));
+        {
+            let mut st = p.state.lock().unwrap();
+            st.awaiting_access_point = true;
+            st.deduplicate_source_marker = true;
+            assert!(st
+                .audio
+                .observe(pcr_packet(0x0102, 0, false, true, 0).try_into().unwrap())
+                .packet
+                .is_none());
+        }
+        p.feed(&pcr_packet(0x0102, 0, false, true, 0));
+        assert!(
+            !p.state.lock().unwrap().deduplicate_source_marker,
+            "payload-bearing discontinuity dropped by audio filter must clear dedup token"
+        );
     }
 }

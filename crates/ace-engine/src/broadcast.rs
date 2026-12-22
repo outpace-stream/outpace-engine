@@ -206,7 +206,7 @@ pub struct BroadcastCursor {
     closed: AtomicBool,
     service_closed: Arc<AtomicBool>,
     pub(crate) cancel: watch::Receiver<bool>,
-    pub(crate) published: watch::Sender<Option<PublishedPiece>>,
+    pub(crate) published: watch::Sender<BroadcastPublication>,
     sink: Option<CursorSink>,
     io: Arc<Mutex<()>>,
     pub(crate) publication: Arc<Mutex<()>>,
@@ -403,6 +403,41 @@ pub(crate) struct PublishedPiece {
     pub(crate) wire_len: usize,
 }
 
+/// The local playback edge and exact lengths of short pieces. Full pieces use
+/// descriptor geometry and need no history entry.
+#[derive(Default)]
+pub(crate) struct BroadcastPublication {
+    pub(crate) latest: Option<PublishedPiece>,
+    short_lengths: BTreeMap<u64, usize>,
+}
+
+impl BroadcastPublication {
+    pub(crate) fn short_length(&self, index: u64) -> Option<usize> {
+        self.short_lengths.get(&index).copied()
+    }
+
+    pub(crate) fn record_short_piece(&mut self, piece: PublishedPiece, window: Option<(u64, u64)>) {
+        // The store evicts from the lowest index. Pruning on each short publish
+        // bounds the map by the store budget without involving full-piece writes.
+        if let Some((oldest, newest)) = window {
+            while self
+                .short_lengths
+                .first_key_value()
+                .is_some_and(|(&index, _)| index < oldest)
+            {
+                self.short_lengths.pop_first();
+            }
+            // Publication indices increase under the producer fence. If this
+            // write retained any bytes, its piece must be at the store edge.
+            if piece.index == newest {
+                self.short_lengths.insert(piece.index, piece.wire_len);
+            }
+        } else {
+            self.short_lengths.clear();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Broadcast {
     pub infohash: [u8; 20],
@@ -433,6 +468,15 @@ pub(crate) struct ProducerAuthority {
 }
 
 impl ProducerAuthority {
+    /// Whether it still publishes `bc`, or has work of it left.
+    fn busy(&self, bc: &Broadcast) -> bool {
+        self.owner_alive.load(Ordering::SeqCst)
+            || !self.transport_retired()
+            || self.ingest_busy.load(Ordering::SeqCst)
+            || self.operation.try_lock().is_err()
+            || bc.cursor.publication.try_lock().is_err()
+            || bc.cursor.io.try_lock().is_err()
+    }
     fn transport_retired(&self) -> bool {
         self.transport_retirement
             .as_ref()
@@ -539,6 +583,8 @@ struct EntryData {
     closed: bool,
     producer: Option<Arc<ProducerAuthority>>,
     announcing: bool,
+    /// Announcing was asked for while there was no inbound port to announce.
+    announce_waiting: bool,
     source: Option<SourceAttachment>,
     source_detach: Option<(Completion, tokio::time::Instant)>,
 }
@@ -585,6 +631,7 @@ impl BroadcastEntry {
                     closed: false,
                     producer: None,
                     announcing: false,
+                    announce_waiting: false,
                     source: None,
                     source_detach: None,
                 }),
@@ -619,9 +666,124 @@ impl BroadcastEntry {
     }
 }
 
+/// The `key:` label an admitted identity owns, as its profile read at admission.
+///
+/// Ownership has one rule: a label (`""` for none) is reserved when an identity is admitted and
+/// stays with it until the identity is deleted or its admission fails. Publishing uses the
+/// reserved label and takeovers the reserved provenance, never the live profile, so changing
+/// `broadcast.options` or `broadcast.key_names` moves no label between admitted identities. The
+/// only other way to lose one: an identity admitted with an explicit label takes it from
+/// one that holds it by default.
+struct KeyLabel {
+    holder: String,
+    /// The profile named the label (`key_label`) when the holder was admitted.
+    explicit: bool,
+    /// An admission with this label in its profile, waiting for its identity to take it over.
+    taker: Option<String>,
+}
+
+/// Label → the identity that owns it.
+type KeyLabels = StdMutex<BTreeMap<String, KeyLabel>>;
+
+/// Free the label `name` owns, if any.
+/// A label an admission reserved. One held by default by another broadcast is taken over only
+/// once the new identity exists: until then that broadcast keeps it and goes on publishing.
+struct KeyReservation {
+    labels: Arc<KeyLabels>,
+    publisher: Option<Arc<crate::key_names::Publisher>>,
+    name: String,
+    slot: String,
+    explicit: bool,
+    /// The broadcast that holds the label by default, while the takeover waits for the identity.
+    from: Option<String>,
+}
+
+impl KeyReservation {
+    /// The new identity exists: take a label over from the broadcast that still holds it by
+    /// default. One that an explicit label took in the meantime stays with it.
+    fn commit(&self) {
+        if self.from.is_none() {
+            return;
+        }
+        let mut labels = self.labels.lock().unwrap();
+        // The holder it was taken from was deleted and another explicit label took the slot.
+        if let Some(held) = labels
+            .get(&self.slot)
+            .filter(|held| held.explicit && held.holder != self.name)
+        {
+            crate::alog!(
+                "[keyname] {}: no key name: its label is used by broadcast {}",
+                self.name,
+                held.holder
+            );
+            return;
+        }
+        if let Some(publisher) = &self.publisher {
+            publisher.evict(&self.slot);
+        }
+        labels.retain(|_, held| held.holder != self.name);
+        let mine = KeyLabel {
+            holder: self.name.clone(),
+            explicit: self.explicit,
+            taker: None,
+        };
+        labels.insert(self.slot.clone(), mine);
+    }
+
+    /// The new identity was never made: release a label it reserved. A takeover took nothing,
+    /// and gives up its turn.
+    fn roll_back(self) {
+        if self.from.is_none() {
+            release_key_label(&self.labels, &self.name);
+            return;
+        }
+        let mut labels = self.labels.lock().unwrap();
+        let Some(held) = labels.get_mut(&self.slot) else {
+            return;
+        };
+        if held.taker.as_deref() == Some(self.name.as_str()) {
+            held.taker = None;
+        } else if held.holder == self.name {
+            // The holder it waited for was deleted meanwhile and left the label to it.
+            labels.remove(&self.slot);
+        }
+    }
+}
+
+/// Free `name`'s label. One an explicit admission is waiting to take over is that admission's
+/// from now on, so nobody else can take it while its identity is saved.
+fn release_key_label(labels: &KeyLabels, name: &str) {
+    let mut labels = labels.lock().unwrap();
+    for held in labels.values_mut().filter(|held| held.holder == name) {
+        if let Some(taker) = held.taker.take() {
+            *held = KeyLabel {
+                holder: taker,
+                explicit: true,
+                taker: None,
+            };
+        }
+    }
+    labels.retain(|_, label| label.holder != name);
+}
+
+/// A publisher's claim, released when its task ends, is cancelled or is aborted.
+struct PublishClaim {
+    publisher: Arc<crate::key_names::Publisher>,
+    broadcast: String,
+    token: u64,
+}
+
+impl Drop for PublishClaim {
+    fn drop(&mut self) {
+        self.publisher.release(&self.broadcast, self.token);
+    }
+}
+
 /// Registry map locks only locate controllers; joins and all filesystem work are per entry.
 pub struct BroadcastRegistry {
-    options: BTreeMap<String, BroadcastOptions>,
+    /// Origination profiles by name (`broadcast.options`), read at identity admission. Live:
+    /// replaced as a whole; minted identities keep the profile they were admitted with.
+    options: StdMutex<Arc<BTreeMap<String, BroadcastOptions>>>,
     by_name: Arc<StdMutex<BTreeMap<String, Arc<BroadcastEntry>>>>,
     closed: Arc<AtomicBool>,
     service_cancel: watch::Sender<bool>,
@@ -630,7 +792,7 @@ pub struct BroadcastRegistry {
     cache_type: CacheType,
     cache_dir: PathBuf,
     shutdown_deadline: StdMutex<Option<tokio::time::Instant>>,
-    source_policy: StdMutex<FetchPolicy>,
+    source_policy: watch::Sender<FetchPolicy>,
     /// Opt-in AceStream catalog registration of announced broadcasts.
     catalog_registration: AtomicBool,
     /// False in private peer mode: no broadcast registers, whatever its saved intent.
@@ -642,9 +804,9 @@ pub struct BroadcastRegistry {
     key_publisher: StdMutex<Option<Arc<crate::key_names::Publisher>>>,
     /// `OUTPACE_BROADCAST_KEY_NAMES`: every broadcast gets a key name, not only opted-in ones.
     key_names_all: AtomicBool,
-    /// Label (`""` for none) → the broadcast whose key name uses it. Taken when a broadcast is
-    /// admitted, released when it is deleted. A leaf lock: never held with entry state.
-    key_labels: Arc<StdMutex<BTreeMap<String, String>>>,
+    /// Who owns each `key:` label ([`KeyLabel`]). May be taken with entry state held, never the
+    /// other way round; the publisher's locks nest inside it.
+    key_labels: Arc<KeyLabels>,
     /// The engine's traffic totals (#745), which a removed broadcast folds into.
     traffic: OnceLock<Arc<crate::traffic::EngineTraffic>>,
     #[cfg(test)]
@@ -788,7 +950,7 @@ impl BroadcastRegistry {
         options: BTreeMap<String, BroadcastOptions>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            options,
+            options: StdMutex::new(Arc::new(options)),
             by_name: Arc::new(StdMutex::new(BTreeMap::new())),
             closed: Arc::new(AtomicBool::new(false)),
             service_cancel: watch::channel(false).0,
@@ -797,7 +959,7 @@ impl BroadcastRegistry {
             cache_type,
             cache_dir,
             shutdown_deadline: StdMutex::new(None),
-            source_policy: StdMutex::new(FetchPolicy::default()),
+            source_policy: watch::channel(FetchPolicy::default()).0,
             catalog_registration: AtomicBool::new(false),
             catalog_allowed: AtomicBool::new(true),
             catalog_ids: Arc::new(StdMutex::new(BTreeMap::new())),
@@ -999,22 +1161,23 @@ impl BroadcastRegistry {
                 return Ok((entry.clone(), bc.clone()));
             }
         }
+        // One snapshot of the profiles for the whole admission, its key label included.
+        let profiles = self.options();
         // The key label is taken at admission, so two broadcasts can never share a key name.
         // A new broadcast whose label is held is refused; a saved one resumes without one.
-        let reserved = match self.reserve_key_label(name) {
+        let key_label = match self.reserve_key_label(name, &profiles) {
             Ok(reserved) => reserved,
             Err(holder) if require_persisted => {
                 crate::alog!(
                     "[keyname] {name}: no key name: its label is used by broadcast {holder}"
                 );
-                false
+                None
             }
             Err(_) => return Err(BroadcastError::KeyLabelInUse),
         };
-        let key_labels = reserved.then(|| (Arc::clone(&self.key_labels), name.to_owned()));
         let state = entry.state.clone();
         let name = name.to_owned();
-        let mut options = self.options.get(&name).cloned().unwrap_or_default();
+        let mut options = profiles.get(&name).cloned().unwrap_or_default();
         if options.register && !self.catalog_allowed.load(Ordering::SeqCst) {
             // A private-era descriptor must never publish later without a fresh opt-in.
             options.register = false;
@@ -1050,6 +1213,12 @@ impl BroadcastRegistry {
             })
             .await
             .unwrap_or(Err(BroadcastError::StateInvalid));
+            if let Some(key_label) = key_label {
+                match &result {
+                    Ok(_) => key_label.commit(),
+                    Err(_) => key_label.roll_back(),
+                }
+            }
             let mut data = state.data.lock().unwrap();
             let outcome = match result {
                 Ok((bc, lease)) => {
@@ -1062,9 +1231,10 @@ impl BroadcastRegistry {
                     Self::check_entry(&state, &data)
                 }
                 Err(error) => {
-                    data.invalid = Some(error);
-                    if let Some((labels, name)) = &key_labels {
-                        labels.lock().unwrap().retain(|_, holder| holder != name);
+                    // A failed save wrote no identity and published nothing, so a later
+                    // admission retries from what is on disk. Rejected state stays fenced.
+                    if error != BroadcastError::PersistenceFailed {
+                        data.invalid = Some(error);
                     }
                     Err(error)
                 }
@@ -1168,13 +1338,7 @@ impl BroadcastRegistry {
             });
         }
         if let Some(old) = &data.producer {
-            if old.owner_alive.load(Ordering::SeqCst)
-                || !old.transport_retired()
-                || old.ingest_busy.load(Ordering::SeqCst)
-                || old.operation.try_lock().is_err()
-                || bc.cursor.publication.try_lock().is_err()
-                || bc.cursor.io.try_lock().is_err()
-            {
+            if old.busy(&bc) {
                 return Err(BroadcastError::ProducerConflict);
             }
         }
@@ -1207,16 +1371,71 @@ impl BroadcastRegistry {
         ))
     }
 
-    pub(crate) fn set_source_policy(&self, policy: FetchPolicy) {
-        *self.source_policy.lock().unwrap() = policy;
-    }
-    pub(crate) fn source_policy(&self) -> FetchPolicy {
-        *self.source_policy.lock().unwrap()
+    /// The origination profiles new identity admissions use.
+    fn options(&self) -> Arc<BTreeMap<String, BroadcastOptions>> {
+        self.options.lock().unwrap().clone()
     }
 
-    /// Enable or disable catalog registration for broadcasts that start announcing afterwards.
+    #[cfg(test)]
+    pub(crate) fn profiles(&self) -> Arc<BTreeMap<String, BroadcastOptions>> {
+        self.options()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_registration(&self) -> bool {
+        self.catalog_registration.load(Ordering::SeqCst)
+    }
+
+    /// Use `options` (validated) for every identity admitted afterwards
+    /// (`broadcast.options`). A minted identity keeps the profile it was admitted with.
+    pub(crate) fn set_options(&self, options: BTreeMap<String, BroadcastOptions>) {
+        *self.options.lock().unwrap() = Arc::new(options);
+    }
+
+    /// The destination policy for source attachments and reconnects that start afterwards
+    /// (`broadcast.sources_allow_non_global`). A stricter one also ends, at its next frame, a
+    /// connection to an address it no longer admits.
+    pub(crate) fn set_source_policy(&self, policy: FetchPolicy) {
+        self.source_policy.send_replace(policy);
+    }
+    pub(crate) fn source_policy(&self) -> FetchPolicy {
+        *self.source_policy.borrow()
+    }
+
+    /// Enable or disable catalog registration (`broadcast.catalog_register`). Enabling it
+    /// also starts registering every announcing broadcast not registered yet; disabling it
+    /// stops none that already started, and a broadcast's own saved intent still applies.
     pub(crate) fn set_catalog_registration(&self, enabled: bool) {
-        self.catalog_registration.store(enabled, Ordering::SeqCst);
+        let was = self.catalog_registration.swap(enabled, Ordering::SeqCst);
+        if enabled && !was {
+            self.register_announcing();
+        }
+    }
+
+    /// Start registering every announcing broadcast that is not registered yet.
+    fn register_announcing(&self) {
+        if !self.catalog_allowed.load(Ordering::SeqCst) {
+            return;
+        }
+        let entries: Vec<(String, Arc<BroadcastEntry>)> = self
+            .by_name
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect();
+        for (name, entry) in entries {
+            let data = entry.state.data.lock().unwrap();
+            if !data.announcing || Self::check_entry(&entry.state, &data).is_err() {
+                continue;
+            }
+            let Some(bc) = data.broadcast.clone() else {
+                continue;
+            };
+            let mut tasks = entry.tasks.lock().unwrap();
+            tasks.retain(|task| !task.is_finished());
+            self.start_registration(&entry, &mut tasks, &name, &bc);
+        }
     }
 
     /// Allow catalog registration at all. Off in private peer mode, which also overrides a
@@ -1332,6 +1551,13 @@ impl BroadcastRegistry {
         *self.registrar.lock().unwrap() = Some(registrar);
     }
 
+    /// Hold the disk fence of broadcast `name`, which a detach waits for.
+    #[cfg(test)]
+    pub(crate) async fn hold_io_for_test(&self, name: &str) -> OwnedMutexGuard<()> {
+        let entry = self.by_name.lock().unwrap().get(name).cloned().unwrap();
+        entry.state.io.clone().lock_owned().await
+    }
+
     #[cfg(test)]
     pub(crate) fn set_source_test_hooks(&self, hooks: crate::broadcast_pull::SourceTestHooks) {
         *self.source_hooks.lock().unwrap() = hooks;
@@ -1362,6 +1588,43 @@ impl BroadcastRegistry {
             }
         }
         Ok(())
+    }
+
+    /// Why [`Self::attach_source`] would refuse `config` now, once the source `replaces`
+    /// describes, if it is the attached one, is gone. Changes nothing. A new identity's key
+    /// label is checked against `claimed` too, the labels of the new identities the caller
+    /// attaches before this one, and added to it. What only the admission itself finds out (a
+    /// failed write, a publisher that connects meanwhile) is not checked.
+    pub(crate) fn check_source(
+        &self,
+        name: &str,
+        config: &ValidatedSourceConfig,
+        replaces: Option<&ValidatedSourceConfig>,
+        store_bytes: u64,
+        claimed: &mut BTreeMap<String, bool>,
+    ) -> Result<(), BroadcastError> {
+        self.source_preflight(name, true)?;
+        let Some(entry) = self.by_name.lock().unwrap().get(name).cloned() else {
+            return self.check_key_label(name, claimed);
+        };
+        let data = entry.state.data.lock().unwrap();
+        Self::check_entry(&entry.state, &data)?;
+        match &data.broadcast {
+            Some(bc) => {
+                check_store_capacity(bc.geometry, store_bytes, self.cache_type)?;
+                bc.cursor.check()?;
+            }
+            None => self.check_key_label(name, claimed)?,
+        }
+        match (&data.source, &data.producer, &data.broadcast) {
+            (Some(source), ..) if source.config == *config => Ok(()),
+            (Some(source), ..) if Some(&source.config) == replaces => Ok(()),
+            (Some(_), ..) => Err(BroadcastError::SourceConflict),
+            (None, Some(producer), Some(bc)) if producer.busy(bc) => {
+                Err(BroadcastError::ProducerConflict)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Admission itself is an entry-owned task before its first await. An HTTP future can
@@ -1499,7 +1762,7 @@ impl BroadcastRegistry {
         }
         session.check()?;
         let authority = session.authority.clone();
-        let policy = self.source_policy();
+        let policy = self.source_policy.subscribe();
         let worker_config = config.clone();
         let worker_status = status.clone();
         let (done, completion) = watch::channel(false);
@@ -1545,19 +1808,44 @@ impl BroadcastRegistry {
     }
 
     pub(crate) async fn detach_source(self: &Arc<Self>, name: &str) -> Result<(), BroadcastError> {
+        self.detach(name, None).await
+    }
+
+    /// Whether a detach of `name`'s source has not finished its cleanup yet.
+    pub(crate) fn source_detach_pending(&self, name: &str) -> bool {
+        let entry = self.by_name.lock().unwrap().get(name).cloned();
+        entry.is_some_and(|entry| entry.state.data.lock().unwrap().source_detach.is_some())
+    }
+
+    /// [`Self::detach_source`] if the attached source is the one `config` describes, else
+    /// nothing.
+    pub(crate) async fn detach_source_of(
+        &self,
+        name: &str,
+        config: &ValidatedSourceConfig,
+    ) -> Result<(), BroadcastError> {
+        self.detach(name, Some(config)).await
+    }
+
+    async fn detach(
+        &self,
+        name: &str,
+        only: Option<&ValidatedSourceConfig>,
+    ) -> Result<(), BroadcastError> {
         self.source_preflight(name, false)?;
         let Some(entry) = self.by_name.lock().unwrap().get(name).cloned() else {
             return Ok(());
         };
-        let stop = Self::queue_source_detach(&entry)?;
-        let Some((completion, deadline)) = stop else {
+        let stop = Self::queue_source_detach(&entry, only)?;
+        let Some((completion, deadline, worker)) = stop else {
             return Ok(());
         };
         match tokio::time::timeout_at(deadline, completed(completion)).await {
             Ok(result) => result,
             Err(_) => {
-                if let Some(source) = &entry.state.data.lock().unwrap().source {
-                    source.worker_abort.abort();
+                // Only the attachment this detach stopped: one attached after it is not ours.
+                if let Some(worker) = worker {
+                    worker.abort();
                 }
                 Err(BroadcastError::CleanupTimeout)
             }
@@ -1566,16 +1854,23 @@ impl BroadcastRegistry {
 
     fn queue_source_detach(
         entry: &BroadcastEntry,
-    ) -> Result<Option<(Completion, tokio::time::Instant)>, BroadcastError> {
+        only: Option<&ValidatedSourceConfig>,
+    ) -> Result<Option<(Completion, tokio::time::Instant, Option<AbortHandle>)>, BroadcastError>
+    {
         let mut data = entry.state.data.lock().unwrap();
+        if only.is_some_and(|only| data.source.as_ref().is_none_or(|s| s.config != *only)) {
+            return Ok(None);
+        }
         if entry.state.service_closed.load(Ordering::SeqCst) {
             return Err(BroadcastError::ServiceStopping);
         }
         if data.stopping || data.closed {
             return Err(BroadcastError::Stopping);
         }
-        if let Some(stop) = &data.source_detach {
-            return Ok(Some(stop.clone()));
+        // While a detach is pending no other source attaches, so this is the one it stops.
+        let selected = data.source.as_ref().map(|s| s.worker_abort.clone());
+        if let Some((completion, deadline)) = &data.source_detach {
+            return Ok(Some((completion.clone(), *deadline, selected)));
         }
         // No attachment and no admission occupying its gate: raw/RTMP is an immediate no-op.
         if data.source.is_none() && entry.source_gate.try_lock().is_ok() {
@@ -1642,7 +1937,7 @@ impl BroadcastRegistry {
         let mut initializers = entry.initializers.lock().unwrap();
         initializers.retain(|job| !job.is_finished());
         initializers.push(job);
-        Ok(Some((rx, deadline)))
+        Ok(Some((rx, deadline, selected)))
     }
 
     /// Startup reconstructs/reserves identities but starts no network work. Invalid names
@@ -1712,7 +2007,7 @@ impl BroadcastRegistry {
                             error,
                             BroadcastError::StateInvalid | BroadcastError::PieceIndexExhausted
                         )
-                        || self.options.contains_key(&name)
+                        || self.options().contains_key(&name)
                         || configured_sources.contains(&name)
                     {
                         return Err(error);
@@ -1772,6 +2067,24 @@ impl BroadcastRegistry {
         Ok(observer)
     }
 
+    /// Start announcing the broadcasts that could not before: a reload gave `port` a value.
+    pub(crate) async fn announce_waiting(&self, port: &watch::Receiver<Option<u16>>) {
+        let entries: Vec<_> = self
+            .by_name
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.clone()))
+            .collect();
+        for (name, entry) in entries {
+            let waiting = entry.state.data.lock().unwrap().announce_waiting;
+            if waiting {
+                // One that ended meanwhile refuses, and has nothing to announce.
+                let _ = self.ensure_announcing(&name, port.clone()).await;
+            }
+        }
+    }
+
     pub async fn ensure_announcing(
         &self,
         name: &str,
@@ -1786,7 +2099,11 @@ impl BroadcastRegistry {
             .ok_or(BroadcastError::StateInvalid)?;
         let mut data = entry.state.data.lock().unwrap();
         Self::check_entry(&entry.state, &data)?;
-        if data.announcing || port.borrow().is_none() {
+        if data.announcing {
+            return Ok(());
+        }
+        if port.borrow().is_none() {
+            data.announce_waiting = true;
             return Ok(());
         }
         let bc = data
@@ -1827,6 +2144,7 @@ impl BroadcastRegistry {
         }
         self.start_key_name(&entry, &mut tasks, name, bc);
         data.announcing = true;
+        data.announce_waiting = false;
         Ok(())
     }
 
@@ -1840,10 +2158,9 @@ impl BroadcastRegistry {
         self.key_names_all.store(all, Ordering::SeqCst);
     }
 
-    /// The label `name`'s key name uses (`Some(None)` for no label), or `None` when the
-    /// broadcast has no key name. The default label is the broadcast name in lowercase.
-    fn key_label(&self, name: &str) -> Option<Option<String>> {
-        let profile = self.options.get(name);
+    /// The label `name`'s key name uses under `profile` (`Some(None)` for no label), or `None`
+    /// when the broadcast has no key name. The default label is the broadcast name in lowercase.
+    fn key_label(&self, name: &str, profile: Option<&BroadcastOptions>) -> Option<Option<String>> {
         let wanted = self.key_names_all.load(Ordering::SeqCst)
             || profile.is_some_and(|options| options.key_name || options.key_label.is_some());
         if !wanted {
@@ -1867,65 +2184,126 @@ impl BroadcastRegistry {
             .and_then(|publisher| publisher.status(name))
     }
 
-    /// Whether `name`'s profile names its label explicitly (`key_label`).
-    fn explicit_key_label(&self, name: &str) -> bool {
-        self.options
-            .get(name)
-            .is_some_and(|options| options.key_label.is_some())
+    /// Take the label `name`'s key name uses under `profiles`, for `name`'s admission
+    /// ([`KeyLabel`]). `Ok(true)` when taken, `Ok(false)` when the broadcast has no usable key
+    /// name, `Err(holder)` when another broadcast holds it. An explicit `key_label` beats a
+    /// default one, whichever came first: a default label another profile names explicitly is
+    /// never taken, and an explicit one takes its label over from a broadcast admitted with it
+    /// by default.
+    fn reserve_key_label(
+        &self,
+        name: &str,
+        profiles: &BTreeMap<String, BroadcastOptions>,
+    ) -> Result<Option<KeyReservation>, String> {
+        let Some((slot, explicit)) = self.wanted_key_label(name, profiles, true)? else {
+            return Ok(None);
+        };
+        let mut labels = self.key_labels.lock().unwrap();
+        let from = match labels.get_mut(&slot).filter(|held| held.holder != name) {
+            Some(held) if explicit && !held.explicit => {
+                // One takeover at a time: the first explicit admission has the label.
+                if let Some(taker) = held.taker.as_ref().filter(|taker| *taker != name) {
+                    return Err(taker.clone());
+                }
+                crate::alog!(
+                    "[keyname] {name}: takes its explicit key label over from broadcast {}",
+                    held.holder
+                );
+                held.taker = Some(name.to_owned());
+                Some(held.holder.clone())
+            }
+            Some(held) => return Err(held.holder.clone()),
+            None => None,
+        };
+        if from.is_none() {
+            let taker = labels
+                .get(&slot)
+                .filter(|held| held.holder == name)
+                .and_then(|held| held.taker.clone());
+            labels.retain(|_, held| held.holder != name);
+            let mine = KeyLabel {
+                holder: name.to_owned(),
+                explicit,
+                taker,
+            };
+            labels.insert(slot.clone(), mine);
+        }
+        Ok(Some(KeyReservation {
+            labels: Arc::clone(&self.key_labels),
+            publisher: self.key_publisher.lock().unwrap().clone(),
+            name: name.to_owned(),
+            slot,
+            explicit,
+            from,
+        }))
     }
 
-    /// Take the label `name`'s key name uses. `Ok(true)` when taken (or already held),
-    /// `Ok(false)` when the broadcast has no usable key name, `Err(holder)` when another
-    /// broadcast holds it. An explicit `key_label` beats a default one, whichever came first:
-    /// a default label another profile names explicitly is never taken, and an explicit one
-    /// takes its label over from a broadcast holding it by default.
-    fn reserve_key_label(&self, name: &str) -> Result<bool, String> {
+    /// The label slot a new identity `name` would reserve under `profiles` and whether its
+    /// profile names it, `Ok(None)` without a usable key name, `Err(owner)` when another
+    /// profile names that label explicitly. Takes nothing.
+    fn wanted_key_label(
+        &self,
+        name: &str,
+        profiles: &BTreeMap<String, BroadcastOptions>,
+        log: bool,
+    ) -> Result<Option<(String, bool)>, String> {
         if self.key_publisher.lock().unwrap().is_none() {
-            return Ok(false);
+            return Ok(None);
         }
-        let Some(label) = self.key_label(name) else {
-            return Ok(false);
+        let profile = profiles.get(name);
+        let Some(label) = self.key_label(name, profile) else {
+            return Ok(None);
         };
         if label
             .as_deref()
             .is_some_and(|label| !ace_resolve::name::valid_label(label))
         {
-            crate::alog!(
-                "[keyname] {name}: no key name: the broadcast name is not a valid label; set key_label"
-            );
-            return Ok(false);
+            if log {
+                crate::alog!(
+                    "[keyname] {name}: no key name: the broadcast name is not a valid label; set key_label"
+                );
+            }
+            return Ok(None);
         }
         let slot = label.unwrap_or_default();
-        let explicit = self.explicit_key_label(name);
+        let explicit = profile.is_some_and(|options| options.key_label.is_some());
         if !explicit {
-            if let Some((owner, _)) = self.options.iter().find(|(other, options)| {
+            if let Some((owner, _)) = profiles.iter().find(|(other, options)| {
                 other.as_str() != name && options.key_label.as_deref() == Some(slot.as_str())
             }) {
                 return Err(owner.clone());
             }
         }
-        let mut labels = self.key_labels.lock().unwrap();
-        match labels.get(&slot) {
-            Some(holder) if holder == name => return Ok(true),
-            Some(holder) if explicit && !self.explicit_key_label(holder) => {
-                crate::alog!(
-                    "[keyname] {name}: takes its explicit key label over from broadcast {holder}"
-                );
-                if let Some(publisher) = self.key_publisher.lock().unwrap().as_ref() {
-                    publisher.evict(&slot);
-                }
-            }
-            Some(holder) => return Err(holder.clone()),
-            None => {}
-        }
-        labels.retain(|_, holder| holder != name);
-        labels.insert(slot, name.to_owned());
-        Ok(true)
+        Ok(Some((slot, explicit)))
     }
 
-    /// Whether `name` holds its key label.
-    fn holds_key_label(labels: &StdMutex<BTreeMap<String, String>>, name: &str) -> bool {
-        labels.lock().unwrap().values().any(|holder| holder == name)
+    /// Whether admitting a new identity `name` would find its label taken, by an identity
+    /// already admitted or by one of `claimed` (label → explicit) this caller admits first.
+    /// Takes nothing: the admission checks again.
+    fn check_key_label(
+        &self,
+        name: &str,
+        claimed: &mut BTreeMap<String, bool>,
+    ) -> Result<(), BroadcastError> {
+        let profiles = self.options();
+        let Some((slot, explicit)) = self
+            .wanted_key_label(name, &profiles, false)
+            .map_err(|_| BroadcastError::KeyLabelInUse)?
+        else {
+            return Ok(());
+        };
+        let labels = self.key_labels.lock().unwrap();
+        let held = labels
+            .get(&slot)
+            .filter(|held| held.holder != name)
+            .map(|held| held.explicit || held.taker.as_ref().is_some_and(|taker| taker != name))
+            .or(claimed.get(&slot).copied());
+        // An explicit label takes its slot over from one held by default.
+        if held.is_some_and(|other| !explicit || other) {
+            return Err(BroadcastError::KeyLabelInUse);
+        }
+        claimed.insert(slot, explicit);
+        Ok(())
     }
 
     /// The `key:` name `name` has: only while it holds its label, which a broadcast takes when
@@ -1936,12 +2314,13 @@ impl BroadcastRegistry {
         }
         let publisher = self.key_publisher.lock().unwrap().clone()?;
         let labels = self.key_labels.lock().unwrap();
-        let (slot, _) = labels.iter().find(|(_, holder)| holder.as_str() == name)?;
+        let (slot, _) = labels.iter().find(|(_, held)| held.holder == name)?;
         Some(publisher.name((!slot.is_empty()).then_some(slot.as_str())))
     }
 
-    /// Start publishing `name`'s key name, if it has one: one task, cancelled with the entry,
-    /// and ending if the broadcast loses its label to an explicit one.
+    /// Start publishing `name`'s key name under the label it was admitted with, if any: one
+    /// task, cancelled with the entry, and ending if the broadcast loses its label to an
+    /// explicit one.
     fn start_key_name(
         &self,
         entry: &BroadcastEntry,
@@ -1952,37 +2331,42 @@ impl BroadcastRegistry {
         let Some(publisher) = self.key_publisher.lock().unwrap().clone() else {
             return;
         };
-        if !Self::holds_key_label(&self.key_labels, name) {
-            return;
-        }
-        let Some(label) = self.key_label(name) else {
-            return;
+        // Claimed under the label lock, so a takeover either evicts this claim or is seen here.
+        let (slot, claimed) = {
+            let labels = self.key_labels.lock().unwrap();
+            let Some((slot, _)) = labels.iter().find(|(_, held)| held.holder == name) else {
+                return;
+            };
+            let label = (!slot.is_empty()).then_some(slot.as_str());
+            (slot.clone(), publisher.claim(name, label))
         };
-        let token = match publisher.claim(name, label.as_deref()) {
-            Ok(token) => token,
+        let claim = match claimed {
+            Ok(token) => PublishClaim {
+                publisher: Arc::clone(&publisher),
+                broadcast: name.to_owned(),
+                token,
+            },
             Err(error) => {
                 crate::alog!("[keyname] {name}: no key name ({})", error.code());
                 return;
             }
         };
+        let label = (!slot.is_empty()).then_some(slot);
         crate::alog!(
             "[keyname] {name}: publishing {}",
             publisher.name(label.as_deref())
         );
-        let labels = Arc::clone(&self.key_labels);
-        let holder = name.to_owned();
         let run = Arc::clone(&publisher).run(
             name.to_owned(),
+            claim.token,
             label,
             Arc::clone(&bc.transport_bytes),
             Some(bc.infohash),
-            Box::new(move || Self::holds_key_label(&labels, &holder)),
         );
-        let broadcast = name.to_owned();
         let mut cancel = entry.state.cancel.subscribe();
         let task = tokio::spawn(async move {
+            let _claim = claim;
             tokio::select! { biased; () = cancelled(&mut cancel) => {}, () = run => {} }
-            publisher.release(&broadcast, token);
         });
         entry.aborters.lock().unwrap().push(task.abort_handle());
         tasks.push(task);
@@ -1994,6 +2378,12 @@ impl BroadcastRegistry {
             .lock()
             .unwrap()
             .get_or_insert_with(|| tokio::time::Instant::now() + CLEANUP_GRACE)
+    }
+
+    /// Whether [`Self::cleanup_deadline`] started the one shutdown grace of this registry.
+    #[cfg(test)]
+    pub(crate) fn grace_started(&self) -> bool {
+        self.shutdown_deadline.lock().unwrap().is_some()
     }
 
     pub fn close_admissions(&self) {
@@ -2028,6 +2418,7 @@ impl BroadcastRegistry {
         let initializers = std::mem::take(&mut *entry.initializers.lock().unwrap());
         let persist = self.persist.clone();
         let name = name.to_owned();
+        let key_labels = Arc::clone(&self.key_labels);
         let map = Arc::downgrade(&self.by_name);
         let traffic = self.traffic.get().cloned();
         let (tx, rx) = watch::channel(None);
@@ -2070,6 +2461,7 @@ impl BroadcastRegistry {
             // Keep the guard and blocking handle in this non-abortable stop continuation.
             let result = if delete {
                 if let Some(persist) = persist {
+                    let name = name.clone();
                     tokio::task::spawn_blocking(move || {
                         let _io = io;
                         persist
@@ -2107,6 +2499,9 @@ impl BroadcastRegistry {
                     traffic.retire_broadcast(&coordinators, &bc.traffic);
                 }
                 if delete {
+                    // Here, not in the caller, which can time out or go away first. Before the
+                    // entry goes: until then no new identity of this name can be admitted.
+                    release_key_label(&key_labels, &name);
                     if let Some(map) = map.upgrade() {
                         let mut map = map.lock().unwrap();
                         // Locate by state identity; never remove a replacement controller.
@@ -2143,20 +2538,13 @@ impl BroadcastRegistry {
             true,
             tokio::time::Instant::now() + CLEANUP_GRACE,
         );
-        let result = match tokio::time::timeout_at(deadline, completed(rx)).await {
+        match tokio::time::timeout_at(deadline, completed(rx)).await {
             Ok(result) => result,
             Err(_) => {
                 entry.abort_async();
                 Err(BroadcastError::CleanupTimeout)
             }
-        };
-        if result.is_ok() {
-            self.key_labels
-                .lock()
-                .unwrap()
-                .retain(|_, holder| holder != name);
         }
-        result
     }
 
     pub async fn shutdown(&self) -> Result<(), BroadcastError> {
@@ -2333,6 +2721,16 @@ impl std::fmt::Display for BroadcastStartupError {
 }
 impl std::error::Error for BroadcastStartupError {}
 
+/// Whether any broadcast may have a `key:` name: `OUTPACE_BROADCAST_KEY_NAMES` or a profile
+/// with `key_name` or `key_label`.
+fn key_names_wanted(config: &Config) -> bool {
+    config.broadcast_key_names
+        || config
+            .broadcast_options
+            .values()
+            .any(|options| options.key_name || options.key_label.is_some())
+}
+
 /// Load the broadcast key and install the `key:` name publisher when any broadcast may have a
 /// key name: `OUTPACE_BROADCAST_KEY_NAMES` or a profile with `key_name` or `key_label`. A key
 /// that cannot be read or created stops startup. Private peer mode uses no DHT, so it
@@ -2341,12 +2739,7 @@ pub(crate) fn configure_key_names(
     registry: &BroadcastRegistry,
     config: &Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let wanted = config.broadcast_key_names
-        || config
-            .broadcast_options
-            .values()
-            .any(|options| options.key_name || options.key_label.is_some());
-    if !wanted {
+    if !key_names_wanted(config) {
         return Ok(());
     }
     check_key_labels(&config.broadcast_options, config.broadcast_key_names)?;
@@ -2354,6 +2747,37 @@ pub(crate) fn configure_key_names(
         crate::alog!("[keyname] key names need the DHT, which private peer mode does not use: not publishing any");
         return Ok(());
     }
+    let publisher = load_key_publisher(config)?;
+    registry.set_key_publisher(Some(Arc::new(publisher)), config.broadcast_key_names);
+    Ok(())
+}
+
+/// Apply `broadcast.key_names` and the profiles' key-name opt-ins of a running engine to the
+/// identities admitted afterwards. The broadcast key is loaded the first time any broadcast
+/// may have a key name, and kept once loaded; names already published stay published. A key
+/// that cannot be loaded is logged and broadcasts get no key name; the next change to
+/// `broadcast.key_names` or the profiles tries to load it again.
+pub(crate) fn update_key_names(registry: &BroadcastRegistry, config: &Config) {
+    let installed = registry.key_publisher.lock().unwrap().is_some();
+    if !installed && key_names_wanted(config) && !config.peer_policy.is_private() {
+        match load_key_publisher(config) {
+            Ok(publisher) => {
+                registry.set_key_publisher(Some(Arc::new(publisher)), config.broadcast_key_names);
+            }
+            Err(error) => crate::alog!(
+                "[keyname] key names stay off until broadcast.key_names or broadcast.options changes again: {error}"
+            ),
+        }
+        return;
+    }
+    registry
+        .key_names_all
+        .store(config.broadcast_key_names, Ordering::SeqCst);
+}
+
+/// The `key:` name publisher over the broadcast key under `config`'s data directory, created
+/// there on first use.
+fn load_key_publisher(config: &Config) -> Result<crate::key_names::Publisher, String> {
     let seed = crate::key_names::load_or_create_seed(&config.data_dir).map_err(|error| {
         format!(
             "cannot read or create the broadcast key {}: {error}",
@@ -2376,8 +2800,7 @@ pub(crate) fn configure_key_names(
         "[keyname] broadcast key loaded; key names start with key:{}",
         hex::encode(publisher.public_key())
     );
-    registry.set_key_publisher(Some(Arc::new(publisher)), config.broadcast_key_names);
-    Ok(())
+    Ok(publisher)
 }
 
 /// The effective `key:` labels of the configured profiles must not collide: an explicit
@@ -2387,6 +2810,23 @@ pub(crate) fn configure_key_names(
 pub(crate) fn check_key_labels(
     profiles: &BTreeMap<String, BroadcastOptions>,
     all: bool,
+) -> Result<(), String> {
+    key_label_check(profiles, all, true)
+}
+
+/// [`check_key_labels`] for a configuration that is only validated (`PATCH /properties`):
+/// the same refusals, without logging the labels a profile loses.
+pub(crate) fn validate_key_labels(config: &Config) -> Result<(), String> {
+    if !key_names_wanted(config) {
+        return Ok(());
+    }
+    key_label_check(&config.broadcast_options, config.broadcast_key_names, false)
+}
+
+fn key_label_check(
+    profiles: &BTreeMap<String, BroadcastOptions>,
+    all: bool,
+    log: bool,
 ) -> Result<(), String> {
     let explicit: BTreeSet<&str> = profiles
         .values()
@@ -2399,9 +2839,11 @@ pub(crate) fn check_key_labels(
         }
         let label = name.to_ascii_lowercase();
         if explicit.contains(label.as_str()) {
-            crate::alog!(
-                "[keyname] {name}: no key name: another profile names its label explicitly"
-            );
+            if log {
+                crate::alog!(
+                    "[keyname] {name}: no key name: another profile names its label explicitly"
+                );
+            }
             continue;
         }
         if let Some(other) = defaults.insert(label, name) {
@@ -2409,6 +2851,21 @@ pub(crate) fn check_key_labels(
                 "broadcasts {other} and {name} would share one key: label; give one of them a key_label"
             ));
         }
+    }
+    Ok(())
+}
+
+/// Whether the seed store bound holds one piece of every profile of `config`. A profile that
+/// does not resolve is left to its own validation.
+pub(crate) fn validate_store_fits_profiles(config: &Config) -> Result<(), BroadcastStartupError> {
+    let largest = config
+        .broadcast_options
+        .iter()
+        .filter_map(|(name, options)| options.resolve_fresh(name).ok())
+        .map(|options| options.piece_length)
+        .fold(PIECE_LENGTH, Ord::max);
+    if config.seed_store_bytes < largest {
+        return Err(BroadcastStartupError::StoreTooSmall);
     }
     Ok(())
 }
@@ -2564,7 +3021,7 @@ fn initialize(
         closed: AtomicBool::new(false),
         service_closed: state.service_closed.clone(),
         cancel: state.cancel.subscribe(),
-        published: watch::channel(None).0,
+        published: watch::channel(BroadcastPublication::default()).0,
         sink: persist.map(|persist| CursorSink {
             persist,
             name: name.to_owned(),
@@ -2774,6 +3231,8 @@ mod tests {
 
 #[cfg(test)]
 mod tests_catalog;
+#[cfg(test)]
+mod tests_key_labels;
 #[cfg(test)]
 mod tests_options51;
 #[cfg(test)]

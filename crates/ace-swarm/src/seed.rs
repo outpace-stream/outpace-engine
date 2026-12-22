@@ -14,12 +14,26 @@ use ace_wire::live_codec::{live_bitfield, live_have, live_trailing_edge_frame};
 use ace_wire::message::PeerMessage;
 use protocol::{prepare_reply, ServeProfile};
 use std::collections::HashMap as StdHashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::sync::Mutex;
+
+/// Detailed per-session seeding logs (`diagnostics.seed_debug`, `OUTPACE_SEED_DEBUG`). Off
+/// until the engine installs its property; each seeding session reads it once as it starts.
+static SEED_DEBUG: AtomicBool = AtomicBool::new(false);
+
+/// Turn detailed seeding logs on or off for seeding sessions that start afterwards.
+pub fn set_seed_debug(enabled: bool) {
+    SEED_DEBUG.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether detailed seeding logs are on now.
+pub fn seed_debug() -> bool {
+    SEED_DEBUG.load(Ordering::Relaxed)
+}
 
 /// How often a serve loop re-checks the shared store for newly completed pieces to advertise as
 /// id=4 live-HAVEs. Live pieces complete on the order of ~1 s apart, so a sub-second poll keeps a
@@ -86,7 +100,7 @@ impl SeederSession {
         peer_ip: [u8; 4],
         coordinator: Option<Arc<ServeCoordinator>>,
     ) -> Result<()> {
-        let debug = crate::config_env::var_os("OUTPACE_SEED_DEBUG").is_some();
+        let debug = seed_debug();
         // Advertise our identity + current live window using the profile observed from an
         // official local source node (note 32). SeederSession backs the standalone inbound
         // listener (S2) today; S1's reciprocal path retains its own connection loop.
@@ -213,6 +227,14 @@ impl SeederSession {
                 continue;
             };
             idle_deadline = None;
+            // A closed coordinator (its last seed lease dropped) ends the session before any
+            // further reply; `select!` may pick a ready message over the closed watch.
+            if coord_rx
+                .as_ref()
+                .is_some_and(|(_, rx)| rx.has_changed().is_err())
+            {
+                return Ok(());
+            }
             if debug {
                 crate::alog!("[seed-session] <- {}", seed_message_summary(&msg));
             }
@@ -307,6 +329,14 @@ impl SeederSession {
                     )
                     .await
                     {
+                        // The lease may have dropped while the reply was prepared (the store
+                        // lock or a disk read): send nothing once the coordinator closed.
+                        if coord_rx
+                            .as_ref()
+                            .is_some_and(|(_, rx)| rx.has_changed().is_err())
+                        {
+                            return Ok(());
+                        }
                         session.send(&reply.message).await?;
                         if let Some(uploaded) = &uploaded {
                             uploaded.fetch_add(reply.media_bytes as u64, Ordering::Relaxed);
@@ -511,18 +541,25 @@ fn hex_preview(bytes: &[u8]) -> String {
 /// S2: invoked by the multi-peer [`ServeCoordinator`] on every recompute. The S1 reciprocal path
 /// serves a single peer and unchokes it inline, so it does not use this policy.
 pub struct Choker {
-    max_unchoked: usize,
+    /// Read with a `Relaxed` load at each choice, so a shared limit applies at the next one.
+    max_unchoked: Arc<AtomicUsize>,
 }
 
 impl Choker {
     pub fn new(max_unchoked: usize) -> Self {
+        Self::shared(Arc::new(AtomicUsize::new(max_unchoked)))
+    }
+
+    /// A choker reading a limit that its owner can change (see `listen::InboundLimits`).
+    pub fn shared(max_unchoked: Arc<AtomicUsize>) -> Self {
         Choker { max_unchoked }
     }
 
     /// Peers to unchoke now. `interested` is the current interested set (caller-stable order);
     /// `tick` rotates the optimistic slot over time.
     pub fn choose(&self, interested: &[u64], tick: u64) -> Vec<u64> {
-        let mut out: Vec<u64> = interested.iter().take(self.max_unchoked).copied().collect();
+        let max_unchoked = self.max_unchoked.load(Ordering::Relaxed);
+        let mut out: Vec<u64> = interested.iter().take(max_unchoked).copied().collect();
         let rest = &interested[out.len()..];
         if !rest.is_empty() {
             out.push(rest[(tick as usize) % rest.len()]);
@@ -536,6 +573,9 @@ impl Choker {
 /// peer. Each connection observes a `watch<bool>` and sends Choke/Unchoke when it flips;
 /// asynchronous observation and writes mean this is not an instantaneous wire-visible bound.
 /// Metadata replies bypass this gate. Recompute runs on interest change, leave, and rechoke tick.
+///
+/// [`close`](Self::close) ends serving from the coordinator's key: it is called when the last
+/// seed lease on the key drops, and each connection stops before its next reply.
 pub struct ServeCoordinator {
     choker: Choker,
     next_id: AtomicU64,
@@ -555,6 +595,8 @@ struct CoordState {
     /// churn (see [`ServeCoordinator::uploaded_total`]).
     retired: u64,
     tick: u64,
+    /// Set by [`ServeCoordinator::close`]; no connection joins or is unchoked afterwards.
+    closed: bool,
 }
 
 struct ServedRecord {
@@ -589,20 +631,55 @@ pub struct ServedPeer {
 
 impl ServeCoordinator {
     pub fn new(max_unchoked: usize) -> Arc<Self> {
+        Self::with_choker(Choker::new(max_unchoked))
+    }
+
+    /// A coordinator whose unchoke count follows `max_unchoked`; a change applies at its next
+    /// recompute (an interest change, a leave or the periodic rechoke).
+    pub fn with_max_unchoked(max_unchoked: Arc<AtomicUsize>) -> Arc<Self> {
+        Self::with_choker(Choker::shared(max_unchoked))
+    }
+
+    fn with_choker(choker: Choker) -> Arc<Self> {
         Arc::new(ServeCoordinator {
-            choker: Choker::new(max_unchoked),
+            choker,
             next_id: AtomicU64::new(1),
             state: StdMutex::new(CoordState::default()),
         })
     }
 
     /// Register a connection. Returns its peer id and a receiver that reports its unchoke state
-    /// (starts choked). Call [`leave`](Self::leave) when the connection ends.
+    /// (starts choked). Call [`leave`](Self::leave) when the connection ends. On a closed
+    /// coordinator the receiver's sender is already gone, so the connection ends at once.
     pub fn join(&self) -> (u64, watch::Receiver<bool>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = watch::channel(false);
-        self.state.lock().unwrap().senders.insert(id, tx);
+        let mut st = self.state.lock().unwrap();
+        if !st.closed {
+            st.senders.insert(id, tx);
+        }
         (id, rx)
+    }
+
+    /// Stop serving from this coordinator's key (#759): drop every connection's unchoke
+    /// sender, which ends its serve loop before its next reply, and refuse later joins. A
+    /// reply already being written still finishes and is counted in
+    /// [`uploaded_total`](Self::uploaded_total). Idempotent.
+    pub fn close(&self) {
+        let senders = {
+            let mut st = self.state.lock().unwrap();
+            st.closed = true;
+            st.interested.clear();
+            std::mem::take(&mut st.senders)
+        };
+        drop(senders);
+    }
+
+    /// Whether [`close`](Self::close) was called and every connection has left, so
+    /// [`uploaded_total`](Self::uploaded_total) can no longer grow.
+    pub fn is_finished(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.closed && st.senders.is_empty() && st.records.is_empty()
     }
 
     /// Record what [`served_peers`](Self::served_peers) reports for a joined connection, and
@@ -1155,6 +1232,37 @@ mod tests {
             *rx_c.borrow(),
             "a genuinely-choked peer becomes unchoked after another leaves"
         );
+    }
+
+    #[test]
+    fn a_closed_coordinator_refuses_joins_and_finishes_when_its_last_peer_leaves() {
+        let coord = ServeCoordinator::new(4);
+        let (a, rx_a) = coord.join();
+        let sent = coord.track(a, [192, 0, 2, 1]);
+        coord.set_interested(a, true);
+        assert!(*rx_a.borrow());
+        sent.fetch_add(100, Ordering::Relaxed);
+        assert!(!coord.is_finished(), "open");
+
+        coord.close();
+        assert!(
+            rx_a.has_changed().is_err(),
+            "the connection's watch is closed"
+        );
+        let (late, rx_late) = coord.join();
+        assert!(rx_late.has_changed().is_err(), "a later join ends at once");
+        coord
+            .track(late, [192, 0, 2, 2])
+            .fetch_add(1, Ordering::Relaxed);
+        coord.set_interested(late, true);
+        assert_eq!(coord.served_count(), 1, "the late join is not tracked");
+        // A reply already being written lands after the close and is still counted.
+        sent.fetch_add(50, Ordering::Relaxed);
+        assert!(!coord.is_finished(), "`a` has not left yet");
+        coord.leave(late);
+        coord.leave(a);
+        assert!(coord.is_finished());
+        assert_eq!(coord.uploaded_total(), 150);
     }
 
     #[test]

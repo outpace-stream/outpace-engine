@@ -115,10 +115,15 @@ async fn srt_immediate_shutdown_joins_listener_without_rereading_the_secret() {
         "SRT startup shutdown must join even after the original key file disappears"
     );
     assert_eq!(manager.admission_status().0, 0);
-    assert!(
-        std::net::UdpSocket::bind(address).is_ok(),
-        "shutdown releases the native address"
-    );
+    // Another test can bind the released port for a moment, so retry for a while.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::net::UdpSocket::bind(address).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "shutdown releases the native address"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
@@ -131,7 +136,8 @@ async fn unexpected_srt_completion_wakes_shutdown_and_latches_failure() {
         let (sender, completed) = tokio::sync::watch::channel(false);
         let failed = Arc::new(AtomicBool::new(false));
         let failure = failed.clone();
-        let observed = supervised_srt_shutdown(std::future::pending(), Some(completed), failure);
+        let (_current, current) = tokio::sync::watch::channel(Some(completed));
+        let observed = supervised_srt_shutdown(std::future::pending(), current, failure);
         if closed {
             drop(sender);
         } else {
@@ -144,6 +150,34 @@ async fn unexpected_srt_completion_wakes_shutdown_and_latches_failure() {
     }
 }
 
+/// A reload replaces the listener: the old one's end is expected, the new one's is not.
+#[tokio::test]
+async fn a_replaced_srt_listener_may_end_but_its_successor_is_watched() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let (old, old_completed) = tokio::sync::watch::channel(false);
+    let (current, watched) = tokio::sync::watch::channel(Some(old_completed));
+    let failed = Arc::new(AtomicBool::new(false));
+    let mut observed = Box::pin(supervised_srt_shutdown(
+        std::future::pending(),
+        watched,
+        failed.clone(),
+    ));
+    assert!(futures::poll!(observed.as_mut()).is_pending());
+    current.send_replace(None);
+    old.send_replace(true);
+    assert!(futures::poll!(observed.as_mut()).is_pending());
+    let (new, new_completed) = tokio::sync::watch::channel(false);
+    current.send_replace(Some(new_completed));
+    assert!(futures::poll!(observed.as_mut()).is_pending());
+    assert!(!failed.load(Ordering::Acquire));
+    new.send_replace(true);
+    observed.await;
+    assert!(failed.load(Ordering::Acquire));
+}
+
 #[tokio::test]
 async fn requested_shutdown_wins_over_ready_srt_completion() {
     use std::sync::{
@@ -152,6 +186,7 @@ async fn requested_shutdown_wins_over_ready_srt_completion() {
     };
     let (_, completed) = tokio::sync::watch::channel(true);
     let failed = Arc::new(AtomicBool::new(false));
-    supervised_srt_shutdown(async {}, Some(completed), failed.clone()).await;
+    let (_current, current) = tokio::sync::watch::channel(Some(completed));
+    supervised_srt_shutdown(async {}, current, failed.clone()).await;
     assert!(!failed.load(Ordering::Acquire));
 }

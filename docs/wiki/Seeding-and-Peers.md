@@ -74,6 +74,12 @@ Outpace keeps recently downloaded pieces of each stream so it can serve them to 
 A stream's store is released when the stream is torn down, about 30 seconds after its last
 viewer leaves.
 
+(edge) `store.seed.max_bytes` changed with `PATCH /properties` applies to stores created afterwards
+(streams and broadcasts that start later). `store.seed.retention_secs` applies to in-memory live
+stream stores created afterwards; broadcasts, VODs and disk stores have no age limit.
+`store.seed.ttl_secs` applies at the reaper's next sweep, and `0` pauses it. See
+[What takes effect at once](Properties#what-takes-effect-at-once).
+
 ### Memory or disk
 
 - **Memory** is fast and simple. The per-stream cost is roughly bitrate × 45 seconds: around
@@ -99,6 +105,11 @@ Each limit is checked when a peer connects:
 | `OUTPACE_MAX_INBOUND_PER_STREAM` | `16` | Connections admitted per stream. At the default, a stream's 17th connection is closed before the handshake. `0` removes the per-stream limit (the global limit still applies). |
 | `OUTPACE_MAX_UNCHOKED` | `8` | How many peers per stream may download from you at once. |
 
+(edge) The three limits (`peer.inbound.max_connections`, `peer.inbound.max_per_stream` and
+`peer.inbound.max_unchoked`) can be changed with `PATCH /properties` while the daemon runs. A
+connection limit applies to the next connection and never closes one already open; a new
+unchoke count applies at each stream's next rechoke, within about 10 seconds.
+
 After the handshake, an inbound serving connection closes after about 150 seconds without a
 complete message from the peer, releasing its per-stream and global slots. Requests and control
 messages such as keep-alives restart this interval. For a request, the interval starts after the
@@ -121,8 +132,12 @@ requests (peers asking for the descriptor) don't need a slot.
   inbound limits.
 - An inbound peer that a live stream [adopts as a download source](#inbound-peers-as-download-sources)
   leaves these limits and takes one of that stream's `OUTPACE_MAX_ACTIVE_UPSTREAMS` slots instead.
-- After a stream stops, connected peers can keep reading the pieces they already had access to
-  while their serving connections stay active.
+- (edge) When a stream stops, the inbound peers it was serving are disconnected before they are
+  sent any more pieces; a piece already being sent still finishes. A protocol message already
+  queued (a handshake or an availability update) can still go out first. They stay connected while
+  another running stream uses the same store, such as a second spelling of the same id. Before
+  edge, connected peers could keep reading the pieces they already had access to until they
+  disconnected.
 
 ## Inbound peers as download sources
 

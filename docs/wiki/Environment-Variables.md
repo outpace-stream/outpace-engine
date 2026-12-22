@@ -12,7 +12,8 @@ config file and the image defaults file, and `--set` outranks the variable; see
 [Property Reference](Property-Reference) lists every property with its type and default.
 
 Restart the daemon after any change to a variable. (edge) The same settings can also be changed
-over HTTP while the daemon runs; a few apply at once and the rest at the next start. See
+over HTTP while the daemon runs; some apply at once, the listener settings with a
+[reload](Properties#reloading) and the rest at the next start. See
 [Properties](Properties#changing-properties-over-http) and the
 [Property Reference](Property-Reference). Booleans accept exactly `1`, `true`, `0` or `false`.
 Variables marked "exact `1`" turn on only for the string `1`. **Avail.** says where a variable
@@ -52,7 +53,7 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_BROADCAST_OPTIONS`](Configuration#broadcasting-and-ingest) | `broadcast.options` | `{}` | all | Per-broadcast metadata profiles (JSON), plus the catalog `register` opt-in from v1.5.0. |
 | [`OUTPACE_BROADCAST_CATALOG_REGISTER`](Configuration#broadcasting-and-ingest) | `broadcast.catalog_register` | `false` | 1.3.0 | Register every public broadcast with the AceStream catalog. Without it, single broadcasts can still opt in (`outpace broadcast --register`, edge). |
 | [`OUTPACE_BROADCAST_KEY_NAMES`](Configuration#broadcasting-and-ingest) | `broadcast.key_names` | `false` | 1.5.0 | Give every broadcast a self-certifying [key name](Broadcasting#key-names) published in the DHT. Without it, single broadcasts can opt in (`--key-name`, a profile's `key_name`). |
-| [`OUTPACE_BROADCAST_SOURCES`](Configuration#broadcasting-and-ingest) | `broadcast.sources` | `{}` | all | HTTP(S) MPEG-TS pull sources started at boot (JSON). Treat as a secret. |
+| [`OUTPACE_BROADCAST_SOURCES`](Configuration#broadcasting-and-ingest) | `broadcast.sources` | `{}` | all | HTTP(S) MPEG-TS pull sources started at boot (JSON); (edge) a change applies with a reload. Treat as a secret. |
 | [`OUTPACE_CACHE_DIR`](Configuration#storage-and-cache) | `store.cache.dir` | `<data dir>/cache` | all | Disk-cache root. Wiped at startup. |
 | [`OUTPACE_CACHE_TYPE`](Configuration#storage-and-cache) | `store.cache.type` | `memory` | all | Where seeding pieces are kept: `memory` or `disk`. |
 | [`OUTPACE_CATALOG_HOSTS`](Configuration#catalog-hosts) | `discovery.catalog_hosts` | built-in hosts | 1.5.0 | Catalog endpoints for content-id and infohash lookups, tried in order and replacing the built-in list: comma-separated `host[:port]`, port `8081` by default, at most 8. |
@@ -102,7 +103,7 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_PROXY`](Configuration#outbound-proxy) | `proxy.url` | unset | 1.2.0 | SOCKS5 proxy for peer, tracker and catalog connections, `socks5://[user:password@]host:port`. Treat as a secret when it has credentials. |
 | [`OUTPACE_PROXY_MODE`](Configuration#outbound-proxy) | `proxy.mode` | `off` | 1.2.0 | `off`, `on` or `fallback` (proxy only after a live start finds no peers). |
 | [`OUTPACE_REQUEST_CHECK_INTERVAL_MS`](Configuration#live-recovery-advanced) | `stream.recovery.request_check_interval_ms` | `1000` | all | How often outstanding piece requests are checked. |
-| [`OUTPACE_REQUEST_TIMEOUT_MS`](Configuration#live-recovery-advanced) | `stream.recovery.request_timeout_ms` | `1500` | all | Wait before retrying a piece. The next needed piece can get a backup request at half this timeout. |
+| [`OUTPACE_REQUEST_TIMEOUT_MS`](Configuration#live-recovery-advanced) | `stream.recovery.request_timeout_ms` | `1500` | all | Wait before retrying a piece. A new chunk of a piece from the peer that holds it delays the retry of that piece and of the pieces above it, not of the pieces below it. The next needed piece can get up to two backup requests, the first at half this timeout or sooner. |
 | [`OUTPACE_RESOLVERS`](Configuration#discovery-trackers-and-resolution) | `discovery.resolvers` | unset | 1.5.0 | Your own [open resolvers](Resolvers), asked for content ids and infohashes after the catalog, the first a second later and each next one a second after that: comma-separated `https://` URLs, each with optional `token-file=`, `token-env=`, `trust=` and `attesters=` options, at most 4. Also takes `file:///path` [bundle files](Resolvers#bundle-files-as-sources) with `signer=`, `trust=` (default `none` without `signer=`) and `attesters=`. The project runs none. |
 | [`OUTPACE_RESOLVER_ATTESTATION_KEY_FILE`](Configuration#resolver-relay) | `relay.attestation_key_file` | unset | 1.5.0 | Relay mode: file holding a 64-hex ed25519 secret seed. The relay then attests the content-id answers it serves (unless a chain already holds four attestations) and lists the public key in `/v1/info`. See [Resolvers](Resolvers#running-a-relay). |
 | [`OUTPACE_RESOLVER_ATTESTERS`](Configuration#discovery-trackers-and-resolution) | `discovery.resolver_attesters` | unset | 1.5.0 | Trusted resolver attestation keys, comma-separated 64-hex ed25519 public keys, for resolvers and bundles. See [Resolvers](Resolvers#what-is-checked). |
@@ -117,12 +118,13 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_SEED_STORE_BYTES`](Configuration#storage-and-cache) | `store.seed.max_bytes` | 128 MiB | all | Ceiling on retained pieces per stream. |
 | [`OUTPACE_SEED_TTL_SECS`](Configuration#seeding-and-inbound-peers) | `store.seed.ttl_secs` | `300` | all | Safety net that frees seeding data nothing owns. |
 | [`OUTPACE_SESSION_BUFFER`](Configuration#playback-and-startup-buffering) | `stream.session_buffer` | `256` | all | Per-viewer fan-out queue depth. |
+| [`OUTPACE_SKIP_REPEATS`](Configuration#playback-and-startup-buffering) | `stream.skip_repeats` | `true` | edge | Leave out live video that the broadcaster sends twice. |
 | [`OUTPACE_SRT_BIND`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.bind` | unset (off) | srt build | SRT ingest address (UDP). |
 | [`OUTPACE_SRT_LATENCY_MS`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.latency_ms` | `120` | srt build | SRT receiver latency, 20–2000 ms. |
 | [`OUTPACE_SRT_MAX_CONNECTIONS`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.max_connections` | `4` | srt build | Simultaneous SRT connections, 1–16. |
 | [`OUTPACE_SRT_PASSPHRASE_FILE`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.passphrase_file` | unset | srt build | SRT passphrase file. Required with `OUTPACE_SRT_BIND`. |
-| [`OUTPACE_STALE_UPSTREAM_TIMEOUT_MS`](Configuration#live-recovery-advanced) | `stream.recovery.stale_upstream_timeout_ms` | `12000` | all | Rebuild the peer pool after this long without progress. |
-| [`OUTPACE_SUPPORT_SOURCES`](Configuration#support-sources) | `support.sources` | unset (off) | all | Streams kept running and seeding with no viewer (JSON). |
+| [`OUTPACE_STALE_UPSTREAM_TIMEOUT_MS`](Configuration#live-recovery-advanced) | `stream.recovery.stale_upstream_timeout_ms` | `12000` | all | After first output, rebuild the peer pool after this long without progress. Output and new chunks from peers working on their assigned pieces count as progress. Before first output, a new chunk does not extend the first-output deadline. |
+| [`OUTPACE_SUPPORT_SOURCES`](Configuration#support-sources) | `support.sources` | unset (off) | all | Streams kept running and seeding with no viewer (JSON); (edge) a change applies with a reload. |
 | [`OUTPACE_TRACKER_ALLOW_NON_GLOBAL`](Configuration#discovery-trackers-and-resolution) | `discovery.tracker_allow_non_global` | off | all | Exact `1`: allow announcing to trackers on private addresses. |
 | [`OUTPACE_TRACKERS`](Configuration#broadcasting-and-ingest) | `discovery.trackers` | built-in public tracker | all | Trackers written into new broadcasts. From v1.5.0, also extra trackers for content-id lookups through the peer-metadata fallback. |
 | [`OUTPACE_VOD_DISK_RESERVE_BYTES`](Configuration#vod-free-space-check) | `store.vod_disk_reserve_bytes` | 256 MiB | 1.2.0 | Free space a disk-cached VOD download must leave. For multi-file VOD, v1.5.0 and later apply the check to the selected file's covering pieces. |

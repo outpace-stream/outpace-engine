@@ -18,13 +18,17 @@
 //!   mapped a private upstream). A missing side simply skips the check.
 //!
 //! The monitor is a cheap, shared, daemon-wide handle (a couple of atomics plus a tiny tally
-//! map). The engine only creates one when `enable_inbound` is on; with inbound off nothing
-//! holds a monitor, so harvesting and counting are entirely absent (see issue #22 task 5).
+//! map). The engine only publishes one while `enable_inbound` is on ([`MonitorReceiver`]); with
+//! inbound off, harvesting and counting are entirely absent (see issue #22 task 5).
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// The daemon's current monitor: `None` while inbound serving is off. A running session follows
+/// it, because inbound serving can be turned on or off under that session.
+pub type MonitorReceiver = tokio::sync::watch::Receiver<Option<Arc<ReachabilityMonitor>>>;
 
 /// Aggregates `yourip` observations and counts inbound peers. Cheap to share (`Arc`) across the
 /// outbound harvest path and the inbound listener.
@@ -32,6 +36,8 @@ use std::sync::Mutex;
 pub struct ReachabilityMonitor {
     /// Unsolicited inbound peer connections accepted so far.
     inbound_peers: AtomicU64,
+    /// How many of them an earlier listener accepted: no proof that the current one is reachable.
+    earlier_inbound_peers: AtomicU64,
     /// Tally of every public IP a peer has echoed to us in `yourip`.
     yourip: Mutex<YourIpTally>,
     /// Whether the daemon-lifetime troubleshooting hint has already been claimed.
@@ -74,18 +80,42 @@ pub fn cross_check_ips(observed: Option<IpAddr>, mapped: Option<IpAddr>) -> Cros
     }
 }
 
+/// Most distinct `yourip` addresses the tally keeps. Any peer can report any address, so without
+/// a cap a long-running engine facing lying peers would grow the map forever, and `GET /engine`
+/// scans it under the monitor's lock on every poll. An honest swarm reports one or two
+/// addresses, so the cap never touches it.
+const YOURIP_TALLY_CAP: usize = 16;
+
 #[derive(Debug, Default)]
 struct YourIpTally {
     counts: HashMap<IpAddr, u64>,
+    /// Every observation, including those of addresses later evicted from `counts`.
     total: u64,
     last: Option<IpAddr>,
 }
 
 impl YourIpTally {
     fn observe(&mut self, ip: IpAddr) {
+        if !self.counts.contains_key(&ip) && self.counts.len() >= YOURIP_TALLY_CAP {
+            self.evict_least_reported();
+        }
         *self.counts.entry(ip).or_insert(0) += 1;
         self.total += 1;
         self.last = Some(ip);
+    }
+
+    /// Drop the address with the fewest reports to make room for a new one. The most recently
+    /// seen address is kept on a tie, mirroring [`YourIpTally::best`], so a corroborated address
+    /// is never the one to go while a less-reported one remains.
+    fn evict_least_reported(&mut self) {
+        let victim = self
+            .counts
+            .iter()
+            .min_by_key(|(ip, &count)| (count, Some(**ip) == self.last))
+            .map(|(&ip, _)| ip);
+        if let Some(ip) = victim {
+            self.counts.remove(&ip);
+        }
     }
 
     fn best(&self) -> Option<ObservedIp> {
@@ -111,7 +141,7 @@ impl ReachabilityMonitor {
     /// `elapsed` is measured from the start of the daemon's reachability status task.
     pub fn take_troubleshooting_hint(&self, elapsed: std::time::Duration) -> bool {
         if elapsed < std::time::Duration::from_secs(600)
-            || self.inbound_peers() != 0
+            || self.is_reachable()
             || self.observed_ip().is_some()
         {
             return false;
@@ -137,6 +167,13 @@ impl ReachabilityMonitor {
         self.inbound_peers.load(Ordering::Relaxed)
     }
 
+    /// The listener moved to another address: it counts as reachable only once a peer dials it.
+    /// The total and the observed public IP, which the listen address does not change, stay.
+    pub fn listener_moved(&self) {
+        self.earlier_inbound_peers
+            .store(self.inbound_peers(), Ordering::Relaxed);
+    }
+
     /// The most-corroborated address peers report seeing us at, if any has been observed.
     pub fn observed(&self) -> Option<ObservedIp> {
         self.yourip.lock().unwrap().best()
@@ -152,7 +189,7 @@ impl ReachabilityMonitor {
     /// `yourip` alone proves we have a public address, not that anything can open a connection
     /// to it.
     pub fn is_reachable(&self) -> bool {
-        self.inbound_peers() >= 1
+        self.inbound_peers() > self.earlier_inbound_peers.load(Ordering::Relaxed)
     }
 
     /// Cross-check the observed `yourip` against the gateway's mapped external IP (#20).
@@ -208,6 +245,21 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_listener_proves_itself_again_and_keeps_the_total() {
+        let m = ReachabilityMonitor::new();
+        m.observe_yourip(ip(203, 0, 113, 7));
+        m.note_inbound_peer();
+        assert!(m.is_reachable());
+        m.listener_moved();
+        assert!(!m.is_reachable());
+        assert_eq!(m.inbound_peers(), 1);
+        assert_eq!(m.observed_ip(), Some(ip(203, 0, 113, 7)));
+        m.note_inbound_peer();
+        assert!(m.is_reachable());
+        assert_eq!(m.inbound_peers(), 2);
+    }
+
+    #[test]
     fn troubleshooting_hint_is_suppressed_after_yourip_observation() {
         let m = ReachabilityMonitor::new();
         assert!(!m.take_troubleshooting_hint(std::time::Duration::from_secs(599)));
@@ -228,6 +280,38 @@ mod tests {
         assert_eq!(obs.ip, ip(203, 0, 113, 7));
         assert_eq!(obs.agreeing, 3);
         assert_eq!(obs.total, 4);
+    }
+
+    #[test]
+    fn yourip_tally_stays_bounded_and_keeps_the_corroborated_address() {
+        let m = ReachabilityMonitor::new();
+        let honest = ip(203, 0, 113, 7);
+        m.observe_yourip(honest);
+        m.observe_yourip(honest);
+        // Many peers each lie with a different address: far more than the cap.
+        let liars = 4 * YOURIP_TALLY_CAP as u32;
+        for n in 0..liars {
+            m.observe_yourip(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n)));
+            assert!(m.yourip.lock().unwrap().counts.len() <= YOURIP_TALLY_CAP);
+        }
+        assert_eq!(m.yourip.lock().unwrap().counts.len(), YOURIP_TALLY_CAP);
+        let obs = m.observed().unwrap();
+        assert_eq!(obs.ip, honest);
+        assert_eq!(obs.agreeing, 2);
+        assert_eq!(obs.total, 2 + u64::from(liars));
+    }
+
+    #[test]
+    fn a_full_yourip_tally_still_counts_an_address_it_already_holds() {
+        let m = ReachabilityMonitor::new();
+        for n in 0..YOURIP_TALLY_CAP as u32 {
+            m.observe_yourip(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n)));
+        }
+        let first = IpAddr::V4(Ipv4Addr::from(0x0a00_0000));
+        m.observe_yourip(first);
+        assert_eq!(m.yourip.lock().unwrap().counts.len(), YOURIP_TALLY_CAP);
+        assert_eq!(m.observed().unwrap().ip, first);
+        assert_eq!(m.observed().unwrap().agreeing, 2);
     }
 
     #[test]

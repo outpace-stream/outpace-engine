@@ -139,6 +139,70 @@ Things to know:
   before changing a source's URL or timings. API attachments are forgotten on restart. Startup
   declarations come back on restart even if you detached them, so remove them from the
   environment to stop them for good.
+- **Sources follow the address policy in force.** (edge) Turning
+  `broadcast.sources_allow_non_global` off ends, at its next packet, a connection to an address it
+  no longer allows, and the reconnect is `blocked` (`address_blocked`). Connections to public
+  addresses carry on.
+
+#### Changing declared sources
+
+(edge) `broadcast.sources` (`OUTPACE_BROADCAST_SOURCES`) is a [property](Properties) that applies
+with a [reload](Properties#reloading), without a restart. Change it with `PATCH /properties`, then
+`POST /engine/reload`. After editing the config file, reload with `{"reread_file": true}` or
+`SIGHUP` instead: a reload without a body doesn't read the file again.
+
+```bash
+curl -X PATCH http://127.0.0.1:6878/properties -H 'Content-Type: application/json' \
+  -d '{"set": {"broadcast.sources": {"my-channel": {"url": "https://source.example.com/live.ts"}}}}'
+curl -X POST http://127.0.0.1:6878/engine/reload
+```
+
+The reload compares the new declarations with the ones in force, by name:
+
+- A **new name** is attached, like `PUT .../source`.
+- A **removed name** is detached, like `DELETE .../source`. Its identity stays; delete it with
+  `DELETE /broadcast/<name>` if you want it gone.
+- A name whose **URL or timings changed** is detached and attached again. Viewers see the stream
+  continue from the new source.
+- **Unchanged names are not touched**: their pull, viewers and announcements go on.
+
+Declarations and the API share the same sources:
+
+- A source you detached with `DELETE .../source` stays detached until its declaration changes or
+  the engine restarts. One you attached with `PUT .../source` with the declared settings is
+  adopted as the declared one.
+- A name that is published another way when the reload runs (a source attached over the API
+  with other settings, an RTMP, SRT or `PUT` publisher) makes the reload fail with
+  `source_conflict` or `producer_conflict`, and none of the changed declarations apply. Stop the
+  other publisher, or choose another name, and reload again. So does a new name whose
+  [key name](#key-names) label another broadcast holds or names (`key_label_in_use`), for
+  example one that differs from a kept broadcast only in case.
+- Removing a declaration detaches the source only if it still has the declared settings: a
+  source you replaced over the API keeps running.
+
+The new values are checked first. When a check fails, the reload keeps every running source and
+reports `kept: "previous"`. When the checks pass but a source still fails to attach (another
+publisher took its name in between, or the broadcast is stopping), the others are applied, the
+reload reports `kept: "partial"`, and the log names the source that failed; the next reload
+tries again. A removed source that doesn't stop within the cleanup grace fails with
+`broadcast_cleanup_timeout` the same way. Until it has stopped, later reloads apply the other
+names, report `broadcast_cleanup_timeout` with `partial` again, and start nothing under its name,
+even if you put its old settings back. An engine that stops
+during a reload that already stopped or started a source also reports `partial`. A new broadcast
+whose identity couldn't be saved (`broadcast_persistence_failed`) is tried again by the next
+reload.
+
+Turning `broadcast.sources_allow_non_global` off in the same change as removing private
+sources works: the switch waits for the sources (it is listed with `blocked_by`) and applies
+right after the reload removes them. The switch waits only for declarations the engine knows
+are running. After a reload that reported `partial`, it can take effect before those
+declarations are removed. A connection to a private address then still ends at its next packet,
+but the source stays attached until a reload removes it. To confirm the removal, check the
+reload's result and `GET /broadcast/<name>/source`, not the switch.
+
+**Anyone who can reach the API can now start pull sources** that fetch any URL the address
+policy allows, and broadcast it under a name of their choice. Keep the API on a trusted network;
+see [Properties](Properties#changing-properties-over-http).
 
 ## SRT ingest
 
@@ -159,7 +223,7 @@ OUTPACE_SRT_PASSPHRASE_FILE="$HOME/.config/outpace/srt.key" \
 | Setting | Default | Notes |
 | --- | --- | --- |
 | `OUTPACE_SRT_BIND` | unset (off) | Numeric UDP address. Setting it in a non-SRT build fails startup. |
-| `OUTPACE_SRT_PASSPHRASE_FILE` | none (required) | Passphrase of 10–79 bytes, without NUL or line breaks (one trailing newline is fine). The file must be a regular file (not a symlink), owned by the daemon user, with no group or other access. It is read once, so restart to change the key. |
+| `OUTPACE_SRT_PASSPHRASE_FILE` | none (required) | Passphrase of 10–79 bytes, without NUL or line breaks (one trailing newline is fine). The file must be a regular file (not a symlink), owned by the daemon user, with no group or other access. It is read when the listener starts, so restart to change the key, or (edge) set `broadcast.ingest.srt.passphrase_file` to a file with another name and [reload](Properties#reloading). |
 | `OUTPACE_SRT_LATENCY_MS` | `120` | 20–2000. SRT receive latency, not an end-to-end guarantee. |
 | `OUTPACE_SRT_MAX_CONNECTIONS` | `4` | 1–16, counting connections that are still opening or closing. |
 
@@ -332,7 +396,14 @@ off by default.
   label (one starting with `_`, say) needs an explicit `key_label`. An empty label (`null` or
   `""`, or `--key-label ""`) gives the bare `key:<public key>`. Two broadcasts never share a
   label: a label is taken when its broadcast is created and freed when it is deleted. An explicit
-  `key_label` always wins over a default one, whichever broadcast came first. Creating a
+  `key_label` always wins over a default one, whichever broadcast came first. (edge) The
+  broadcast that held it by default keeps publishing until the new one's identity is saved, and
+  keeps the label if that fails. While that save runs, another broadcast created with the same
+  explicit label fails with `409 key_label_in_use`. Changing
+  a broadcast's profile with `PATCH /properties` doesn't change its label while it exists: it
+  goes on publishing the one it was created with. One created with an explicit `key_label` keeps
+  it even if its profile drops the label and another profile names it. Delete and recreate the
+  broadcast, or restart the daemon, to apply the new profile's label. Creating a
   broadcast whose label is taken fails with `409 key_label_in_use`; two configured profiles
   whose default labels clash (`Foo` and `foo`) stop startup. A saved broadcast whose label is
   taken still resumes, without a key name.
@@ -390,9 +461,13 @@ For the same daemon, use the broadcast's descriptor content id or swarm infohash
 `.ts` for MPEG-TS or `.m3u8` for HLS. With [AceStream HTTP compatibility](Engine-Camouflage)
 enabled, `/ace/getstream?content_id=<content_id>` and `/ace/getstream?infohash=<infohash>` work too.
 The daemon reads media from its own broadcast store as soon as the producer publishes it.
+If a producer finishes with a short final piece and another producer attaches, local viewers
+can still read that final piece in order while it remains in the store.
 Local playback works while announcements are still propagating and when inbound peer listening
 is disabled, including behind routers without NAT hairpin support. Deleting the broadcast ends
-its local playback sessions.
+its local playback sessions and (edge) disconnects the inbound peers it was serving, unless a
+running stream still uses the same store; a piece already being sent still finishes (see
+[Seeding and Peers](Seeding-and-Peers#what-the-limits-dont-do)).
 
 The descriptor-hash `acestream://` link that Outpace prints (labelled Outpace-only when a
 catalog link is printed too) uses the descriptor's own hash as its content id. Other Outpace
