@@ -122,8 +122,8 @@ With both on, only the shared conversion runs. VOD is never converted, whichever
 ### What conversion does
 
 - Selected AC-3, E-AC-3, MP2, MP3 or LATM-AAC audio becomes
-  **ADTS AAC-LC stereo, 48 kHz, 128 kbit/s**. E-AC-3 and LATM-AAC conversion is on
-  current `main` and the `edge` image, not yet in a numbered release.
+  **ADTS AAC-LC stereo, 48 kHz, 128 kbit/s**. E-AC-3 and LATM-AAC are converted
+  from v1.6.0.
 - AC-3 and E-AC-3 are recognised as DVB private PES (stream type `0x06` with the matching
   audio descriptor or registration) or ATSC stream types `0x81` and `0x87`, respectively.
   LATM-AAC is stream type `0x11`.
@@ -147,7 +147,7 @@ With both on, only the shared conversion runs. VOD is never converted, whichever
 ### What it requires
 
 - FFmpeg installed (see [Installation](Installation#ffmpeg)), and `OUTPACE_FFMPEG_PATH` if it
-  isn't on `PATH`. Outpace tests it at startup and refuses to start if the test fails. (edge)
+  isn't on `PATH`. Outpace tests it at startup and refuses to start if the test fails. (from v1.6.0)
   Turning conversion on over [`PATCH /properties`](Properties#what-takes-effect-at-once) runs
   the same test and refuses the change if it fails; streams started afterwards use it.
 - An unencrypted 188-byte MPEG-TS stream with:

@@ -4,7 +4,7 @@
 [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html). It is
 meant for dashboards and monitoring tools that would otherwise poll `/engine`, `/streams` and
 each stream's `/status` and `/peers`. The [Dashboard](Dashboard) holds one subscription per
-engine and passes it on to browsers. It's available in `edge`, not yet in a numbered release.
+engine and passes it on to browsers. It's available from v1.6.0.
 
 The feed needs no setting, never starts a stream, and costs nothing while nobody is subscribed:
 no snapshot is built and no event is prepared until the first subscriber connects.

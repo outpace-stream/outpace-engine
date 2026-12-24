@@ -109,7 +109,7 @@ The `reason` on the `[prebuffer]` line tells you why playback started:
 
 ## The same scene plays twice
 
-(edge) Some broadcasters, after their own source stalls, send the last seconds of the stream
+(from v1.6.0) Some broadcasters, after their own source stalls, send the last seconds of the stream
 again and then carry on. Outpace recognises the copy, leaves it out and logs:
 
 ```text
@@ -144,7 +144,7 @@ most players retry on their own.
 When the next piece needed for playback is still missing after half the request timeout
 (750 ms by default), Outpace can ask one other peer. The backup needs free request and
 command slots and must advertise that piece. Both peers can send blocks until the piece
-completes, so this can use extra bandwidth for that piece. (edge) If the piece is still
+completes, so this can use extra bandwidth for that piece. (from v1.6.0) If the piece is still
 missing one hedge delay later and the request has not timed out, Outpace can ask a second
 peer that does not hold the request yet, so up to three peers can be sending it. A solo signature refetch uses
 only its assigned peer.
@@ -182,7 +182,7 @@ Check the stream's `/status` while it stalls:
   A regular swap requires a fresher, unchoked candidate and another proven upstream
   that still covers the next piece. The lag threshold is five pieces. The decision uses
   the edge independent upstreams agree on, capped at the newest piece Outpace has received.
-  (edge) While another upstream that has delivered output and unchoked Outpace still
+  (from v1.6.0) While another upstream that has delivered output and unchoked Outpace still
   covers the next piece, an upstream that has neither unchoked Outpace nor delivered
   anything after 6 seconds is the first one considered for a swap. It can be replaced by
   an unchoked candidate that covers the next piece and reaches the admission floor, even
@@ -202,7 +202,7 @@ Check the stream's `/status` while it stalls:
   that wait, at most once every 10 seconds. If a slot opens, ordinary refill takes priority.
 - Outpace favors peers with shorter recent whole-piece delivery times for the next
   three pieces. A measured fast backup can be asked for the cursor piece as early as
-  250 ms with the default timeout. (edge) The threshold scales with the request timeout
+  250 ms with the default timeout. (from v1.6.0) The threshold scales with the request timeout
   instead of a fixed 200 ms, so a backup measured at up to a quarter of the timeout, or
   within twice the owner's delivery time, also counts as fast on slower links. Later pieces use available slots and window coverage.
 - `lag.head_pieces` climbing steadily: Outpace is falling further behind the live edge.
