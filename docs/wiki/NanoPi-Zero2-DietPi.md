@@ -71,6 +71,10 @@ OUTPACE_BIND=192.168.1.2:6878
 OUTPACE_PEER_LISTEN=0.0.0.0:8622
 ```
 
+The API has no password, and (from v1.6.0) anyone who can reach it can change every setting and
+run any program already on the board as Outpace's user. Firewall TCP 6878 to the devices that play
+through it; see [Exposing the API safely](Deployment#exposing-the-api-safely).
+
 Leave `OUTPACE_PEER_LISTEN` out to keep the default 8621. If you move it, any router port
 forward must use the same number; see [NAT and Port Mapping](NAT-and-Port-Mapping). On a small
 board, add the low-memory settings from

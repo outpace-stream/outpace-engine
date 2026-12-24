@@ -96,7 +96,9 @@ outpace serve
 
 - Data lives in `~/.local/share/outpace` inside Termux.
 - The API listens on `127.0.0.1:6878`, which players on the same device can reach. To reach it
-  from the LAN, set `OUTPACE_BIND=0.0.0.0:6878` on a trusted network only.
+  from the LAN, set `OUTPACE_BIND=0.0.0.0:6878` on a trusted network only: (from v1.6.0) anyone
+  who can reach it can change every setting and run programs as Termux's user. See
+  [Exposing the API safely](Deployment#exposing-the-api-safely).
 - Android may still stop background apps. Disable battery optimisation for Termux if streams
   stop when the screen is off.
 

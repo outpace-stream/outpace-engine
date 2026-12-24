@@ -92,7 +92,10 @@ logread -e outpace
 - Edit `/etc/config/outpace` to change settings, then run `/etc/init.d/outpace restart`. The
   named options cover the common settings. Anything else goes in `list env 'NAME=value'`.
 - The API listens on `127.0.0.1:6878`. To reach it from the LAN, set `option bind` to the
-  router's LAN address, for example `192.168.1.1:6878`. Never bind it on the WAN.
+  router's LAN address, for example `192.168.1.1:6878`. Never bind it on the WAN. The API has no
+  password, and (from v1.6.0) anyone who can reach it can change every setting and run any
+  program already on the router as the `outpace` user, so allow TCP 6878 only from devices you
+  trust. See [Exposing the API safely](Deployment#exposing-the-api-safely).
 - `/etc/outpace` holds the node identity and broadcast keys. It and the binary are kept across
   `sysupgrade`.
 - To take part as a full peer, open TCP 8621 on the WAN in the firewall, or turn on

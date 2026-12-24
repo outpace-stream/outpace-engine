@@ -76,6 +76,10 @@ Set at least:
 OUTPACE_BIND=192.168.1.20:6878      # reachable from the LAN
 ```
 
+The API has no password, and (from v1.6.0) anyone who can reach it can change every setting and
+run any program already on the server as Outpace's user. Firewall TCP 6878 to your own devices; see
+[Exposing the API safely](Deployment#exposing-the-api-safely).
+
 Leave the AceStream-compatible API at its default, which is on: the app uses it to show the
 engine version, and AceStream-API players need it.
 

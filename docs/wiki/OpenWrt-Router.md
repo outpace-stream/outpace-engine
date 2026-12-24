@@ -58,6 +58,13 @@ uci set outpace.main.enabled=1
 uci commit outpace
 ```
 
+> **Warning: this opens the API to every device on your LAN, and it has no password.** (from
+> v1.6.0) Anyone who can reach it can change every setting and run any program already on the
+> router as the `outpace` user. In the router's firewall, allow TCP 6878 only from the
+> televisions and other devices that play through Outpace. If you can't, bind to the LAN address
+> only when you trust every device on it, guests included. See
+> [Exposing the API safely](Deployment#exposing-the-api-safely).
+
 `/etc/config/outpace` then sets these engine variables:
 
 | Variable | Value | Why |
