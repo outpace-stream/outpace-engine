@@ -207,7 +207,7 @@ see [Properties](Properties#changing-properties-over-http).
 ## SRT ingest
 
 > **Only in special builds.** SRT isn't in any
-> release binary or published image. Build from a release tag such as `v1.5.1`,
+> release binary or published image. Build from a release tag such as `v1.6.0`,
 > on native Linux with `--features srt` and libsrt 1.5.7 or newer; see [Installation](Installation#building-with-srt-ingest).
 
 SRT gives you an **encrypted** input over UDP, useful for publishing from a remote encoder.

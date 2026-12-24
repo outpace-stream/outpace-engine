@@ -32,7 +32,7 @@ and the engine stays down until you run `/etc/init.d/outpace restart`. The steps
 cd /tmp
 wget -O outpace-src.tar.gz https://github.com/outpace-stream/outpace-engine/archive/refs/heads/main.tar.gz
 tar -xzf outpace-src.tar.gz
-sh outpace-engine-main/packaging/openwrt/install.sh 1.5.1
+sh outpace-engine-main/packaging/openwrt/install.sh 1.6.0
 ```
 
 The installer reads the architecture from `/etc/openwrt_release` (`aarch64_cortex-a53` on the
@@ -57,6 +57,13 @@ uci set outpace.main.bind='192.168.1.1:6878'
 uci set outpace.main.enabled=1
 uci commit outpace
 ```
+
+> **Warning: this opens the API to every device on your LAN, and it has no password.** (from
+> v1.6.0) Anyone who can reach it can change every setting and run any program already on the
+> router as the `outpace` user. In the router's firewall, allow TCP 6878 only from the
+> televisions and other devices that play through Outpace. If you can't, bind to the LAN address
+> only when you trust every device on it, guests included. See
+> [Exposing the API safely](Deployment#exposing-the-api-safely).
 
 `/etc/config/outpace` then sets these engine variables:
 
