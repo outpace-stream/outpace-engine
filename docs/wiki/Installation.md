@@ -329,14 +329,14 @@ What the image sets up:
 - The default command is `outpace serve`.
 - It binds HTTP to `0.0.0.0:6878` and RTMP to `0.0.0.0:1935` inside the container, so the
   listeners are reachable through published ports, and keeps its data in `/var/lib/outpace`.
-- (edge) Those three values come from an image defaults file,
+- (from v1.6.0) Those three values come from an image defaults file,
   `/usr/share/outpace/image-defaults.toml` (`OUTPACE_DEFAULTS_FILE`), not from environment
   variables, so `-e OUTPACE_BIND=...` and a [config file](Properties#the-config-file) can both
   override them. The image reads its config file from the data volume,
   `/var/lib/outpace/outpace.toml` (`OUTPACE_CONFIG`). Release images up to v1.5.1 set the three
   as `OUTPACE_*` variables instead.
 - It exposes `6878/tcp` (HTTP), `1935/tcp` (RTMP ingest) and `8621/tcp` (peers). The HTTP
-  API has no authentication, and (edge) it can change every setting
+  API has no authentication, and (from v1.6.0) it can change every setting
   ([Properties](Properties#changing-properties-over-http)): publish it as
   `127.0.0.1:6878:6878` unless every host that can reach the port is trusted.
 
@@ -357,7 +357,7 @@ The image doesn't include FFmpeg; see [FFmpeg](#ffmpeg) below.
 
 ### Configuring with a file
 
-(edge) Instead of passing every setting as a `-e` variable, write them to `outpace.toml` on the
+(from v1.6.0) Instead of passing every setting as a `-e` variable, write them to `outpace.toml` on the
 data volume and restart the engine. With the Debian image, copy a local `outpace.toml` in
 through the running container, so the engine's own user owns it:
 
@@ -387,7 +387,7 @@ with no shell, package manager or `curl`. It is about a fifth of the size of the
 - It runs as user and group `10001`, so a bind-mounted data directory must be writable by that
   ID.
 - Its built-in health check runs [`outpace healthcheck`](Command-Line#outpace-healthcheck),
-  because there is no `curl`. (edge) It probes the address the daemon listens on now, also after a
+  because there is no `curl`. (from v1.6.0) It probes the address the daemon listens on now, also after a
   [reload](Properties#reloading) moved it. In Compose,
   override the health check (see [Deployment](Deployment#docker-compose)).
 - You can't extend it with `apt`. To add FFmpeg, start from the Debian image.
@@ -491,7 +491,7 @@ on audio normalisation with `OUTPACE_HLS_AUDIO_NORMALIZE` or
 If you turn normalisation on:
 
 - Install an FFmpeg with MPEG-TS mux/demux, the native AAC encoder, MP2/MP3/AC3 decoders and pipe
-  support. On `edge` and builds from `main`, E-AC-3 and LATM-AAC sources also need the `eac3`
+  support. From v1.6.0, E-AC-3 and LATM-AAC sources also need the `eac3`
   and `aac_latm` decoders, respectively. Distribution packages normally include all of these.
 - Outpace checks the FFmpeg at startup and runs a short test conversion before it opens any
   listener. Startup fails if the check fails.

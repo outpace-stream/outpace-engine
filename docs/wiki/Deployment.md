@@ -11,7 +11,7 @@ The HTTP API has **no authentication**, and some of its routes change state:
 - creating and deleting broadcasts;
 - attaching pull sources;
 - starting and stopping support sources;
-- (edge) changing settings with `PATCH /properties`: anyone who can reach the API can, for
+- (from v1.6.0) changing settings with `PATCH /properties`: anyone who can reach the API can, for
   example, turn off the `Host` check, lift the session cap or switch routes on and off, and
   probe whether local files exist. With `POST /engine/reload` they can also move the API, RTMP,
   SRT or peer listener to other interfaces and turn on port mapping or the resolver relay. Other changes
@@ -89,7 +89,7 @@ services:
       test: ["CMD", "/usr/local/bin/outpace", "healthcheck"]
 ```
 
-(edge) Use the same override if you change `http.bind` and [reload](Properties#reloading) the
+(from v1.6.0) Use the same override if you change `http.bind` and [reload](Properties#reloading) the
 running container: `outpace healthcheck` follows the new address, while the `curl` check keeps
 asking port 6878. Docker's published ports don't follow either, so inside a container it is
 usually better to leave the listen addresses alone and change the port mappings. To apply an
@@ -100,7 +100,7 @@ edited config file without recreating the container, run
 
 `compose.yml` only forwards a fixed list of variables into the container (listed in
 [Configuration](Configuration#docker-compose-variables)). Anything else in `.env` is silently
-ignored. (edge) The simplest place for other settings is a
+ignored. (from v1.6.0) The simplest place for other settings is a
 [config file](Properties#the-config-file) on the data volume, `/var/lib/outpace/outpace.toml`,
 which the image reads by default; see
 [Configuring with a file](Installation#configuring-with-a-file).
@@ -253,11 +253,11 @@ sc.exe start outpace
     or missing config file, an unsafe data directory). The service writes to
     `%ProgramData%\outpace` only when that directory passes the private-directory check
     below, so for a failure there, look only in the event log.
-- (edge) The service reads its [config file](Properties#the-config-file) from
+- (from v1.6.0) The service reads its [config file](Properties#the-config-file) from
   `%ProgramData%\outpace\outpace.toml` unless `OUTPACE_CONFIG` names another. A data
   directory set there, or with `OUTPACE_DATA_DIR`, replaces `%ProgramData%\outpace`. The
   `outpace service` commands don't take `--config`, `--no-config` or `--set`.
-- (edge) The service runs with its own privileges, so it only reads settings files that ordinary
+- (from v1.6.0) The service runs with its own privileges, so it only reads settings files that ordinary
   users can't change, and otherwise refuses to start:
   - Before it reads `%ProgramData%\outpace\outpace.toml`, `%ProgramData%\outpace` must pass the
     same private-directory check as the data directory, even when `OUTPACE_DATA_DIR` points
@@ -277,7 +277,7 @@ sc.exe start outpace
     falling back to defaults. Keep it in a folder ordinary users can't write to, rename or
     replace (not one made directly under `C:\`, which lets every signed-in user modify its
     contents), so they can't move it away to stop the service.
-  - (edge) [`POST /properties/save`](Properties#saving-to-the-config-file) replaces the config
+  - (from v1.6.0) [`POST /properties/save`](Properties#saving-to-the-config-file) replaces the config
     file by writing a new file next to it and renaming it, so the service account needs modify
     rights on the file's folder. `%ProgramData%\outpace` grants them; for a file
     `OUTPACE_CONFIG` names in a folder only administrators can write to, every save answers
@@ -287,13 +287,13 @@ sc.exe start outpace
     file has its own protected access list, so grant the service `DELETE` on the config file
     rather than widening its rights over the other files in the folder. The saved file gets the data
     directory's private access list, so the next start accepts it.
-  - (edge) The service opens these files without letting anyone else write them, and
+  - (from v1.6.0) The service opens these files without letting anyone else write them, and
     Windows lets any account that can read a file hold it open the same way. So an ordinary
     user with read access to a named config file can keep the service from starting while they
     hold it open. Remove their read access if that matters.
 - Settings also come from the service's `Environment` registry value: one `NAME=value` per
   entry, separated by `\0`, and these win over the config file. Restart the service after
-  changing either (edge: for the config file, `POST /engine/reload` with `reread_file` can be
+  changing either (from v1.6.0, for the config file, `POST /engine/reload` with `reread_file` can be
   [enough](Properties#reloading)):
 
 ```powershell

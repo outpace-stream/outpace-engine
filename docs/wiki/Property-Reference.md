@@ -1,6 +1,6 @@
 # Property Reference
 
-(edge) Every [property](Properties) the daemon reads, in registry order. The table is the output
+(from v1.6.0) Every [property](Properties) the daemon reads, in registry order. The table is the output
 of `outpace config schema --format markdown`, generated from the same registry the daemon uses,
 and a test fails whenever the two differ. For what each setting does and when to change it, see
 [Configuration](Configuration) (by topic) or [Environment Variables](Environment-Variables)

@@ -28,7 +28,7 @@ for scope, upgrades and validation limits.
 - **Curated notes:** for releases that have them, in
   [`docs/releases/`](https://github.com/outpace-stream/outpace-engine/tree/main/docs/releases)
   (including `1.0.0.md`, `1.0.1.md`, `1.0.2.md`, `1.0.3.md`, `1.1.0.md`, `1.2.0.md`, `1.2.1.md`,
-  `1.3.0.md`, `1.4.0.md`, `1.5.0.md` and `1.5.1.md`).
+  `1.3.0.md`, `1.4.0.md`, `1.5.0.md`, `1.5.1.md` and `1.6.0.md`).
 - **Milestones:** <https://github.com/outpace-stream/outpace-engine/milestones> track what each
   version covers.
 
@@ -63,6 +63,40 @@ build.
 | `X.Y.Z-minimal`, `minimal` | Like `X.Y.Z` and `latest` | amd64, arm64, arm/v7 | Smaller `scratch` image. |
 | `edge` | With every merge to `main` | amd64 | Testing unreleased features. |
 | `sha-<commit>` | No | amd64 | Pinning one specific `main` build. |
+
+## v1.6.0 changes
+
+A minor release. Read the [upgrade and rollback notes](https://github.com/outpace-stream/outpace-engine/blob/main/docs/releases/1.6.0.md#upgrade-and-rollback)
+first if the HTTP API is reachable beyond loopback, or if you run Outpace from your own service
+script:
+
+- **Anyone who can reach the HTTP API can change settings**, and save them for the next start. The
+  API has no authentication, so keep it on loopback or behind an authenticating proxy. See
+  [Security notes](Configuration#security-notes) (#774, #775).
+- Every setting is a [property](Properties) that can also come from a TOML config file or
+  `--set`; `outpace config` shows and checks them. Many can be changed while the engine runs, and
+  listeners and declared sources apply with a [reload](Properties#reloading) (#758, #817, #818,
+  #819, #829, #839). An `outpace.toml` that can't be read or is invalid stops startup.
+- New read-only routes: [`GET /engine`](Support-Sources-and-Operations#engine-summary), the
+  [event feed](Event-Feed), a stream's [peers](Playing-Streams#connected-peers), pieces and log,
+  and the [broadcast list](Broadcasting#listing-broadcasts) with its peers and traffic (#711, #713,
+  #715, #719, #720, #724, #743, #748).
+- Live playback is steadier on slow and high-latency links: a piece that is still arriving isn't
+  requested again, peers that never deliver or stop answering are replaced, and backup requests
+  adapt to each peer (#822, #837, #847, #850, #852, #869).
+- [Scenes a broadcaster sends twice](Troubleshooting#the-same-scene-plays-twice) are left out.
+  On by default; `OUTPACE_SKIP_REPEATS=0` turns it off (#827, #854).
+- Native HLS plays AAC-only streams, raw MPEG-TS starts on MPEG-2 and audio-only streams, and
+  [audio conversion](HLS-Output#what-conversion-does) handles E-AC-3 and LATM-AAC (#801, #807, #809).
+- The daemon plays [its own broadcasts](Broadcasting#watching-a-broadcast) from its store, and RTMP
+  broadcasts can be joined over HLS at any time (#740, #804).
+- VOD serves several readers of one file at once, with memory limited by bytes (#805, #865).
+- `POST /streams/ace/<id>` [starts a stream without a viewer](Playing-Streams#starting-a-stream-without-a-viewer)
+  (#716), and `OUTPACE_MEDIA_CORS_ORIGINS` lets listed web origins
+  [read media](Configuration#media-cors-for-direct-video) (#723).
+- Private and reserved addresses handed out by public peers, trackers and DHT nodes are ignored. A
+  private tracker on a `100.64.x.x` address now needs `OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1`
+  (#849, #872).
 
 ## v1.5.1 fixes
 

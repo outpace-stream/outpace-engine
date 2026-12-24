@@ -1189,18 +1189,23 @@ impl PoolActor<'_> {
         }
         match msg {
             PeerMessage::Unchoke => {
-                self.continuity.set_peer_unchoked(peer_id, true);
-                crate::alog!(
-                    "[ace] {addr}: UNCHOKE -> scheduling from piece {} toward head {}",
-                    self.continuity.reasm.next_needed(),
-                    self.continuity.request_head(),
-                    addr = self.seed.peer_policy.log_endpoint(addr)
-                );
-                let newly_lost =
-                    advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece)
-                        .await;
-                record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
-                made_activity = true;
+                // Repeating it changes nothing: the requests went out when it first came.
+                if self.continuity.set_peer_unchoked(peer_id, true) {
+                    crate::alog!(
+                        "[ace] {addr}: UNCHOKE -> scheduling from piece {} toward head {}",
+                        self.continuity.reasm.next_needed(),
+                        self.continuity.request_head(),
+                        addr = self.seed.peer_policy.log_endpoint(addr)
+                    );
+                    let newly_lost = advance_pool_requests(
+                        &mut self.peers,
+                        self.continuity,
+                        self.chunks_per_piece,
+                    )
+                    .await;
+                    record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
+                    made_activity = true;
+                }
             }
             PeerMessage::Choke => {
                 // Queued requests are dropped. Free pieces this peer alone held so
@@ -1436,6 +1441,9 @@ impl PoolActor<'_> {
                 // Only an offset the piece did not hold before is progress: a repeat adds no
                 // bytes, and the chunk-count bookkeeping below is cleared as it fills.
                 if outcome.fresh {
+                    // Such bytes show that the peer serves us, even if a choke or a timeout
+                    // has taken the request back since.
+                    self.continuity.active_peers.note_answered(peer_id);
                     // Late or unsolicited bytes may still help assembly, but only
                     // a holder can demonstrate progress on an outstanding request.
                     if self.continuity.active_peers.has_in_flight(peer_id, piece) {

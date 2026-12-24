@@ -139,14 +139,14 @@ Things to know:
   before changing a source's URL or timings. API attachments are forgotten on restart. Startup
   declarations come back on restart even if you detached them, so remove them from the
   environment to stop them for good.
-- **Sources follow the address policy in force.** (edge) Turning
+- **Sources follow the address policy in force.** (from v1.6.0) Turning
   `broadcast.sources_allow_non_global` off ends, at its next packet, a connection to an address it
   no longer allows, and the reconnect is `blocked` (`address_blocked`). Connections to public
   addresses carry on.
 
 #### Changing declared sources
 
-(edge) `broadcast.sources` (`OUTPACE_BROADCAST_SOURCES`) is a [property](Properties) that applies
+(from v1.6.0) `broadcast.sources` (`OUTPACE_BROADCAST_SOURCES`) is a [property](Properties) that applies
 with a [reload](Properties#reloading), without a restart. Change it with `PATCH /properties`, then
 `POST /engine/reload`. After editing the config file, reload with `{"reread_file": true}` or
 `SIGHUP` instead: a reload without a body doesn't read the file again.
@@ -223,7 +223,7 @@ OUTPACE_SRT_PASSPHRASE_FILE="$HOME/.config/outpace/srt.key" \
 | Setting | Default | Notes |
 | --- | --- | --- |
 | `OUTPACE_SRT_BIND` | unset (off) | Numeric UDP address. Setting it in a non-SRT build fails startup. |
-| `OUTPACE_SRT_PASSPHRASE_FILE` | none (required) | Passphrase of 10–79 bytes, without NUL or line breaks (one trailing newline is fine). The file must be a regular file (not a symlink), owned by the daemon user, with no group or other access. It is read when the listener starts, so restart to change the key, or (edge) set `broadcast.ingest.srt.passphrase_file` to a file with another name and [reload](Properties#reloading). |
+| `OUTPACE_SRT_PASSPHRASE_FILE` | none (required) | Passphrase of 10–79 bytes, without NUL or line breaks (one trailing newline is fine). The file must be a regular file (not a symlink), owned by the daemon user, with no group or other access. It is read when the listener starts, so restart to change the key, or (from v1.6.0) set `broadcast.ingest.srt.passphrase_file` to a file with another name and [reload](Properties#reloading). |
 | `OUTPACE_SRT_LATENCY_MS` | `120` | 20–2000. SRT receive latency, not an end-to-end guarantee. |
 | `OUTPACE_SRT_MAX_CONNECTIONS` | `4` | 1–16, counting connections that are still opening or closing. |
 
@@ -297,7 +297,8 @@ never a problem; with tiny budgets, startup fails with `broadcast_store_too_smal
 
 `OUTPACE_TRACKERS` (comma-separated tracker URLs) replaces the default tracker for **new**
 broadcasts. Outpace announces itself only to `udp://` trackers. To announce to a tracker on a
-private address, also set `OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1`.
+private address (a Tailscale `100.64.x.x` one counts as private), also set
+`OUTPACE_TRACKER_ALLOW_NON_GLOBAL=1`.
 
 The same variable also matters on the **receiving** side. When another Outpace daemon or
 `outpace play` looks up a broadcast's content id through the peer-metadata fallback, it asks
@@ -396,7 +397,7 @@ off by default.
   label (one starting with `_`, say) needs an explicit `key_label`. An empty label (`null` or
   `""`, or `--key-label ""`) gives the bare `key:<public key>`. Two broadcasts never share a
   label: a label is taken when its broadcast is created and freed when it is deleted. An explicit
-  `key_label` always wins over a default one, whichever broadcast came first. (edge) The
+  `key_label` always wins over a default one, whichever broadcast came first. (from v1.6.0) The
   broadcast that held it by default keeps publishing until the new one's identity is saved, and
   keeps the label if that fails. While that save runs, another broadcast created with the same
   explicit label fails with `409 key_label_in_use`. Changing
@@ -465,7 +466,7 @@ If a producer finishes with a short final piece and another producer attaches, l
 can still read that final piece in order while it remains in the store.
 Local playback works while announcements are still propagating and when inbound peer listening
 is disabled, including behind routers without NAT hairpin support. Deleting the broadcast ends
-its local playback sessions and (edge) disconnects the inbound peers it was serving, unless a
+its local playback sessions and (from v1.6.0) disconnects the inbound peers it was serving, unless a
 running stream still uses the same store; a piece already being sent still finishes (see
 [Seeding and Peers](Seeding-and-Peers#what-the-limits-dont-do)).
 
@@ -484,9 +485,9 @@ receiver has nothing to serve under that key.
 
 | Request | Effect |
 | --- | --- |
-| `GET /broadcasts` | Lists every broadcast, ordered by name, as `{"broadcasts":[...]}`. See [Listing broadcasts](#listing-broadcasts). |
+| `GET /broadcasts` | (from v1.6.0) Lists every broadcast, ordered by name, as `{"broadcasts":[...]}`. See [Listing broadcasts](#listing-broadcasts). |
 | `GET /broadcast/<name>` | The transport descriptor, or `404` before the identity exists. |
-| `GET /broadcast/<name>/peers` | The inbound peers connected to this daemon for the broadcast. See [Broadcast peers](#broadcast-peers). |
+| `GET /broadcast/<name>/peers` | (from v1.6.0) The inbound peers connected to this daemon for the broadcast. See [Broadcast peers](#broadcast-peers). |
 | `DELETE /broadcast/<name>` | Stops all producers and announcements, and **permanently deletes the identity**, including its saved catalog choice and id. Returns `204` when finished. |
 | `POST /broadcast/<name>/register` | Saves the broadcast's [catalog registration](#registering-with-the-acestream-catalog) choice, and starts registering it if the broadcast is announcing (otherwise once it starts announcing). `200` with `catalog_content_id` when known, `202` otherwise. Publishes the descriptor and can't be undone. A browser request whose `Origin` differs from the `Host` it was sent to gets `403 cross_origin`, so a web page can't trigger it; curl and other clients that send no `Origin` are unaffected. |
 | `DELETE /broadcast/<name>/source` | Stops only the pull source. The identity stays. |

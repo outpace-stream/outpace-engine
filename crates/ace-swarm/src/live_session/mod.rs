@@ -202,7 +202,7 @@ pub(crate) mod inbound;
 mod reconnect;
 mod solo;
 use reconnect::{referral_allowed, CandidateKind, SessionCandidates};
-mod warm_peers;
+pub(crate) mod warm_peers;
 pub use warm_peers::WarmPeerCache;
 pub(super) struct ConnectedUpstream {
     pub(super) session: PeerSession<TcpStream>,
@@ -844,6 +844,9 @@ pub(super) struct Continuity {
     pub(super) refresh_backoff: pool::actor::refresh::RefreshBackoff,
     next_log: u64,
     authenticated_logged: bool,
+    resync_log: continuity::LogLimit,
+    resume_log: continuity::LogLimit,
+    repeat_log: continuity::LogLimit,
 }
 
 pub(super) struct OutputCredit {

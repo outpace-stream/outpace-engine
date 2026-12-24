@@ -23,7 +23,7 @@ Every command except `outpace service` also takes the
 
 ## Property source options
 
-(edge) These choose where [properties](Properties) come from. They are accepted before or after
+(from v1.6.0) These choose where [properties](Properties) come from. They are accepted before or after
 any command, so `outpace --config f.toml serve` and `outpace serve --config f.toml` are the
 same. `outpace service` rejects them with an error: the Service Control Manager starts the
 service without arguments, so set `OUTPACE_CONFIG` in its `Environment` registry value instead
@@ -203,7 +203,7 @@ outpace healthcheck --addr 127.0.0.1:7000 --timeout 5
 
 | Option | Meaning |
 | --- | --- |
-| `--addr IP:PORT` | The HTTP API to probe. (edge) Defaults to the address the daemon recorded in `http-addr` in its [data directory](Configuration), which follows a [reload](Properties#reloading) that moved it. Without that file, and before edge, it defaults to `http.bind` as the daemon would read it: from the image defaults file, the config file, `OUTPACE_BIND` and `--set`, in that order of precedence. A wildcard bind (`0.0.0.0` or `[::]`) is probed on loopback. |
+| `--addr IP:PORT` | The HTTP API to probe. (from v1.6.0) Defaults to the address the daemon recorded in `http-addr` in its [data directory](Configuration), which follows a [reload](Properties#reloading) that moved it. Without that file, and before v1.6.0, it defaults to `http.bind` as the daemon would read it: from the image defaults file, the config file, `OUTPACE_BIND` and `--set`, in that order of precedence. A wildcard bind (`0.0.0.0` or `[::]`) is probed on loopback. |
 | `--timeout SECONDS` | How long to wait for the connection and the response. Default `3`. |
 
 Run it with the daemon's `OUTPACE_DATA_DIR` or config file, so it finds that data directory. If
@@ -214,7 +214,7 @@ config file that can't be read or parsed makes it fail, as it makes the daemon f
 
 ## `outpace config`
 
-(edge) Inspects the engine's [properties](Properties). These commands start nothing and use no
+(from v1.6.0) Inspects the engine's [properties](Properties). These commands start nothing and use no
 network.
 
 ```bash
