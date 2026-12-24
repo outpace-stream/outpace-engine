@@ -118,8 +118,8 @@ A status response looks like this:
 | `client_list` | One `{"address", "since", "output"}` entry per client, oldest first, at most 64. See [Who is watching](#who-is-watching). |
 | `peers` | Connected upstream peers. |
 | `bitrate` | Measured incoming media rate in bits per second, over about five seconds. |
-| `download_bps`, `upload_bps` | Measured download and upload rates of the stream in bits per second, over the same five seconds. `download_bps` equals `bitrate`; `upload_bps` is what Outpace serves back to other peers. `0` in the short record replies. Available in `edge`. |
-| `outputs` | How the stream is being watched right now, from `ts` (a direct MPEG-TS player), `hls` (native HLS fetched in the last 30 seconds, or a compatibility HLS lease on the live edge), `timeshift` (a compatibility HLS lease [replaying history](Timeshift)) and `cast` (a [cast](Casting) renderer). Empty when nothing is attached, for example a stream [started without a viewer](#starting-a-stream-without-a-viewer). VOD and HLS-as-TS playback are not live sessions and never appear. Available in `edge`. |
+| `download_bps`, `upload_bps` | Measured download and upload rates of the stream in bits per second, over the same five seconds. `download_bps` equals `bitrate`; `upload_bps` is what Outpace serves back to other peers. `0` in the short record replies. Available from v1.6.0. |
+| `outputs` | How the stream is being watched right now, from `ts` (a direct MPEG-TS player), `hls` (native HLS fetched in the last 30 seconds, or a compatibility HLS lease on the live edge), `timeshift` (a compatibility HLS lease [replaying history](Timeshift)) and `cast` (a [cast](Casting) renderer). Empty when nothing is attached, for example a stream [started without a viewer](#starting-a-stream-without-a-viewer). VOD and HLS-as-TS playback are not live sessions and never appear. Available from v1.6.0. |
 | `buffer_ms` | Media queued on the **server**. It isn't the player's buffer and can correctly be near zero. |
 | `uploaded`, `peers_served` | What you have uploaded to other peers. |
 | `recovery` | Counters for reconnects, pool rebuilds, skipped gaps and rejected pieces. Rising numbers mean a struggling swarm. |
@@ -212,7 +212,7 @@ next to the `clients` count:
 - `since` is when that viewer started, in Unix seconds.
 - `output` is how that viewer watches: `ts`, `hls`, `timeshift` or `cast`, as in `outputs`
   above. A short-lived `hls` entry also appears while a native HLS stream starts. RTMP, SRT and
-  broadcasts are not viewers of a stream and never appear here. Available in `edge`.
+  broadcasts are not viewers of a stream and never appear here. Available from v1.6.0.
 - A direct MPEG-TS player is one entry for as long as it stays connected. An
   `/ace/manifest.m3u8` HLS viewer is one entry for its playback lease, recorded from the
   request that opened it, and leaves when the lease is stopped, expires or
@@ -226,7 +226,7 @@ trusted network, as [Deployment](Deployment) recommends.
 ### Connected peers
 
 `GET /streams/<network>/<id>/peers` lists the swarm peers a running live stream is connected
-to, one row per peer. It's available in `edge`, not yet in a numbered release. It's a separate
+to, one row per peer. It's available from v1.6.0. It's a separate
 route so that pollers of `/status` don't pay for it.
 Like `/status`, it never starts a stream: it returns `404` when the stream isn't running and
 has no recent start attempt, and an empty `peers` list while the stream is still starting.
@@ -266,7 +266,7 @@ The list covers the peers the stream downloads from. Peers that only download fr
 through the seeding listener are not listed; `peers_served` on `/status` counts reciprocal
 serving only, as before.
 
-(edge) Outpace only dials a `pex` or `source_announce` address from a peer at a public
+(from v1.6.0) Outpace only dials a `pex` or `source_announce` address from a peer at a public
 address when that address is public too. A public peer can't point Outpace at loopback,
 private, link-local, CGNAT or other special-purpose addresses. A peer on loopback or your
 LAN can still refer other local addresses, so local and LAN setups keep working.
@@ -277,8 +277,8 @@ trusted interface (the default is loopback) if that matters to you.
 ### Piece window
 
 `GET /streams/<network>/<id>/pieces` shows which pieces near the live edge a running live
-stream holds, has requested, or still misses, as one character per piece. It's available in
-`edge`, not yet in a numbered release. Like `/peers`, it's a separate route, it never starts a
+stream holds, has requested, or still misses, as one character per piece. It's available from
+v1.6.0. Like `/peers`, it's a separate route, it never starts a
 stream, it returns `404` when the stream isn't running and has no recent start attempt, and it
 returns `"window": null` while the stream is still starting. It contains no peer addresses.
 
@@ -321,7 +321,7 @@ that has no piece window at all returns `"window": null` at once.
 
 `GET /streams/<network>/<id>/log` lists a stream's recent events: when it started and stopped
 (and why), phase changes, stalls and recoveries, upstream reconnects, and peers joining and
-dropping. It's available in `edge`, not yet in a numbered release. Like `/peers`, it's a
+dropping. It's available from v1.6.0. Like `/peers`, it's a
 separate route, it never starts a stream, and it returns `404` when the stream isn't running and
 has no recent start attempt. Entries are listed oldest first. Pass `?since=<seq>` with the
 `last_seq` of your previous read to get only newer entries.
@@ -377,7 +377,7 @@ stream runs and costs a few counter reads per stream per second.
 
 ### Starting a stream without a viewer
 
-To start a stream before anyone plays it, for example to warm it up before you cast it or hand
+(from v1.6.0) To start a stream before anyone plays it, for example to warm it up before you cast it or hand
 its URL to a player, send a `POST` to its playback URL:
 
 ```bash
@@ -591,7 +591,7 @@ outpace play key:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde
 
 ## AceStream-compatible API
 
-It is on by default. Turn it off with `OUTPACE_ACE_COMPAT=0` and restart (from edge,
+It is on by default. Turn it off with `OUTPACE_ACE_COMPAT=0` and restart (from v1.6.0,
 `PATCH /properties` with `compat.enabled` switches it without a restart; see
 [Properties](Properties#changing-properties-over-http)). With it off, `/ace/getstream`,
 `/ace/manifest.m3u8`, `/server/api` and `/webui/api/service` return `404`, so no session can start. A session

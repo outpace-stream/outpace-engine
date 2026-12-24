@@ -29,7 +29,7 @@ Each entry is a URL followed by optional space-separated options:
 
 | Option | Meaning |
 | --- | --- |
-| `token-file=PATH` | Send the token in this file (trailing newline ignored) as `Authorization: Bearer …`. Works with Docker and systemd secrets. (edge) It must be a regular file (a symlink to one is fine) of at most 514 bytes; a pipe such as `<(…)` is refused. |
+| `token-file=PATH` | Send the token in this file (trailing newline ignored) as `Authorization: Bearer …`. Works with Docker and systemd secrets. (from v1.6.0) It must be a regular file (a symlink to one is fine) of at most 514 bytes; a pipe such as `<(…)` is refused. |
 | `token-env=NAME` | Send the token in the environment variable `NAME`. Use one of `token-file` and `token-env`. |
 | `trust=acestream` | The default. Trust this resolver to say which stream a content id is. |
 | `trust=none` | Use it only for answers that check themselves (infohashes), or that carry an attestation by a key in `OUTPACE_RESOLVER_ATTESTERS`. For relays you don't fully trust. Without `OUTPACE_RESOLVER_ATTESTERS`, it is never asked for content ids, since none of its answers could be used. |
@@ -54,7 +54,7 @@ Each entry is a URL followed by optional space-separated options:
 - A malformed entry, an unreadable token file or more than four resolvers stops the daemon at
   startup with a message naming the entry's position. Resolvers can't be used in
   [private peer mode](Private-Peer-Mode).
-- (edge) `discovery.resolvers` and `discovery.resolver_attesters` can be changed while the
+- (from v1.6.0) `discovery.resolvers` and `discovery.resolver_attesters` can be changed while the
   daemon runs with `PATCH /properties` ([Properties](Properties#what-takes-effect-at-once)).
   The next lookup uses the new resolvers, which start with empty caches and down-memory; a
   lookup already running finishes with the old ones. The highest [key-name](#key-names)

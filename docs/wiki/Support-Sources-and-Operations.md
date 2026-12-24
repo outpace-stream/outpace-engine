@@ -35,7 +35,7 @@ The value is a JSON object mapping a name of your choice to a live selector: a c
 
 ### Changing the declarations
 
-(edge) `support.sources` (`OUTPACE_SUPPORT_SOURCES`) is a [property](Properties) that applies with
+(from v1.6.0) `support.sources` (`OUTPACE_SUPPORT_SOURCES`) is a [property](Properties) that applies with
 a [reload](Properties#reloading), without a restart. Change it with `PATCH /properties`, then
 `POST /engine/reload`. After editing the config file, reload with `{"reread_file": true}` or
 `SIGHUP` instead: a reload without a body doesn't read the file again.
@@ -88,7 +88,7 @@ curl -X POST http://127.0.0.1:6878/support/relay1/start
 
 - POST bodies must be empty.
 - A `202` means the command was accepted. Poll `GET /support` to see it take effect.
-- Unknown names return `404`. These routes can't create declarations; (edge) change
+- Unknown names return `404`. These routes can't create declarations; (from v1.6.0) change
   `support.sources` and [reload](#changing-the-declarations) instead.
 - A browser request whose `Origin` differs from the `Host` it was sent to gets
   `403 cross_origin`, so a web page can't start or stop a source; curl and other clients that
@@ -113,19 +113,19 @@ None of these start a stream. Use them for monitoring, never a playback URL.
 | Endpoint | Shows | Avail. |
 | --- | --- | --- |
 | `GET /healthz` | `ok` while the HTTP server runs. Liveness only: it doesn't prove peers or media. | all |
-| `GET /engine` | Version, build, uptime, memory, session occupancy, enabled features, a read-only config summary, live network state (inbound listener, port mapping, DHT) and traffic totals by kind as JSON. See [Engine summary](#engine-summary). Not in 1.5.1 and earlier. | all |
+| `GET /engine` | Version, build, uptime, memory, session occupancy, enabled features, a read-only config summary, live network state (inbound listener, port mapping, DHT) and traffic totals by kind as JSON. See [Engine summary](#engine-summary). | 1.6.0 |
 | `GET /networks` | Provider networks, normally `{"networks":["ace"]}`. | all |
-| `GET /properties` | Every [property](Properties#reading-properties-over-http): its value and where it comes from, optionally with metadata and every layer. Secrets show only whether they are set. Also `GET /properties/<path>` and `GET /properties/defaults`. `PATCH /properties` [changes them](Properties#changing-properties-over-http). | edge |
+| `GET /properties` | Every [property](Properties#reading-properties-over-http): its value and where it comes from, optionally with metadata and every layer. Secrets show only whether they are set. Also `GET /properties/<path>` and `GET /properties/defaults`. `PATCH /properties` [changes them](Properties#changing-properties-over-http). | 1.6.0 |
 | `GET /streams` | Active streams with their viewer count and metadata. | all |
 | `GET /streams/ace/<id>/status` | One stream: start `phase` and `error`, peers, bitrate, server buffer, upload, recovery counters, session occupancy, where the descriptor came from (`resolution`, see [Playing Streams](Playing-Streams)), and `network_path` (`direct` or `proxy`, see [Outbound Proxy](Outbound-Proxy#checking-which-path-is-in-use)). While starting, or shortly after a failed start, only `phase`, `error`, `clients`, `client_list`, `peers` and `network_path`. `404` when neither running nor recently started. | all |
-| `GET /events` | Live event feed (Server-Sent Events): engine totals and the stream list every second, status and peers of streams you name, and events such as stream started, stopped, stalled and peer joined. See [Event Feed](Event-Feed). | edge |
-| `GET /streams/ace/<id>/peers` | One stream's connected swarm peers: address, direction, discovery source, choke and interest flags, client, rates and totals (see [Playing Streams](Playing-Streams#connected-peers)). Exposes peer addresses to anyone who can reach the API. | edge |
-| `GET /streams/ace/<id>/pieces` | One stream's piece window near the live edge: which pieces are held, requested or missing, as one character per piece, with counts (see [Playing Streams](Playing-Streams#piece-window)). No addresses. | edge |
+| `GET /events` | Live event feed (Server-Sent Events): engine totals and the stream list every second, status and peers of streams you name, and events such as stream started, stopped, stalled and peer joined. See [Event Feed](Event-Feed). | 1.6.0 |
+| `GET /streams/ace/<id>/peers` | One stream's connected swarm peers: address, direction, discovery source, choke and interest flags, client, rates and totals (see [Playing Streams](Playing-Streams#connected-peers)). Exposes peer addresses to anyone who can reach the API. | 1.6.0 |
+| `GET /streams/ace/<id>/pieces` | One stream's piece window near the live edge: which pieces are held, requested or missing, as one character per piece, with counts (see [Playing Streams](Playing-Streams#piece-window)). No addresses. | 1.6.0 |
 | `GET /origin-hls/status` | Managed-relay state: `{"enabled":...,"active_sessions":...}`. | all |
 | `GET /support` | Support-source states. | all |
 | `GET /network-policy` | Public or private peer mode and allowlist size. The `proxy` object (from 1.2.0) shows the [outbound proxy](Outbound-Proxy) mode and current path. | all |
 | `GET /debug/memstats` | The memory `allocator` the build links and its counters: live heap and resident bytes on jemalloc builds (the 64-bit Linux, FreeBSD and macOS release binaries), none on mimalloc or the system allocator. See [Installation](Installation#memory-allocator). | all |
-| `GET /metrics` | Prometheus text metrics. Only when `OUTPACE_METRICS=1` (or, from edge, `diagnostics.metrics.enabled` set with `PATCH /properties`), otherwise `404`. | all |
+| `GET /metrics` | Prometheus text metrics. Only when `OUTPACE_METRICS=1` (or, from v1.6.0, `diagnostics.metrics.enabled` set with `PATCH /properties`), otherwise `404`. | all |
 | `GET /server/api?method=get_status` | `dl` or `idle`, plus `active_sessions`, `occupied_sessions` and `max_sessions`. Needs compat on. | all |
 | `GET /server/api?method=get_version` | Outpace version. Needs compat on. | all |
 
@@ -224,7 +224,7 @@ The counters above are examples; the config values are the defaults.
 | `network.port_mapping` | `{"enabled": false, "state": "disabled"}` unless UPnP or NAT-PMP mapping runs. Otherwise the configured `backend`, the `state`, the `protocol` in use, `external_ip`, `external_port`, `lease_seconds`, `last_refresh_unix`, `expires_unix` and `last_error`. See [NAT and Port Mapping](NAT-and-Port-Mapping#checking-the-mapping-from-the-api). |
 | `traffic` | Media moved since the engine started, split by kind (see [Traffic totals](#traffic-totals)). |
 | `network.dht` | Mainline DHT activity: `enabled`, `disabled_reason` (`private` or `proxy`), `cached_nodes`, `bootstrap`, `lookups_started`, `lookups_in_flight` and the Unix times of the last answer (`last_response_unix`) and of the last answer that carried peers or a key-name record (`last_success_unix`), `null` until one arrives. See [NAT and Port Mapping](NAT-and-Port-Mapping#dht-state). |
-| `properties` | (edge) The properties `revision` and the `pending` lists of [properties](Properties#reading-properties-over-http) waiting for a [reload](Properties#reloading) or a restart. `{"revision": 0, "pending": {"reload": [], "restart": []}}` at startup; every change raises the revision. |
+| `properties` | (from v1.6.0) The properties `revision` and the `pending` lists of [properties](Properties#reading-properties-over-http) waiting for a [reload](Properties#reloading) or a restart. `{"revision": 0, "pending": {"reload": [], "restart": []}}` at startup; every change raises the revision. |
 
 In `network.inbound`, `observed_total` counts every address report the monitor has received.
 `observed_agreeing` counts the reports still retained for `observed_ip`. If the monitor drops an
@@ -245,7 +245,7 @@ affect `reachable`, which reports whether a peer has connected inbound.
 
 - `downloaded` and `uploaded` are cumulative bytes since the engine started. They never go
   backwards: when a stream stops or a broadcast is deleted, what it moved stays in its kind's
-  total. (edge) That includes a piece that was still being sent to an inbound peer when the
+  total. (from v1.6.0) That includes a piece that was still being sent to an inbound peer when the
   stream stopped or the broadcast was deleted; those peers are disconnected then, unless a
   running stream still uses the same store (see
   [Seeding and Peers](Seeding-and-Peers#what-the-limits-dont-do)). They count live streams and

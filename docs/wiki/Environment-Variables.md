@@ -4,22 +4,22 @@ Every `OUTPACE_*` variable the daemon reads, A to Z. Each name links to its topi
 [Configuration](Configuration) page, which explains accepted values, validation and when to
 change it. See [Command Line](Command-Line) for commands and flags.
 
-(edge) Each variable sets one [property](Properties), named in the **Property** column, which
+(from v1.6.0) Each variable sets one [property](Properties), named in the **Property** column, which
 the [config file](Properties#the-config-file) and `--set` can set too. A variable outranks the
 config file and the image defaults file, and `--set` outranks the variable; see
 [where a value comes from](Properties#where-a-value-comes-from). `OUTPACE_CONFIG` and
 `OUTPACE_DEFAULTS_FILE` set no property: they choose those files. The
 [Property Reference](Property-Reference) lists every property with its type and default.
 
-Restart the daemon after any change to a variable. (edge) The same settings can also be changed
+Restart the daemon after any change to a variable. (from v1.6.0) The same settings can also be changed
 over HTTP while the daemon runs; some apply at once, the listener settings with a
 [reload](Properties#reloading) and the rest at the next start. See
 [Properties](Properties#changing-properties-over-http) and the
 [Property Reference](Property-Reference). Booleans accept exactly `1`, `true`, `0` or `false`.
 Variables marked "exact `1`" turn on only for the string `1`. **Avail.** says where a variable
 is available: **all** means every release (v1.0.0 and later); **1.1.0**, **1.2.0**, **1.3.0**,
-**1.4.0** and **1.5.0** mean that release and later (also in `edge` and builds from `main`); **edge** means
-current `main` and the `edge` image, not yet in a numbered release;
+**1.4.0**, **1.5.0** and **1.6.0** mean that release and later (also in `edge` and builds from
+`main`); **edge** means current `main` and the `edge` image, not yet in a numbered release;
 **srt build** requires the optional `srt` feature.
 See [Releases and Versions](Releases-and-Versions) for publication status.
 
@@ -51,15 +51,15 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_BEP9_CONTENT_ID_FALLBACK`](Configuration#discovery-trackers-and-resolution) | `discovery.bep9_content_id_fallback` | `false` | all | Resolve content ids from peer metadata when the catalog fails. |
 | [`OUTPACE_BIND`](Configuration#network-and-listeners) | `http.bind` | `127.0.0.1:6878` | all | HTTP API address. The container image's defaults file sets `0.0.0.0:6878`. [Casting](Casting) needs a LAN address. Anyone who can reach it sees viewers' IP addresses in `/streams` and swarm peer addresses in `/streams/<network>/<id>/peers`. |
 | [`OUTPACE_BROADCAST_OPTIONS`](Configuration#broadcasting-and-ingest) | `broadcast.options` | `{}` | all | Per-broadcast metadata profiles (JSON), plus the catalog `register` opt-in from v1.5.0. |
-| [`OUTPACE_BROADCAST_CATALOG_REGISTER`](Configuration#broadcasting-and-ingest) | `broadcast.catalog_register` | `false` | 1.3.0 | Register every public broadcast with the AceStream catalog. Without it, single broadcasts can still opt in (`outpace broadcast --register`, edge). |
+| [`OUTPACE_BROADCAST_CATALOG_REGISTER`](Configuration#broadcasting-and-ingest) | `broadcast.catalog_register` | `false` | 1.3.0 | Register every public broadcast with the AceStream catalog. Without it, single broadcasts can still opt in (`outpace broadcast --register`, from v1.5.0). |
 | [`OUTPACE_BROADCAST_KEY_NAMES`](Configuration#broadcasting-and-ingest) | `broadcast.key_names` | `false` | 1.5.0 | Give every broadcast a self-certifying [key name](Broadcasting#key-names) published in the DHT. Without it, single broadcasts can opt in (`--key-name`, a profile's `key_name`). |
-| [`OUTPACE_BROADCAST_SOURCES`](Configuration#broadcasting-and-ingest) | `broadcast.sources` | `{}` | all | HTTP(S) MPEG-TS pull sources started at boot (JSON); (edge) a change applies with a reload. Treat as a secret. |
+| [`OUTPACE_BROADCAST_SOURCES`](Configuration#broadcasting-and-ingest) | `broadcast.sources` | `{}` | all | HTTP(S) MPEG-TS pull sources started at boot (JSON); (from v1.6.0) a change applies with a reload. Treat as a secret. |
 | [`OUTPACE_CACHE_DIR`](Configuration#storage-and-cache) | `store.cache.dir` | `<data dir>/cache` | all | Disk-cache root. Wiped at startup. |
 | [`OUTPACE_CACHE_TYPE`](Configuration#storage-and-cache) | `store.cache.type` | `memory` | all | Where seeding pieces are kept: `memory` or `disk`. |
 | [`OUTPACE_CATALOG_HOSTS`](Configuration#catalog-hosts) | `discovery.catalog_hosts` | built-in hosts | 1.5.0 | Catalog endpoints for content-id and infohash lookups, tried in order and replacing the built-in list: comma-separated `host[:port]`, port `8081` by default, at most 8. |
-| [`OUTPACE_CONFIG`](Properties#which-file) | none: selects the source | platform default | edge | The engine [config file](Properties#the-config-file). `--config` overrides it and `--no-config` ignores it. The container image sets `/var/lib/outpace/outpace.toml`. A missing file sets nothing, except under the [Windows service](Deployment#windows-service), which refuses to start without a file it names. |
+| [`OUTPACE_CONFIG`](Properties#which-file) | none: selects the source | platform default | 1.6.0 | The engine [config file](Properties#the-config-file). `--config` overrides it and `--no-config` ignores it. The container image sets `/var/lib/outpace/outpace.toml`. A missing file sets nothing, except under the [Windows service](Deployment#windows-service), which refuses to start without a file it names. |
 | [`OUTPACE_DATA_DIR`](Configuration#storage-and-cache) | `engine.data_dir` | platform data dir + `outpace` | all | Identity and broadcast state. The container image's defaults file sets `/var/lib/outpace`. |
-| [`OUTPACE_DEFAULTS_FILE`](Properties#where-a-value-comes-from) | none: selects the source | unset | edge | A distribution's [image defaults file](Properties#where-a-value-comes-from), below the config file and the environment. The container image sets `/usr/share/outpace/image-defaults.toml`. The file must exist. |
+| [`OUTPACE_DEFAULTS_FILE`](Properties#where-a-value-comes-from) | none: selects the source | unset | 1.6.0 | A distribution's [image defaults file](Properties#where-a-value-comes-from), below the config file and the environment. The container image sets `/usr/share/outpace/image-defaults.toml`. The file must exist. |
 | [`OUTPACE_DESCRIPTOR_FALLBACK_ENTRIES`](Configuration#last-known-good-descriptors) | `discovery.descriptor_fallback_entries` | `64` | 1.4.0 | Content ids whose last catalog descriptor is kept to play while the catalog is unreachable. `0` turns it off. |
 | [`OUTPACE_ENABLE_CAST`](Configuration#casting) | `cast.enabled` | `false` | 1.2.0 | Add the `/cast/*` routes for DLNA/UPnP renderers. Needs a LAN `OUTPACE_BIND`. |
 | [`OUTPACE_ENABLE_INBOUND`](Configuration#seeding-and-inbound-peers) | `peer.inbound.enabled` | `true` | all | Accept inbound peers and announce to trackers and the DHT. |
@@ -71,8 +71,8 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_HISTORY_SECONDS`](Configuration#timeshift) | `stream.hls.history.max_seconds` | `0` (off) | all | How far back viewers can rewind, up to 3600 seconds. |
 | [`OUTPACE_HISTORY_TOTAL_BYTES`](Configuration#timeshift) | `stream.hls.history.total_bytes` | 256 MiB | all | Timeshift memory shared by all sources. |
 | [`OUTPACE_HLS_AS_TS`](Configuration#managed-hls-origins) | `stream.origin_hls.as_ts` | `false` | 1.5.0 | Serve HLS-origin descriptors from `/ace/getstream` as MPEG-TS. |
-| [`OUTPACE_ACE_TS_STARTUP_TIMEOUT_MS`](Configuration#acestream-compatibility-api) | `compat.ts_startup_timeout_ms` | `0` | next | Wait for initial media on direct Ace live TS GET requests. |
-| [`OUTPACE_HLS_AUDIO_NORMALIZE`](Configuration#audio-normalisation) | `stream.audio.hls_normalize` | `false` | all | Convert AC-3 or MPEG audio to ADTS AAC for live HLS only. E-AC-3 and LATM-AAC conversion is edge-only until a numbered release. |
+| [`OUTPACE_ACE_TS_STARTUP_TIMEOUT_MS`](Configuration#acestream-compatibility-api) | `compat.ts_startup_timeout_ms` | `0` | 1.6.0 | Wait for initial media on direct Ace live TS GET requests. |
+| [`OUTPACE_HLS_AUDIO_NORMALIZE`](Configuration#audio-normalisation) | `stream.audio.hls_normalize` | `false` | all | Convert AC-3 or MPEG audio to ADTS AAC for live HLS only. E-AC-3 and LATM-AAC are converted from v1.6.0. |
 | [`OUTPACE_HLS_SEGMENT_DURATION_MS`](Configuration#hls) | `stream.hls.segment_duration_ms` | `5000` | all | Target HLS segment length. |
 | [`OUTPACE_HLS_SEGMENT_PACKETS`](Configuration#hls) | `stream.hls.segment_packets` | `65536` | all | Size ceiling per segment, in 188-byte packets. |
 | [`OUTPACE_HLS_STARTUP_SEGMENTS`](Configuration#hls) | `stream.hls.startup_segments` | `6` | all | Segments ready before the first playlist is returned. |
@@ -81,7 +81,7 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_HOST_CHECK`](Configuration#allowed-host-names) | `http.host_check` | `default` | 1.5.0 | `strict`: stop trusting single-label and `.local`/`.lan`/`.internal`/`.home.arpa`/`.localdomain` names without an `OUTPACE_ALLOWED_HOSTS` entry. |
 | [`OUTPACE_LIVE_AUDIO_NORMALIZE`](Configuration#audio-normalisation) | `stream.audio.live_normalize` | `false` | all | Convert audio once per source, for TS and HLS. |
 | [`OUTPACE_MANAGED_HLS`](Configuration#managed-hls-origins) | `stream.origin_hls.managed` | `false` | all | Relay HLS-origin descriptors locally instead of redirecting players. |
-| [`OUTPACE_MEDIA_CORS_ORIGINS`](Configuration#media-cors-for-direct-video) | `http.media_cors_origins` | unset | edge | Exact browser origins (`scheme://host[:port]`, comma-separated) allowed to read live HLS, TS, VOD and managed-HLS media cross-origin, for the [dashboard's](Dashboard#direct-video) direct video. JSON, control and `/ace/*` routes never get CORS. |
+| [`OUTPACE_MEDIA_CORS_ORIGINS`](Configuration#media-cors-for-direct-video) | `http.media_cors_origins` | unset | 1.6.0 | Exact browser origins (`scheme://host[:port]`, comma-separated) allowed to read live HLS, TS, VOD and managed-HLS media cross-origin, for the [dashboard's](Dashboard#direct-video) direct video. JSON, control and `/ace/*` routes never get CORS. |
 | [`OUTPACE_MAX_ACTIVE_UPSTREAMS`](Configuration#live-recovery-advanced) | `stream.recovery.max_active_upstreams` | `4` | all | Peers one stream downloads from at once. |
 | [`OUTPACE_MAX_INBOUND`](Configuration#seeding-and-inbound-peers) | `peer.inbound.max_connections` | `64` | all | Total inbound peer connections. |
 | [`OUTPACE_MAX_INBOUND_PER_STREAM`](Configuration#seeding-and-inbound-peers) | `peer.inbound.max_per_stream` | `16` | all | Inbound connections per stream. `0` means no per-stream cap. |
@@ -111,20 +111,20 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_RESOLVER_CACHE_ENTRIES`](Configuration#resolver-relay) | `relay.cache_entries` | `1024` | 1.5.0 | Relay mode: answers and published key names kept in the relay's cache (also bounded to 16 MiB), `0`–`16384`, `0` = no cache and no publishing. |
 | [`OUTPACE_RESOLVER_RATE`](Configuration#resolver-relay) | `relay.rate_per_minute` | `120` | 1.5.0 | Relay mode: names per minute per token, `32`–`100000`. Each name in a batch counts; a published key name counts as 4. |
 | [`OUTPACE_RESOLVER_TOKENS`](Configuration#resolver-relay) | `relay.tokens` | unset | 1.5.0 | Relay mode: accepted bearer tokens, comma-separated. Treat as a secret. |
-| [`OUTPACE_RESOLVER_TOKENS_FILE`](Configuration#resolver-relay) | `relay.tokens_file` | unset | 1.5.0 | Relay mode: file of accepted bearer tokens, one per line (`#` comments and blank lines skipped). (edge) Both relay files must be regular files of at most 1 MiB. |
+| [`OUTPACE_RESOLVER_TOKENS_FILE`](Configuration#resolver-relay) | `relay.tokens_file` | unset | 1.5.0 | Relay mode: file of accepted bearer tokens, one per line (`#` comments and blank lines skipped). (from v1.6.0) Both relay files must be regular files of at most 1 MiB. |
 | [`OUTPACE_RTMP_BIND`](Configuration#network-and-listeners) | `broadcast.ingest.rtmp.bind` | `127.0.0.1:1935` | all | RTMP ingest address. The container image's defaults file sets `0.0.0.0:1935`. |
 | [`OUTPACE_SEED_DEBUG`](Configuration#diagnostics) | `diagnostics.seed_debug` | unset | all | Log every inbound seeding message. Very verbose. |
 | [`OUTPACE_SEED_RETENTION_SECS`](Configuration#storage-and-cache) | `store.seed.retention_secs` | `45` | all | Seconds of recent pieces kept per live stream. |
 | [`OUTPACE_SEED_STORE_BYTES`](Configuration#storage-and-cache) | `store.seed.max_bytes` | 128 MiB | all | Ceiling on retained pieces per stream. |
 | [`OUTPACE_SEED_TTL_SECS`](Configuration#seeding-and-inbound-peers) | `store.seed.ttl_secs` | `300` | all | Safety net that frees seeding data nothing owns. |
 | [`OUTPACE_SESSION_BUFFER`](Configuration#playback-and-startup-buffering) | `stream.session_buffer` | `256` | all | Per-viewer fan-out queue depth. |
-| [`OUTPACE_SKIP_REPEATS`](Configuration#playback-and-startup-buffering) | `stream.skip_repeats` | `true` | edge | Leave out live video that the broadcaster sends twice. |
+| [`OUTPACE_SKIP_REPEATS`](Configuration#playback-and-startup-buffering) | `stream.skip_repeats` | `true` | 1.6.0 | Leave out live video that the broadcaster sends twice. |
 | [`OUTPACE_SRT_BIND`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.bind` | unset (off) | srt build | SRT ingest address (UDP). |
 | [`OUTPACE_SRT_LATENCY_MS`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.latency_ms` | `120` | srt build | SRT receiver latency, 20–2000 ms. |
 | [`OUTPACE_SRT_MAX_CONNECTIONS`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.max_connections` | `4` | srt build | Simultaneous SRT connections, 1–16. |
 | [`OUTPACE_SRT_PASSPHRASE_FILE`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.passphrase_file` | unset | srt build | SRT passphrase file. Required with `OUTPACE_SRT_BIND`. |
 | [`OUTPACE_STALE_UPSTREAM_TIMEOUT_MS`](Configuration#live-recovery-advanced) | `stream.recovery.stale_upstream_timeout_ms` | `12000` | all | After first output, rebuild the peer pool after this long without progress. Output and new chunks from peers working on their assigned pieces count as progress. Before first output, a new chunk does not extend the first-output deadline. |
-| [`OUTPACE_SUPPORT_SOURCES`](Configuration#support-sources) | `support.sources` | unset (off) | all | Streams kept running and seeding with no viewer (JSON); (edge) a change applies with a reload. |
+| [`OUTPACE_SUPPORT_SOURCES`](Configuration#support-sources) | `support.sources` | unset (off) | all | Streams kept running and seeding with no viewer (JSON); (from v1.6.0) a change applies with a reload. |
 | [`OUTPACE_TRACKER_ALLOW_NON_GLOBAL`](Configuration#discovery-trackers-and-resolution) | `discovery.tracker_allow_non_global` | off | all | Exact `1`: allow announcing to trackers on private addresses. |
 | [`OUTPACE_TRACKERS`](Configuration#broadcasting-and-ingest) | `discovery.trackers` | built-in public tracker | all | Trackers written into new broadcasts. From v1.5.0, also extra trackers for content-id lookups through the peer-metadata fallback. |
 | [`OUTPACE_VOD_DISK_RESERVE_BYTES`](Configuration#vod-free-space-check) | `store.vod_disk_reserve_bytes` | 256 MiB | 1.2.0 | Free space a disk-cached VOD download must leave. For multi-file VOD, v1.5.0 and later apply the check to the selected file's covering pieces. |

@@ -189,7 +189,7 @@ Live, the container runs at about 7% of a core for bouncecast and 10% for ffmpeg
   local store when you open its descriptor content id or its infohash. A different catalog id
   still resolves through the catalog. Use a second daemon or another machine to test delivery
   to remote peers.
-- **No HLS for late viewers (fixed after v1.5.1).** With the RTMP feed, the website dashboard
+- **No HLS for late viewers (fixed in v1.6.0).** With the RTMP feed, the website dashboard
   and any other HLS player stayed on "Waiting for the first HLS segment", while VLC, mpv and the
   Android app played normally. Outpace's RTMP-to-MPEG-TS conversion sent the program tables
   (PAT/PMT) only once, when the feed connected, and never sent a clock reference (PCR). A
