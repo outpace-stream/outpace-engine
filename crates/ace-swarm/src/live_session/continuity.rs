@@ -237,6 +237,9 @@ impl Continuity {
                 refresh_backoff: Default::default(),
                 next_log: 1 << 20,
                 authenticated_logged: false,
+                resync_log: LogLimit::default(),
+                resume_log: LogLimit::default(),
+                repeat_log: LogLimit::default(),
             },
             start,
         )
@@ -846,13 +849,15 @@ impl Continuity {
         if let Some(reason) = output.resumed {
             self.interrupted_gate = None;
             if let Some(recovery) = self.transport_recovery.take() {
-                crate::alog!(
-                    "[mpegts] transport recovery resumed: reason={reason:?} discarded_bytes={} withheld_bytes={} duration_ms={} loss_events={}",
-                    recovery.discarded_bytes,
-                    recovery.withheld_bytes,
-                    recovery.started.elapsed().as_millis(),
-                    recovery.loss_events
-                );
+                if let Some(suppressed) = self.resume_log.admit(Instant::now()) {
+                    crate::alog!(
+                        "[mpegts] transport recovery resumed: reason={reason:?} discarded_bytes={} withheld_bytes={} duration_ms={} loss_events={} suppressed={suppressed}",
+                        recovery.discarded_bytes,
+                        recovery.withheld_bytes,
+                        recovery.started.elapsed().as_millis(),
+                        recovery.loss_events
+                    );
+                }
             }
         }
         if !output.bytes.is_empty() {
@@ -900,11 +905,13 @@ impl Continuity {
                 self.repeat_credit.add_spans(report.bytes.len(), spans);
                 let output = repeats.push(report, Instant::now());
                 for repeat in &output.skipped {
-                    crate::alog!(
-                        "[ace] left out a repeat by the emitter: back_ms={} frames={}",
-                        repeat.duration.as_millis(),
-                        repeat.frames
-                    );
+                    if let Some(suppressed) = self.repeat_log.admit(Instant::now()) {
+                        crate::alog!(
+                            "[ace] left out a repeat by the emitter: back_ms={} frames={} suppressed={suppressed}",
+                            repeat.duration.as_millis(),
+                            repeat.frames
+                        );
+                    }
                 }
                 let spans = self.repeat_credit.settle(&output.selected, output.consumed);
                 let gate = output.rejoined.and_then(|_| self.interrupted_gate.take());
@@ -935,12 +942,14 @@ impl Continuity {
                 // Media goes on elsewhere after a repeat; no bytes were lost.
                 continue;
             }
-            crate::alog!(
-                "[mpegts] transport resync discarded boundary bytes: discarded_bytes={} batch_aligned_offset={} stream_output_offset={}",
-                boundary.discarded_bytes,
-                boundary.output_offset,
-                emitted
-            );
+            if let Some(suppressed) = self.resync_log.admit(Instant::now()) {
+                crate::alog!(
+                    "[mpegts] transport resync discarded boundary bytes: discarded_bytes={} batch_aligned_offset={} stream_output_offset={} suppressed={suppressed}",
+                    boundary.discarded_bytes,
+                    boundary.output_offset,
+                    emitted
+                );
+            }
             let recovery = self
                 .transport_recovery
                 .get_or_insert_with(|| TransportRecovery {
@@ -982,8 +991,8 @@ impl Continuity {
         self.active_peers.insert(id, addr, window);
     }
 
-    pub(super) fn set_peer_unchoked(&mut self, id: u64, unchoked: bool) {
-        self.active_peers.set_unchoked(id, unchoked);
+    pub(super) fn set_peer_unchoked(&mut self, id: u64, unchoked: bool) -> bool {
+        self.active_peers.set_unchoked(id, unchoked)
     }
 
     /// `peer_id` sent Choke and will drop the requests it has not answered (#764).
@@ -1108,6 +1117,50 @@ fn slice_credit(
 /// no horizon at all (#606).
 pub(super) fn within_received(head: u64, received_edge: u64, horizon: u64) -> u64 {
     head.min(received_edge.saturating_add(horizon))
+}
+
+const RECOVERY_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Writes at most one line per [`RECOVERY_LOG_INTERVAL`] about one kind of event. A line
+/// describes its own event only, and says how many before it were left out: figures added up
+/// across events would be reported with whichever one comes next, perhaps hours later.
+#[derive(Default)]
+pub(super) struct LogLimit {
+    last: Option<Instant>,
+    suppressed: u64,
+}
+impl LogLimit {
+    /// How many events were left out since the last line, if this one gets a line.
+    fn admit(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < RECOVERY_LOG_INTERVAL)
+        {
+            self.suppressed += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
+
+#[cfg(test)]
+mod log_limit_tests {
+    use super::*;
+
+    #[test]
+    fn one_line_per_interval_says_how_many_were_left_out() {
+        let mut limit = LogLimit::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(limit.admit(at(0)), Some(0));
+        for ms in 1..=5 {
+            assert_eq!(limit.admit(at(ms)), None);
+        }
+        assert_eq!(limit.admit(at(999)), None);
+        assert_eq!(limit.admit(at(1_000)), Some(6));
+        assert_eq!(limit.admit(at(60_000)), Some(0), "reported once");
+    }
 }
 
 #[cfg(test)]
