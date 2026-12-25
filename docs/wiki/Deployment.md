@@ -13,10 +13,11 @@ The HTTP API has **no authentication**, and some of its routes change state:
 - starting and stopping support sources;
 - (from v1.6.0) changing settings with `PATCH /properties`: anyone who can reach the API can, for
   example, turn off the `Host` check, lift the session cap or switch routes on and off, and
-  probe whether local files exist. With `POST /engine/reload` they can also move the API, RTMP,
-  SRT or peer listener to other interfaces and turn on port mapping or the resolver relay. Other changes
-  are stored but not applied until they are saved to the config file with `POST /properties/save` and the engine restarts, which can then
-  run a local binary of the caller's choosing. See the warning on
+  probe whether local files exist. **They can also run any program already on the machine, at
+  once, as the engine's user**, by naming it as the FFmpeg that converts audio. With
+  `POST /engine/reload` they can move the API, RTMP, SRT or peer listener to other interfaces and
+  turn on port mapping or the resolver relay. Other changes, such as where the engine writes,
+  apply after `POST /properties/save` and a restart. See the warning on
   [Properties](Properties#changing-properties-over-http).
 
 So:
@@ -56,7 +57,7 @@ The repository ships a production
 
 ```bash
 cp .env.example .env
-# set OUTPACE_IMAGE=ghcr.io/outpace-stream/outpace-engine:1.5.1 (pin a release)
+# set OUTPACE_IMAGE=ghcr.io/outpace-stream/outpace-engine:1.6.0 (pin a release)
 docker compose config        # check the result
 docker compose up -d --wait
 curl --fail http://127.0.0.1:6878/healthz
