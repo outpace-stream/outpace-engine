@@ -1274,9 +1274,7 @@ pub async fn build_runtime(
 
     // Engine-wide traffic totals (#745) count inbound uploads from the seed registry and fold in
     // each broadcast as it is removed.
-    manager
-        .engine_traffic()
-        .attach(seed_registry.clone(), Some(&broadcasts.registry));
+    manager.engine_traffic().attach(&broadcasts.registry);
     broadcasts
         .registry
         .set_traffic(manager.engine_traffic().clone());

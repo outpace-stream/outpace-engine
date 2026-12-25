@@ -1037,7 +1037,7 @@ async fn traffic745_counts_broadcasts_and_keeps_them_after_delete() {
     let st = broadcast_state();
     let bs = st.broadcasts.clone().unwrap();
     let traffic = Arc::new(crate::traffic::EngineTraffic::default());
-    traffic.attach(bs.seed_registry.clone(), Some(&bs.registry));
+    traffic.attach(&bs.registry);
     bs.registry.set_traffic(traffic.clone());
     let no_sessions = std::iter::empty::<&crate::session::StreamSession>;
     let b = bs.mint("traffic745").await.unwrap();

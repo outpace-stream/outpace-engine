@@ -1,6 +1,9 @@
 //! Inbound seeding: a registry of infohashes we serve, and a `PeerListener` that accepts
 //! connections, verifies the requested infohash against the registry, and hands the socket to
 //! `SeederSession::serve`.
+mod slot;
+pub use slot::ServeSlot;
+
 use crate::reachability::ReachabilityMonitor;
 use crate::seed::SeederSession;
 use crate::seed::ServeCoordinator;
@@ -269,8 +272,9 @@ struct SeedEntry {
     /// Millis-since-epoch timestamp of the last activity (creation or `get`), used by the
     /// idle-TTL reaper to decide whether a `Leech` entry has been abandoned.
     last_active: u64,
-    /// Lazily-created multi-peer serve coordinator (S2). Shares the entry's lifetime.
-    coordinator: Option<Arc<ServeCoordinator>>,
+    /// Lazily-created multi-peer serve coordinator (S2) and its counted uploads. Lives as long
+    /// as the entry; its leases share it.
+    slot: ServeSlot,
     /// None marks an inconsistent association, rejected until this entry is removed.
     canonical: Option<[u8; 20]>,
     /// Keep the broadcast group on both entries, including aliases removed before admission.
@@ -455,6 +459,7 @@ impl SeedRegistry {
         let lease = SeedLease {
             registry: Arc::downgrade(&self.stores),
             keys: vec![(infohash, entry.generation)],
+            slots: vec![entry.slot.clone()],
         };
         (store, lease)
     }
@@ -496,32 +501,35 @@ impl SeedRegistry {
         let candidate = existing.unwrap_or_else(|| self.build_store(infohash, make));
         // Publish the store and cursor together so inbound admission sees both.
         let mut map = self.stores.lock().unwrap();
-        let (store, ih_generation) = {
+        let (store, ih_generation, ih_slot) = {
             let entry = map
                 .entry(infohash)
                 .or_insert_with(|| SeedEntry::new(infohash));
             entry.associate_broadcast(infohash, content_id);
             entry.producers += 1;
             entry.kind = OwnerKind::Broadcast;
+            entry.slot.own_as_broadcast();
             entry.last_active = now_millis();
             entry.broadcast_start = Some(start_piece);
             let store = entry.store.get_or_insert_with(|| candidate.clone()).clone();
-            (store, entry.generation)
+            (store, entry.generation, entry.slot.clone())
         };
-        let cid_generation = {
+        let (cid_generation, cid_slot) = {
             let meta_entry = map
                 .entry(content_id)
                 .or_insert_with(|| SeedEntry::new(infohash));
             meta_entry.associate_broadcast(infohash, content_id);
             meta_entry.producers += 1;
             meta_entry.kind = OwnerKind::Broadcast;
+            meta_entry.slot.own_as_broadcast();
             meta_entry.metadata = Some(Arc::new(metadata));
-            meta_entry.generation
+            (meta_entry.generation, meta_entry.slot.clone())
         };
         self.retain_live_aliases(&mut map, infohash);
         let lease = SeedLease {
             registry: Arc::downgrade(&self.stores),
             keys: vec![(infohash, ih_generation), (content_id, cid_generation)],
+            slots: vec![ih_slot, cid_slot],
         };
         drop(map);
         if creating {
@@ -672,8 +680,8 @@ impl SeedRegistry {
         let next = count.checked_add(1)?;
         let entry = map.get_mut(key)?;
         let coordinator = entry
-            .coordinator
-            .get_or_insert_with(|| {
+            .slot
+            .coordinator_or_init(|| {
                 self.track(ServeCoordinator::with_max_unchoked(
                     admission.limits.max_unchoked.clone(),
                 ))
@@ -721,8 +729,8 @@ impl SeedRegistry {
         let entry = map.get_mut(infohash)?;
         Some(
             entry
-                .coordinator
-                .get_or_insert_with(|| self.track(ServeCoordinator::new(max_unchoked)))
+                .slot
+                .coordinator_or_init(|| self.track(ServeCoordinator::new(max_unchoked)))
                 .clone(),
         )
     }
@@ -733,7 +741,11 @@ impl SeedRegistry {
         let map = self.stores.lock().unwrap();
         let mut out: Vec<Arc<ServeCoordinator>> = Vec::new();
         for key in keys {
-            if let Some(coordinator) = map.get(key).and_then(|entry| entry.coordinator.clone()) {
+            if let Some(coordinator) = map
+                .get(key)
+                .and_then(|entry| entry.slot.coordinator())
+                .cloned()
+            {
                 if !out.iter().any(|known| Arc::ptr_eq(known, &coordinator)) {
                     out.push(coordinator);
                 }
@@ -759,34 +771,6 @@ impl SeedRegistry {
             .iter()
             .map(|coordinator| coordinator.uploaded_total())
             .fold(0, u64::saturating_add)
-    }
-
-    /// The serve coordinator of each of `keys`, in order, for entries a live session leases
-    /// (not a broadcast's), taking the registry lock once. `None` where the key is not served,
-    /// is a broadcast's, or has no coordinator yet (no inbound peer arrived). The engine's
-    /// traffic totals (#745) read these to count inbound uploads once per coordinator, however
-    /// many sessions share it.
-    pub fn leech_coordinators(&self, keys: &[[u8; 20]]) -> Vec<Option<Arc<ServeCoordinator>>> {
-        let map = self.stores.lock().unwrap();
-        keys.iter()
-            .map(|key| {
-                map.get(key)
-                    .filter(|entry| entry.kind == OwnerKind::Leech)
-                    .and_then(|entry| entry.coordinator.clone())
-            })
-            .collect()
-    }
-
-    /// Whether a broadcast owns the store `coordinator` serves. A broadcast can take over a
-    /// leech's store, coordinator included; its uploads are then the broadcast's.
-    pub fn broadcast_owns(&self, coordinator: &Arc<ServeCoordinator>) -> bool {
-        self.stores.lock().unwrap().values().any(|entry| {
-            entry.kind == OwnerKind::Broadcast
-                && entry
-                    .coordinator
-                    .as_ref()
-                    .is_some_and(|owned| Arc::ptr_eq(owned, coordinator))
-        })
     }
 
     /// How many inbound peers are served under any of `keys`.
@@ -863,6 +847,15 @@ impl SeedRegistry {
 pub struct SeedLease {
     registry: std::sync::Weak<StdMutex<HashMap<[u8; 20], SeedEntry>>>,
     keys: Vec<([u8; 20], u64)>,
+    slots: Vec<ServeSlot>,
+}
+
+impl SeedLease {
+    /// The serve slot of each leased entry: a stream's store, or a broadcast's infohash and
+    /// content id. They stay usable after the lease drops.
+    pub fn slots(&self) -> &[ServeSlot] {
+        &self.slots
+    }
 }
 
 impl Drop for SeedLease {
@@ -891,9 +884,7 @@ impl Drop for SeedLease {
         };
         // The last lease on these keys dropped: stop serving their connections (#759).
         for entry in &removed {
-            if let Some(coordinator) = &entry.coordinator {
-                coordinator.close();
-            }
+            entry.slot.close();
         }
         drop(removed);
     }
@@ -1400,27 +1391,72 @@ mod tests {
     }
 
     #[test]
-    fn leech_coordinators_skip_broadcasts_and_unserved_keys() {
+    fn a_slot_taken_before_the_coordinator_exists_finds_it_and_never_a_successors() {
         let reg = SeedRegistry::new();
-        let leech = [1u8; 20];
-        let bcast_ih = [2u8; 20];
-        let bcast_cid = [3u8; 20];
-        let _leech_lease = reg.lease_store(leech, || PieceStore::new(4, 4, 1024)).1;
-        let _bcast_lease = reg
-            .lease_broadcast(bcast_ih, bcast_cid, vec![9], || PieceStore::new(4, 4, 1024))
+        let key = [1u8; 20];
+        let lease = reg.lease_store(key, || PieceStore::new(4, 4, 1024)).1;
+        let slot = lease.slots()[0].clone();
+        assert_eq!(slot.take_leech_uploads(), 0);
+        // The first inbound peer arrives after the slot was taken.
+        let coordinator = reg.coordinator_for(&key, 4).unwrap();
+        let (peer, _choke) = coordinator.join();
+        let sent = coordinator.track(peer, [192, 0, 2, 1]);
+        sent.fetch_add(100, Ordering::Relaxed);
+        drop(lease);
+        assert!(!slot.is_finished(), "its peer has not left");
+        // The key is served again: a new entry, so a new slot.
+        let again = reg.lease_store(key, || PieceStore::new(4, 4, 1024)).1;
+        assert!(!again.slots()[0].same(&slot));
+        let successor = reg.coordinator_for(&key, 4).unwrap();
+        let (other, _choke) = successor.join();
+        successor
+            .track(other, [192, 0, 2, 2])
+            .fetch_add(7, Ordering::Relaxed);
+        coordinator.leave(peer);
+        assert!(slot.is_finished());
+        assert_eq!(slot.take_leech_uploads(), 100);
+        assert_eq!(slot.take_leech_uploads(), 0, "each byte is taken once");
+        assert_eq!(again.slots()[0].take_leech_uploads(), 7);
+    }
+
+    #[test]
+    fn a_slot_without_a_coordinator_finishes_with_its_last_lease() {
+        let reg = SeedRegistry::new();
+        let first = reg.lease_store([1; 20], || PieceStore::new(4, 4, 1024)).1;
+        let second = reg.lease_store([1; 20], || PieceStore::new(4, 4, 1024)).1;
+        let slot = first.slots()[0].clone();
+        assert!(slot.same(&second.slots()[0]), "one entry, one slot");
+        drop(first);
+        assert!(!slot.is_finished());
+        drop(second);
+        assert!(slot.is_finished());
+    }
+
+    #[test]
+    fn a_broadcast_takeover_splits_a_slots_uploads_at_that_moment() {
+        let reg = SeedRegistry::new();
+        let (ih, cid) = ([2u8; 20], [3u8; 20]);
+        let lease = reg.lease_store(ih, || PieceStore::new(4, 4, 1024)).1;
+        let slot = lease.slots()[0].clone();
+        let coordinator = reg.coordinator_for(&ih, 4).unwrap();
+        let (peer, _choke) = coordinator.join();
+        let sent = coordinator.track(peer, [192, 0, 2, 1]);
+        sent.fetch_add(100, Ordering::Relaxed);
+        assert_eq!(slot.take_leech_uploads(), 100);
+        sent.fetch_add(20, Ordering::Relaxed);
+        let broadcast = reg
+            .lease_broadcast(ih, cid, vec![9], || PieceStore::new(4, 4, 1024))
             .1;
-        // No inbound peer yet: no coordinator.
-        assert!(reg.leech_coordinators(&[leech])[0].is_none());
-        let coordinator = reg.coordinator_for(&leech, 4).unwrap();
-        reg.coordinator_for(&bcast_ih, 4).unwrap();
-        let found = reg.leech_coordinators(&[leech, bcast_ih, [9u8; 20], leech]);
-        assert!(Arc::ptr_eq(found[0].as_ref().unwrap(), &coordinator));
-        assert!(
-            found[1].is_none(),
-            "a broadcast's coordinator is not a leech's"
-        );
-        assert!(found[2].is_none(), "unserved");
-        assert!(Arc::ptr_eq(found[3].as_ref().unwrap(), &coordinator));
+        assert_eq!(broadcast.slots().len(), 2, "infohash and content id");
+        sent.fetch_add(5, Ordering::Relaxed);
+        // A second broadcast lease does not move the boundary.
+        let _again = reg
+            .lease_broadcast(ih, cid, vec![9], || PieceStore::new(4, 4, 1024))
+            .1;
+        sent.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(slot.take_broadcast_uploads(), 6);
+        assert_eq!(broadcast.slots()[0].take_broadcast_uploads(), 0);
+        assert_eq!(slot.take_leech_uploads(), 20, "sent before the takeover");
     }
 
     #[test]

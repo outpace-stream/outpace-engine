@@ -55,15 +55,15 @@ pub struct PieceDuration {
 }
 
 /// The cumulative counters the engine's traffic totals read from a source (#745).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct SourceTraffic {
     /// As [`SourceStats::downloaded`].
     pub downloaded: u64,
     /// As [`SourceStats::uploaded`]: the live pool's reciprocal uploads only.
     pub uploaded: u64,
-    /// The seed registry key of the store this source serves inbound peers from, whose
-    /// coordinator counts those uploads; `None` when it serves none.
-    pub seed_key: Option<[u8; 20]>,
+    /// The serve slot of the seed store this source leases, which counts what inbound peers
+    /// are served from it; `None` until it leases one.
+    pub seed_slot: Option<ace_swarm::listen::ServeSlot>,
 }
 
 /// Where a stream's descriptor came from: the source that answered, the namespace of the name
@@ -131,7 +131,7 @@ pub trait StatsReader: Send + Sync {
         SourceTraffic {
             downloaded: stats.downloaded,
             uploaded: stats.uploaded,
-            seed_key: None,
+            seed_slot: None,
         }
     }
     /// Connected peers, for `/streams/{network}/{id}/peers`. Sources without peers (and

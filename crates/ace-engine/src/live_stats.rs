@@ -89,6 +89,8 @@ pub(crate) struct LiveMetrics {
     /// The infohash the session leases its seed store under and serves inbound peers from,
     /// set once by the provider (#745, #746).
     seed_key: std::sync::OnceLock<[u8; 20]>,
+    /// The serve slot of that lease, set by the live loop when it takes it (#859).
+    seed_slot: std::sync::OnceLock<ace_swarm::listen::ServeSlot>,
 }
 impl LiveMetrics {
     pub(crate) fn new(
@@ -119,6 +121,7 @@ impl LiveMetrics {
             piece_window: PieceWindowCell::new(),
             measured,
             seed_key: std::sync::OnceLock::new(),
+            seed_slot: std::sync::OnceLock::new(),
         })
     }
     /// Record the seed-registry key the session's pieces are stored under, so per-source and
@@ -241,6 +244,10 @@ impl ace_swarm::live_session::LiveObserver for LiveMetrics {
         *counter = counter.saturating_add(1);
     }
 
+    fn seed_leased(&self, slot: ace_swarm::listen::ServeSlot) {
+        let _ = self.seed_slot.set(slot);
+    }
+
     fn active_upstreams(&self, count: u32) {
         self.measured.lock().unwrap().recovery.active_upstreams = count;
     }
@@ -330,7 +337,7 @@ impl StatsReader for LiveMetrics {
         crate::provider::SourceTraffic {
             downloaded: self.downloaded.load(Ordering::Relaxed),
             uploaded: self.uploaded.load(Ordering::Relaxed),
-            seed_key: self.seed_key.get().copied(),
+            seed_slot: self.seed_slot.get().cloned(),
         }
     }
 

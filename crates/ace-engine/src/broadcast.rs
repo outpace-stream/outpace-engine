@@ -358,6 +358,8 @@ pub struct BroadcastTraffic {
     meters: StdMutex<(ace_swarm::traffic::RateMeter, ace_swarm::traffic::RateMeter)>,
     /// The counters already in the engine's traffic totals (#745).
     pub(crate) cursor: crate::traffic::TrafficCursor,
+    /// The serve slots of the broadcast's seed lease, which count what peers are served.
+    slots: Vec<ace_swarm::listen::ServeSlot>,
 }
 
 /// One read of a [`BroadcastTraffic`].
@@ -370,6 +372,19 @@ pub struct TrafficReading {
 }
 
 impl BroadcastTraffic {
+    /// The traffic of a broadcast whose seed lease has `slots`.
+    pub(crate) fn serving(slots: Vec<ace_swarm::listen::ServeSlot>) -> Self {
+        Self {
+            slots,
+            ..Self::default()
+        }
+    }
+
+    /// The serve slots of the broadcast's seed lease.
+    pub(crate) fn slots(&self) -> &[ace_swarm::listen::ServeSlot] {
+        &self.slots
+    }
+
     /// Count bytes a producer pushed. Called once per `push_bytes`, not per piece.
     pub fn add_ingested(&self, bytes: usize) {
         self.ingested.fetch_add(bytes as u64, Ordering::Relaxed);
@@ -1109,19 +1124,16 @@ impl BroadcastRegistry {
         let _ = self.traffic.set(traffic);
     }
 
-    /// The seed keys and traffic of every loaded broadcast, stopping ones included (their
-    /// cursor stops counting once they are removed), for the engine's traffic totals.
-    pub(crate) fn traffic_sources(&self) -> Vec<([[u8; 20]; 2], Arc<BroadcastTraffic>)> {
+    /// The traffic of every loaded broadcast, stopping ones included (their cursor stops
+    /// counting once they are removed), for the engine's traffic totals.
+    pub(crate) fn traffic_sources(&self) -> Vec<Arc<BroadcastTraffic>> {
         let entries: Vec<_> = self.by_name.lock().unwrap().values().cloned().collect();
         entries
             .iter()
             .filter_map(|entry| {
                 let data = entry.state.data.lock().unwrap();
                 let broadcast = data.broadcast.as_ref()?;
-                Some((
-                    [broadcast.infohash, broadcast.content_id],
-                    broadcast.traffic.clone(),
-                ))
+                Some(broadcast.traffic.clone())
             })
             .collect()
     }
@@ -2479,14 +2491,6 @@ impl BroadcastRegistry {
                 Ok(())
             };
             if result.is_ok() {
-                // Take the coordinators that served the broadcast while its seed lease still
-                // holds them, and count their totals once the lease has dropped (#745).
-                let coordinators = match (&traffic, &bc) {
-                    (Some(traffic), Some(bc)) => {
-                        traffic.broadcast_coordinators(&[bc.infohash, bc.content_id])
-                    }
-                    _ => Vec::new(),
-                };
                 let mut data = state.data.lock().unwrap();
                 let lease = data.lease.take();
                 data.broadcast.take();
@@ -2496,7 +2500,8 @@ impl BroadcastRegistry {
                 drop(data);
                 drop(lease);
                 if let (Some(traffic), Some(bc)) = (&traffic, &bc) {
-                    traffic.retire_broadcast(&coordinators, &bc.traffic);
+                    // After the lease dropped, so no peer can be admitted uncounted (#745).
+                    traffic.retire_broadcast(&bc.traffic);
                 }
                 if delete {
                     // Here, not in the caller, which can time out or go away first. Before the
@@ -3044,7 +3049,7 @@ fn initialize(
             store,
             auth: Arc::new(auth),
             cursor,
-            traffic: Arc::default(),
+            traffic: Arc::new(BroadcastTraffic::serving(lease.slots().to_vec())),
         },
         lease,
     ))
