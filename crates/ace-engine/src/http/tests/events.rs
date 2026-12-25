@@ -25,6 +25,7 @@ struct Control {
     chunks: mpsc::UnboundedSender<Bytes>,
     rx: Mutex<Option<mpsc::UnboundedReceiver<Bytes>>>,
     reconnects: AtomicU64,
+    position_stats: Mutex<SourceStats>,
     /// Report peers without addresses, as a private peer policy does.
     redact: AtomicBool,
     /// Cumulative byte counters, as `SourceStats::downloaded` and `uploaded`.
@@ -41,6 +42,7 @@ impl Control {
             chunks,
             rx: Mutex::new(Some(rx)),
             reconnects: AtomicU64::new(0),
+            position_stats: Mutex::default(),
             redact: AtomicBool::new(false),
             downloaded: AtomicU64::new(0),
             uploaded: AtomicU64::new(0),
@@ -96,7 +98,7 @@ impl StatsReader for FeedStats {
             }),
             downloaded: self.0.downloaded.load(Ordering::Relaxed),
             uploaded: self.0.uploaded.load(Ordering::Relaxed),
-            ..SourceStats::default()
+            ..self.0.position_stats.lock().unwrap().clone()
         }
     }
 
@@ -404,7 +406,66 @@ async fn snapshot_and_stream_messages_carry_the_stream_list_status_and_peers() {
     assert_eq!(status["download_bps"], 8000);
     assert_eq!(status["upload_bps"], 2000);
     assert_eq!(status["outputs"], json!(["cast"]));
+    assert_eq!(
+        status["cushion"],
+        json!({"startup": null, "reassembler": null, "hls": null, "ts_ring": null})
+    );
     assert_eq!(stream.data["peers"][0]["address"], "192.0.2.9:8621");
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_distinguishes_startup_and_drained_live_cushion() {
+    use crate::provider::{
+        LivePositionStats, PieceDuration, StartupPrebufferPhase, StartupPrebufferStats,
+    };
+
+    let (provider, manager, _, _) = setup();
+    let mut state = fixture_state(0);
+    state.manager = manager.clone();
+    let app = router(state);
+    let control = provider.control("chan");
+    let _session = manager.get_or_start("feed", "chan").await.unwrap();
+    for (phase, phase_name, reservoir_ms) in [
+        (StartupPrebufferPhase::Collecting, "collecting", 500),
+        (StartupPrebufferPhase::Draining, "draining", 250),
+        (StartupPrebufferPhase::Released, "released", 0),
+    ] {
+        *control.position_stats.lock().unwrap() = SourceStats {
+            buffer_ms: reservoir_ms,
+            startup_prebuffer: Some(StartupPrebufferStats {
+                phase,
+                reservoir_ms,
+                target_ms: 1000,
+            }),
+            livepos: Some(LivePositionStats {
+                pos: Some(10),
+                head: Some(13),
+                buffer_complete: true,
+                ..LivePositionStats::default()
+            }),
+            recent_piece_duration: Some(PieceDuration {
+                duration_ms: 1001,
+                pieces: 2,
+            }),
+            ..SourceStats::default()
+        };
+        let status = response_json(send_get(&app, "/streams/feed/chan/status").await).await;
+        assert_eq!(status["buffer_ms"], reservoir_ms);
+        assert_eq!(
+            status["cushion"],
+            json!({
+                "startup": {"phase": phase_name, "reservoir_ms": reservoir_ms, "target_ms": 1000},
+                "reassembler": {"buffer_pieces": 0, "buffer_pieces_ms": 0, "buffer_complete": true},
+                "hls": null,
+                "ts_ring": null,
+            })
+        );
+        assert_eq!(status["lag"]["head_ms"], 1501);
+    }
+    control.position_stats.lock().unwrap().recent_piece_duration = None;
+    let status = response_json(send_get(&app, "/streams/feed/chan/status").await).await;
+    assert!(status["lag"]["head_ms"].is_null());
     manager.shutdown().await;
 }
 
@@ -1107,6 +1168,7 @@ async fn native_hls_playback_is_listed_as_an_hls_output() {
     wait_for_hls_playlist(&app, "/streams/fix/chan.m3u8").await;
     let status = response_json(send_get(&app, "/streams/fix/chan/status").await).await;
     assert_eq!(status["outputs"], json!(["hls"]), "{status}");
+    assert!(status["cushion"]["hls"]["retained_ms"].as_u64().unwrap() > 0);
     st.manager.shutdown().await;
 }
 

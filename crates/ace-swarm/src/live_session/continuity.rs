@@ -297,6 +297,7 @@ impl Continuity {
                 resume - 1, addr = policy.log_endpoint(addr)
             );
             self.recovery_event(RecoveryEvent::SkippedEvictedGap);
+            self.note_discontinuity_for_stats();
             self.reasm.skip_to(resume);
             self.invalidate_stats();
             self.publication.retain(|&piece, _| piece >= resume);
@@ -746,6 +747,7 @@ impl Continuity {
         // Workers may still hold queued whole-piece requests below the new cursor; stop
         // their remaining chunks, as a live-head skip does.
         self.request_floor.fetch_max(floor, Ordering::Relaxed);
+        self.note_discontinuity_for_stats();
         self.reasm.skip_to(floor);
         self.invalidate_stats();
         self.publication.retain(|&piece, _| piece >= floor);
@@ -775,6 +777,7 @@ impl Continuity {
             return None;
         }
         let target = self.head.saturating_sub(self.prefetch);
+        self.note_discontinuity_for_stats();
         self.reasm.skip_to(target);
         self.invalidate_stats();
         self.publication.retain(|&piece, _| piece >= target);
@@ -792,6 +795,12 @@ impl Continuity {
         self.solo.prune_below(target);
         self.next_needed_since = now;
         Some(target)
+    }
+
+    fn note_discontinuity_for_stats(&self) {
+        if let Some(observer) = &self.observer {
+            observer.discontinuity();
+        }
     }
 
     pub(super) fn arm_output_gate(&mut self) {
@@ -897,6 +906,10 @@ impl Continuity {
     ) -> Vec<LiveOutput> {
         self.resync_credit.add(bytes.len(), credit);
         let report = self.resync.push_report(bytes);
+        // The repeat filter can hide a source loss from the output boundaries.
+        if report.discarded_bytes > 0 && self.repeats.is_some() {
+            self.note_discontinuity_for_stats();
+        }
         let spans = self.resync_credit.settle(&report.selected, report.consumed);
         let mut start = 0;
         let (bytes, mut boundaries, spans) = match &mut self.repeats {
@@ -936,6 +949,7 @@ impl Continuity {
                 chunks.push(prefix);
             }
             self.output_gate.rearm_for_discontinuity();
+            self.note_discontinuity_for_stats();
             self.discontinuity_pending = true;
             start = boundary.output_offset;
             if boundary.discarded_bytes == 0 {

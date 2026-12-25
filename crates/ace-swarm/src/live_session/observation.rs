@@ -38,6 +38,8 @@ pub trait LiveObserver: Send + Sync {
     fn active_upstreams(&self, _count: u32) {}
     fn received_bytes(&self, count: u64);
     fn publish_position(&self, position: Option<LivePosition>, buffer_ms: u64);
+    /// Invalidate timing estimates across a piece gap or transport resynchronization.
+    fn discontinuity(&self) {}
     /// Clear active coverage while preserving historical position fields.
     fn clear_active_coverage(&self);
     /// Table the pool lists its connected upstream peers in, read by the observer (#700).
