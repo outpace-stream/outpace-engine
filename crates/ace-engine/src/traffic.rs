@@ -204,9 +204,17 @@ impl State {
 
     /// Count the lingering slots, or only the finished ones, and stop keeping those that
     /// finished. A finished slot has no lease left, so no running session shares it and its
-    /// lingering kind is the right one.
-    fn count_lingering(&mut self, only_finished: bool) {
+    /// lingering kind is the right one. A slot this read already counted as another kind (in
+    /// `counted`) is left for the next read, so bytes sent since then keep that kind.
+    fn count_lingering(&mut self, only_finished: bool, counted: &[(ServeSlot, TrafficKind)]) {
         for (slot, kind) in std::mem::take(&mut self.lingering) {
+            let other_kind = |(known, as_kind): &(ServeSlot, TrafficKind)| {
+                kind.is_some_and(|kind| kind != *as_kind) && known.same(&slot)
+            };
+            if counted.iter().any(other_kind) {
+                self.lingering.push((slot, kind));
+                continue;
+            }
             // Checked before the count: once finished, the slot no longer grows.
             let finished = slot.is_finished();
             if finished || !only_finished {
@@ -240,7 +248,10 @@ impl State {
         sessions: impl IntoIterator<Item = &'a S>,
         leaving: Option<Leaving<'_>>,
     ) {
-        // Played sessions count their slots first, then seeding ones, then the lingering.
+        // Played sessions count their slots first, then seeding ones, then the lingering. Each
+        // slot is counted as one kind only: bytes sent while this read runs would otherwise go
+        // to a later kind than the one the slot has.
+        let mut counted: Vec<(ServeSlot, TrafficKind)> = Vec::new();
         let mut seeding = Vec::new();
         for session in sessions {
             let cursor = session.traffic_cursor();
@@ -254,7 +265,10 @@ impl State {
             self.account(kind, cursor, sample.downloaded, sample.uploaded);
             match sample.seed_slot {
                 Some(slot) if kind == TrafficKind::Seeding => seeding.push(slot),
-                Some(slot) => self.count_slot(&slot, Some(kind)),
+                Some(slot) => {
+                    self.count_slot(&slot, Some(kind));
+                    counted.push((slot, kind));
+                }
                 None => {}
             }
         }
@@ -278,15 +292,20 @@ impl State {
                         seeding.push(slot);
                     } else {
                         self.count_slot(&slot, Some(leaving.kind));
+                        counted.push((slot, leaving.kind));
                     }
                 }
                 leaving.cursor.retired.store(true, Ordering::Relaxed);
             }
         }
-        for slot in &seeding {
-            self.count_slot(slot, Some(TrafficKind::Seeding));
+        let played = counted.len();
+        for slot in seeding {
+            if !counted[..played].iter().any(|(known, _)| known.same(&slot)) {
+                self.count_slot(&slot, Some(TrafficKind::Seeding));
+                counted.push((slot, TrafficKind::Seeding));
+            }
         }
-        self.count_lingering(false);
+        self.count_lingering(false, &counted);
     }
 
     fn report(&mut self, now: Instant) -> TrafficReport {
@@ -416,7 +435,7 @@ impl EngineTraffic {
         for slot in broadcast.slots() {
             state.linger(slot, None);
         }
-        state.count_lingering(true);
+        state.count_lingering(true, &[]);
         broadcast.cursor.retired.store(true, Ordering::Relaxed);
     }
 }

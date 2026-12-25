@@ -17,6 +17,8 @@ struct Fake {
     seed_slot: RefCell<Option<ServeSlot>>,
     busy: Cell<bool>,
     panics: Cell<bool>,
+    /// A peer's byte counter that grows by this much whenever this session is sampled.
+    sends_when_sampled: RefCell<Option<(Arc<AtomicU64>, u64)>>,
 }
 
 impl Fake {
@@ -43,6 +45,9 @@ impl TrafficSource for Fake {
     }
     fn traffic_sample(&self) -> Option<SourceTraffic> {
         assert!(!self.panics.get(), "synthetic stats fault");
+        if let Some((sent, bytes)) = &*self.sends_when_sampled.borrow() {
+            sent.fetch_add(*bytes, Ordering::Relaxed);
+        }
         (!self.busy.get()).then(|| SourceTraffic {
             downloaded: self.downloaded.get(),
             uploaded: self.uploaded.get(),
@@ -883,4 +888,35 @@ fn a_retired_session_never_counts_a_successors_uploads() {
     let report = read(&traffic, &[]);
     assert_eq!(report.seeding.uploaded, 200);
     assert_eq!(report.played.uploaded, 0);
+}
+
+#[test]
+fn uploads_during_a_read_stay_played_on_a_store_a_seeding_session_shares() {
+    let seeds = SeedRegistry::new();
+    let key = [9u8; 20];
+    let lease = seeds.lease_store(key, || PieceStore::new(4, 4, 1024)).1;
+    let traffic = Arc::new(EngineTraffic::default());
+    let (played, seeding) = (Fake::default(), Arc::new(Fake::default()));
+    seeding.seeding.set(true);
+    played.serve(&lease);
+    seeding.serve(&lease);
+    let (_coordinator, _peer, sent) = serve_peer(&seeds, key);
+    // The played session has counted the slot by the time the seeding one is sampled.
+    seeding
+        .sends_when_sampled
+        .replace(Some((sent.clone(), 100)));
+    let report = read(&traffic, &[&played, &seeding]);
+    assert_eq!(report.seeding.uploaded, 0);
+    let report = read(&traffic, &[&played, &seeding]);
+    assert_eq!((report.played.uploaded, report.seeding.uploaded), (100, 0));
+
+    // The same once the seeding session has retired and its slot lingers.
+    seeding.sends_when_sampled.replace(None);
+    let retirement = traffic.begin_retire(seeding.clone(), TrafficKind::Seeding);
+    retirement.finish(seeding.traffic_sample(), [&played]);
+    let other = Fake::default();
+    other.sends_when_sampled.replace(Some((sent, 10)));
+    read(&traffic, &[&played, &other]);
+    let report = read(&traffic, &[&played]);
+    assert_eq!((report.played.uploaded, report.seeding.uploaded), (210, 0));
 }
