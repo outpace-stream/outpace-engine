@@ -73,7 +73,7 @@ tikv-jemalloc-ctl = { version = "0.7", features = ["stats"], optional = true }
 # `allocator-mimalloc`: mimalloc v3 (the crate's default major). `libmimalloc-sys` is named directly
 # for `mi_is_in_heap_region`, which main.rs's test uses to prove the global allocator is mimalloc;
 # `extended` exposes it.
-mimalloc = { version = "0.1.52", default-features = false, optional = true }
+mimalloc = { version = "3.0.0", default-features = false, optional = true }
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
