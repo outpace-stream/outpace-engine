@@ -580,7 +580,7 @@ impl StreamSession {
         Some(crate::provider::SourceTraffic {
             downloaded: stats.downloaded,
             uploaded: stats.uploaded,
-            seed_key: None,
+            seed_slot: None,
         })
     }
 
@@ -595,7 +595,7 @@ impl StreamSession {
         Some(crate::provider::SourceTraffic {
             downloaded: stats.downloaded,
             uploaded: stats.uploaded,
-            seed_key: None,
+            seed_slot: None,
         })
     }
 
@@ -1128,7 +1128,7 @@ mod tests {
         .unwrap();
         assert!(session.stop().await);
         let held = session.stats.lock().await;
-        assert_eq!(session.traffic_counters(), None, "busy");
+        assert!(session.traffic_counters().is_none(), "busy");
         let waiting = {
             let session = session.clone();
             tokio::spawn(async move { session.final_traffic_counters().await })

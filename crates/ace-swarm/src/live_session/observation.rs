@@ -36,6 +36,8 @@ pub enum RecoveryEvent {
 pub trait LiveObserver: Send + Sync {
     fn recovery_event(&self, _event: RecoveryEvent) {}
     fn active_upstreams(&self, _count: u32) {}
+    /// The session leased its seed store; inbound peers served from it count in `slot` (#859).
+    fn seed_leased(&self, _slot: crate::listen::ServeSlot) {}
     fn received_bytes(&self, count: u64);
     fn publish_position(&self, position: Option<LivePosition>, buffer_ms: u64);
     /// Invalidate timing estimates across a piece gap or transport resynchronization.

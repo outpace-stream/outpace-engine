@@ -384,7 +384,7 @@ impl StatsReader for StartupStatsReader {
                 crate::provider::SourceTraffic {
                     downloaded: stats.downloaded,
                     uploaded: stats.uploaded,
-                    seed_key: None,
+                    seed_slot: None,
                 }
             }
         }

@@ -504,12 +504,15 @@ async fn follow_live_session_inner(
     // One owned discovery attempt can finish while learned candidates are retried.
     // Acquire the leech producer lease once for the whole session. `store` is created here and
     // reused across every reconnect (preserving buffered pieces, exactly like the old idempotent
-    // `get_or_create`); `_seed_lease` lives for the entire `follow_live` body and drops on return
+    // `get_or_create`); `seed_lease` lives for the entire `follow_live` body and drops on return
     // (including any early return), evicting the registry entry once no producer holds it.
     let store_factory = &seed.store_factory;
-    let (store, _seed_lease) = seed
+    let (store, seed_lease) = seed
         .registry
         .lease_store(info.infohash, || store_factory(info.infohash));
+    if let (Some(metrics), Some(slot)) = (&seed.metrics, seed_lease.slots().first()) {
+        metrics.seed_leased(slot.clone());
+    }
     loop {
         if tx.is_closed() {
             return;

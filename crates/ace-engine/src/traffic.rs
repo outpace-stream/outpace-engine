@@ -13,33 +13,34 @@
 //!   session that ends (or a broadcast that is removed) is read once more and marked retired,
 //!   so a reader that still holds it adds nothing more.
 //! - A session's retirement is begun when it leaves the session map, keeping the kind it ran
-//!   as (a support source whose last pin is released is still `seeding`) and its seed store's
-//!   coordinator, and finished once its source has stopped, waiting for its counters if they
-//!   are busy, so the bytes it moved while stopping are counted. A broadcast's coordinators are
-//!   taken before its seed lease drops and read after it.
+//!   as (a support source whose last pin is released is still `seeding`), and finished once its
+//!   source has stopped, waiting for its counters if they are busy, so the bytes it moved while
+//!   stopping are counted.
+//! - A session's upload is its live pool's reciprocal uploads plus the inbound peers served
+//!   from its seed store. The latter, and everything a broadcast uploads, is counted by the
+//!   [`ServeSlot`] of the seed store's registry entry, which its leases hand out. Whoever holds
+//!   a slot may count it, in any order: the slot returns each byte once. Several sessions can
+//!   share one (two spellings of one stream); its bytes go to `played` when any of them is
+//!   played.
+//! - A broadcast can take over a store that sessions were serving. The slot splits its bytes at
+//!   that moment: earlier ones are the sessions', later ones `broadcast`, also when a session
+//!   playing the broadcast counts them.
 //! - When the last seed lease on a store drops, its serve coordinator is closed and the
 //!   inbound peers served from it stop before their next reply (#759). A retired session's or
-//!   broadcast's coordinator is kept and still read, as the kind it retired with, until it is
-//!   closed and its last peer has left, so a reply that was being written when the lease
-//!   dropped is counted too.
-//! - A session's upload is its live pool's reciprocal uploads plus the inbound peers served
-//!   from its seed store. Several sessions can share one serve coordinator (two spellings of
-//!   one stream), so the seed store's bytes are counted per coordinator, with a cursor of their
-//!   own, and go to `played` when any session sharing the coordinator is played. A
-//!   broadcast's coordinators belong to the broadcast, never to a session playing it.
+//!   broadcast's slot is kept and still read until its lease has dropped and its last peer has
+//!   left, so a reply that was being written when the lease dropped is counted too.
 //! - A counter that went backwards (a restarted source) counts from zero again.
 //!
 //! Cost: no background loop and nothing on the media or peer-wire path. Each read takes one
 //! lock, samples each running session and broadcast's counters (atomics, or a cached stats
-//! copy when it is free) and the seed registry once, and is bounded by the number of running
-//! sessions and broadcasts plus the retired coordinators that still linger. Rates are measured
+//! copy when it is free) and their serve slots, and is bounded by the number of running
+//! sessions and broadcasts plus the retired slots that still linger. Rates are measured
 //! between reads at least [`ace_swarm::traffic::RATE_MIN_INTERVAL`] apart and shared by every
 //! reader.
 
 use crate::broadcast::{BroadcastRegistry, BroadcastTraffic};
 use crate::provider::SourceTraffic;
-use ace_swarm::listen::SeedRegistry;
-use ace_swarm::seed::ServeCoordinator;
+use ace_swarm::listen::ServeSlot;
 use ace_swarm::traffic::RateMeter;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -130,14 +131,10 @@ struct State {
     totals: [Totals; KINDS],
     /// Download and upload meters of each kind, then of the total.
     meters: [[RateMeter; 2]; METERED],
-    /// Seed-store bytes already counted, per serve coordinator. The weak reference keeps the
-    /// allocation alive, so an address is never reused while it is compared; entries whose
-    /// coordinator is gone are pruned on each read. Bounded by the running sessions.
-    coordinators: Vec<(Weak<ServeCoordinator>, u64)>,
-    /// Coordinators of retired sessions and broadcasts, with the kind they retired as, read
-    /// until [`ServeCoordinator::is_finished`]. Bounded by the coordinators whose lease has not
-    /// dropped yet or whose peers are still leaving.
-    lingering: Vec<(Arc<ServeCoordinator>, TrafficKind)>,
+    /// Serve slots of retired sessions and broadcasts, read until [`ServeSlot::is_finished`],
+    /// with the kind of the session that retired (`None` for a broadcast's). Bounded by the
+    /// seed entries whose lease has not dropped yet or whose peers are still leaving.
+    lingering: Vec<(ServeSlot, Option<TrafficKind>)>,
 }
 
 /// Bytes a counter moved since `last`; a counter that went backwards restarted from zero.
@@ -183,163 +180,79 @@ impl State {
         self.add(kind, down, up);
     }
 
-    /// Keep reading `coordinator` as `kind` after its session or broadcast retired.
-    fn linger(&mut self, coordinator: &Arc<ServeCoordinator>, kind: TrafficKind) {
+    /// Add the bytes `slot`'s peers were sent that are not counted yet. Those sent before a
+    /// broadcast owned the store count as `kind`; a broadcast has none to give and leaves them
+    /// to the session they belong to.
+    fn count_slot(&mut self, slot: &ServeSlot, kind: Option<TrafficKind>) {
+        if let Some(kind) = kind {
+            self.add(kind, 0, slot.take_leech_uploads());
+        }
+        self.add(TrafficKind::Broadcast, 0, slot.take_broadcast_uploads());
+    }
+
+    /// Keep counting `slot` after its session (of `kind`) or broadcast retired.
+    fn linger(&mut self, slot: &ServeSlot, kind: Option<TrafficKind>) {
         match self
             .lingering
             .iter_mut()
-            .find(|(known, _)| Arc::ptr_eq(known, coordinator))
+            .find(|(known, _)| known.same(slot))
         {
-            Some((_, known)) => *known = kind,
-            None => self.lingering.push((coordinator.clone(), kind)),
+            Some((_, known)) => *known = kind.or(*known),
+            None => self.lingering.push((slot.clone(), kind)),
         }
     }
 
-    /// Count the last bytes of every lingering coordinator that has finished and stop keeping
-    /// it. Runs on each broadcast retirement too, so repeated deletes between traffic reads
-    /// cannot pile up coordinators whose peers have all left. A finished coordinator has no
-    /// lease left, so no running session shares it and its lingering kind is the right one.
-    fn settle_finished_lingering(&mut self) {
-        let mut i = 0;
-        while i < self.lingering.len() {
-            if !self.lingering[i].0.is_finished() {
-                i += 1;
+    /// Count the lingering slots, or only the finished ones, and stop keeping those that
+    /// finished. A finished slot has no lease left, so no running session shares it and its
+    /// lingering kind is the right one. A slot this read already counted as another kind (in
+    /// `counted`) is left for the next read, so bytes sent since then keep that kind.
+    fn count_lingering(&mut self, only_finished: bool, counted: &[(ServeSlot, TrafficKind)]) {
+        for (slot, kind) in std::mem::take(&mut self.lingering) {
+            let other_kind = |(known, as_kind): &(ServeSlot, TrafficKind)| {
+                kind.is_some_and(|kind| kind != *as_kind) && known.same(&slot)
+            };
+            if counted.iter().any(other_kind) {
+                self.lingering.push((slot, kind));
                 continue;
             }
-            let (coordinator, kind) = self.lingering.swap_remove(i);
-            let total = coordinator.uploaded_total();
-            let at = Arc::as_ptr(&coordinator);
-            if let Some((_, last)) = self
-                .coordinators
-                .iter_mut()
-                .find(|(known, _)| std::ptr::eq(known.as_ptr(), at))
-            {
-                let last = std::mem::replace(last, total);
-                self.add(kind, 0, delta(last, total));
+            // Checked before the count: once finished, the slot no longer grows.
+            let finished = slot.is_finished();
+            if finished || !only_finished {
+                self.count_slot(&slot, kind);
             }
-        }
-        // Cursors of coordinators that are gone now would only lengthen later searches.
-        self.coordinators
-            .retain(|(coordinator, _)| coordinator.strong_count() > 0);
-    }
-
-    /// Mark `total` of `coordinator`'s bytes as counted.
-    fn set_coordinator_cursor(&mut self, coordinator: &Arc<ServeCoordinator>, total: u64) {
-        let at = Arc::as_ptr(coordinator);
-        match self
-            .coordinators
-            .iter_mut()
-            .find(|(known, _)| std::ptr::eq(known.as_ptr(), at))
-        {
-            Some((_, last)) => *last = total,
-            None => self.coordinators.push((Arc::downgrade(coordinator), total)),
+            if !finished {
+                self.lingering.push((slot, kind));
+            }
         }
     }
 
-    /// Add the seed-store bytes of the coordinators behind `keys`, of `extra` (each with the
-    /// kind of the session it came from) and of the lingering ones, once per coordinator,
-    /// `played` winning over `seeding`. `extra`, a retiring session's coordinator, lingers
-    /// from now on; lingering coordinators that have finished are read one last time and
-    /// dropped.
-    fn account_coordinators(
-        &mut self,
-        seeds: Option<&SeedRegistry>,
-        keys: &[([u8; 20], TrafficKind)],
-        extra: Option<(Arc<ServeCoordinator>, TrafficKind)>,
-    ) {
-        self.coordinators
-            .retain(|(coordinator, _)| coordinator.strong_count() > 0);
-        let mut found: Vec<(Arc<ServeCoordinator>, TrafficKind)> = Vec::new();
-        let mut merge = |coordinator: Arc<ServeCoordinator>, kind: TrafficKind| match found
-            .iter_mut()
-            .find(|(known, _)| Arc::ptr_eq(known, &coordinator))
-        {
-            Some((_, known)) if kind == TrafficKind::Played => *known = TrafficKind::Played,
-            Some(_) => {}
-            None => found.push((coordinator, kind)),
-        };
-        if let Some(seeds) = seeds.filter(|_| !keys.is_empty()) {
-            let ids: Vec<[u8; 20]> = keys.iter().map(|(key, _)| *key).collect();
-            for (coordinator, (_, kind)) in seeds.leech_coordinators(&ids).into_iter().zip(keys) {
-                if let Some(coordinator) = coordinator {
-                    merge(coordinator, *kind);
-                }
-            }
-        }
-        // A broadcast that took the retiring session's store over counts its uploads itself.
-        // So does a retired broadcast whose coordinator still lingers: its last bytes stay
-        // the broadcast's.
-        let extra = extra.filter(|(coordinator, _)| {
-            seeds.is_none_or(|seeds| !seeds.broadcast_owns(coordinator))
-                && !self.lingering.iter().any(|(lingering, kind)| {
-                    *kind == TrafficKind::Broadcast && Arc::ptr_eq(lingering, coordinator)
-                })
-        });
-        if let Some((coordinator, kind)) = extra {
-            self.linger(&coordinator, kind);
-            merge(coordinator, kind);
-        }
-        // A broadcast that took over a retired session's lingering coordinator counts its
-        // uploads from now on, through the store's total. A retired broadcast's own lingering
-        // coordinator stays: a leech lease still holding the store keeps it broadcast-owned.
-        if let Some(seeds) = seeds.filter(|_| !self.lingering.is_empty()) {
-            self.lingering.retain(|(coordinator, kind)| {
-                *kind == TrafficKind::Broadcast || !seeds.broadcast_owns(coordinator)
-            });
-        }
-        // A running session sharing a lingering coordinator decides its kind.
-        for (coordinator, kind) in &self.lingering {
-            if !found
-                .iter()
-                .any(|(known, _)| Arc::ptr_eq(known, coordinator))
-            {
-                found.push((coordinator.clone(), *kind));
-            }
-        }
-        let mut finished = Vec::new();
-        for (coordinator, kind) in found {
-            // Checked before the total is read: once finished, the total no longer grows.
-            if self
-                .lingering
-                .iter()
-                .any(|(known, _)| Arc::ptr_eq(known, &coordinator))
-                && coordinator.is_finished()
-            {
-                finished.push(Arc::as_ptr(&coordinator));
-            }
-            let total = coordinator.uploaded_total();
-            let at = Arc::as_ptr(&coordinator);
-            let last = match self
-                .coordinators
-                .iter_mut()
-                .find(|(known, _)| std::ptr::eq(known.as_ptr(), at))
-            {
-                Some((_, last)) => std::mem::replace(last, total),
-                None => {
-                    self.coordinators
-                        .push((Arc::downgrade(&coordinator), total));
-                    0
-                }
-            };
-            self.add(kind, 0, delta(last, total));
-        }
-        if !finished.is_empty() {
-            self.lingering
-                .retain(|(coordinator, _)| !finished.contains(&Arc::as_ptr(coordinator)));
+    /// Count what `broadcast` ingested, unless it is retired, and what its peers were sent.
+    fn count_broadcast(&mut self, broadcast: &BroadcastTraffic) {
+        self.account(
+            TrafficKind::Broadcast,
+            &broadcast.cursor,
+            broadcast.ingested(),
+            0,
+        );
+        for slot in broadcast.slots() {
+            self.count_slot(slot, None);
         }
     }
 
     /// Bring the totals up to date with the running `sessions` and, when given, a session
     /// that is `leaving` the running set, which is then marked retired. The leaving session's
-    /// seed-store bytes go to `played` when a running session sharing its coordinator is
-    /// played, as for any shared coordinator.
+    /// seed-store bytes go to `played` when a running session sharing its slot is played, as
+    /// for any shared slot.
     fn fold_sessions<'a, S: TrafficSource + 'a>(
         &mut self,
-        seeds: Option<&SeedRegistry>,
         sessions: impl IntoIterator<Item = &'a S>,
         leaving: Option<Leaving<'_>>,
     ) {
-        let mut seed_keys = Vec::new();
+        // Played sessions count their slots first, then seeding ones, then the lingering. Each
+        // slot is counted as one kind only: bytes sent while this read runs would otherwise go
+        // to a later kind than the one the slot has.
+        let mut counted: Vec<(ServeSlot, TrafficKind)> = Vec::new();
+        let mut seeding = Vec::new();
         for session in sessions {
             let cursor = session.traffic_cursor();
             if cursor.retired.load(Ordering::Relaxed) {
@@ -350,13 +263,20 @@ impl State {
             };
             let kind = session.traffic_kind();
             self.account(kind, cursor, sample.downloaded, sample.uploaded);
-            if let Some(key) = sample.seed_key {
-                seed_keys.push((key, kind));
+            match sample.seed_slot {
+                Some(slot) if kind == TrafficKind::Seeding => seeding.push(slot),
+                Some(slot) => {
+                    self.count_slot(&slot, Some(kind));
+                    counted.push((slot, kind));
+                }
+                None => {}
             }
         }
-        let mut extra = None;
-        if let Some(leaving) = &leaving {
+        if let Some(leaving) = leaving {
             if !leaving.cursor.retired.load(Ordering::Relaxed) {
+                // The slot captured when the retirement began lingers even without a final
+                // sample, so the bytes its peers are still sent are counted.
+                let mut slot = leaving.slot;
                 if let Some(sample) = leaving.sample {
                     self.account(
                         leaving.kind,
@@ -364,20 +284,28 @@ impl State {
                         sample.downloaded,
                         sample.uploaded,
                     );
+                    slot = sample.seed_slot.or(slot);
                 }
-                // The coordinator captured while the lease held lingers even without a final
-                // sample, so the bytes its peers are still sent are counted.
-                let coordinator = leaving.coordinator.clone().or_else(|| {
-                    let key = leaving.sample?.seed_key?;
-                    seeds?.leech_coordinators(&[key]).pop().flatten()
-                });
-                extra = coordinator.map(|coordinator| (coordinator, leaving.kind));
+                if let Some(slot) = slot {
+                    self.linger(&slot, Some(leaving.kind));
+                    if leaving.kind == TrafficKind::Seeding {
+                        seeding.push(slot);
+                    } else {
+                        self.count_slot(&slot, Some(leaving.kind));
+                        counted.push((slot, leaving.kind));
+                    }
+                }
+                leaving.cursor.retired.store(true, Ordering::Relaxed);
             }
         }
-        self.account_coordinators(seeds, &seed_keys, extra);
-        if let Some(leaving) = leaving {
-            leaving.cursor.retired.store(true, Ordering::Relaxed);
+        let played = counted.len();
+        for slot in seeding {
+            if !counted[..played].iter().any(|(known, _)| known.same(&slot)) {
+                self.count_slot(&slot, Some(TrafficKind::Seeding));
+                counted.push((slot, TrafficKind::Seeding));
+            }
         }
+        self.count_lingering(false, &counted);
     }
 
     fn report(&mut self, now: Instant) -> TrafficReport {
@@ -405,28 +333,19 @@ impl State {
     }
 }
 
-/// Where the totals find seed-store and broadcast counters, attached once by the runtime.
-struct Sources {
-    seeds: SeedRegistry,
-    broadcasts: Option<Weak<BroadcastRegistry>>,
-}
-
 /// The engine's traffic totals. Owned by the [`StreamManager`](crate::manager::StreamManager);
 /// see the module docs.
 #[derive(Default)]
 pub struct EngineTraffic {
     state: StdMutex<State>,
-    sources: OnceLock<Sources>,
+    /// Attached once by the runtime.
+    broadcasts: OnceLock<Weak<BroadcastRegistry>>,
 }
 
 impl EngineTraffic {
-    /// Count inbound uploads from `seeds` and, when given, the traffic of `broadcasts`. Only
-    /// the first call takes effect.
-    pub fn attach(&self, seeds: SeedRegistry, broadcasts: Option<&Arc<BroadcastRegistry>>) {
-        let _ = self.sources.set(Sources {
-            seeds,
-            broadcasts: broadcasts.map(Arc::downgrade),
-        });
+    /// Count the traffic of `broadcasts`. Only the first call takes effect.
+    pub fn attach(&self, broadcasts: &Arc<BroadcastRegistry>) {
+        let _ = self.broadcasts.set(Arc::downgrade(broadcasts));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -449,9 +368,9 @@ impl EngineTraffic {
         sessions: impl IntoIterator<Item = &'a S>,
         now: Instant,
     ) -> TrafficReport {
-        let sources = self.sources.get();
-        let broadcasts = sources
-            .and_then(|sources| sources.broadcasts.as_ref())
+        let broadcasts = self
+            .broadcasts
+            .get()
             .and_then(Weak::upgrade)
             .map(|registry| registry.traffic_sources())
             .unwrap_or_default();
@@ -462,80 +381,33 @@ impl EngineTraffic {
     fn read_with<'a, S: TrafficSource + 'a>(
         &self,
         sessions: impl IntoIterator<Item = &'a S>,
-        broadcasts: &[([[u8; 20]; 2], Arc<BroadcastTraffic>)],
+        broadcasts: &[Arc<BroadcastTraffic>],
         now: Instant,
     ) -> TrafficReport {
-        let sources = self.sources.get();
         let mut state = self.lock();
-        let served: Vec<Vec<Arc<ServeCoordinator>>> = sources
-            .map(|sources| {
-                // A broadcast that retired since `broadcasts` was collected counts nothing here
-                // and must not take its lingering coordinators away from the lingering list.
-                broadcasts
-                    .iter()
-                    .map(|(keys, traffic)| {
-                        if traffic.cursor.retired.load(Ordering::Relaxed) {
-                            Vec::new()
-                        } else {
-                            sources.seeds.coordinators(keys)
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        // A running broadcast counts its coordinators through its own cursor. One that a
-        // retired broadcast still lingers on (the same content restarted while a leech lease
-        // kept the store) is no longer read through the lingering list too.
-        if state
-            .lingering
-            .iter()
-            .any(|(_, kind)| *kind == TrafficKind::Broadcast)
-        {
-            state.lingering.retain(|(lingering, kind)| {
-                *kind != TrafficKind::Broadcast
-                    || !served
-                        .iter()
-                        .flatten()
-                        .any(|live| Arc::ptr_eq(live, lingering))
-            });
-        }
-        state.fold_sessions(sources.map(|sources| &sources.seeds), sessions, None);
-        if sources.is_some() {
-            for ((_, traffic), coordinators) in broadcasts.iter().zip(&served) {
-                let uploaded = coordinators
-                    .iter()
-                    .map(|coordinator| coordinator.uploaded_total())
-                    .fold(0, u64::saturating_add);
-                state.account(
-                    TrafficKind::Broadcast,
-                    &traffic.cursor,
-                    traffic.ingested(),
-                    uploaded,
-                );
-            }
+        state.fold_sessions(sessions, None);
+        for broadcast in broadcasts {
+            state.count_broadcast(broadcast);
         }
         state.report(now)
     }
 
     /// Start retiring `session`, which is leaving the running set, as `kind`: the kind it had
     /// while it ran (a support source whose last pin is being released is still `seeding`).
-    /// Call it before the source is cancelled, while its seed lease still holds the serve
-    /// coordinator; then [`TrafficRetirement::finish`] it once the source has stopped, so
-    /// the bytes moved while it stopped are counted. Until then, reads skip it.
+    /// Call it before the source is cancelled, then [`TrafficRetirement::finish`] it once the
+    /// source has stopped, so the bytes moved while it stopped are counted. Until then, reads
+    /// skip it.
     pub(crate) fn begin_retire<S: TrafficSource>(
         self: &Arc<Self>,
         session: Arc<S>,
         kind: TrafficKind,
     ) -> TrafficRetirement<S> {
-        let coordinator = self.sources.get().and_then(|sources| {
-            let key = sample_of(&*session)?.seed_key?;
-            sources.seeds.leech_coordinators(&[key]).pop().flatten()
-        });
+        let slot = sample_of(&*session).and_then(|sample| sample.seed_slot);
         TrafficRetirement {
             traffic: self.clone(),
             session: Some(session),
             kind,
-            coordinator,
+            slot,
         }
     }
 
@@ -547,74 +419,24 @@ impl EngineTraffic {
             cursor: session.traffic_cursor(),
             kind: session.traffic_kind(),
             sample: sample_of(session),
-            coordinator: None,
+            slot: None,
         };
-        let seeds = self.sources.get().map(|sources| &sources.seeds);
         self.lock()
-            .fold_sessions(seeds, std::iter::empty::<&S>(), Some(leaving));
+            .fold_sessions(std::iter::empty::<&S>(), Some(leaving));
     }
 
-    /// The serve coordinators of a broadcast's seed `keys`, taken before its seed lease drops
-    /// so [`Self::retire_broadcast`] can read their final totals after it.
-    pub(crate) fn broadcast_coordinators(
-        &self,
-        keys: &[[u8; 20]; 2],
-    ) -> Vec<Arc<ServeCoordinator>> {
-        self.sources
-            .get()
-            .map(|sources| sources.seeds.coordinators(keys))
-            .unwrap_or_default()
-    }
-
-    /// Count a broadcast that has been removed for the last time, reading the `coordinators`
-    /// taken before its seed lease dropped. A coordinator whose peers have not all left yet
-    /// lingers, so what they are still sent is counted as `broadcast` (see the module docs).
-    pub(crate) fn retire_broadcast(
-        &self,
-        coordinators: &[Arc<ServeCoordinator>],
-        traffic: &BroadcastTraffic,
-    ) {
+    /// Count a broadcast that has been removed for the last time, once its seed lease has
+    /// dropped. A slot whose peers have not all left yet lingers, so what they are still sent
+    /// is counted too (see the module docs). Finished slots are settled here as well, so
+    /// repeated deletes between traffic reads cannot pile them up.
+    pub(crate) fn retire_broadcast(&self, broadcast: &BroadcastTraffic) {
         let mut state = self.lock();
-        if self.sources.get().is_some() {
-            let read: Vec<(bool, u64)> = coordinators
-                .iter()
-                .map(|coordinator| (coordinator.is_finished(), coordinator.uploaded_total()))
-                .collect();
-            let uploaded = read
-                .iter()
-                .map(|(_, total)| *total)
-                .fold(0, u64::saturating_add);
-            state.account(
-                TrafficKind::Broadcast,
-                &traffic.cursor,
-                traffic.ingested(),
-                uploaded,
-            );
-            let first = !traffic.cursor.retired.load(Ordering::Relaxed);
-            // The broadcast's cursor has just counted these coordinators. A retired session
-            // still lingering on one (the broadcast took its store over between two reads)
-            // must not count the same bytes again. Only on the first retirement: a repeat
-            // would drop the broadcast's own lingering entry without putting it back.
-            if first {
-                state.lingering.retain(|(lingering, _)| {
-                    !coordinators
-                        .iter()
-                        .any(|captured| Arc::ptr_eq(captured, lingering))
-                });
-            }
-            state.settle_finished_lingering();
-            if first {
-                for (coordinator, (finished, total)) in coordinators.iter().zip(read) {
-                    // Counted up to `total` even when finished, so a session retirement that
-                    // still holds the coordinator does not count the same bytes again.
-                    state.set_coordinator_cursor(coordinator, total);
-                    if !finished {
-                        state.linger(coordinator, TrafficKind::Broadcast);
-                    }
-                }
-            }
+        state.count_broadcast(broadcast);
+        for slot in broadcast.slots() {
+            state.linger(slot, None);
         }
-        traffic.cursor.retired.store(true, Ordering::Relaxed);
+        state.count_lingering(true, &[]);
+        broadcast.cursor.retired.store(true, Ordering::Relaxed);
     }
 }
 
@@ -623,7 +445,7 @@ struct Leaving<'a> {
     cursor: &'a TrafficCursor,
     kind: TrafficKind,
     sample: Option<SourceTraffic>,
-    coordinator: Option<Arc<ServeCoordinator>>,
+    slot: Option<ServeSlot>,
 }
 
 /// A session retirement begun by [`EngineTraffic::begin_retire`]. Dropped unfinished (its
@@ -632,9 +454,9 @@ pub(crate) struct TrafficRetirement<S: TrafficSource> {
     traffic: Arc<EngineTraffic>,
     session: Option<Arc<S>>,
     kind: TrafficKind,
-    /// The seed store's coordinator, held so its final total is readable after the lease
-    /// drops.
-    coordinator: Option<Arc<ServeCoordinator>>,
+    /// The seed store's serve slot when the retirement began, for a source whose counters
+    /// cannot be read at the end.
+    slot: Option<ServeSlot>,
 }
 
 impl<S: TrafficSource> TrafficRetirement<S> {
@@ -645,7 +467,7 @@ impl<S: TrafficSource> TrafficRetirement<S> {
 
     /// Count the session's final counters, `sample` (read once its source stopped, waiting
     /// for them if they are busy; `None` only when they cannot be read at all), together with
-    /// the `running` sessions, so a coordinator it shares with a played one counts as played.
+    /// the `running` sessions, so a serve slot it shares with a played one counts as played.
     pub(crate) fn finish<'a>(
         mut self,
         sample: Option<SourceTraffic>,
@@ -670,12 +492,9 @@ impl<S: TrafficSource> TrafficRetirement<S> {
             cursor: session.traffic_cursor(),
             kind: self.kind,
             sample,
-            coordinator: self.coordinator.clone(),
+            slot: self.slot.clone(),
         };
-        let seeds = self.traffic.sources.get().map(|sources| &sources.seeds);
-        self.traffic
-            .lock()
-            .fold_sessions(seeds, running, Some(leaving));
+        self.traffic.lock().fold_sessions(running, Some(leaving));
     }
 }
 
