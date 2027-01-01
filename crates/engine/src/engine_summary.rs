@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Facts about the engine that do not change after startup, and the live network handles.
 #[derive(Debug, Clone)]
@@ -270,9 +270,50 @@ struct SummaryState {
     started: Instant,
     properties: Option<Arc<crate::props::store::PropertyStore>>,
     parts: Arc<std::sync::RwLock<Option<StaticParts>>>,
+    http_addresses: Arc<std::sync::Mutex<Option<CachedAddresses>>>,
+}
+
+/// How long `http_addresses` is reused. Listing the adapters takes the kernel up to a
+/// millisecond on a host with many container interfaces.
+const HTTP_ADDRESSES_TTL: Duration = Duration::from_secs(10);
+
+/// The adapter addresses of one HTTP listener, and when they were read.
+struct CachedAddresses {
+    read: Instant,
+    bind: SocketAddr,
+    addresses: Value,
 }
 
 impl SummaryState {
+    /// The adapter addresses another machine can reach the HTTP API on, for clients that build
+    /// links to it. Re-read every [`HTTP_ADDRESSES_TTL`], so an adapter that comes up later
+    /// appears, and at once when the listener moves.
+    fn http_addresses(&self, config: &Value) -> Value {
+        let bind = config["listen"]["http"]
+            .as_str()
+            .and_then(|bind| bind.parse::<SocketAddr>().ok());
+        let Some(bind) = bind else {
+            return json!([]);
+        };
+        let mut cached = self
+            .http_addresses
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(cached) = cached
+            .as_ref()
+            .filter(|cached| cached.bind == bind && cached.read.elapsed() < HTTP_ADDRESSES_TTL)
+        {
+            return cached.addresses.clone();
+        }
+        let addresses = http_addresses_json(bind);
+        *cached = Some(CachedAddresses {
+            read: Instant::now(),
+            bind,
+            addresses: addresses.clone(),
+        });
+        addresses
+    }
+
     /// `features`, `config` and `properties` for the store's current revision (the startup
     /// ones without a store), all from one committed state.
     fn parts(&self) -> (Value, Value, Value) {
@@ -326,6 +367,7 @@ pub fn mount_with_properties(
         started: Instant::now(),
         properties,
         parts: Arc::default(),
+        http_addresses: Arc::default(),
     };
     app.route("/engine", get(engine).with_state(state))
 }
@@ -337,7 +379,7 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
     let traffic = state.manager.traffic().await;
     let summary = &state.summary;
     let (features, config, properties) = state.parts();
-    let http_addresses = http_addresses_json(&config);
+    let http_addresses = state.http_addresses(&config);
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "build": build_json(),
@@ -359,15 +401,7 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
     }))
 }
 
-/// The adapter addresses another machine can reach the HTTP API on, for clients that build
-/// links to it. Read on every request, so an adapter that comes up later appears.
-fn http_addresses_json(config: &Value) -> Value {
-    let bind = config["listen"]["http"]
-        .as_str()
-        .and_then(|bind| bind.parse::<SocketAddr>().ok());
-    let Some(bind) = bind else {
-        return json!([]);
-    };
+fn http_addresses_json(bind: SocketAddr) -> Value {
     net::interfaces::reachable_addresses(bind.ip())
         .into_iter()
         .map(|entry| {
