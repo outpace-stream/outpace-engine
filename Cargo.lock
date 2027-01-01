@@ -13,6 +13,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "acestream-provider"
+version = "1.8.0"
+dependencies = [
+ "acestream-swarm",
+ "acestream-wire",
+ "async-trait",
+ "bytes",
+ "futures",
+ "hex",
+ "libc",
+ "logging",
+ "net",
+ "stream-core",
+ "tokio",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "acestream-swarm"
 version = "1.8.0"
 dependencies = [
@@ -20,30 +38,25 @@ dependencies = [
  "acestream-tracker",
  "acestream-wire",
  "aes",
- "async-trait",
  "base64ct",
  "bytes",
  "cbc",
- "crab_nat",
  "ed25519-dalek",
  "flate2",
  "hex",
- "httpdate",
- "hyper",
- "igd-next",
  "libc",
  "logging",
  "media",
+ "net",
  "rand",
  "reqwest",
  "roxmltree",
- "rustls",
  "serde",
  "serde_json",
  "sha1",
+ "stream-core",
  "tempfile",
  "tokio",
- "webpki-root-certs",
 ]
 
 [[package]]
@@ -773,6 +786,7 @@ name = "engine"
 version = "1.8.0"
 dependencies = [
  "acestream-peer",
+ "acestream-provider",
  "acestream-swarm",
  "acestream-tracker",
  "acestream-wire",
@@ -795,6 +809,7 @@ dependencies = [
  "logging",
  "media",
  "mimalloc",
+ "net",
  "rand",
  "resolve",
  "roxmltree",
@@ -804,6 +819,8 @@ dependencies = [
  "sha1",
  "sha2",
  "shlex",
+ "stream-core",
+ "streaming",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
@@ -1647,6 +1664,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "net"
+version = "1.8.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "crab_nat",
+ "httpdate",
+ "hyper",
+ "igd-next",
+ "logging",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "webpki-root-certs",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2479,6 +2515,29 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "stream-core"
+version = "1.8.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "serde",
+ "tokio",
+]
+
+[[package]]
+name = "streaming"
+version = "1.8.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "libc",
+ "logging",
+ "stream-core",
+ "tokio",
+]
 
 [[package]]
 name = "strsim"

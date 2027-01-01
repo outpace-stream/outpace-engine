@@ -1174,10 +1174,7 @@ fn port_mapping_env_overrides_parse_and_default_off() {
     std::env::remove_var("OUTPACE_PORT_MAP_EXTERNAL_PORT");
     let c = config_from_env().unwrap();
     assert!(!c.enable_port_mapping);
-    assert_eq!(
-        c.port_map_backend,
-        acestream_swarm::portmap::PortMapBackend::Auto
-    );
+    assert_eq!(c.port_map_backend, net::portmap::PortMapBackend::Auto);
     assert_eq!(c.port_map_external_port, None);
 
     // Overrides applied.
@@ -1186,10 +1183,7 @@ fn port_mapping_env_overrides_parse_and_default_off() {
     std::env::set_var("OUTPACE_PORT_MAP_EXTERNAL_PORT", "9000");
     let c = config_from_env().unwrap();
     assert!(c.enable_port_mapping);
-    assert_eq!(
-        c.port_map_backend,
-        acestream_swarm::portmap::PortMapBackend::Natpmp
-    );
+    assert_eq!(c.port_map_backend, net::portmap::PortMapBackend::Natpmp);
     assert_eq!(c.port_map_external_port, Some(9000));
 
     std::env::remove_var("OUTPACE_ENABLE_PORT_MAPPING");
@@ -1244,7 +1238,7 @@ fn exposed_boolean_gates_use_one_strict_parser() {
 
 #[tokio::test]
 async fn mapped_port_replaces_local_port_and_loss_falls_back() {
-    use acestream_swarm::portmap::MappedEndpoint;
+    use net::portmap::MappedEndpoint;
     use std::time::Duration;
 
     const LOCAL: u16 = 8621;

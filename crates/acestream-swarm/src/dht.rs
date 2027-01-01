@@ -8,8 +8,8 @@
 //! BEP-44 `get`/`put` for mutable and immutable items ([`item`]); being a client only,
 //! outpace never stores items for other nodes.
 
-use crate::resolver::Resolver;
 use acestream_wire::bencode::Bencode;
+use net::resolver::Resolver;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -946,7 +946,7 @@ async fn dht_walk_owned<R: Into<WalkStep>>(
     // closest node as soon as a correlated reply or a slot timeout frees a slot, instead of
     // waiting out a fixed window per batch. A `fallback` proxy switch mid-walk stops it:
     // nothing more goes out directly.
-    'walk: while Instant::now() < deadline && crate::proxy::active().is_none() {
+    'walk: while Instant::now() < deadline && net::proxy::active().is_none() {
         while let Some(result) = lookups.try_join_next() {
             add_bootstrap(
                 result,
@@ -1194,7 +1194,7 @@ async fn dht_walk_owned<R: Into<WalkStep>>(
         metrics.recovery_peers = metrics.peers_discovered - before;
     }
     // A walk the proxy cut short says nothing about the routers.
-    if let Some(stats) = stats.filter(|_| crate::proxy::active().is_none()) {
+    if let Some(stats) = stats.filter(|_| net::proxy::active().is_none()) {
         // A walk that ran to its end gives the verdict; a router answer already set `Ok`.
         if !bootstraps.iter().any(|node| node.answered) {
             stats.set_bootstrap(if metrics.bootstrap_seeded == 0 {
@@ -1256,7 +1256,7 @@ pub async fn dht_get_peers_incremental(
     mut on_peer: impl FnMut(SocketAddrV4) -> bool,
 ) -> Vec<SocketAddrV4> {
     // No proxied DHT transport: skip rather than leak lookups around the proxy.
-    if crate::proxy::skip_dht() {
+    if net::proxy::skip_dht() {
         return Vec::new();
     }
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
@@ -1479,7 +1479,7 @@ async fn announce_peer_from<F>(
 where
     F: Fn() -> bool,
 {
-    if crate::proxy::skip_dht() || !still_current() {
+    if net::proxy::skip_dht() || !still_current() {
         return 0;
     }
     let sock = match UdpSocket::bind("0.0.0.0:0").await {
@@ -1499,7 +1499,7 @@ where
         |src, resp| targets.note(src, resp).into(),
     )
     .await;
-    if crate::proxy::active().is_some() || !still_current() {
+    if net::proxy::active().is_some() || !still_current() {
         return 0;
     }
 

@@ -721,7 +721,7 @@ mod tests {
         }
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
-                "srt::owner::tests::native_owner_drop_latches_stop_without_another_runtime_poll",
+                "ingest::srt::owner::tests::native_owner_drop_latches_stop_without_another_runtime_poll",
                 "--exact",
             ])
             .env("OUTPACE_TEST_SRT_RUNTIME_DROP_CHILD", "1")

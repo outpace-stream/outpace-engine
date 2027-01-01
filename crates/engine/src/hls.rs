@@ -10,9 +10,8 @@
 //! can force a mid-GOP continuation.
 //!
 //! [`crate::manager`] manages shared packagers and session lifecycle. [`crate::http`] handles
-//! HTTP playlist and segment requests, using this module's readiness and media accessors;
-//! [`crate::routes`] only parses compatibility routes. [`VodHlsLayout`] separately describes
-//! the static segment geometry and playlist for VOD.
+//! HTTP playlist and segment requests, using this module's readiness and media accessors.
+//! [`VodHlsLayout`] separately describes the static segment geometry and playlist for VOD.
 
 use crate::config::{HlsConfig, HlsHistoryConfig};
 use crate::history::{HistoryBudget, HistoryEntry, HistoryStore};

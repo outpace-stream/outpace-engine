@@ -18,7 +18,7 @@
 //!   stopping are counted.
 //! - A session's upload is its live pool's reciprocal uploads plus the inbound peers served
 //!   from its seed store. The latter, and everything a broadcast uploads, is counted by the
-//!   [`ServeSlot`] of the seed store's registry entry, which its leases hand out. Whoever holds
+//!   [`SeedSlot`] of the seed store's registry entry, which its leases hand out. Whoever holds
 //!   a slot may count it, in any order: the slot returns each byte once. Several sessions can
 //!   share one (two spellings of one stream); its bytes go to `played` when any of them is
 //!   played.
@@ -40,12 +40,12 @@
 
 use crate::broadcast::{BroadcastRegistry, BroadcastTraffic};
 use crate::provider::SourceTraffic;
-use acestream_swarm::listen::ServeSlot;
 use acestream_swarm::traffic::RateMeter;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Instant;
+use stream_core::SeedSlot;
 
 /// What a session or broadcast's traffic counts as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +110,7 @@ pub struct TrafficReport {
 
 impl TrafficReport {
     /// The `traffic` object of `GET /engine` and the feed's `snapshot`.
-    pub fn to_json(&self) -> Value {
+    pub fn to_json(self) -> Value {
         json!({
             "played": self.played.to_json(),
             "seeding": self.seeding.to_json(),
@@ -131,10 +131,10 @@ struct State {
     totals: [Totals; KINDS],
     /// Download and upload meters of each kind, then of the total.
     meters: [[RateMeter; 2]; METERED],
-    /// Serve slots of retired sessions and broadcasts, read until [`ServeSlot::is_finished`],
+    /// Serve slots of retired sessions and broadcasts, read until [`SeedSlot::is_finished`],
     /// with the kind of the session that retired (`None` for a broadcast's). Bounded by the
     /// seed entries whose lease has not dropped yet or whose peers are still leaving.
-    lingering: Vec<(ServeSlot, Option<TrafficKind>)>,
+    lingering: Vec<(SeedSlot, Option<TrafficKind>)>,
 }
 
 /// Bytes a counter moved since `last`; a counter that went backwards restarted from zero.
@@ -183,7 +183,7 @@ impl State {
     /// Add the bytes `slot`'s peers were sent that are not counted yet. Those sent before a
     /// broadcast owned the store count as `kind`; a broadcast has none to give and leaves them
     /// to the session they belong to.
-    fn count_slot(&mut self, slot: &ServeSlot, kind: Option<TrafficKind>) {
+    fn count_slot(&mut self, slot: &SeedSlot, kind: Option<TrafficKind>) {
         if let Some(kind) = kind {
             self.add(kind, 0, slot.take_leech_uploads());
         }
@@ -191,11 +191,11 @@ impl State {
     }
 
     /// Keep counting `slot` after its session (of `kind`) or broadcast retired.
-    fn linger(&mut self, slot: &ServeSlot, kind: Option<TrafficKind>) {
+    fn linger(&mut self, slot: &SeedSlot, kind: Option<TrafficKind>) {
         match self
             .lingering
             .iter_mut()
-            .find(|(known, _)| known.same(slot))
+            .find(|(known, _)| Arc::ptr_eq(known, slot))
         {
             Some((_, known)) => *known = kind.or(*known),
             None => self.lingering.push((slot.clone(), kind)),
@@ -206,10 +206,10 @@ impl State {
     /// finished. A finished slot has no lease left, so no running session shares it and its
     /// lingering kind is the right one. A slot this read already counted as another kind (in
     /// `counted`) is left for the next read, so bytes sent since then keep that kind.
-    fn count_lingering(&mut self, only_finished: bool, counted: &[(ServeSlot, TrafficKind)]) {
+    fn count_lingering(&mut self, only_finished: bool, counted: &[(SeedSlot, TrafficKind)]) {
         for (slot, kind) in std::mem::take(&mut self.lingering) {
-            let other_kind = |(known, as_kind): &(ServeSlot, TrafficKind)| {
-                kind.is_some_and(|kind| kind != *as_kind) && known.same(&slot)
+            let other_kind = |(known, as_kind): &(SeedSlot, TrafficKind)| {
+                kind.is_some_and(|kind| kind != *as_kind) && Arc::ptr_eq(known, &slot)
             };
             if counted.iter().any(other_kind) {
                 self.lingering.push((slot, kind));
@@ -235,7 +235,7 @@ impl State {
             0,
         );
         for slot in broadcast.slots() {
-            self.count_slot(slot, None);
+            self.count_slot(&slot.accounting(), None);
         }
     }
 
@@ -251,7 +251,7 @@ impl State {
         // Played sessions count their slots first, then seeding ones, then the lingering. Each
         // slot is counted as one kind only: bytes sent while this read runs would otherwise go
         // to a later kind than the one the slot has.
-        let mut counted: Vec<(ServeSlot, TrafficKind)> = Vec::new();
+        let mut counted: Vec<(SeedSlot, TrafficKind)> = Vec::new();
         let mut seeding = Vec::new();
         for session in sessions {
             let cursor = session.traffic_cursor();
@@ -300,7 +300,10 @@ impl State {
         }
         let played = counted.len();
         for slot in seeding {
-            if !counted[..played].iter().any(|(known, _)| known.same(&slot)) {
+            if !counted[..played]
+                .iter()
+                .any(|(known, _)| Arc::ptr_eq(known, &slot))
+            {
                 self.count_slot(&slot, Some(TrafficKind::Seeding));
                 counted.push((slot, TrafficKind::Seeding));
             }
@@ -433,7 +436,7 @@ impl EngineTraffic {
         let mut state = self.lock();
         state.count_broadcast(broadcast);
         for slot in broadcast.slots() {
-            state.linger(slot, None);
+            state.linger(&slot.accounting(), None);
         }
         state.count_lingering(true, &[]);
         broadcast.cursor.retired.store(true, Ordering::Relaxed);
@@ -445,7 +448,7 @@ struct Leaving<'a> {
     cursor: &'a TrafficCursor,
     kind: TrafficKind,
     sample: Option<SourceTraffic>,
-    slot: Option<ServeSlot>,
+    slot: Option<SeedSlot>,
 }
 
 /// A session retirement begun by [`EngineTraffic::begin_retire`]. Dropped unfinished (its
@@ -456,7 +459,7 @@ pub(crate) struct TrafficRetirement<S: TrafficSource> {
     kind: TrafficKind,
     /// The seed store's serve slot when the retirement began, for a source whose counters
     /// cannot be read at the end.
-    slot: Option<ServeSlot>,
+    slot: Option<SeedSlot>,
 }
 
 impl<S: TrafficSource> TrafficRetirement<S> {

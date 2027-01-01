@@ -10,8 +10,8 @@
 //! file of a torrent. Covering pieces are verified whole by the torrent before the view's
 //! range is sliced out of them, so only selected-file bytes are ever emitted.
 
-use crate::provider::{ProviderError, VodByteSource, VodContent};
 use std::sync::Arc;
+use stream_core::{ProviderError, VodByteSource, VodContent};
 
 /// Why a file selector was refused before any byte was served.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,10 +217,10 @@ impl SelectedVod {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acestream_swarm::types::VodFile;
     use async_trait::async_trait;
     use bytes::Bytes;
     use std::sync::Mutex;
+    use stream_core::VodFile;
 
     struct Bytewise {
         data: Vec<u8>,

@@ -16,19 +16,19 @@
 //! a clean end after delivering data ends with an error, never a silent EOF. This is not the
 //! managed relay (`origin_hls`), which rewrites playlists for a player to fetch.
 //!
-//! Origin requests carry the shared User-Agent (`acestream_swarm::user_agent`), the engine value when
+//! Origin requests carry the shared User-Agent (`net::user_agent`), the engine value when
 //! engine camouflage (`OUTPACE_ACESTREAM_IDENTITY`) is on. Origin URLs never appear in diagnostics
 //! or responses.
 
 use crate::origin_hls::{compression, OriginError};
-use acestream_swarm::http_fetch::{
-    FetchError, FetchLimits, FetchPolicy, FetchUrl, ResourceClientPool, ResourceEncoding,
-    ResourceResponse,
-};
 use acestream_swarm::types::StreamMetadata;
 use bytes::{Bytes, BytesMut};
 use futures::Stream;
 use media::hls_input::{Playlist, MAX_PLAYLIST_BYTES};
+use net::http_fetch::{
+    FetchError, FetchLimits, FetchPolicy, FetchUrl, ResourceClientPool, ResourceEncoding,
+    ResourceResponse,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};

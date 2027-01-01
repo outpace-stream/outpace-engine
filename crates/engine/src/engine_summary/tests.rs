@@ -137,7 +137,7 @@ async fn never_exposes_secrets_or_paths() {
         serde_json::from_value(json!({ "url": "http://sentinel-source.example/live" })).unwrap(),
     );
     let mut config = Config {
-        proxy: acestream_swarm::proxy::ProxySettings::from_values(
+        proxy: net::proxy::ProxySettings::from_values(
             Some("socks5://sentinel-user:sentinel-proxy-pass@sentinel-proxy.example:1080"),
             Some("on"),
         )
@@ -268,7 +268,7 @@ async fn network_reports_private_mode_as_disabled() {
 
 #[tokio::test]
 async fn network_reads_live_listener_reachability_and_mapping_state() {
-    use acestream_swarm::portmap::{PortMapState, PortMapStatus};
+    use net::portmap::{PortMapState, PortMapStatus};
     use std::net::{IpAddr, Ipv4Addr};
 
     let accepting = Arc::new(AtomicBool::new(true));

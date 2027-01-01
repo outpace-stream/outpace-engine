@@ -1,9 +1,9 @@
 use super::*;
-use crate::provider::ContentIdPreparation;
-use acestream_swarm::http_fetch::FetchPolicy;
+use crate::ace_provider::ContentIdPreparation;
 use acestream_swarm::resolve::HlsOrigin;
 use axum::http::header;
 use axum::routing::get as route_get;
+use net::http_fetch::FetchPolicy;
 use serde_json::json;
 use std::sync::atomic::AtomicUsize;
 
@@ -38,6 +38,9 @@ impl StreamProvider for OriginProvider {
         self.opens.fetch_add(1, Ordering::SeqCst);
         Err(self.origin())
     }
+}
+#[async_trait]
+impl crate::ace_provider::AceCatalog for OriginProvider {
     async fn prepare_live_content_id(
         &self,
         _content_id: &str,
@@ -53,7 +56,7 @@ pub(super) fn origin_state(resolve_early: bool) -> (AppState, Arc<AtomicUsize>) 
 fn origin_state_for(manifest_url: &str, resolve_early: bool) -> (AppState, Arc<AtomicUsize>) {
     let opens = Arc::new(AtomicUsize::new(0));
     let mut registry = ProviderRegistry::new();
-    registry.register(Arc::new(OriginProvider {
+    registry.register_ace(Arc::new(OriginProvider {
         manifest_url: manifest_url.into(),
         opens: opens.clone(),
     }));

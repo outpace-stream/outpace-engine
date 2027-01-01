@@ -271,7 +271,7 @@ async fn live_audio_normalization_shares_one_source_for_ts_and_hls_in_both_creat
         )
         .await;
         let occupied = manager.admission_status().0;
-        let session_count = manager.sessions.lock().await.len();
+        let session_count = manager.live.sessions.lock().await.len();
         manager.shutdown().await;
         assert!(matches!(
             delivered,
@@ -810,7 +810,7 @@ async fn manager_with_blocking_worker_for_test() -> (Arc<StreamManager>, Arc<Not
         release.notified().await;
     });
     let media = manager.get_hls("test", "slow-cleanup").await.unwrap();
-    let old = manager.packagers.lock().await.insert(
+    let old = manager.hls.packagers.lock().await.insert(
         ("test".into(), "slow-cleanup".into()),
         HlsEntry { media, control },
     );
@@ -1670,14 +1670,14 @@ async fn hls_owned_shutdown_closes_cleanup_coordinator() {
         .await
         .unwrap();
     manager.spawn_reaper();
-    let coordinator = manager.cleanup.coordinator();
+    assert!(!manager.cleanup.coordinator_closed());
 
     tokio::time::timeout(Duration::from_secs(1), manager.shutdown())
         .await
         .expect("shutdown must finish before checking coordinator closure");
 
     assert!(
-        coordinator.is_closed(),
+        manager.cleanup.coordinator_closed(),
         "cleanup coordinator channel must close after shutdown"
     );
 }
@@ -2021,7 +2021,7 @@ async fn subscription_converts_to_a_support_pin_under_the_sessions_lock() {
     let m = StreamManager::new(registry());
     let (session, subscription) = m.get_or_subscribe("test", "convert").await.unwrap();
     // Hold the lock the demand readers (`release_support`, idle retirement) take.
-    let readers = m.sessions.lock().await;
+    let readers = m.live.sessions.lock().await;
     let mut convert = Box::pin(m.subscription_to_support(&session, subscription));
     assert!(futures::poll!(&mut convert).is_pending());
     // A reader under the lock still sees the viewer: the conversion hasn't started.

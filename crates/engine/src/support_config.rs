@@ -123,8 +123,7 @@ fn provider_id(raw: &str) -> Result<String, SupportConfigError> {
     } else if acestream_swarm::resolve::hex20(input).is_ok() {
         input.to_ascii_lowercase()
     } else if let Some(url) = crate::transport_url::decode_transport_url(input) {
-        acestream_swarm::http_fetch::FetchUrl::parse_transport(&url)
-            .map_err(|_| SupportConfigError)?;
+        net::http_fetch::FetchUrl::parse_transport(&url).map_err(|_| SupportConfigError)?;
         crate::transport_url::encode_transport_url(&url).map_err(|_| SupportConfigError)?
     } else {
         crate::cli::PlaybackTarget::parse(input)
@@ -133,8 +132,7 @@ fn provider_id(raw: &str) -> Result<String, SupportConfigError> {
     };
     if let Some(url) = crate::transport_url::decode_transport_url(&id) {
         // Syntax only: real resolution still performs DNS/address and redirect guards.
-        acestream_swarm::http_fetch::FetchUrl::parse_transport(&url)
-            .map_err(|_| SupportConfigError)?;
+        net::http_fetch::FetchUrl::parse_transport(&url).map_err(|_| SupportConfigError)?;
     }
     Ok(id)
 }

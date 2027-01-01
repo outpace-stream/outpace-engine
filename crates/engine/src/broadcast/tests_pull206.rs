@@ -13,7 +13,6 @@ use crate::broadcast_pull::{
 use crate::config::CacheType;
 use crate::test_dir::TestDir;
 use acestream_peer::session::PeerSession;
-use acestream_swarm::http_fetch::{FetchError, FetchPolicy};
 use acestream_swarm::listen::SeedRegistry;
 use acestream_wire::extended::ExtendedHandshake;
 use acestream_wire::identity::Identity;
@@ -21,6 +20,7 @@ use acestream_wire::live_codec::live_have;
 use acestream_wire::message::PeerMessage;
 use async_trait::async_trait;
 use bytes::Bytes;
+use net::http_fetch::{FetchError, FetchPolicy};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};

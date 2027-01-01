@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/lists", "crates/logging", "crates/acestream-wire", "crates/resolve", "crates/acestream-tracker", "crates/acestream-peer", "crates/media", "crates/engine", "crates/acestream-swarm", "crates/tvbus", "tools/swarmtest", "tools/bouncecast", "crates/fuzz-invariants"]
+members = ["crates/stream-core", "crates/lists", "crates/logging", "crates/acestream-wire", "crates/resolve", "crates/acestream-tracker", "crates/acestream-peer", "crates/media", "crates/net", "crates/streaming", "crates/engine", "crates/acestream-swarm", "crates/acestream-provider", "crates/tvbus", "tools/swarmtest", "tools/bouncecast", "crates/fuzz-invariants"]
 resolver = "2"
 
 [workspace.package]

@@ -487,7 +487,7 @@ mod tests {
         }
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
-                "srt::native::tests::idle_nonblocking_native_polls_do_not_emit_raw_stderr",
+                "ingest::srt::native::tests::idle_nonblocking_native_polls_do_not_emit_raw_stderr",
                 "--exact",
                 "--nocapture",
             ])

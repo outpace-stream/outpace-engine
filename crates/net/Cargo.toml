@@ -1,0 +1,35 @@
+[package]
+name = "net"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Controlled DNS answers, a fake SOCKS5 proxy and a proxy handle for dependent crates' tests.
+# Never enabled in a build.
+test-support = []
+
+[dependencies]
+logging = { path = "../logging" }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+bytes = "1"
+# `socks`: open resolver requests through `OUTPACE_PROXY` (no new crate: hyper-util's proxy
+# connector is already built for reqwest).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks"] }
+# Preserve the ring TLS provider so musl builds do not need AWS-LC's CMake toolchain.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# Retain bundled trust roots for portable binaries without a system CA store.
+webpki-root-certs = "1"
+# Inspect the locked HTTP parser's typed errors without retaining URL-bearing diagnostics.
+hyper = { version = "1", default-features = false }
+httpdate = "1"
+igd-next = { version = "0.18", features = ["aio_tokio"] }
+crab_nat = "0.8"
+serde = { version = "1", features = ["derive"] }
+async-trait = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+serde_json = "1"

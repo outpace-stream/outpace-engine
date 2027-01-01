@@ -14,7 +14,7 @@ struct Fake {
     seeding: Cell<bool>,
     downloaded: Cell<u64>,
     uploaded: Cell<u64>,
-    seed_slot: RefCell<Option<ServeSlot>>,
+    seed_slot: RefCell<Option<SeedSlot>>,
     busy: Cell<bool>,
     panics: Cell<bool>,
     /// A peer's byte counter that grows by this much whenever this session is sampled.
@@ -28,7 +28,7 @@ impl Fake {
     }
     /// Serve inbound peers from the store `lease` holds.
     fn serve(&self, lease: &SeedLease) {
-        self.seed_slot.replace(Some(lease.slots()[0].clone()));
+        self.seed_slot.replace(Some(lease.slots()[0].accounting()));
     }
 }
 

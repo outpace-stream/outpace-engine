@@ -7,6 +7,10 @@ on:
     paths:
       - .github/workflows/service-managers.yml
       - crates/engine/**
+      - crates/net/**
+      - crates/stream-core/**
+      - crates/streaming/**
+      - crates/acestream-provider/**
       - Cargo.toml
       - Cargo.lock
       - packaging/macos/**

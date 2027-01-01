@@ -1,5 +1,4 @@
 //! Opt-in channel library. Only explicit subscription URLs cause outbound requests.
-use acestream_swarm::http_fetch::{self, FetchLimits, FetchPolicy, FetchUrl};
 use axum::{
     extract::{Path, Query, State},
     http::{header, uri::Authority, HeaderMap, StatusCode},
@@ -8,6 +7,7 @@ use axum::{
     Json, Router,
 };
 use lists::{Channel, MAX_BYTES};
+use net::http_fetch::{self, FetchLimits, FetchPolicy, FetchUrl};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,

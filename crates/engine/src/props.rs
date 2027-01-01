@@ -786,10 +786,10 @@ props! {
         flags: NONE,
         default: Fixed(Value::str("auto")),
         get: |c| Value::str(match c.port_map_backend {
-            acestream_swarm::portmap::PortMapBackend::Auto => "auto",
-            acestream_swarm::portmap::PortMapBackend::Upnp => "upnp",
-            acestream_swarm::portmap::PortMapBackend::Natpmp => "natpmp",
-            acestream_swarm::portmap::PortMapBackend::None => "none",
+            net::portmap::PortMapBackend::Auto => "auto",
+            net::portmap::PortMapBackend::Upnp => "upnp",
+            net::portmap::PortMapBackend::Natpmp => "natpmp",
+            net::portmap::PortMapBackend::None => "none",
         }),
         doc: "Gateway protocol used for port mapping.",
     }

@@ -8,7 +8,7 @@
 
 use crate::provider::ProviderError;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Most start attempts remembered at once (in progress, recently failed, or recently ended).
@@ -393,9 +393,14 @@ pub struct StartAttempt {
 impl StartAttempt {
     /// A handle the provider uses to report progress for this attempt.
     pub fn progress(&self) -> StartProgress {
-        StartProgress {
-            target: Some((Arc::downgrade(&self.attempts), self.key.clone(), self.seq)),
-        }
+        let attempts = Arc::downgrade(&self.attempts);
+        let key = self.key.clone();
+        let seq = self.seq;
+        StartProgress::new(move || {
+            if let Some(attempts) = attempts.upgrade() {
+                attempts.update(&key, seq, AttemptStatus::Connecting, Instant::now());
+            }
+        })
     }
 
     /// Settle the attempt as failed; it stays visible for [`START_ATTEMPT_TTL`].
@@ -418,27 +423,7 @@ impl Drop for StartAttempt {
     }
 }
 
-/// Progress reporter passed to [`crate::provider::StreamProvider::open_with_progress`].
-/// A default (detached) reporter ignores every report.
-#[derive(Clone, Default)]
-pub struct StartProgress {
-    target: Option<(Weak<StartAttempts>, StreamKey, u64)>,
-}
-
-impl StartProgress {
-    pub fn none() -> Self {
-        Self::default()
-    }
-
-    /// The descriptor is known; the provider is now looking for and connecting to peers.
-    pub fn resolved(&self) {
-        if let Some((attempts, key, seq)) = &self.target {
-            if let Some(attempts) = attempts.upgrade() {
-                attempts.update(key, *seq, AttemptStatus::Connecting, Instant::now());
-            }
-        }
-    }
-}
+pub use stream_core::StartProgress;
 
 #[cfg(test)]
 mod tests {

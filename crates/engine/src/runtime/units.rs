@@ -28,11 +28,11 @@ use crate::provider::ProviderError;
 use crate::relay::{KeyLookup, Relay};
 use crate::resolvers::{Resolvers, SharedResolvers};
 use crate::srt::SrtService;
-use acestream_swarm::http_fetch::FetchPolicy;
 use acestream_swarm::listen::{InboundAdmission, SeedRegistry};
-use acestream_swarm::portmap::PortMapHandle;
 use acestream_swarm::reachability::ReachabilityMonitor;
 use futures::future::BoxFuture;
+use net::http_fetch::FetchPolicy;
+use net::portmap::PortMapHandle;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
@@ -834,11 +834,12 @@ impl Running {
         self.announce(Some(port));
         self.shared.broadcasts.announce_waiting().await;
         let handle = config.enable_port_mapping.then(|| {
-            acestream_swarm::portmap::spawn_port_mapping(acestream_swarm::portmap::PortMapConfig {
+            net::portmap::spawn_port_mapping(net::portmap::PortMapConfig {
                 backend: config.port_map_backend,
                 internal_port: port,
                 external_port: config.port_map_external_port,
-                lease_seconds: acestream_swarm::portmap::DEFAULT_LEASE_SECONDS,
+                lease_seconds: net::portmap::DEFAULT_LEASE_SECONDS,
+                description: acestream_swarm::engine_profile::port_mapping_description(),
             })
         });
         let handle = handle.flatten();

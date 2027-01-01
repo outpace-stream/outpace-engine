@@ -4,17 +4,14 @@
 //! Addresses identify channels and brokers, so neither they nor peer addresses are ever logged.
 
 use crate::config::Config;
-use crate::provider::{
-    ProviderError, SourceStats, StatsHandle, StatsReader, StreamProvider, TsSource,
-};
 use crate::session_policy::SessionPolicy;
 use crate::start_failure::ProviderStartFailure;
 use crate::startup_buffer::StartupBufferedSource;
 use crate::store_policy::StorePolicy;
-use acestream_swarm::http_fetch::{self, FetchPolicy, FetchUrl, PostRequest};
 use async_trait::async_trait;
 use bytes::Bytes;
 use media::mpegts::{is_aligned, TsResync};
+use net::http_fetch::{self, FetchPolicy, FetchUrl, PostRequest};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
@@ -22,6 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
+use stream_core::{ProviderError, SourceStats, StatsHandle, StatsReader, StreamProvider, TsSource};
 use tokio::io::ReadBuf;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
@@ -79,7 +77,7 @@ impl DatagramSocket for PeerSocket {
         loop {
             buffer.clear();
             if let SocketAddr::V4(from) = ready!(self.socket.poll_recv_from(cx, buffer))? {
-                if acestream_swarm::proxy::untrusted_datagram_allowed(*from.ip()) {
+                if net::proxy::untrusted_datagram_allowed(*from.ip()) {
                     return Poll::Ready(Ok(from));
                 }
             }
@@ -93,7 +91,7 @@ impl DatagramSocket for PeerSocket {
         to: SocketAddrV4,
     ) -> Poll<io::Result<()>> {
         // Checked for every datagram, because a fallback proxy can take over at any time.
-        if acestream_swarm::proxy::untrusted_datagram_allowed(*to.ip()) {
+        if net::proxy::untrusted_datagram_allowed(*to.ip()) {
             ready!(self.socket.poll_send_to(cx, datagram, to.into()))?;
         }
         Poll::Ready(Ok(()))
@@ -108,7 +106,7 @@ impl Listener for PeerListener {
         loop {
             let (stream, from) = self.0.accept().await?;
             // A fallback proxy may have taken over since.
-            if acestream_swarm::proxy::active().is_some() {
+            if net::proxy::active().is_some() {
                 continue;
             }
             if let SocketAddr::V4(from) = from {
@@ -122,7 +120,7 @@ impl Listener for PeerListener {
 #[async_trait]
 impl Transport for EngineTransport {
     fn is_direct(&self) -> bool {
-        acestream_swarm::proxy::active().is_none()
+        net::proxy::active().is_none()
     }
 
     async fn post(&self, request: HttpRequest) -> io::Result<HttpReply> {
@@ -146,7 +144,7 @@ impl Transport for EngineTransport {
     }
 
     async fn dial(&self, peer: SocketAddrV4) -> io::Result<Box<dyn PeerStream>> {
-        let stream = acestream_swarm::proxy::connect_untrusted_peer(peer).await?;
+        let stream = net::proxy::connect_untrusted_peer(peer).await?;
         Ok(Box::new(stream))
     }
 

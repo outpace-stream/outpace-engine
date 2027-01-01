@@ -6,8 +6,8 @@ use crate::broadcast_persist::{
 use crate::broadcast_pull::{
     validate_source, BroadcastSourceConfig, SourceTestHooks, TestSourceOpen,
 };
-use acestream_swarm::http_fetch::{FetchError, FetchPolicy};
 use axum::http::header::CONTENT_TYPE;
+use net::http_fetch::{FetchError, FetchPolicy};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;

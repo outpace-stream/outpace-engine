@@ -23,9 +23,9 @@ use super::{
     dht_query_walk_with_bootstraps, distance, session_node_id, GetPeersResponse, LookupQuery,
     NodeCache, WalkStep, BOOTSTRAP, CLIENT_VERSION,
 };
-use crate::resolver::Resolver;
 use acestream_wire::bencode::Bencode;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use net::resolver::Resolver;
 use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{SocketAddr, SocketAddrV4};
@@ -514,7 +514,7 @@ pub(super) async fn walk(
 
 /// A socket for one operation, or `None` when the DHT must not be used (proxy).
 async fn bind() -> Option<UdpSocket> {
-    if crate::proxy::skip_dht() {
+    if net::proxy::skip_dht() {
         return None;
     }
     UdpSocket::bind("0.0.0.0:0").await.ok()
@@ -775,7 +775,7 @@ async fn send_puts(
     build: impl Fn(&[u8], &[u8]) -> Vec<u8>,
 ) -> PutReport {
     let mut report = PutReport::default();
-    if crate::proxy::active().is_some() {
+    if net::proxy::active().is_some() {
         return report;
     }
     let mut pending: HashMap<SocketAddrV4, [u8; 2]> = HashMap::new();
@@ -786,7 +786,7 @@ async fn send_puts(
         .enumerate()
     {
         // Proxy fallback can engage while the puts go out; stop before the next direct send.
-        if crate::proxy::active().is_some() {
+        if net::proxy::active().is_some() {
             break;
         }
         let txid = [b'p', i as u8];

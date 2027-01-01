@@ -157,7 +157,7 @@ async fn options51_runtime_mint_and_startup_pull_use_the_named_profile() {
             Box::pin(async move {
                 let _ = opened.send(());
                 let _ = cancel.changed().await;
-                Err(acestream_swarm::http_fetch::FetchError::Cancelled)
+                Err(net::http_fetch::FetchError::Cancelled)
             })
         });
     registry.set_source_test_hooks(crate::broadcast_pull::SourceTestHooks {

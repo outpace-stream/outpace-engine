@@ -124,6 +124,7 @@ pub struct KeyNames {
 
 impl KeyNames {
     /// Lookups start from `nodes`: the mainline DHT in production.
+    #[cfg(test)]
     pub fn new(nodes: Nodes) -> Self {
         Self {
             nodes,
@@ -303,6 +304,7 @@ impl Publisher {
     }
 
     /// Read the time from `clock` instead of the system clock.
+    #[cfg(test)]
     pub fn with_clock(mut self, clock: fn() -> u64) -> Self {
         self.clock = clock;
         self

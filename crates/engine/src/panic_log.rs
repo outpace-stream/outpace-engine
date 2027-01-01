@@ -114,7 +114,7 @@ mod tests {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "panic_log::tests::panic_log_child_entry",
+                "diagnostics::panic_log::tests::panic_log_child_entry",
                 "--nocapture",
                 "--test-threads=1",
             ])

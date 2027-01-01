@@ -337,13 +337,14 @@ impl StreamManager {
                 return None;
             };
             #[cfg(test)]
-            self.hls_variants.resolved.notify_waiters();
+            self.hls.variants.resolved.notify_waiters();
             let mut retiring = {
-                let _finalizing = self.hls_finalization.lock().await;
+                let _finalizing = self.lifecycle.lock().await;
                 if self
                     .shutting_down
                     .load(std::sync::atomic::Ordering::Acquire)
                     || !self
+                        .live
                         .sessions
                         .lock()
                         .await
@@ -361,7 +362,8 @@ impl StreamManager {
                     _ => continue,
                 }
                 let (admission, retired) =
-                    self.hls_variants
+                    self.hls
+                        .variants
                         .acquire(&key, pid, session, session.source_ended(), || {
                             let media = HlsPackager::create_with_history(
                                 session,
@@ -413,13 +415,15 @@ impl StreamManager {
         variant: u64,
     ) -> Option<Arc<HlsPackager>> {
         let id = &*self.canonical_id(network, id);
-        self.hls_variants
+        self.hls
+            .variants
             .get(&(network.to_string(), id.to_string()), variant)
     }
 
     #[cfg(test)]
     pub(crate) fn hls_variant_count(&self, network: &str, id: &str) -> usize {
-        self.hls_variants
+        self.hls
+            .variants
             .count(&(network.to_string(), id.to_string()))
     }
 
@@ -431,7 +435,7 @@ impl StreamManager {
         id: &str,
         pid: u16,
     ) -> Option<Arc<HlsPackager>> {
-        let sets = self.hls_variants.sets.lock().unwrap();
+        let sets = self.hls.variants.sets.lock().unwrap();
         sets.get(&(network.to_string(), id.to_string()))?
             .entries
             .iter()
@@ -776,7 +780,7 @@ mod tests {
     }
 
     fn variant_pid(manager: &StreamManager, key: &str, id: u64) -> Option<u16> {
-        let sets = manager.hls_variants.sets.lock().unwrap();
+        let sets = manager.hls.variants.sets.lock().unwrap();
         sets.get(&("multi".to_string(), key.to_string()))?
             .entries
             .iter()
@@ -849,9 +853,9 @@ mod tests {
             .unwrap();
         assert_eq!(variant_pid(&manager, "a", existing.id()), Some(0x102));
         // A second request resolves 0x102, then blocks on the admission lock.
-        let guard = manager.hls_finalization.lock().await;
+        let guard = manager.lifecycle.lock().await;
         // Registered before the spawn, so only this request's resolution can complete it.
-        let resolved = manager.hls_variants.resolved.notified();
+        let resolved = manager.hls.variants.resolved.notified();
         tokio::pin!(resolved);
         resolved.as_mut().enable();
         let request = {
@@ -893,10 +897,10 @@ mod tests {
             .await
             .unwrap();
         let key = ("multi".to_string(), "a".to_string());
-        let stopped = manager.hls_variants.take_stream(&key);
+        let stopped = manager.hls.variants.take_stream(&key);
         assert_eq!(stopped.len(), 1);
         assert_eq!(
-            manager.hls_variants.sets.lock().unwrap()[&key]
+            manager.hls.variants.sets.lock().unwrap()[&key]
                 .retiring
                 .len(),
             1,
@@ -911,8 +915,8 @@ mod tests {
             assert!(wait_cleanup(done).await);
         }
         // Once it has exited, the next sweep forgets the empty set.
-        drop(manager.hls_variants.take_idle());
-        assert!(!manager.hls_variants.sets.lock().unwrap().contains_key(&key));
+        drop(manager.hls.variants.take_idle());
+        assert!(!manager.hls.variants.sets.lock().unwrap().contains_key(&key));
         manager.shutdown().await;
     }
 
@@ -958,7 +962,7 @@ mod tests {
             .expect("admitted once the retired worker exited");
         assert_eq!(variant_pid(&manager, "a", ita.id()), Some(0x106));
         let key = ("multi".to_string(), "a".to_string());
-        let peak = manager.hls_variants.sets.lock().unwrap()[&key].peak_workers;
+        let peak = manager.hls.variants.sets.lock().unwrap()[&key].peak_workers;
         assert_eq!(
             peak, MAX_AUDIO_VARIANTS,
             "never more workers than the limit"

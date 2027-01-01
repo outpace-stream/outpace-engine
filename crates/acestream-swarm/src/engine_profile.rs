@@ -44,16 +44,39 @@ pub fn set_listen_port(port: u16) {
 /// The advertised peer-listener port, or `0` while an active outbound proxy suppresses
 /// self-advertisement (peers cannot dial us through the proxy).
 pub fn listen_port() -> u16 {
-    if crate::proxy::skip_self_announce() {
+    if net::proxy::skip_self_announce() {
         return 0;
     }
     LISTEN_PORT.load(Ordering::Relaxed) as u16
 }
 
 /// Install the AceStream identity for the rest of the process. Returns `false`, dropping
-/// `identity`, when one is already installed.
+/// `identity`, when one is already installed. The identity's User-Agent becomes the one every
+/// outbound request sends ([`net::user_agent`]), so install it before any network activity.
 pub fn install(identity: EngineIdentity) -> bool {
-    IDENTITY.set(identity).is_ok()
+    if IDENTITY.set(identity).is_err() {
+        return false;
+    }
+    if let Some(identity) = IDENTITY.get() {
+        net::user_agent::install(&identity.user_agent);
+    }
+    true
+}
+
+/// The User-Agent for `identity`: Outpace's own without one, else the camouflaged value.
+pub fn user_agent_for(identity: Option<&EngineIdentity>) -> &str {
+    identity.map_or(net::user_agent::OUTPACE, |identity| {
+        identity.user_agent.as_str()
+    })
+}
+
+/// The label for our UPnP port mapping: the engine's `AS <device id prefix>` under the
+/// AceStream identity, else outpace's own.
+pub fn port_mapping_description() -> std::borrow::Cow<'static, str> {
+    match identity() {
+        Some(identity) => identity.port_mapping_description().into(),
+        None => net::portmap::DEFAULT_DESCRIPTION.into(),
+    }
 }
 
 /// The installed AceStream identity, or `None` when outpace presents itself as outpace.
@@ -208,7 +231,7 @@ pub fn parse_asn(raw: &str) -> Result<i64, IdentityError> {
 }
 
 /// The official engine's fixed User-Agent, the camouflage value of the shared outbound
-/// User-Agent (see [`crate::user_agent`]).
+/// User-Agent (see [`net::user_agent`]).
 pub fn default_user_agent(platform: Platform, version_name: &str) -> String {
     format!(
         "Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.50 \
@@ -219,7 +242,7 @@ pub fn default_user_agent(platform: Platform, version_name: &str) -> String {
 
 /// Validate a User-Agent override: printable ASCII, bounded, no header injection.
 pub fn parse_user_agent(raw: &str) -> Result<String, IdentityError> {
-    if raw.is_empty() || raw.len() > 256 || !crate::user_agent::is_header_safe(raw) {
+    if raw.is_empty() || raw.len() > 256 || !net::user_agent::is_header_safe(raw) {
         return Err(IdentityError::UserAgent);
     }
     Ok(raw.to_owned())
@@ -259,7 +282,7 @@ pub struct EngineIdentity {
     /// Host-derived hardware key (`_b` in search).
     pub hardware_key: [u8; 20],
     /// The User-Agent every outbound request sends under camouflage (see
-    /// [`crate::user_agent`]).
+    /// [`net::user_agent`]).
     pub user_agent: String,
     geo: OnceLock<(i64, [u8; 2])>,
 }
@@ -274,7 +297,7 @@ impl EngineIdentity {
     ) -> Self {
         // Every outbound request sends this as a header, so it must be printable ASCII.
         // `parse_user_agent` already rejects anything else from the environment.
-        let user_agent = if crate::user_agent::is_header_safe(&user_agent) {
+        let user_agent = if net::user_agent::is_header_safe(&user_agent) {
             user_agent
         } else {
             default_user_agent(platform, &version_name)

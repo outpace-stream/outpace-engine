@@ -63,11 +63,11 @@ fn ace_state(provider: AceProvider, resolve_content_ids_in_getstream: bool) -> A
 }
 
 fn ace_app_state(
-    provider: Arc<dyn StreamProvider>,
+    provider: Arc<impl crate::ace_provider::AceCatalog + 'static>,
     resolve_content_ids_in_getstream: bool,
 ) -> AppState {
     let mut registry = ProviderRegistry::new();
-    registry.register(provider);
+    registry.register_ace(provider);
     AppState {
         peer_policy: Default::default(),
         manager: StreamManager::new(registry),
@@ -501,8 +501,9 @@ impl StreamProvider for DefaultHookProvider {
     async fn open(&self, _id: &str) -> Result<Box<dyn TsSource>, ProviderError> {
         Err(ProviderError::NotFound)
     }
-
-    fn remember_live_descriptor(&self, _info: &StreamInfo) {
+}
+impl crate::ace_provider::AceCatalog for DefaultHookProvider {
+    fn remember_live_descriptor(&self, _info: &crate::ace_provider::CatalogDescriptor) {
         self.remembered.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -744,7 +745,7 @@ async fn compat_catalog_peer_and_local_results_keep_cid_alias() {
         Duration::from_secs(5),
         crate::ace_provider::with_catalog_fetch_for_test(
             local_fetch,
-            StreamProvider::prepare_live_content_id(&*local_provider, &local_cid),
+            crate::ace_provider::AceCatalog::prepare_live_content_id(&*local_provider, &local_cid),
         ),
     )
     .await
@@ -786,7 +787,7 @@ async fn compat_catalog_peer_and_local_results_keep_cid_alias() {
         Duration::from_secs(5),
         crate::ace_provider::with_catalog_fetch_for_test(
             peer_fetch,
-            StreamProvider::prepare_live_content_id(&*peer_provider, &peer_cid),
+            crate::ace_provider::AceCatalog::prepare_live_content_id(&*peer_provider, &peer_cid),
         ),
     )
     .await
@@ -820,7 +821,7 @@ async fn compat_catalog_peer_and_local_results_keep_cid_alias() {
     assert_eq!(local_polls.load(Ordering::SeqCst), 0);
     assert!(matches!(
         local_prepare_again,
-        crate::provider::ContentIdPreparation::ProviderResolved
+        crate::ace_provider::ContentIdPreparation::ProviderResolved
     ));
 
     assert_eq!(peer_request.0, StatusCode::OK);
@@ -848,7 +849,7 @@ async fn compat_catalog_peer_and_local_results_keep_cid_alias() {
     assert_eq!(peer_polls.load(Ordering::SeqCst), 1);
     assert!(matches!(
         peer_prepare_again,
-        crate::provider::ContentIdPreparation::ProviderResolved
+        crate::ace_provider::ContentIdPreparation::ProviderResolved
     ));
     assert!(peer_shutdown.is_ok() || peer_shutdown.unwrap_err().is_cancelled());
 }

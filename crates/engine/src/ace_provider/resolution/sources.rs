@@ -163,7 +163,7 @@ where
                             info,
                         ))))
                     }
-                    Err(error) => Outcome::Found(Err(ProviderStartFailure::from(error))),
+                    Err(error) => Outcome::Found(Err(crate::ace_provider::start_failure(error))),
                 },
                 // The retry task already evicted a superseded saved descriptor.
                 Err(error) => catalog_error_outcome(Arc::new(error)),
@@ -216,7 +216,7 @@ where
                 if let Err(error) = info.ensure_playable() {
                     // A protected catalog answer supersedes the stored descriptor.
                     provider.descriptor_fallback.forget(key);
-                    return Outcome::Found(Err(ProviderStartFailure::from(error)));
+                    return Outcome::Found(Err(crate::ace_provider::start_failure(error)));
                 }
                 crate::alog!("[ace] resolved content id via catalog");
                 // The resolver indexes and saves it, gated on its provenance.
@@ -252,9 +252,9 @@ fn catalog_error_outcome(
         // A strict loopback stock-engine URL is a typed reference to another selector,
         // never an origin to hand off or fetch (#569).
         ResolveError::HlsOrigin(origin) => match engine_alias::classify(&origin.manifest_url) {
-            engine_alias::Classification::Origin => {
-                Err(ResolveError::HlsOrigin(origin.clone()).into())
-            }
+            engine_alias::Classification::Origin => Err(crate::ace_provider::start_failure(
+                ResolveError::HlsOrigin(origin.clone()),
+            )),
             engine_alias::Classification::Alias(target) => {
                 crate::alog!(
                     "[ace] catalog entry is a local engine alias; resolving its {} target",
@@ -267,7 +267,9 @@ fn catalog_error_outcome(
                 Err(alias_refusal(ALIAS_UNSUPPORTED))
             }
         },
-        ResolveError::Hls(reason) => Err(ResolveError::Hls(reason).into()),
+        ResolveError::Hls(reason) => Err(crate::ace_provider::start_failure(ResolveError::Hls(
+            reason,
+        ))),
         ResolveError::ProtectedContent => Err(ProviderError::ProtectedContent.into()),
         ResolveError::InvalidProtection => Err(ProviderError::InvalidProtection.into()),
         ResolveError::Transport(reason) => Err(ProviderStartFailure::new(
@@ -316,7 +318,7 @@ impl ContentIdPeers<'_> {
         let info = match stream_info_from_transport(&bytes) {
             Ok(info) => info,
             Err(error @ (ResolveError::ProtectedContent | ResolveError::InvalidProtection)) => {
-                return Outcome::Found(Err(ProviderStartFailure::from(error)))
+                return Outcome::Found(Err(crate::ace_provider::start_failure(error)))
             }
             // Verified but undecodable: the descriptor itself is bad, not the discovery.
             Err(error) => {
@@ -327,7 +329,7 @@ impl ContentIdPeers<'_> {
             }
         };
         if let Err(error) = info.ensure_playable() {
-            return Outcome::Found(Err(ProviderStartFailure::from(error)));
+            return Outcome::Found(Err(crate::ace_provider::start_failure(error)));
         }
         crate::alog!(
             "[ace] resolved raw-hash content id via metadata peer ({} dialed)",
@@ -451,16 +453,16 @@ where
         let step = match self.catalog.await {
             Ok(info) => return Outcome::Found(InfohashAnswer::Descriptor(info)),
             Err(error @ (ResolveError::ProtectedContent | ResolveError::InvalidProtection)) => {
-                Err(ProviderStartFailure::from(error))
+                Err(crate::ace_provider::start_failure(error))
             }
             // An authenticated HLS descriptor is neither a swarm nor a failure: it has no
             // swarm infohash to bind, so nothing is indexed, cached or cooled down, and the
             // signed URL is handed off per playback exactly as for a content id.
             Err(ResolveError::HlsOrigin(origin)) => {
                 match engine_alias::classify(&origin.manifest_url) {
-                    engine_alias::Classification::Origin => {
-                        Err(ResolveError::HlsOrigin(origin).into())
-                    }
+                    engine_alias::Classification::Origin => Err(
+                        crate::ace_provider::start_failure(ResolveError::HlsOrigin(origin)),
+                    ),
                     engine_alias::Classification::Alias(target) => {
                         crate::alog!(
                                 "[ace] catalog infohash entry is a local engine alias; resolving its {} target",
@@ -600,7 +602,7 @@ where
                     error @ (ResolveError::ProtectedContent
                     | ResolveError::InvalidProtection
                     | ResolveError::Transport(_)),
-                ) => Outcome::Found(Err(ProviderError::from(error))),
+                ) => Outcome::Found(Err(crate::ace_provider::provider_error(error))),
                 Err(error) if error.is_catalog_outage() => {
                     Outcome::Unavailable(VodMiss::Catalog(error))
                 }

@@ -20,7 +20,7 @@ serde_json = "1"
 serde_yaml = "0.9"
 anyhow = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json"] }
-# Use the same portable TLS provider as acestream-swarm.
+# Use the same portable TLS provider as the net crate.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 webpki-root-certs = "1"
 sha2 = "0.11"

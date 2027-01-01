@@ -7,7 +7,7 @@
 //! An `OUTPACE_ACESTREAM_IDENTITY_ASN` / `_COUNTRY` pair skips this entirely.
 
 use crate::engine_profile;
-use crate::http_fetch::{self, FetchPolicy};
+use net::http_fetch::{self, FetchPolicy};
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -23,7 +23,7 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// location yet. Repeated echoes from one peer (reconnects, reactivations) count once.
 pub fn note_public_address(ip: IpAddr, peer: IpAddr) {
     // Behind a proxy peers echo the proxy's address, and the lookup itself would go direct.
-    if crate::proxy::active().is_some() {
+    if net::proxy::active().is_some() {
         return;
     }
     let Some(identity) = engine_profile::identity() else {
@@ -140,7 +140,7 @@ async fn get_json(url: &str) -> Result<String, ()> {
 fn stat_request(client: &reqwest::Client, url: reqwest::Url) -> reqwest::RequestBuilder {
     client
         .get(url)
-        .header(reqwest::header::USER_AGENT, crate::user_agent::header())
+        .header(reqwest::header::USER_AGENT, net::user_agent::header())
         .header(reqwest::header::ACCEPT, "application/json")
 }
 
@@ -242,7 +242,7 @@ mod tests {
         let request = stat_request(&client, url).build().unwrap();
         assert_eq!(
             request.headers()[reqwest::header::USER_AGENT],
-            crate::user_agent::OUTPACE
+            net::user_agent::OUTPACE
         );
         assert_eq!(
             request.headers()[reqwest::header::ACCEPT],
