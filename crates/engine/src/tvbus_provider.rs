@@ -19,7 +19,10 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
-use stream_core::{ProviderError, SourceStats, StatsHandle, StatsReader, StreamProvider, TsSource};
+use stream_core::{
+    LiveRecoveryStats, PeerChanges, PeerStatsRow, PieceDuration, PieceWindowCell, ProviderError,
+    SourceStats, StatsHandle, StatsReader, StreamProvider, TsSource,
+};
 use tokio::io::ReadBuf;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
@@ -459,8 +462,37 @@ impl StatsReader for Stats {
             downloaded: stats.downloaded,
             uploaded: stats.uploaded,
             peers_served: stats.peers_served,
+            livepos: self.stream.position(),
+            // The channel's own clock, so it holds whether or not anything is buffered.
+            recent_piece_duration: (stats.block_ms > 0).then_some(PieceDuration {
+                duration_ms: stats.block_ms.into(),
+                pieces: 1,
+            }),
+            recovery: Some(LiveRecoveryStats {
+                upstream_reconnects: stats.reconnects,
+                skipped_evicted_gaps: stats.skips,
+                active_upstreams: stats.peers,
+                ..LiveRecoveryStats::default()
+            }),
             ..SourceStats::default()
         }
+    }
+
+    fn peers(&self) -> Vec<PeerStatsRow> {
+        self.stream.peers()
+    }
+
+    fn piece_window(&self) -> Option<PieceWindowCell> {
+        Some(self.stream.block_window())
+    }
+
+    fn log_counters(&self) -> (u32, u64) {
+        let stats = self.stream.snapshot();
+        (stats.peers, stats.reconnects)
+    }
+
+    fn drain_peer_changes(&self, out: &mut PeerChanges) {
+        self.stream.drain_peer_changes(out);
     }
 }
 

@@ -14,6 +14,7 @@ test-support = []
 [dependencies]
 async-trait = "0.1"
 bytes = "1"
+stream-core = { path = "../stream-core" }
 # The address envelope and the broker body cipher (note 77). Obfuscation, not security.
 des = "0.9"
 md-5 = "0.11"

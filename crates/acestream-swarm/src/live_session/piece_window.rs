@@ -8,83 +8,10 @@
 //! one relaxed atomic load per statistics publication: no per-piece work, no allocation, no task.
 #[cfg(test)]
 use std::{sync::atomic::Ordering, time::Duration};
+pub(crate) use stream_core::{build_piece_window as build, WindowInputs};
 pub use stream_core::{
     PieceCounts, PieceState, PieceWindow, PieceWindowCell, PIECE_WINDOW_MAX, PIECE_WINDOW_TRAIL,
 };
-
-/// Cursor and edge positions a window is built around.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct WindowInputs {
-    pub pos: u64,
-    pub delivered: Option<u64>,
-    pub head: u64,
-    pub last: u64,
-    pub coverage: Option<(u64, u64)>,
-}
-
-/// Build a window from the given positions and per-piece lookups. Precedence per piece:
-/// played (behind `pos`), have, requested, evicted, missing.
-pub(crate) fn build(
-    inputs: WindowInputs,
-    have: impl Fn(u64) -> bool,
-    requested: impl Fn(u64) -> bool,
-    in_flight_peers: impl Fn(u64) -> u32,
-) -> PieceWindow {
-    // Anchored on the cursor: held and requested pieces all lie at or after `pos`, and the
-    // reassembler holds at most `max_reasm_pieces_ahead` (512 by default) pieces past it, so
-    // with the default limit a window of 512 pieces from `pos` hides none of them. The trail
-    // behind the cursor only uses room the span ahead leaves free.
-    let ahead = inputs.last.max(inputs.pos);
-    let to = ahead.min(inputs.pos.saturating_add(PIECE_WINDOW_MAX - 1));
-    let from = inputs
-        .pos
-        .saturating_sub(PIECE_WINDOW_TRAIL)
-        .max(to.saturating_sub(PIECE_WINDOW_MAX - 1));
-    let truncated = ahead > to;
-    let live_first = inputs.coverage.map(|(first, _)| first);
-    let len = (to - from + 1) as usize;
-    let mut states = String::with_capacity(len);
-    let mut counts = PieceCounts::default();
-    // Sized once for the worst case (every piece requested): two allocations per snapshot.
-    let mut in_flight = Vec::with_capacity(len);
-    for piece in from..=to {
-        let state = if piece < inputs.pos {
-            counts.played += 1;
-            PieceState::Played
-        } else if have(piece) {
-            counts.have += 1;
-            PieceState::Have
-        } else {
-            let peers = in_flight_peers(piece);
-            if peers > 0 || requested(piece) {
-                counts.requested += 1;
-                in_flight.push((piece, peers));
-                PieceState::Requested
-            } else if live_first.is_some_and(|first| piece < first) {
-                counts.evicted += 1;
-                PieceState::Evicted
-            } else {
-                counts.missing += 1;
-                PieceState::Missing
-            }
-        };
-        states.push(char::from(state.code()));
-    }
-    PieceWindow {
-        from,
-        to,
-        pos: inputs.pos,
-        delivered: inputs.delivered,
-        head: inputs.head,
-        last: inputs.last,
-        live_first,
-        live_last: inputs.coverage.map(|(_, last)| last),
-        truncated,
-        states,
-        counts,
-        in_flight,
-    }
-}
 
 #[cfg(test)]
 mod tests {

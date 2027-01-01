@@ -7,7 +7,7 @@ mod tests;
 use crate::address::Address;
 use crate::broker::{self, Reply, Verb};
 use crate::datagram::{enet::Enet, Host, Inbound};
-use crate::shared::{Counters, Shared, Upload};
+use crate::shared::{lock, Counters, Shared, Upload};
 use crate::wire::{self, Identity, PeerRecord};
 use crate::Transport;
 use bytes::Bytes;
@@ -17,6 +17,7 @@ use std::net::SocketAddrV4;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::Duration;
+use stream_core::{LivePositionStats, PeerChanges, PeerStatsRow, PieceWindowCell};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -108,6 +109,8 @@ pub struct Stats {
     pub block_ms: u32,
     /// Times playback jumped over unavailable media.
     pub skips: u64,
+    /// Times a peer accepted us after all the earlier ones were gone.
+    pub reconnects: u64,
 }
 
 /// Reads statistics without borrowing the stream.
@@ -125,7 +128,37 @@ impl StatsHandle {
             buffered_blocks: counters.buffered_blocks.load(Relaxed),
             block_ms: counters.block_ms.load(Relaxed),
             skips: counters.skips.load(Relaxed),
+            reconnects: counters.reconnects.load(Relaxed),
         }
+    }
+
+    /// Where playback is, in blocks. `None` until a start has been chosen. Like
+    /// [`peers`](Self::peers), at most a moment old.
+    pub fn position(&self) -> Option<LivePositionStats> {
+        lock(&self.0.view).position.clone()
+    }
+
+    /// The peers that have accepted us, or connected to us, the oldest connection first.
+    pub fn peers(&self) -> Vec<PeerStatsRow> {
+        let view = lock(&self.0.view);
+        let age = view.at.map_or(Duration::ZERO, |at| at.elapsed());
+        let mut peers = view.peers.clone();
+        drop(view);
+        for row in &mut peers {
+            row.peer.connected_for += age;
+        }
+        peers
+    }
+
+    /// Move the peers that came and went since the last call into `out`.
+    pub fn drain_peer_changes(&self, out: &mut PeerChanges) {
+        out.clear();
+        std::mem::swap(&mut lock(&self.0.view).changes, out);
+    }
+
+    /// Shows the blocks around the next one to output, when asked.
+    pub fn block_window(&self) -> PieceWindowCell {
+        self.0.window.clone()
     }
 }
 

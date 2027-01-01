@@ -470,10 +470,10 @@ pub(super) fn peer_json(row: &crate::provider::PeerStatsRow) -> serde_json::Valu
         "am_interested": true,
         "peer_choking": peer.peer_choking,
         "peer_interested": peer.peer_interested,
-        "window": {
-            "min_piece": peer.min_piece,
-            "max_piece": peer.max_piece,
-        },
+        "window": peer.window.map(|(min_piece, max_piece)| json!({
+            "min_piece": min_piece,
+            "max_piece": max_piece,
+        })),
         "has_percent": row.has_percent.map(|share| (share * 10.0).round() / 10.0),
         "download_rate": row.download_rate,
         "upload_rate": row.upload_rate,

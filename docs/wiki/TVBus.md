@@ -34,7 +34,8 @@ mpv http://127.0.0.1:6878/streams/tvbus/12R813tVL89596Gs7ZZzu69PJGfA1ayFy9S9nbRB
 ```
 
 Viewers of one channel share one download. [Status, peer counts and stopping](Playing-Streams#watching-a-streams-status)
-work as they do for Ace Stream, but the peer list, piece window and live position stay empty.
+work as they do for Ace Stream. From v1.9.0, so do the peer list, piece window and live position:
+see [What the status shows](#what-the-status-shows).
 [Casting](Casting) accepts `{"network":"tvbus","id":"<id>"}`.
 The [startup buffer](Configuration#playback-and-startup-buffering) settings apply too.
 
@@ -54,6 +55,31 @@ The AceStream-compatible API, VOD and support sources don't accept TVBus channel
 | `network` | The channel's broker couldn't be reached. |
 | `unresolvable` | The address is malformed, or the channel doesn't carry MPEG-TS. |
 | `internal` | The broker refused the request. The log has its result code, under the `[tvbus]` tag. |
+
+## What the status shows
+
+From v1.9.0, the [peer list](Playing-Streams#connected-peers),
+[piece window](Playing-Streams#piece-window), [stream log](Playing-Streams#stream-log) and
+[event feed](Event-Feed) cover TVBus channels, and `/status` has `livepos`, `lag` and `recovery`.
+TVBus sends media in blocks of a fixed duration, usually around half a second, and each block counts
+as one piece. Some values mean something slightly different:
+
+| Value | For TVBus |
+| --- | --- |
+| Peers listed | Every peer that accepted Outpace or was accepted by it. Outpace downloads from both kinds. |
+| `source` | `discovery` (the broker), `pex` (another peer's list) or `incoming`. |
+| `client` | `version` is the peer's TVBus player version. `platform` is always `null`. |
+| `distance_from_source` | Always `null`. TVBus peers don't say how far they are from the broadcaster. |
+| `peer_choking` | Always `false`. TVBus has no choking. |
+| `am_choking` | `true` only when seeding is off, because Outpace then declines every request. |
+| `peer_interested` | `true` once the peer has asked Outpace for media on this connection. |
+| `window` | The oldest and newest block the peer offers, or `null` when it offers none. Blocks can be missing in between; `has_percent` counts only those it has. |
+| `livepos.head`, `lag` | The newest block that at least two peers offer, or the only peer's newest block. |
+| `livepos.delivered` | Always `null` on `/status`. The piece window has it. |
+| `recovery.skipped_evicted_gaps` | Every jump over blocks that no peer could supply in time. |
+| `recovery.upstream_reconnects` | How often Outpace found a peer again after losing all of them. |
+
+The other `recovery` counters stay `0`, except `active_upstreams`, which equals `peers`.
 
 ## Peers and uploading
 
