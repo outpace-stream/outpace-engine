@@ -1325,7 +1325,7 @@ fn default_config_has_live_recovery_and_hls_defaults() {
     assert_eq!(c.hls.segment_packets, 65_536);
     assert_eq!(c.hls.window_segments, 8);
     assert_eq!(c.hls.segment_duration_ms, 5000);
-    assert_eq!(c.hls.startup_segments, 6);
+    assert_eq!(c.hls.startup_segments, 3);
     assert_eq!(c.hls.startup_timeout_ms, 45_000);
 }
 

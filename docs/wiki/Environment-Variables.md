@@ -77,7 +77,7 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_HLS_AUDIO_NORMALIZE`](Configuration#audio-normalisation) | `stream.audio.hls_normalize` | `false` | all | Convert AC-3 or MPEG audio to ADTS AAC for live HLS only. E-AC-3 and LATM-AAC are converted from v1.6.0. |
 | [`OUTPACE_HLS_SEGMENT_DURATION_MS`](Configuration#hls) | `stream.hls.segment_duration_ms` | `5000` | all | Target HLS segment length. |
 | [`OUTPACE_HLS_SEGMENT_PACKETS`](Configuration#hls) | `stream.hls.segment_packets` | `65536` | all | Size ceiling per segment, in 188-byte packets. |
-| [`OUTPACE_HLS_STARTUP_SEGMENTS`](Configuration#hls) | `stream.hls.startup_segments` | `6` | all | Segments ready before the first playlist is returned. |
+| [`OUTPACE_HLS_STARTUP_SEGMENTS`](Configuration#hls) | `stream.hls.startup_segments` | `3` | all | Segments ready before the first playlist is returned. |
 | [`OUTPACE_HLS_STARTUP_TIMEOUT_MS`](Configuration#hls) | `stream.hls.startup_timeout_ms` | `45000` | all | HLS startup wait before answering `503`. |
 | [`OUTPACE_HLS_WINDOW_SEGMENTS`](Configuration#hls) | `stream.hls.window_segments` | `8` | all | Segments kept in the live playlist. |
 | [`OUTPACE_HOST_CHECK`](Configuration#allowed-host-names) | `http.host_check` | `default` | 1.5.0 | `strict`: stop trusting single-label and `.local`/`.lan`/`.internal`/`.home.arpa`/`.localdomain` names without an `OUTPACE_ALLOWED_HOSTS` entry. |
@@ -97,8 +97,8 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_PORT_MAP_BACKEND`](Configuration#nat-and-port-mapping) | `peer.port_mapping.backend` | `auto` | all | `auto`, `upnp`, `natpmp` or `none`. |
 | [`OUTPACE_PORT_MAP_EXTERNAL_PORT`](Configuration#nat-and-port-mapping) | `peer.port_mapping.external_port` | the peer port | all | External port to request from the router. |
 | [`OUTPACE_PREBUFFER_BYTES`](Configuration#playback-and-startup-buffering) | `stream.prebuffer.max_bytes` | 128 MiB | all | Cap on the startup buffer. |
-| [`OUTPACE_PREBUFFER_MS`](Configuration#playback-and-startup-buffering) | `stream.prebuffer.duration_ms` | `30000` | all | Media to collect before playback starts. `0` disables it. |
-| [`OUTPACE_PREBUFFER_TIMEOUT_MS`](Configuration#playback-and-startup-buffering) | `stream.prebuffer.timeout_ms` | `15000` | all | Longest startup wait after the first media byte. |
+| [`OUTPACE_PREBUFFER_MS`](Configuration#playback-and-startup-buffering) | `stream.prebuffer.duration_ms` | `20000` | all | Media to collect before playback starts. `0` disables it. |
+| [`OUTPACE_PREBUFFER_TIMEOUT_MS`](Configuration#playback-and-startup-buffering) | `stream.prebuffer.timeout_ms` | `5000` | all | Longest startup wait after the first media byte. |
 | [`OUTPACE_PREFETCH_PIECES`](Configuration#playback-and-startup-buffering) | `stream.prefetch_pieces` | automatic | all | Pieces behind the live edge to start at. |
 | [`OUTPACE_PRIVATE_DESCRIPTORS`](Configuration#private-peers-and-descriptors) | `private.descriptors` | unset | all | Local descriptor files, as an alias-to-path JSON object. |
 | [`OUTPACE_PRIVATE_PEERS`](Configuration#private-peers-and-descriptors) | `private.peers` | unset | all | Allowlist that switches on private peer mode. |
