@@ -76,9 +76,9 @@ http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567.m3u8
 Outpace deliberately buffers before it sends the first byte, so playback rides out swarm
 hiccups:
 
-- it collects up to 30 seconds of media, waiting no more than 15 seconds after the first media
+- it collects up to 20 seconds of media, waiting no more than 5 seconds after the first media
   byte arrives. Gaps in the source don't restart that clock;
-- HLS also waits until six segments are ready. If that doesn't happen within 45 seconds it
+- HLS also waits until three segments are ready. If that doesn't happen within 45 seconds it
   returns HTTP `503`, and most players retry.
 
 Peer discovery comes first, so a cold start often takes 20–60 seconds. You can shorten the

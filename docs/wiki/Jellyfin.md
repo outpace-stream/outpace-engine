@@ -107,7 +107,7 @@ TS. Later starts reused the cached probe result. Choose HLS only if you have a r
 When a channel is tuned, three things happen in order:
 
 1. Outpace resolves the id, finds peers and fills its startup buffer
-   (`OUTPACE_PREBUFFER_MS`, 30 seconds of media by default, released early when the peers hold
+   (`OUTPACE_PREBUFFER_MS`, 20 seconds of media by default, released early when the peers hold
    less history). With a healthy swarm this took 1 to 1.5 seconds in the test.
 2. Jellyfin waits 3 seconds, then probes the stream with
    `ffprobe -analyzeduration 3000000 -probesize 1G`.

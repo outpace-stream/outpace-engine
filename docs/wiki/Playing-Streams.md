@@ -98,7 +98,7 @@ A status response looks like this:
   "outputs": ["ts", "hls"],
   "buffer_ms": 0,
   "cushion": {
-    "startup": {"phase": "released", "reservoir_ms": 0, "target_ms": 30000},
+    "startup": {"phase": "released", "reservoir_ms": 0, "target_ms": 20000},
     "reassembler": {"buffer_pieces": 0, "buffer_pieces_ms": 0, "buffer_complete": true},
     "hls": {"retained_ms": 12000},
     "ts_ring": null

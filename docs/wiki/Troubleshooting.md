@@ -63,15 +63,15 @@ A cold start has three stages:
 
 1. **Resolving** the content id through the catalog.
 2. **Discovering** peers through trackers and the DHT, then connecting.
-3. **Prebuffering**: collecting media before the first byte goes out, up to 30 seconds of media
-   or 15 seconds after the first byte, whichever comes first. If the peers hold less history
-   than that, playback starts as soon as all of it has arrived. HLS also waits for six segments.
+3. **Prebuffering**: collecting media before the first byte goes out, up to 20 seconds of media
+   or 5 seconds after the first byte, whichever comes first. If the peers hold less history
+   than that, playback starts as soon as all of it has arrived. HLS also waits for three segments.
 
 20–60 seconds in total is normal with the defaults. To start faster, at the cost of more
 stutter on weak swarms:
 
 ```bash
-export OUTPACE_PREBUFFER_MS=5000          # direct TS and HLS
+export OUTPACE_PREBUFFER_MS=12000         # direct TS and HLS
 export OUTPACE_HLS_STARTUP_SEGMENTS=2     # HLS
 ```
 
@@ -101,7 +101,7 @@ The `reason` on the `[prebuffer]` line tells you why playback started:
 | Reason | Meaning |
 | --- | --- |
 | `TargetDuration` | The full target was reached. |
-| `Deadline` | The 15-second limit expired; playback started with what was there. |
+| `Deadline` | The time limit (`OUTPACE_PREBUFFER_TIMEOUT_MS`, 5 seconds by default) expired; playback started with what was there. |
 | `BacklogExhausted` | Every piece the peers hold up to the live edge has arrived and been handed to the player, so playback started with that shorter backlog instead of waiting for the target. |
 | `ByteLimit` | The 128 MiB cap was hit. |
 | `EndOfStream` | The source ended during startup. |
@@ -250,7 +250,8 @@ Matching log lines:
 
 What helps:
 
-- A larger startup buffer (the default 30 seconds is already generous) gives more slack.
+- A larger startup buffer gives more slack, for example `OUTPACE_PREBUFFER_MS=30000` with
+  `OUTPACE_PREBUFFER_TIMEOUT_MS=15000`, the defaults up to v1.8.0.
 - Being reachable (an open port 8621) lets more peers connect to you.
 - Avoid VPNs.
 - Leave the [live recovery](Configuration#live-recovery-advanced) settings alone. Raising
