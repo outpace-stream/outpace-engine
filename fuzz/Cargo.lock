@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acestream-wire"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "aes",
  "cbc",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "fuzz-invariants"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "acestream-wire",
  "lists",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "lists"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "csv",
  "serde",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "media"
-version = "1.8.0"
+version = "1.9.0"
 
 [[package]]
 name = "memchr"
@@ -733,6 +733,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "stream-core"
+version = "1.9.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -790,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "tvbus"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -799,6 +809,7 @@ dependencies = [
  "md-5",
  "rand",
  "serde_json",
+ "stream-core",
  "tokio",
 ]
 

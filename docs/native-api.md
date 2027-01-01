@@ -977,6 +977,6 @@ see [audio prerequisites and limits](live-audio.md).
 
 ## Channel lists
 
-With `OUTPACE_ENABLE_LISTS=1`, manage subscriptions at `/lists` and `/lists/{id}`,
+From v1.9.0, with `OUTPACE_ENABLE_LISTS=1`, manage subscriptions at `/lists` and `/lists/{id}`,
 browse `/channels` and export `/playlist.m3u` or `/lists/{id}/playlist.m3u`.
 See [channel lists](wiki/Channel-Lists.md) for request bodies, filters and refresh policy.

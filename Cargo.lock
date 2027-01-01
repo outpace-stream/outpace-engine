@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acestream-peer"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "acestream-wire",
  "bytes",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "acestream-provider"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "acestream-swarm",
  "acestream-wire",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "acestream-swarm"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "acestream-peer",
  "acestream-tracker",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "acestream-tracker"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "hex",
  "rand",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "acestream-wire"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "aes",
  "cbc",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "bouncecast"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "png",
  "pollster",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "acestream-peer",
  "acestream-provider",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "fuzz-invariants"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "acestream-wire",
  "lists",
@@ -1514,7 +1514,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lists"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "csv",
  "serde",
@@ -1551,7 +1551,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "logging"
-version = "1.8.0"
+version = "1.9.0"
 
 [[package]]
 name = "matchit"
@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "media"
-version = "1.8.0"
+version = "1.9.0"
 
 [[package]]
 name = "memchr"
@@ -1665,7 +1665,7 @@ dependencies = [
 
 [[package]]
 name = "net"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "resolve"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "base64ct",
  "ed25519-dalek",
@@ -2518,7 +2518,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stream-core"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2528,7 +2528,7 @@ dependencies = [
 
 [[package]]
 name = "streaming"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2553,7 +2553,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swarmtest"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "acestream-tracker",
  "acestream-wire",
@@ -2885,7 +2885,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tvbus"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "async-trait",
  "bytes",

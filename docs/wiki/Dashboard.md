@@ -7,6 +7,12 @@ container image, `ghcr.io/outpace-stream/outpace-dash`. It is not built into the
 engine stays headless, and the dashboard talks to it over the engine's native HTTP API, like
 the [Android app](Android-App) does.
 
+![Outpace Dashboard on its Overview page, with traffic totals, the active stream and its details, while the project's test broadcast plays in a pop-out player in the corner](images/dashboard/overview.jpg)
+
+*The Overview page while the project's own [test broadcast](Test-Retransmission) plays in the pop-out
+player. Taken with a development build: the **Lists** entry in the menu is not in v0.1.0. The content
+id shown is a placeholder.*
+
 **Status:** early. The first release is v0.1.0. Dashboard versions are independent of engine
 versions; see the [dashboard releases](https://github.com/outpace-stream/outpace-dash/releases).
 Use it with engine v1.6.0 or newer: earlier engines lack the [event feed](Event-Feed) and other
