@@ -1,0 +1,33 @@
+[package]
+name = "acestream-provider"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Offline discovery scripts and cache inspection used by engine integration tests.
+test-support = []
+
+[dependencies]
+acestream-swarm = { path = "../acestream-swarm" }
+acestream-wire = { path = "../acestream-wire" }
+stream-core = { path = "../stream-core" }
+logging = { path = "../logging" }
+net = { path = "../net" }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+async-trait = "0.1"
+bytes = "1"
+futures = "0.3"
+hex = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+acestream-swarm = { path = "../acestream-swarm", features = ["test-support"] }
+tokio = { version = "1", features = ["test-util"] }

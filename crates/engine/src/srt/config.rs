@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
-                "srt::config::tests::fifo_secret_is_rejected_without_blocking_and_child_is_reaped",
+                "ingest::srt::config::tests::fifo_secret_is_rejected_without_blocking_and_child_is_reaped",
                 "--exact",
             ])
             .env("OUTPACE_TEST_SRT_FIFO", &path)

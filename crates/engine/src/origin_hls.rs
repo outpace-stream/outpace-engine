@@ -6,10 +6,10 @@
 
 use crate::config::HlsHistoryConfig;
 use crate::history::{HistoryBudget, HlsHistoryError};
-use acestream_swarm::http_fetch::{self, FetchError, FetchLimits, FetchPolicy, FetchUrl};
 use bytes::{Bytes, BytesMut};
 use futures::Stream;
 use media::hls_input::{self as playlist, PlaylistError, ResourceKind};
+use net::http_fetch::{self, FetchError, FetchLimits, FetchPolicy, FetchUrl};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};

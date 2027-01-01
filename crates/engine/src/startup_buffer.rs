@@ -1,8 +1,4 @@
 use crate::config::StartupBufferConfig;
-use crate::provider::{
-    SourceStats, StartupPrebufferPhase, StartupPrebufferStats, StatsHandle, StatsReader, TsSource,
-};
-use acestream_swarm::types::StreamMetadata;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
@@ -11,6 +7,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use stream_core::StreamMetadata;
+use stream_core::{
+    SourceStats, StartupPrebufferPhase, StartupPrebufferStats, StatsHandle, StatsReader, TsSource,
+};
 use tokio::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,7 +423,7 @@ impl StatsReader for StartupStatsReader {
             }
         }
     }
-    fn piece_window(&self) -> Option<acestream_swarm::live_session::PieceWindowCell> {
+    fn piece_window(&self) -> Option<stream_core::PieceWindowCell> {
         self.inner.as_ref().and_then(|inner| inner.piece_window())
     }
     fn seed_key(&self) -> Option<[u8; 20]> {
@@ -439,7 +439,7 @@ impl StatsReader for StartupStatsReader {
             }
         }
     }
-    fn drain_peer_changes(&self, out: &mut acestream_swarm::live_session::PeerChanges) {
+    fn drain_peer_changes(&self, out: &mut stream_core::PeerChanges) {
         match &self.inner {
             Some(inner) => inner.drain_peer_changes(out),
             None => out.clear(),
@@ -458,6 +458,7 @@ pub struct StartupBufferedSource {
 }
 
 impl StartupBufferedSource {
+    #[cfg(test)]
     #[allow(clippy::new_ret_no_self)] // The public decorator interface intentionally returns a trait object.
     pub fn new(
         inner: Box<dyn TsSource>,
@@ -679,8 +680,6 @@ impl TsSource for StartupBufferedSource {
 mod tests {
     use super::*;
     use crate::config::StartupBufferConfig;
-    use crate::provider::{SourceStats, TsSource};
-    use acestream_swarm::types::StreamMetadata;
     use async_trait::async_trait;
     use bytes::Bytes;
     use std::collections::VecDeque;
@@ -688,6 +687,8 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         Arc,
     };
+    use stream_core::StreamMetadata;
+    use stream_core::{SourceStats, TsSource};
 
     const PID: u16 = 0x100;
 

@@ -1179,8 +1179,8 @@ async fn origin_restarts_rejoin_the_live_edge() {
 #[tokio::test]
 async fn origin_requests_carry_the_shared_user_agent() {
     // No identity is installed in tests, so this is `outpace/<version>`. The camouflaged
-    // value is covered by `acestream_swarm::user_agent`.
-    let agent = acestream_swarm::user_agent::OUTPACE;
+    // value is covered by `net::user_agent`.
+    let agent = net::user_agent::OUTPACE;
     let fixture = Fixture::new(|path| match path {
         "/master.m3u8" => {
             playlist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlive/index.m3u8\n".into())

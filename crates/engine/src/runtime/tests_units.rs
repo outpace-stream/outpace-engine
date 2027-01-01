@@ -576,7 +576,7 @@ async fn a_port_mapping_change_keeps_the_peer_listener() {
         |config, _| {
             config.enable_inbound = true;
             // No backend: nothing leaves the machine.
-            config.port_map_backend = acestream_swarm::portmap::PortMapBackend::None;
+            config.port_map_backend = net::portmap::PortMapBackend::None;
         },
         |engine| async move {
             let before = engine.engine().await["network"]["inbound"]["bound"].clone();

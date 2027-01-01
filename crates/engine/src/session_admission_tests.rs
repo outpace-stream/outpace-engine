@@ -133,7 +133,7 @@ async fn support_force_stop_fences_pending_open_before_pin_delivery() {
     // Poll the actual stop through its synchronous pending-generation fence.
     let mut stopping = Box::pin(manager.stop_checked("synthetic", "pending"));
     let _ = futures::poll!(stopping.as_mut());
-    assert!(!manager.hls_transitions.lock().unwrap().cancelled.is_empty());
+    assert!(!manager.hls.transitions.lock().unwrap().cancelled.is_empty());
     assert_eq!(manager.admission_status().0, 1);
     provider.finish.notify_one();
     let result = tokio::time::timeout(Duration::from_secs(1), caller)
@@ -157,9 +157,9 @@ async fn support_force_stop_fences_pending_open_before_pin_delivery() {
 async fn support_existing_session_acquisition_rechecks_stop_after_map_wait() {
     let (manager, provider) = setup(1);
     let retained = manager.get_or_start("synthetic", "live").await.unwrap();
-    let map = manager.sessions.lock().await;
+    let map = manager.live.sessions.lock().await;
     let transition = HlsTransition::begin(
-        manager.hls_transitions.clone(),
+        manager.hls.transitions.clone(),
         ("synthetic".into(), "live".into()),
     );
     let (_cancel, cancel) = watch::channel(false);
@@ -174,7 +174,7 @@ async fn support_existing_session_acquisition_rechecks_stop_after_map_wait() {
     assert!(futures::poll!(acquiring.as_mut()).is_pending());
     let mut stopping = Box::pin(manager.stop_checked("synthetic", "live"));
     assert!(futures::poll!(stopping.as_mut()).is_pending());
-    assert!(!manager.hls_transitions.lock().unwrap().cancelled.is_empty());
+    assert!(!manager.hls.transitions.lock().unwrap().cancelled.is_empty());
     drop(map);
     let (acquired, stopped) = tokio::join!(acquiring, stopping);
     let refused =
@@ -233,7 +233,7 @@ async fn admission_vod_ranges_hold_owner_after_expiry_and_shutdown() {
         bytes::Bytes::from_static(b"abc")
     );
     {
-        let mut cache = m.vod_cache.lock().await;
+        let mut cache = m.vod_cache.entries.lock().await;
         cache
             .values_mut()
             .for_each(|(_, at, _)| *at = Instant::now() - Duration::from_secs(60));
@@ -470,14 +470,22 @@ async fn admission_periodic_reap_expires_vod_without_releasing_retained_ranges()
             None
         };
         drop(content);
-        let at = manager.vod_cache.lock().await.values().next().unwrap().1;
+        let at = manager
+            .vod_cache
+            .entries
+            .lock()
+            .await
+            .values()
+            .next()
+            .unwrap()
+            .1;
         manager
             .reap_idle_at(at + manager.grace - Duration::from_nanos(1))
             .await;
-        assert_eq!(manager.vod_cache.lock().await.len(), 1);
+        assert_eq!(manager.vod_cache.entries.lock().await.len(), 1);
         assert_eq!(manager.admission_status().0, 1);
         manager.reap_idle_at(at + manager.grace).await;
-        let removed = manager.vod_cache.lock().await.is_empty();
+        let removed = manager.vod_cache.entries.lock().await.is_empty();
         let occupied = manager.admission_status().0;
         if retain_range {
             assert!(matches!(
@@ -1392,9 +1400,9 @@ async fn support_stale_existing_map_attempt_cannot_join_after_restart() {
         control: control.clone(),
         epoch: control.intent().epoch,
     };
-    let map = manager.sessions.lock().await;
+    let map = manager.live.sessions.lock().await;
     let transition = HlsTransition::begin(
-        manager.hls_transitions.clone(),
+        manager.hls.transitions.clone(),
         ("synthetic".into(), "live".into()),
     );
     let (_cancel, cancel) = watch::channel(false);

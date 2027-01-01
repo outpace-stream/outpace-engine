@@ -193,7 +193,7 @@ async fn call(
     } else {
         format!("{host}:{port}")
     };
-    let user_agent = crate::user_agent::outbound();
+    let user_agent = net::user_agent::outbound();
     let head = match body {
         Some(body) => {
             engine_profile::engine_post_head(&path_and_query, &host_header, user_agent, body.len())
@@ -201,7 +201,7 @@ async fn call(
         None => engine_profile::engine_request_head(&path_and_query, &host_header, user_agent),
     };
 
-    let mut stream = crate::proxy::connect_host(host, port)
+    let mut stream = net::proxy::connect_host(host, port)
         .await
         .map_err(|_| ResolveError::CatalogNetwork("catalog connect failed"))?;
     stream
@@ -456,7 +456,7 @@ mod tests {
         assert!(seen[1].0.starts_with("/puttorrent?"));
         assert_eq!(seen[1].1, transport, "puttorrent uploads the raw transport");
         for (_, _, user_agent) in seen.iter() {
-            assert_eq!(user_agent, crate::user_agent::OUTPACE);
+            assert_eq!(user_agent, net::user_agent::OUTPACE);
         }
     }
 

@@ -334,7 +334,8 @@ impl AceProvider {
             .get(content_id)
             .filter(|_| !self.peer_policy.is_private())
         {
-            info.ensure_playable().map_err(ProviderStartFailure::from)?;
+            info.ensure_playable()
+                .map_err(crate::ace_provider::start_failure)?;
             // Re-record: the bounded infohash index may have evicted it since (#164).
             self.infohash_index.put(info.clone());
             return Ok((
@@ -351,8 +352,10 @@ impl AceProvider {
             )
         })?;
         if let Some(bytes) = self.seed_registry.broadcast_transport_for_content_id(&key) {
-            let info = stream_info_from_transport(&bytes).map_err(ProviderStartFailure::from)?;
-            info.ensure_playable().map_err(ProviderStartFailure::from)?;
+            let info =
+                stream_info_from_transport(&bytes).map_err(crate::ace_provider::start_failure)?;
+            info.ensure_playable()
+                .map_err(crate::ace_provider::start_failure)?;
             return Ok((
                 ContentIdStep::Resolved(ResolvedContentId::Provider(info)),
                 local(BROADCAST, Some(Namespace::AceStream)),
@@ -360,7 +363,8 @@ impl AceProvider {
         }
         if self.bep9_content_id_fallback {
             if let Some(info) = self.peer_resolve_cache.get(content_id) {
-                info.ensure_playable().map_err(ProviderStartFailure::from)?;
+                info.ensure_playable()
+                    .map_err(crate::ace_provider::start_failure)?;
                 return Ok((
                     ContentIdStep::Resolved(ResolvedContentId::Provider(info)),
                     local(SourceId::PEER, Some(Namespace::AceStream)),
@@ -525,7 +529,7 @@ impl AceProvider {
                     ResolveError::ProtectedContent
                     | ResolveError::InvalidProtection
                     | ResolveError::HlsOrigin(_)
-                    | ResolveError::Hls(_) => ProviderError::from(error),
+                    | ResolveError::Hls(_) => crate::ace_provider::provider_error(error),
                     other => ProviderError::Backend(format!("transport url: {other:?}")),
                 };
                 ProviderStartFailure::new(kind, legacy)
@@ -821,7 +825,7 @@ impl AceProvider {
     /// Resolve `id` to a torrent handle for opening verified byte ranges. Multi-file VOD
     /// requires file selection at the playback boundary. A live id or one without a VOD
     /// descriptor (such as a bare infohash) returns an error. Peer discovery and downloading
-    /// are deferred to [`AceVodContent::open_range`], so a seek fetches only its covering pieces.
+    /// are deferred to [`vod::AceVodContent::open_range`], so a seek fetches only its covering pieces.
     pub(super) async fn resolve_vod_inner(
         &self,
         id: &str,
@@ -838,89 +842,26 @@ impl AceProvider {
         id: &str,
         catalog: impl std::future::Future<Output = Result<Vec<u8>, ResolveError>> + Send,
     ) -> Result<Box<dyn VodContent>, ProviderError> {
-        let info = self.resolve_vod_info_with_catalog(id, catalog).await?;
-        info.ensure_playable().map_err(ProviderError::from)?;
-        let infohash = info.infohash;
-        let piece_length = info.piece_length;
-        let chunk_length = info.chunk_length;
-        let store = self.seed_registry.lease_store(infohash, || {
+        vod::VodSettings {
+            peer_policy: &self.peer_policy,
+            bootstrap_peers: &self.bootstrap_peers,
+            announce_peer_port: &self.announce_peer_port,
+            seed_registry: &self.seed_registry,
+            cache_dir: &self.cache_dir,
+            store_policy: &self.store_policy,
+        }
+        .open(self.resolve_vod_info_with_catalog(id, catalog), |info| {
             build_piece_store(
-                piece_length,
-                chunk_length,
+                info.piece_length,
+                info.chunk_length,
                 self.store_policy.seed_bytes(),
-                // VOD keeps downloaded pieces for range serving — byte-only, no age bound.
                 None,
                 self.cache_type,
                 &self.cache_dir,
-                &infohash,
+                &info.infohash,
             )
-        });
-        // A multi-file torrent is never served whole: its free-space check runs per selected
-        // file, over that file's covering pieces only (`AceVodContent::prepare_file`).
-        let file_preflight = match &info.files {
-            Some(files) => Some(super::vod::FilePreflight::new(
-                files.len(),
-                self.cache_dir.clone(),
-                self.store_policy.clone(),
-            )),
-            None => {
-                self.check_vod_disk_space(&store.0, info.total_length, info.chunk_length)
-                    .await?;
-                None
-            }
-        };
-        Ok(Box::new(AceVodContent {
-            file_preflight,
-            peer_policy: self.peer_policy.clone(),
-            info: Arc::new(info),
-            bootstrap_peers: self.bootstrap_peers.clone(),
-            announce_peer_port: self.announce_peer_port.clone(),
-            store,
-            peers: Arc::new(tokio::sync::Mutex::new(None)),
-            downloads: Default::default(),
-            no_space: Default::default(),
-        }))
-    }
-
-    /// Refuse a VOD whose pieces would not fit in the disk cache (#485). Runs once per
-    /// resolution: one free-space query, never on the piece path. Memory-backed stores write
-    /// nothing to disk and skip it; bytes the store already holds for this content need no new
-    /// space. Dropping the caller's lease on refusal releases a store created for this start.
-    async fn check_vod_disk_space(
-        &self,
-        store: &Arc<tokio::sync::Mutex<PieceStore>>,
-        total: u64,
-        chunk_length: u64,
-    ) -> Result<(), ProviderError> {
-        let (budget, held) = {
-            let guard = store.lock().await;
-            if !guard.is_disk_backed() {
-                return Ok(());
-            }
-            (guard.max_bytes(), guard.retained_bytes())
-        };
-        let dir = self.cache_dir.clone();
-        let available =
-            tokio::task::spawn_blocking(move || crate::disk_space::available_bytes(&dir))
-                .await
-                .ok()
-                .flatten();
-        crate::disk_space::check_fit(
-            total,
-            budget,
-            held,
-            chunk_length,
-            available,
-            self.store_policy.vod_disk_reserve(),
-        )
-        .map_err(|no_space| {
-            crate::alog!(
-                "[vod] start refused: code=no_space required={} available={}",
-                no_space.required,
-                no_space.available
-            );
-            ProviderError::NoSpace(no_space.message())
         })
+        .await
     }
 
     /// Fetch the VOD transport descriptor for `id` and decode it into a [`VodInfo`]. Accepts a
@@ -958,7 +899,7 @@ impl AceProvider {
             }
             let bytes = transport_bytes_from_url(&url)
                 .await
-                .map_err(ProviderError::from)?;
+                .map_err(crate::ace_provider::provider_error)?;
             (bytes, local(TRANSPORT_URL, None))
         } else if crate::key_names::is_key_id(id) {
             let (payload, provenance) = self
@@ -975,7 +916,7 @@ impl AceProvider {
                 "id must be cid:<40hex>, a key: name or a transport-url id for VOD".into(),
             ));
         };
-        let info = vod_info_from_transport(&bytes).map_err(ProviderError::from)?;
+        let info = vod_info_from_transport(&bytes).map_err(crate::ace_provider::provider_error)?;
         // Only a descriptor that decoded is reported as resolved.
         log_provenance(&resolution);
         Ok(info)
@@ -1078,7 +1019,7 @@ fn content_id_failure(failed: Failed<ContentIdMiss, CONTENT_ID_SLOTS>) -> Provid
         let ContentIdMiss::Saved(error) = miss else {
             unreachable!("only SavedDescriptors reports a saved error, always as Saved");
         };
-        return ProviderStartFailure::from(error);
+        return crate::ace_provider::start_failure(error);
     }
     let combined = failed.combined();
     let [catalog, .., peers] = failed.ended;
@@ -1113,7 +1054,7 @@ fn content_id_failure(failed: Failed<ContentIdMiss, CONTENT_ID_SLOTS>) -> Provid
             disabled_content_id_fallback(&error),
         ),
         // A catalog remembered down is skipped only when a saved descriptor answers instead.
-        _ => ProviderStartFailure::from(ResolveError::CatalogNetwork(
+        _ => crate::ace_provider::start_failure(ResolveError::CatalogNetwork(
             "content-id catalog lookup ended without an answer",
         )),
     }

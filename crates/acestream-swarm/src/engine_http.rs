@@ -2,7 +2,7 @@
 //! (header order, spelling and values), for AceStream services under the AceStream identity.
 //! Plain HTTP only; responses are bounded and may be chunked and/or gzip-encoded.
 
-use crate::http_fetch::{self, FetchPolicy};
+use net::http_fetch::{self, FetchPolicy};
 use std::net::IpAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -36,7 +36,7 @@ pub async fn get(
         // it (these are fixed service hosts, not operator or peer input). Otherwise resolve
         // locally under the global-address policy and dial the checked address.
         let resolved;
-        let target = if crate::proxy::active().is_some() && host.parse::<IpAddr>().is_err() {
+        let target = if net::proxy::active().is_some() && host.parse::<IpAddr>().is_err() {
             host
         } else {
             let (_cancel_tx, cancel) = tokio::sync::watch::channel(false);
@@ -46,7 +46,7 @@ pub async fn get(
             resolved = addr.ip().to_string();
             &resolved
         };
-        let mut stream = crate::proxy::connect_host(target, port)
+        let mut stream = net::proxy::connect_host(target, port)
             .await
             .map_err(|_| EngineHttpError::Connect)?;
         let host_header = if port == 80 {

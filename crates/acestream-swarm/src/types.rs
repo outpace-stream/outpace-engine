@@ -1,13 +1,6 @@
 //! Stream descriptors shared across resolution and download.
 
-/// Metadata resolved from an Acestream transport descriptor.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StreamMetadata {
-    pub title: Option<String>,
-    /// Raw descriptor bitrate hint in bytes per second. Public API consumers convert to bits/s.
-    pub bitrate: Option<u64>,
-    pub categories: Vec<String>,
-}
+pub use stream_core::{StreamMetadata, VodFile};
 
 /// The admission policy [`StreamInfo`] and [`VodInfo`] share: protected content is refused.
 fn ensure_playable(
@@ -56,17 +49,6 @@ impl StreamInfo {
     pub fn chunks_per_piece(&self) -> u16 {
         (self.piece_length / self.chunk_length) as u16
     }
-}
-
-/// One raw metainfo `info.files` entry, positioned inside the torrent-wide byte span.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VodFile {
-    /// Offset of the first byte inside the torrent-wide span.
-    pub offset: u64,
-    /// Byte length; zero is valid.
-    pub length: u64,
-    /// BEP 47 padding entry: occupies piece space, never selectable content.
-    pub padding: bool,
 }
 
 /// What a VOD torrent needs to be downloaded and verified, from its transport

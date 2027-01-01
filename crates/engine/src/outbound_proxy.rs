@@ -1,8 +1,8 @@
 //! Startup handling for the optional outbound SOCKS5 proxy (`OUTPACE_PROXY`,
-//! `OUTPACE_PROXY_MODE`). The dialer itself lives in `acestream_swarm::proxy`.
+//! `OUTPACE_PROXY_MODE`). The dialer itself lives in `net::proxy`.
 
 use crate::config::Config;
-use acestream_swarm::proxy::ProxySettings;
+use net::proxy::ProxySettings;
 
 /// Read both variables. Values never appear in errors: the URL may carry a password.
 pub fn settings_from_env() -> Result<ProxySettings, Box<dyn std::error::Error>> {
@@ -53,11 +53,11 @@ pub fn validate_proxy_config(config: &Config) -> Result<(), Box<dyn std::error::
 
 /// Public status: mode and current path only, never the endpoint or credentials.
 pub fn proxy_status() -> serde_json::Value {
-    let active = acestream_swarm::proxy::active().is_some();
+    let active = net::proxy::active().is_some();
     serde_json::json!({
-        "mode": acestream_swarm::proxy::mode().as_str(),
-        "path": acestream_swarm::proxy::path(),
-        "udp_trackers": acestream_swarm::proxy::udp_trackers_enabled(),
+        "mode": net::proxy::mode().as_str(),
+        "path": net::proxy::path(),
+        "udp_trackers": net::proxy::udp_trackers_enabled(),
         "dht": !active,
         "inbound_advertised": !active,
     })
@@ -97,7 +97,7 @@ mod tests {
         }
         let missing = Config {
             proxy: ProxySettings {
-                mode: acestream_swarm::proxy::ProxyMode::On,
+                mode: net::proxy::ProxyMode::On,
                 endpoint: None,
             },
             ..Config::default()

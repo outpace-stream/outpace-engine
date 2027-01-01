@@ -1,9 +1,9 @@
 //! A network-free `StreamProvider` for exercising the engine in tests: serves a fixed
 //! number of TS-looking chunks for any id, proving the provider seam without any I/O.
 
-use crate::provider::{ProviderError, SourceStats, StreamProvider, TsSource};
 use async_trait::async_trait;
 use bytes::Bytes;
+use stream_core::{ProviderError, SourceStats, StreamProvider, TsSource};
 
 pub struct TestProvider {
     pub chunks: usize,

@@ -10,49 +10,48 @@
 //! authenticated catalog and require a descriptor whose computed hash matches the request.
 
 use crate::start_failure::{ProviderStartFailure, StartFailureKind};
-mod announce;
-mod catalog_resolution;
+use acestream_provider::{announce, catalog_resolution, engine_alias, vod};
 #[cfg(test)]
 mod content_id_policy_tests;
 pub(crate) mod descriptor_fallback;
 #[cfg(test)]
 mod discovery_tests;
-mod engine_alias;
 #[cfg(test)]
 mod private_policy_tests;
+pub use announce::announce_infohash_periodically_dynamic;
+#[cfg(test)]
 use announce::announce_seeder_periodically;
-pub use announce::{announce_infohash_periodically, announce_infohash_periodically_dynamic};
 use catalog_resolution::{CatalogLookupError, CatalogResolutionCache};
 use descriptor_fallback::DescriptorFallback;
 mod live;
 #[cfg(test)]
-use live::AceSource;
+use acestream_provider::live::AceSource;
 mod key_resolution;
+use acestream_provider::metadata_lookup::{self, MetadataPeers};
 pub use key_resolution::relay_key_lookup;
-mod metadata_lookup;
 #[cfg(test)]
 pub(crate) use metadata_lookup::with_metadata_discovery_for_test;
 mod resolution;
-mod vod;
-use acestream_swarm::live_session::{DiscoveryRun, LiveOutput, PeerDiscovery, WarmPeerCache};
-use vod::AceVodContent;
 #[cfg(test)]
-use vod::VodSource;
+use acestream_swarm::discover::DiscoveryOptions;
+#[cfg(test)]
+use acestream_swarm::live_session::LiveOutput;
+use acestream_swarm::live_session::{PeerDiscovery, WarmPeerCache};
+#[cfg(test)]
+use vod::AceVodContent;
+
 #[cfg(test)]
 mod resync_tests;
 
 use crate::config::{CacheType, LiveRecoveryConfig, StartupBufferConfig};
-use crate::provider::{
-    ContentIdPreparation, ProviderError, SourceStats, StreamProvider, TsSource, VodByteSource,
-    VodContent,
-};
+use crate::provider::{ProviderError, StreamProvider, TsSource, VodContent};
+#[cfg(test)]
+use crate::provider::{SourceStats, VodByteSource};
 use crate::startup_buffer::StartupBufferedSource;
 #[cfg(test)]
 use acestream_peer::session::PeerSession;
-use acestream_swarm::discover::{
-    announce_seeder, discover_peers, discover_peers_incremental, DiscoveryOptions,
-};
-use acestream_swarm::listen::{SeedLease, SeedRegistry};
+use acestream_swarm::discover::discover_peers_incremental;
+use acestream_swarm::listen::SeedRegistry;
 use acestream_swarm::reachability::ReachabilityMonitor;
 use acestream_swarm::resolve::{
     catalog_transport_bytes, hex20, infohash_hex, resolve_infohash_via_catalog,
@@ -60,7 +59,9 @@ use acestream_swarm::resolve::{
     vod_info_from_transport, InfohashIndex, ResolveCache, ResolveError,
 };
 use acestream_swarm::store::{BackendKind, PieceStore};
-use acestream_swarm::types::{StreamInfo, StreamMetadata, VodInfo};
+#[cfg(test)]
+use acestream_swarm::types::StreamMetadata;
+use acestream_swarm::types::{StreamInfo, VodInfo};
 #[cfg(test)]
 use acestream_wire::extended::{LivePosition, NodeFields, OutgoingExtendedHandshake};
 use acestream_wire::handshake::random_peer_id;
@@ -72,17 +73,21 @@ use acestream_wire::message::PeerMessage;
 #[cfg(test)]
 use acestream_wire::reassembly::PieceReassembler;
 use async_trait::async_trait;
+#[cfg(test)]
 use bytes::Bytes;
 use std::collections::VecDeque;
 #[cfg(test)]
 use std::future::Future;
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 #[cfg(test)]
 use tokio::net::TcpStream;
+#[cfg(test)]
 use tokio::sync::mpsc;
 
 #[cfg(test)]
@@ -96,6 +101,23 @@ pub(crate) type CatalogFetch = Arc<
 tokio::task_local! {
     static CATALOG_FETCH: CatalogFetch;
     static INFOHASH_CATALOG_FETCH: CatalogFetch;
+}
+
+/// Only the signed catalog preflight can grant a descriptor alias authority.
+pub(crate) struct CatalogDescriptor(StreamInfo);
+impl CatalogDescriptor {
+    pub(crate) async fn fetch(cid: &str) -> Result<Self, ResolveError> {
+        let info = catalog_live_info(cid).await?;
+        info.ensure_playable()?;
+        Ok(Self(info))
+    }
+    pub(crate) fn into_info(self) -> StreamInfo {
+        self.0
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(info: StreamInfo) -> Self {
+        Self(info)
+    }
 }
 
 /// Fetch the authenticated live catalog descriptor. Tests can scope a task-local scripted
@@ -166,19 +188,7 @@ impl ResolvedContentId {
 
 /// How many pieces behind the live edge to start, so we have buffer immediately.
 const PREFETCH_PIECES: u64 = 8;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const UNKNOWN_BITRATE_BUFFER_PREFETCH_PIECES: u64 = 32;
-/// How often an active session re-announces itself as a seeder to its trackers, so
-/// outpace becomes organically discoverable while it's serving (see
-/// `docs/protocol/notes/24-seeder-self-announce.md`). Doesn't yet honor a tracker's
-/// returned `interval` — a fixed, conservative cadence is a deliberate simplification,
-/// not a correctness requirement.
-const SEEDER_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(4 * 60);
-/// Time budget for each periodic DHT `announce_peer` walk (see `dht_announce_peer`) — bounds
-/// how long a self-announce round can take before the next one is due.
-const DHT_ANNOUNCE_BUDGET: Duration = Duration::from_secs(15);
-/// Per-peer read ceiling while resolving a content-id (a silent peer shouldn't stall us).
-const RESOLVE_PEER_TIMEOUT: Duration = Duration::from_secs(6);
 /// Acestream's hardcoded public UDP tracker (see `docs/protocol/notes/03`). Always first in the
 /// raw-hash content-id (BEP-9 metadata) lookup list; see [`content_id_lookup_trackers`]. The DHT
 /// is queried alongside it. Playback itself uses each descriptor's own trackers.
@@ -483,6 +493,7 @@ impl AceProvider {
     }
 
     /// Where `key:` name lookups start (the mainline DHT by default).
+    #[cfg(test)]
     pub fn with_key_names(mut self, key_names: Arc<crate::key_names::KeyNames>) -> Self {
         self.key_names = key_names;
         self
@@ -515,6 +526,7 @@ impl AceProvider {
     /// are harvested into the daemon-wide public-reachability view (issue #22). Pass `None`
     /// (the default) to disable harvesting entirely — the engine only supplies a monitor when
     /// inbound serving is on.
+    #[cfg(test)]
     pub fn with_reachability(mut self, reachability: Option<Arc<ReachabilityMonitor>>) -> Self {
         self.reachability = tokio::sync::watch::channel(if self.peer_policy.is_private() {
             None
@@ -543,6 +555,7 @@ impl AceProvider {
     /// same resolved value threaded into `BroadcastState::inbound_peer_port`, so the leech and
     /// broadcast paths advertise the identical endpoint (the mapped external port once #20
     /// lands). `None` disables the self-announce entirely.
+    #[cfg(test)]
     pub fn with_inbound_announce_port(mut self, port: Option<u16>) -> Self {
         let resolved = if self.peer_policy.is_private() {
             None
@@ -823,16 +836,43 @@ pub(crate) fn canonical_ace_id(id: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+pub(crate) use acestream_provider::{provider_error, start_failure};
+
+/// Result of preparing a live content id without opening its media source.
+#[derive(Debug)]
+pub(crate) enum ContentIdPreparation {
+    /// The provider leaves preparation to the caller's legacy catalog preflight.
+    Unsupported,
+    /// Metadata authenticated by the catalog, suitable for public infohash aliases.
+    Catalog(StreamInfo),
+    /// The provider resolved its own local or opted-in peer path, without catalog trust.
+    ProviderResolved,
+}
+
 #[async_trait]
-impl StreamProvider for AceProvider {
-    fn network(&self) -> &'static str {
-        "ace"
+pub(crate) trait AceCatalog: StreamProvider {
+    /// Prepare a live content id using the same policy and cache as opening a source.
+    /// Only `Catalog` grants catalog provenance. A supported provider's error is terminal
+    /// for this selection; `Unsupported` alone permits the caller's legacy preflight.
+    async fn prepare_live_content_id(
+        &self,
+        _content_id: &str,
+    ) -> Result<ContentIdPreparation, ProviderError> {
+        Ok(ContentIdPreparation::Unsupported)
     }
 
-    async fn resolve_vod(&self, id: &str) -> Result<Box<dyn VodContent>, ProviderError> {
-        self.resolve_vod_inner(id).await
-    }
+    /// Record a live descriptor that was resolved outside opening a source (the compat
+    /// routes resolve content ids for their JSON responses), so a later open by its infohash can
+    /// use it (#164). Callers must pass only descriptors resolved through the signed catalog
+    /// (never BEP-9 or a transport url): the index trusts them as-is. Defaults to ignoring it.
+    fn remember_live_descriptor(&self, _info: &CatalogDescriptor) {}
 
+    /// Cache caller-supplied URL metadata without granting catalog provenance.
+    fn remember_transport_url(&self, _id: &str, _info: &StreamInfo) {}
+}
+
+#[async_trait]
+impl AceCatalog for AceProvider {
     async fn prepare_live_content_id(
         &self,
         content_id: &str,
@@ -847,6 +887,27 @@ impl StreamProvider for AceProvider {
             })
     }
 
+    fn remember_live_descriptor(&self, info: &CatalogDescriptor) {
+        self.infohash_index.put(info.0.clone());
+    }
+
+    fn remember_transport_url(&self, id: &str, info: &StreamInfo) {
+        if crate::transport_url::decode_transport_url(id).is_some() {
+            self.peer_resolve_cache.put(id, info.clone());
+        }
+    }
+}
+
+#[async_trait]
+impl StreamProvider for AceProvider {
+    fn network(&self) -> &'static str {
+        "ace"
+    }
+
+    async fn resolve_vod(&self, id: &str) -> Result<Box<dyn VodContent>, ProviderError> {
+        self.resolve_vod_inner(id).await
+    }
+
     fn canonical_id<'a>(&self, id: &'a str) -> std::borrow::Cow<'a, str> {
         canonical_ace_id(id)
     }
@@ -854,12 +915,12 @@ impl StreamProvider for AceProvider {
     fn check_openable(&self, id: &str) -> Result<(), ProviderError> {
         if id.starts_with("local:") {
             return match self.local_descriptors.get(id) {
-                Some(crate::local_descriptors::LocalDescriptor::Live(info)) => {
-                    info.ensure_playable().map_err(ProviderError::from)
-                }
-                Some(crate::local_descriptors::LocalDescriptor::Vod(info)) => {
-                    info.ensure_playable().map_err(ProviderError::from)
-                }
+                Some(crate::local_descriptors::LocalDescriptor::Live(info)) => info
+                    .ensure_playable()
+                    .map_err(crate::ace_provider::provider_error),
+                Some(crate::local_descriptors::LocalDescriptor::Vod(info)) => info
+                    .ensure_playable()
+                    .map_err(crate::ace_provider::provider_error),
                 None => Err(ProviderError::Unresolvable(
                     "local_descriptor_unknown".into(),
                 )),
@@ -867,33 +928,28 @@ impl StreamProvider for AceProvider {
         }
 
         if let Some(info) = self.peer_resolve_cache.get(id) {
-            info.ensure_playable().map_err(ProviderError::from)?;
+            info.ensure_playable()
+                .map_err(crate::ace_provider::provider_error)?;
         }
         if let Some(info) = id
             .strip_prefix("cid:")
             .and_then(|cid| self.resolve_cache.get(cid))
         {
-            info.ensure_playable().map_err(ProviderError::from)?;
+            info.ensure_playable()
+                .map_err(crate::ace_provider::provider_error)?;
         }
         if crate::hex_id::is_hex40(id) {
             if let Some(info) = hex20(id)
                 .ok()
                 .and_then(|hash| self.infohash_index.get(&hash))
             {
-                info.ensure_playable().map_err(ProviderError::from)?;
+                info.ensure_playable()
+                    .map_err(crate::ace_provider::provider_error)?;
             }
         }
         // Cold infohash lookup is asynchronous. Actual resolution still requires an
         // authenticated descriptor bound to the requested infohash before discovery.
         Ok(())
-    }
-
-    fn remember_live_descriptor(&self, info: &StreamInfo) {
-        self.infohash_index.put(info.clone());
-    }
-
-    fn remember_transport_url(&self, id: &str, info: &StreamInfo) {
-        self.peer_resolve_cache.put(id, info.clone());
     }
 
     async fn open(&self, id: &str) -> Result<Box<dyn TsSource>, ProviderError> {
@@ -917,7 +973,8 @@ impl StreamProvider for AceProvider {
         let opening = Instant::now();
         crate::alog!("[ace] discovery stage=open-request");
         let (info, resolution) = self.resolve_for_open(id).await?;
-        info.ensure_playable().map_err(ProviderStartFailure::from)?;
+        info.ensure_playable()
+            .map_err(crate::ace_provider::start_failure)?;
         let resolved_at = Instant::now();
         crate::alog!(
             "[ace] discovery stage=resolved resolve_ms={}",
@@ -947,17 +1004,15 @@ impl StreamProvider for AceProvider {
 
         // Only a direct start under `OUTPACE_PROXY_MODE=fallback` can be retried, so only
         // then is the resolved info kept for a second attempt.
-        let retry = (acestream_swarm::proxy::mode() == acestream_swarm::proxy::ProxyMode::Fallback
-            && acestream_swarm::proxy::active().is_none())
+        let retry = (net::proxy::mode() == net::proxy::ProxyMode::Fallback
+            && net::proxy::active().is_none())
         .then(|| info.clone());
         let discovery = self.live_discovery(&info);
         let opened = match self
             .open_resolved_at(id, info, discovery, resolved_at)
             .await
         {
-            Err(ProviderError::NoPeers(_))
-                if retry.is_some() && acestream_swarm::proxy::engage_fallback() =>
-            {
+            Err(ProviderError::NoPeers(_)) if retry.is_some() && net::proxy::engage_fallback() => {
                 let info = retry.expect("checked above");
                 crate::alog!("[proxy] retrying the live start through the proxy");
                 let discovery = self.live_discovery(&info);
@@ -1083,3 +1138,34 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests;
+
+impl AceProvider {
+    fn metadata_peers(&self) -> MetadataPeers<'_> {
+        MetadataPeers {
+            peer_policy: &self.peer_policy,
+            bootstrap_peers: &self.bootstrap_peers,
+            default_trackers: &self.default_trackers,
+            identity: &self.identity,
+        }
+    }
+
+    #[cfg(test)]
+    fn metadata_discovery(&self, key: [u8; 20]) -> PeerDiscovery {
+        self.metadata_peers().metadata_discovery(key)
+    }
+
+    async fn metadata_transport_via_peers(
+        &self,
+        key: [u8; 20],
+    ) -> metadata_lookup::MetadataLookup<Vec<u8>> {
+        self.metadata_peers()
+            .metadata_transport_via_peers(key)
+            .await
+    }
+}
+
+impl vod::DiskReserve for crate::store_policy::StorePolicy {
+    fn vod_disk_reserve(&self) -> u64 {
+        self.vod_disk_reserve()
+    }
+}

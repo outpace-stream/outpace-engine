@@ -122,7 +122,8 @@ build can rewrite `Cargo.lock`. Revert that before committing unless you changed
     `tvbus`) return errors instead of logging.
 - **Crate names:** a network's crates start with the network's name (`acestream-*`, `tvbus`), and
   every other crate is shared and has a plain name. A shared library crate never depends on a
-  network's crate. Set `publish = false` on new crates.
+  network's crate. Set `publish = false` on new crates. Shared networking code (HTTP, proxy, DNS,
+  User-Agent, port mapping) lives in `net`; import it from there, not through a network's crate.
 - **Exposed defaults:** be explicit in the PR when you change bind addresses, the peer listener,
   seeding, inbound serving, port mapping or cache paths.
 

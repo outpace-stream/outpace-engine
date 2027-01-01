@@ -7,9 +7,7 @@ use crate::broadcast::{cancelled, valid_broadcast_name, ProducerSession};
 use crate::broadcast_ingest::IngestError;
 #[cfg(test)]
 use crate::broadcast_ingest::IngestProgress;
-use acestream_swarm::http_fetch::{
-    self, FetchError, FetchLimits, FetchPolicy, FetchUrl, GuardedBody,
-};
+use net::http_fetch::{self, FetchError, FetchLimits, FetchPolicy, FetchUrl, GuardedBody};
 use serde::{
     de::{MapAccess, Visitor},
     Deserialize, Deserializer, Serialize,
@@ -179,6 +177,7 @@ pub(crate) fn parse_source_configs(
         .map_err(|_| SourceConfigError::InvalidSourceConfig)
 }
 
+#[cfg(test)]
 pub fn parse_source_map(
     raw: Option<&str>,
     policy: FetchPolicy,

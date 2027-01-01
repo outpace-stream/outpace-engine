@@ -894,7 +894,7 @@ async fn run_play(args: PlayArgs) -> Result<(), Box<dyn std::error::Error>> {
     peers.extend(args.peers);
     crate::private_network::validate_private_config(&config, &peers)?;
     crate::outbound_proxy::validate_proxy_config(&config)?;
-    acestream_swarm::proxy::install(&config.proxy);
+    net::proxy::install(&config.proxy);
     crate::runtime::install_process_policy(&mut config);
     if crate::tvbus_provider::has_scheme(&target.provider_id) {
         return play_tvbus(&target.provider_id, config).await;

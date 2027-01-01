@@ -171,7 +171,7 @@ async fn enabled_live_preparation_keeps_peer_result_out_of_catalog_trust() {
 
     let prepared = with_catalog_fetch_for_test(
         fetch.clone(),
-        StreamProvider::prepare_live_content_id(&p, &cid),
+        crate::ace_provider::AceCatalog::prepare_live_content_id(&p, &cid),
     )
     .await
     .unwrap();
@@ -181,7 +181,7 @@ async fn enabled_live_preparation_keeps_peer_result_out_of_catalog_trust() {
 
     assert!(matches!(
         prepared,
-        crate::provider::ContentIdPreparation::ProviderResolved
+        crate::ace_provider::ContentIdPreparation::ProviderResolved
     ));
     assert_eq!(native, expected);
     assert_eq!(polls.load(Ordering::SeqCst), 1);
@@ -257,7 +257,7 @@ async fn local_broadcast_content_id_resolves_without_catalog_or_opt_in() {
     });
     let prepared = with_catalog_fetch_for_test(
         fetch.clone(),
-        StreamProvider::prepare_live_content_id(&p, &cid),
+        crate::ace_provider::AceCatalog::prepare_live_content_id(&p, &cid),
     )
     .await
     .unwrap();
@@ -266,7 +266,7 @@ async fn local_broadcast_content_id_resolves_without_catalog_or_opt_in() {
         .unwrap();
     assert!(matches!(
         prepared,
-        crate::provider::ContentIdPreparation::ProviderResolved
+        crate::ace_provider::ContentIdPreparation::ProviderResolved
     ));
     assert_eq!(native.infohash, broadcast.infohash);
     assert!(p.resolve_cache.get(&cid).is_none());

@@ -808,7 +808,7 @@ fn ace_provider_state() -> AppState {
         0,
     );
     provider.cache_infohash_failure_for_test(UNRESOLVED_IH);
-    registry.register(Arc::new(provider));
+    registry.register_ace(Arc::new(provider));
     AppState {
         peer_policy: Default::default(),
         manager: StreamManager::new(registry),
@@ -889,7 +889,13 @@ async fn compat_getstream_mints_urls_for_an_infohash_with_a_verified_descriptor(
     let state = ace_provider_state();
     let (transport, _) = crate::ace_provider::test_support::synthetic_live_transport(524_288);
     let info = acestream_swarm::resolve::stream_info_from_transport(&transport).unwrap();
-    state.manager.remember_live_descriptor("ace", &info);
+    state
+        .manager
+        .catalog("ace")
+        .unwrap()
+        .remember_live_descriptor(&crate::ace_provider::CatalogDescriptor::fixture(
+            info.clone(),
+        ));
     let ih = infohash_hex(&info.infohash);
     // JSON mode only mints URLs; it never opens the stream, so this stays offline.
     let resp = router(state)

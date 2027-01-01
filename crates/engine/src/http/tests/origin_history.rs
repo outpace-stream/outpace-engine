@@ -2,7 +2,7 @@ use super::*;
 use crate::config::HlsHistoryConfig;
 use crate::history::HistoryBudget;
 use crate::origin_hls::OriginHls;
-use acestream_swarm::http_fetch::FetchPolicy;
+use net::http_fetch::FetchPolicy;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 async fn get(app: &Router, path: &str) -> Response {

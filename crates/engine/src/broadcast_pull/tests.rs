@@ -2,11 +2,11 @@ use crate::broadcast_pull::*;
 
 use crate::broadcast::{BroadcastError, BroadcastRegistry, ProducerKind};
 use crate::http::BroadcastState;
-use acestream_swarm::http_fetch::FetchError;
-use acestream_swarm::http_fetch::FetchPolicy;
 use acestream_swarm::listen::SeedRegistry;
 use async_trait::async_trait;
 use bytes::Bytes;
+use net::http_fetch::FetchError;
+use net::http_fetch::FetchPolicy;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

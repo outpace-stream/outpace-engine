@@ -46,6 +46,12 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
+      - name: Check workspace dependency boundaries
+        run: |
+          python3 -m unittest discover -s tools/ci -p test_check_dependencies.py -v
+          cargo fetch --locked
+          python3 tools/ci/check_dependencies.py
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

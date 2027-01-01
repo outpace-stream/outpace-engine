@@ -230,7 +230,7 @@ async fn an_abandoned_delete_frees_the_label() {
 #[tokio::test]
 async fn a_new_source_name_is_checked_for_its_key_label_first() {
     use crate::broadcast_pull::{validate_source, BroadcastSourceConfig};
-    use acestream_swarm::http_fetch::FetchPolicy;
+    use net::http_fetch::FetchPolicy;
     let swarm = Swarm::new(1).await;
     let seeds = SeedRegistry::new();
     let registry = registry(&swarm, &[("other", labelled("alt"))]);

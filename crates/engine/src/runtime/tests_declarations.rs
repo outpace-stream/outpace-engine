@@ -7,8 +7,8 @@ use crate::broadcast_pull::{
 };
 use crate::manager::StreamManager;
 use crate::provider::{ProviderRegistry, SourceStats, StreamProvider, TsSource};
-use acestream_swarm::http_fetch::{FetchError, FetchUrl};
 use async_trait::async_trait;
+use net::http_fetch::{FetchError, FetchUrl};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
 use tokio::sync::Notify;

@@ -24,10 +24,14 @@ allocator-jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 allocator-mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 
 [dependencies]
+streaming = { path = "../streaming" }
+acestream-provider = { path = "../acestream-provider" }
+stream-core = { path = "../stream-core" }
 lists = { path = "../lists" }
 logging = { path = "../logging" }
 acestream-wire = { path = "../acestream-wire" }
 media = { path = "../media" }
+net = { path = "../net" }
 acestream-swarm = { path = "../acestream-swarm" }
 resolve = { path = "../resolve" }
 tvbus = { path = "../tvbus" }
@@ -97,6 +101,7 @@ windows-sys = { version = "0.101", features = [
 tikv-jemallocator = { version = "0.8", features = ["unprefixed_malloc_on_supported_platforms"], optional = true }
 
 [dev-dependencies]
+acestream-provider = { path = "../acestream-provider", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 # Tests age and inspect the catalog's down-memory.
 resolve = { path = "../resolve", features = ["test-support"] }

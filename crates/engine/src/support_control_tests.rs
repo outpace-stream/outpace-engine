@@ -181,7 +181,7 @@ async fn a_declaration_retired_during_a_map_wait_opens_nothing() {
     let manager = StreamManager::new(providers);
     let old = manager.register_support("test", "old").await.unwrap();
     let epoch = old.intent().epoch;
-    let map = manager.sessions.lock().await;
+    let map = manager.live.sessions.lock().await;
     let attempt = tokio::spawn({
         let (manager, old) = (manager.clone(), old.clone());
         async move { manager.acquire_declared_support(&old, epoch).await }

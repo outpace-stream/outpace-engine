@@ -72,7 +72,7 @@ fn build_request(request: &Request<'_>) -> Result<Vec<u8>, CastError> {
         request.method,
         request.url.path,
         request.url.addr,
-        acestream_swarm::user_agent::upnp(),
+        net::user_agent::upnp(),
     );
     for (name, value) in request.headers {
         if name

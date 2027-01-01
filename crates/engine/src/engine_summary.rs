@@ -18,11 +18,11 @@
 use crate::config::{CacheType, Config};
 use crate::http::host_guard::HostCheck;
 use crate::manager::StreamManager;
-use acestream_swarm::portmap::PortMapStatus;
 use acestream_swarm::reachability::{CrossCheck, ReachabilityMonitor};
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
+use net::portmap::PortMapStatus;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,7 +84,7 @@ impl NetworkHandles {
 
     pub(crate) fn set_port_mapping(
         &mut self,
-        backend: acestream_swarm::portmap::PortMapBackend,
+        backend: net::portmap::PortMapBackend,
         status: Option<tokio::sync::watch::Receiver<PortMapStatus>>,
     ) {
         self.port_map_backend = backend.to_string();
@@ -92,16 +92,19 @@ impl NetworkHandles {
     }
 
     /// Record the bound inbound listener; `accepting` is true while its accept loop runs.
+    #[cfg(test)]
     pub fn inbound(mut self, listener: InboundListener) -> Self {
         self.inbound = Some(listener);
         self
     }
 
+    #[cfg(test)]
     pub fn reachability(mut self, monitor: Option<Arc<ReachabilityMonitor>>) -> Self {
         self.reachability = monitor;
         self
     }
 
+    #[cfg(test)]
     pub fn port_mapping(
         mut self,
         status: Option<tokio::sync::watch::Receiver<PortMapStatus>>,
@@ -131,6 +134,7 @@ impl EngineSummary {
 
     /// Attach the runtime's live network handles. Without them every subsystem reports
     /// disabled.
+    #[cfg(test)]
     pub fn with_network(self, configure: impl FnOnce(NetworkHandles) -> NetworkHandles) -> Self {
         self.network
             .update(|network| *network = configure(std::mem::take(network)));
@@ -173,7 +177,7 @@ fn static_parts(config: &Config) -> (Value, Value) {
             "port_mapping": config.enable_port_mapping
                 && config.enable_inbound
                 && !private
-                && config.port_map_backend != acestream_swarm::portmap::PortMapBackend::None,
+                && config.port_map_backend != net::portmap::PortMapBackend::None,
             "broadcast_catalog_register": config.broadcast_catalog_register && !private,
             // Mirrors `configure_key_names`: wanted globally or by any profile, never in private mode.
             "broadcast_key_names": !private
@@ -304,6 +308,7 @@ impl SummaryState {
 
 /// Add `GET /engine` to `app`. Mount it before `metrics::instrument` (so its requests are
 /// counted) and before the host guard layer (so it sits behind it like every other route).
+#[cfg(test)]
 pub fn mount(app: Router, summary: EngineSummary, manager: Arc<StreamManager>) -> Router {
     mount_with_properties(app, summary, manager, None)
 }
@@ -356,7 +361,7 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
 /// may appear; peer and DHT node addresses never do, only counts.
 fn network_json(network: &NetworkHandles) -> Value {
     // A proxy carries only outbound connections: it hides the listen port and the DHT.
-    let proxied = acestream_swarm::proxy::active().is_some();
+    let proxied = net::proxy::active().is_some();
     json!({
         "mode": if network.private { "private" } else { "public" },
         "inbound": inbound_json(network, proxied),

@@ -5,9 +5,9 @@
 //! multi-second live network call into this module's fast, offline-testable functions.
 
 use crate::dht::{dht_get_peers_incremental, dht_get_peers_with_target};
-use crate::resolver::Resolver;
 use acestream_tracker::client::announce;
 use acestream_tracker::codec::{AnnounceEvent, TransferState};
+use net::resolver::Resolver;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::SocketAddrV4;
@@ -254,7 +254,7 @@ async fn stream_tracker_peers(
     peers: tokio::sync::mpsc::Sender<SocketAddrV4>,
 ) {
     // The proxy refused `UDP ASSOCIATE`: skip even the local tracker name lookups.
-    if !crate::proxy::udp_trackers_enabled() {
+    if !net::proxy::udp_trackers_enabled() {
         return;
     }
     let mut jobs = tokio::task::JoinSet::new();
@@ -311,7 +311,7 @@ where
     F: Future<Output = Vec<SocketAddrV4>>,
 {
     // A proxied announce adds the SOCKS5 UDP association and the proxy hop to each round trip.
-    let deadline = if crate::proxy::active().is_some() {
+    let deadline = if net::proxy::active().is_some() {
         PROXIED_TRACKER_DEADLINE
     } else {
         TRACKER_DEADLINE

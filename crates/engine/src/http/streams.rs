@@ -157,7 +157,7 @@ pub(super) async fn start_stream(
             "clients": 0,
             "client_list": [],
             "peers": 0,
-            "network_path": acestream_swarm::proxy::path(),
+            "network_path": net::proxy::path(),
         }))
         .into_response();
     }
@@ -231,7 +231,7 @@ pub(super) async fn status_of(
                 "occupied_sessions": manager.admission_status().0,
                 "max_sessions": manager.admission_status().1,
                 "peers": stats.peers,
-                "network_path": acestream_swarm::proxy::path(),
+                "network_path": net::proxy::path(),
                 "bitrate": stats.bitrate,
                 "download_bps": stats.download_rate.saturating_mul(8),
                 "upload_bps": stats.upload_rate.saturating_mul(8),
@@ -277,7 +277,7 @@ pub(super) async fn status_of(
                 "clients": 0,
                 "client_list": [],
                 "peers": 0,
-                "network_path": acestream_swarm::proxy::path(),
+                "network_path": net::proxy::path(),
                 "download_bps": 0,
                 "upload_bps": 0,
                 "outputs": [],

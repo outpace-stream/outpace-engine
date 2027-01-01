@@ -514,7 +514,7 @@ config_with_root_redaction! {
     pub enable_port_mapping: bool,
     /// Which gateway backend to use for port mapping: `auto` (UPnP then NAT-PMP), `upnp`,
     /// `natpmp`, or `none`. `OUTPACE_PORT_MAP_BACKEND`.
-    pub port_map_backend: acestream_swarm::portmap::PortMapBackend,
+    pub port_map_backend: net::portmap::PortMapBackend,
     /// External port to request on the gateway. When unset, request the same port as
     /// `peer_listen`. `OUTPACE_PORT_MAP_EXTERNAL_PORT`.
     pub port_map_external_port: Option<u16>,
@@ -582,7 +582,7 @@ config_with_root_redaction! {
     /// (`OUTPACE_PROXY`, `OUTPACE_PROXY_MODE`). Off by default. Skipped by serde so a
     /// serialized config cannot carry proxy credentials; `Debug` redacts them.
     #[serde(skip)]
-    pub proxy: acestream_swarm::proxy::ProxySettings,
+    pub proxy: net::proxy::ProxySettings,
     /// Ordered signed `/gettorrent` catalog endpoints (`OUTPACE_CATALOG_HOSTS`). The default
     /// is the built-in public hosts; private mode never contacts the catalog.
     #[serde(skip)]
@@ -665,7 +665,7 @@ impl Default for Config {
             enable_inbound: true,
             adopt_inbound: false,
             enable_port_mapping: false,
-            port_map_backend: acestream_swarm::portmap::PortMapBackend::Auto,
+            port_map_backend: net::portmap::PortMapBackend::Auto,
             port_map_external_port: None,
             experimental_ace_compat: true,
             ace_ts_startup_timeout_ms: 0,
@@ -1021,7 +1021,7 @@ mod tests {
         );
         assert_eq!(
             c.port_map_backend,
-            acestream_swarm::portmap::PortMapBackend::Auto,
+            net::portmap::PortMapBackend::Auto,
             "default backend is auto (only consulted when port mapping is enabled)"
         );
         assert_eq!(c.port_map_external_port, None);

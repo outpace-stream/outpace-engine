@@ -31,12 +31,12 @@
 use crate::events::StreamKey;
 use crate::session::StreamSession;
 use crate::start_status::{StartError, StartPhase, OUTPUT_STALL_AFTER, START_ATTEMPT_TTL};
-use acestream_swarm::live_session::PeerChanges;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddrV4;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use stream_core::PeerChanges;
 
 /// Stream events (lifecycle, phase, stall, recovery, reconnect) one log keeps.
 pub const STREAM_EVENT_CAPACITY: usize = 150;
@@ -52,7 +52,7 @@ pub const STOPPED_LOG_TTL: Duration = START_ATTEMPT_TTL;
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 /// Peer joins and drops of one stream in one sample logged as separate events; more become one
 /// `peers_changed` summary. The live event feed uses this same constant.
-pub const PEER_EVENT_LIMIT: usize = acestream_swarm::live_session::PEER_JOURNAL_CAPACITY;
+pub const PEER_EVENT_LIMIT: usize = stream_core::PEER_JOURNAL_CAPACITY;
 
 /// One logged event, without its stream.
 #[derive(Clone, Debug, PartialEq)]
@@ -850,7 +850,7 @@ impl StreamLogs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acestream_swarm::live_session::PeerChange;
+    use stream_core::PeerChange;
 
     fn key(id: &str) -> StreamKey {
         ("ace".into(), id.into())

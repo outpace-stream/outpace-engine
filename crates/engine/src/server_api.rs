@@ -315,7 +315,7 @@ mod tests {
     fn outbound_user_agent_follows_the_reported_version() {
         let v = version_result();
         assert_eq!(
-            acestream_swarm::user_agent::OUTPACE,
+            net::user_agent::OUTPACE,
             format!("outpace/{}", v["version"].as_str().unwrap())
         );
     }

@@ -12,7 +12,9 @@ publish = false
 test-support = []
 
 [dependencies]
+stream-core = { path = "../stream-core" }
 media = { path = "../media" }
+net = { path = "../net" }
 logging = { path = "../logging" }
 acestream-wire = { path = "../acestream-wire" }
 acestream-peer = { path = "../acestream-peer" }
@@ -24,31 +26,22 @@ sha1 = "0.11"
 # BEP-44 item signatures (the same version acestream-wire already links).
 ed25519-dalek = "3"
 base64ct = { version = "1.8", features = ["alloc"] }
-# `socks`: open resolver requests through `OUTPACE_PROXY` (no new crate: hyper-util's proxy
-# connector is already built for reqwest).
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks"] }
-# Preserve the ring TLS provider so musl builds do not need AWS-LC's CMake toolchain.
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
-# Retain bundled trust roots for portable binaries without a system CA store.
-webpki-root-certs = "1"
-# Inspect the locked HTTP parser's typed errors without retaining URL-bearing diagnostics.
-hyper = { version = "1", default-features = false }
-httpdate = "1"
+# URL types and the identity's network-location lookup, whose guarded client comes from `net`
+# (which also selects the TLS provider and roots).
+reqwest = { version = "0.13", default-features = false }
 hex = "0.4"
 # Catalog responses may be gzip-encoded once we advertise it like the engine (already linked by the engine).
 flate2 = "1"
 roxmltree = "0.21"
-igd-next = { version = "0.18", features = ["aio_tokio"] }
-crab_nat = "0.8"
 serde = { version = "1", features = ["derive"] }
 # One RIPEstat JSON read for the optional AceStream identity's network location.
 serde_json = "1"
-async-trait = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
+net = { path = "../net", features = ["test-support"] }
 tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "test-util"] }
 aes = "0.9"
 cbc = { version = "0.2", features = ["alloc"] }

@@ -96,7 +96,7 @@ pub fn probe(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
         .map_err(|e| format!("socket {addr}: {e}"))?;
     let request = format!(
         "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: {}\r\nConnection: close\r\n\r\n",
-        acestream_swarm::user_agent::OUTPACE
+        net::user_agent::OUTPACE
     );
     stream
         .write_all(request.as_bytes())

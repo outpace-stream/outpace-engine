@@ -1,22 +1,34 @@
 //! Registry of live sessions keyed by `(network, id)`. One shared session per key; lazy
 //! start via the provider; teardown after the last subscriber leaves + grace.
+//!
+//! A per-key start or resolution lock may span provider I/O. Never wait for one under
+//! `lifecycle`, the shared TS, HLS, support and VOD publication fence. Under that fence
+//! take packagers before sessions when both are needed, then the VOD map if draining.
+//! Synchronous transition and variant guards never span an await. Existing-session
+//! handoffs can check the generation under the session map without taking the fence.
+//!
+//! Stop marks only generations registered before it acquired the fence. Publication
+//! either wins and is detached by stop, or observes cancellation and disposes its source
+//! after unlocking. Shutdown sets the common flag before draining, so even late VOD
+//! resolutions cannot republish. Dropping a transition clears its generation synchronously.
+//! Dropping a worker control cancels and transfers its join to the cleanup coordinator,
+//! which also owns failed source cleanup. Never join workers under the fence.
 
 use crate::config::HlsConfig;
 use crate::hls::HlsPackager;
-use crate::provider::{
-    ContentIdPreparation, ProviderError, ProviderRegistry, TsSource, VodContent,
-};
+use crate::provider::{ProviderError, ProviderRegistry, TsSource, VodContent};
 use crate::session::{StreamSession, Subscription};
 use crate::start_failure::{ProviderStartFailure, StartFailureKind};
 use crate::start_status::EndReason;
-use acestream_swarm::types::{StreamInfo, StreamMetadata};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
+use stream_core::StreamMetadata;
 use tokio::sync::{watch, Mutex};
 
 mod hls_variants;
+mod vod_cache;
 mod warm;
 mod worker;
 pub use hls_variants::HlsVariantPin;
@@ -25,10 +37,6 @@ pub(crate) use hls_variants::MAX_AUDIO_VARIANTS;
 pub use warm::{WarmStart, WARM_HOLD};
 pub(crate) use worker::{shutdown_source, wait_cleanup, CleanupTracker, WorkerControl};
 
-/// A resolved VOD (keyed by `(network, id)`), its last access for idle expiry, and the HLS
-/// geometry it was resolved under. Playlists name that geometry in their segment URLs, so a VOD
-/// being played keeps its layout even after this entry expires.
-type VodCacheEntry = (Arc<dyn VodContent>, Instant, HlsConfig);
 type StreamKey = (String, String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopError {
@@ -144,8 +152,8 @@ struct HlsEntry {
     control: WorkerControl,
 }
 
-/// Entries an idle sweep has already fenced, cancelled and removed from the maps.
-struct IdleRetirement {
+/// Entries an idle sweep or shutdown has already fenced, cancelled and removed from the maps.
+struct BatchRetirement {
     sessions: Vec<SessionRetirement>,
     controls: Vec<WorkerControl>,
 }
@@ -163,15 +171,46 @@ async fn finish_traffic(
     retirement.finish(sample, running.iter().map(|(_, session)| &**session));
 }
 
-impl IdleRetirement {
-    async fn confirm(self) {
-        // Idle sessions have no viewer and no pin, so they count as played whatever else runs.
+impl BatchRetirement {
+    async fn confirm(self) -> bool {
+        let mut success = true;
+        // Idle sessions are played (no pin or viewer). At shutdown none remain running.
         for retirement in self.sessions {
-            retirement.session().stop().await;
+            success &= retirement.session().stop().await;
             finish_traffic(retirement, &[]).await;
         }
         for control in self.controls {
-            control.join().await;
+            success &= control.join().await;
+        }
+        success
+    }
+}
+
+struct KeyRetirement {
+    entry: Option<HlsEntry>,
+    session: Option<SessionRetirement>,
+    completions: Vec<watch::Receiver<bool>>,
+}
+
+impl KeyRetirement {
+    async fn confirm(self, manager: &StreamManager, key: &StreamKey) -> Result<bool, StopError> {
+        let mut success = true;
+        let existed = self.session.is_some() || !self.completions.is_empty();
+        if let Some(retirement) = self.session {
+            success &= retirement.session().stop().await;
+            finish_traffic(retirement, &manager.sessions().await).await;
+        }
+        if let Some(entry) = self.entry {
+            success &= entry.control.join().await;
+        }
+        for mut completion in self.completions {
+            success &= wait_cleanup(&mut completion).await;
+        }
+        manager.stop_completions(key);
+        if success {
+            Ok(existed)
+        } else {
+            Err(StopError::CleanupUnconfirmed)
         }
     }
 }
@@ -218,31 +257,43 @@ impl Default for ManagerOptions {
     }
 }
 
+#[derive(Default)]
+struct LiveSessions {
+    sessions: Mutex<HashMap<StreamKey, Arc<StreamSession>>>,
+    start_locks: StdMutex<HashMap<StreamKey, Weak<Mutex<()>>>>,
+}
+
+#[derive(Default)]
+struct HlsState {
+    packagers: Mutex<HashMap<StreamKey, HlsEntry>>,
+    transitions: Arc<StdMutex<HlsLifecycleState>>,
+    variants: hls_variants::HlsVariants,
+}
+
+impl LiveSessions {
+    fn start_lock(&self, key: &StreamKey) -> Arc<Mutex<()>> {
+        let mut locks = self.start_locks.lock().unwrap();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+            return lock;
+        }
+
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key.clone(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
 pub struct StreamManager {
     support_controls: StdMutex<Vec<Weak<crate::support_control::SupportControl>>>,
     registry: ProviderRegistry,
     admission: Arc<crate::admission::Admission>,
-    sessions: Mutex<HashMap<(String, String), Arc<StreamSession>>>,
-    // Completion handles only: never retain media or cancel a replacement generation.
+    live: LiveSessions,
+    hls: HlsState,
+    lifecycle: Mutex<()>,
+    // Completion handles only, never media or cancellation rights over a replacement.
     stopping: StdMutex<StopCompletions>,
-    packagers: Mutex<HashMap<(String, String), HlsEntry>>,
-    /// Bounded per-stream audio-language packagers on the same sessions.
-    hls_variants: hls_variants::HlsVariants,
-    /// Synchronous pending/cancellation bookkeeping so a dropped future cleans up in `Drop`.
-    hls_transitions: Arc<StdMutex<HlsLifecycleState>>,
-    /// Serializes only short HLS publication/reap/stop map operations, never provider work.
-    hls_finalization: Mutex<()>,
-    /// Weak per-key session-start mutexes shared by direct TS and HLS paths. Different keys open
-    /// concurrently; same-key callers perform exactly one provider open.
-    session_start_locks: StdMutex<HashMap<StreamKey, Weak<Mutex<()>>>>,
-    /// Resolved single-file VODs, shared across a playback's many range reads (the HLS manifest
-    /// plus every segment). Each entry keeps its provider-resolved handle (and, for the ace
-    /// provider, its bounded piece cache + discovered peers) alive so segments resolve the
-    /// transport descriptor once and reuse downloaded pieces instead of re-fetching per request.
-    /// Entries expire after `grace` of no access. Value: (handle, last-access time).
-    vod_cache: Mutex<HashMap<(String, String), VodCacheEntry>>,
-    /// Per-key VOD resolution serialization; unrelated provider work remains concurrent.
-    vod_resolve_locks: StdMutex<HashMap<StreamKey, Weak<Mutex<()>>>>,
+    vod_cache: vod_cache::VodCache,
     /// Fan-out depth, HLS packaging, retained history and audio conversion for new sessions
     /// and packagers: each takes one snapshot when it is created (see [`Self::session_policy`]).
     policy: crate::session_policy::SessionPolicyRx,
@@ -301,7 +352,7 @@ impl StreamManager {
                 key, 1,
             )));
         }
-        let _finalizing = self.hls_finalization.lock().await;
+        let _finalizing = self.lifecycle.lock().await;
         if self
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
@@ -336,7 +387,7 @@ impl StreamManager {
         control: &Arc<crate::support_control::SupportControl>,
         running: bool,
     ) -> Result<crate::support_control::SupportIntent, ProviderError> {
-        let _finalizing = self.hls_finalization.lock().await;
+        let _finalizing = self.lifecycle.lock().await;
         if self
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
@@ -359,7 +410,7 @@ impl StreamManager {
         control: &Arc<crate::support_control::SupportControl>,
         expected: u64,
     ) -> Result<crate::support_control::SupportIntent, ProviderError> {
-        let _finalizing = self.hls_finalization.lock().await;
+        let _finalizing = self.lifecycle.lock().await;
         if self
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
@@ -557,15 +608,11 @@ impl StreamManager {
             support_controls: StdMutex::new(Vec::new()),
             registry,
             admission: crate::admission::Admission::new(max_sessions),
-            sessions: Mutex::new(HashMap::new()),
-            stopping: StdMutex::new(HashMap::new()),
-            packagers: Mutex::new(HashMap::new()),
-            hls_variants: Default::default(),
-            hls_transitions: Arc::new(StdMutex::new(HlsLifecycleState::default())),
-            hls_finalization: Mutex::new(()),
-            session_start_locks: StdMutex::new(HashMap::new()),
-            vod_cache: Mutex::new(HashMap::new()),
-            vod_resolve_locks: StdMutex::new(HashMap::new()),
+            live: Default::default(),
+            hls: Default::default(),
+            lifecycle: Mutex::new(()),
+            stopping: Default::default(),
+            vod_cache: Default::default(),
             policy,
             hls_history_budget: crate::history::HistoryBudget::new(history_total),
             grace: Duration::from_secs(30),
@@ -693,34 +740,9 @@ impl StreamManager {
         result
     }
 
-    /// Prepare through the registered provider without opening a source or changing its key.
-    pub(crate) async fn prepare_live_content_id(
-        &self,
-        network: &str,
-        content_id: &str,
-    ) -> Result<ContentIdPreparation, ProviderError> {
-        self.registry
-            .get(network)
-            .ok_or(ProviderError::NotFound)?
-            .prepare_live_content_id(content_id)
-            .await
-    }
-
-    /// Hand a live descriptor resolved outside `open` to `network`'s provider; see
-    /// [`StreamProvider::remember_live_descriptor`](crate::provider::StreamProvider::remember_live_descriptor).
-    /// Callers must pass only descriptors resolved through the signed catalog. A no-op for an
-    /// unregistered network.
-    pub fn remember_live_descriptor(&self, network: &str, info: &StreamInfo) {
-        if let Some(provider) = self.registry.get(network) {
-            provider.remember_live_descriptor(info);
-        }
-    }
-
-    pub(crate) fn remember_transport_url(&self, network: &str, id: &str, info: &StreamInfo) {
-        let id = &*self.canonical_id(network, id);
-        if let Some(provider) = self.registry.get(network) {
-            provider.remember_transport_url(id, info);
-        }
+    /// Compatibility routes alone need the optional catalog capability.
+    pub(crate) fn catalog(&self, network: &str) -> Option<&dyn crate::ace_provider::AceCatalog> {
+        self.registry.catalog(network)
     }
 
     /// Occupied includes pending opens and resources retained outside manager maps.
@@ -775,17 +797,7 @@ impl StreamManager {
         }
         // Serialize resolution and re-check: a concurrent request may have resolved this id while
         // we waited, so we must not resolve (and discover) a second time.
-        let resolve_lock = {
-            let mut locks = self.vod_resolve_locks.lock().unwrap();
-            locks.retain(|_, lock| lock.strong_count() > 0);
-            if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-                lock
-            } else {
-                let lock = Arc::new(Mutex::new(()));
-                locks.insert(key.clone(), Arc::downgrade(&lock));
-                lock
-            }
-        };
+        let resolve_lock = self.vod_cache.resolution_lock(&key);
         let _resolving = resolve_lock.lock().await;
         if self
             .shutting_down
@@ -799,26 +811,27 @@ impl StreamManager {
         let provider = self.registry.get(network).ok_or(ProviderError::NotFound)?;
         let reservation = self.admission.reserve()?;
         let inner = provider.resolve_vod(id).await?;
-        let _finalizing = self.hls_finalization.lock().await;
-        if self
-            .shutting_down
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            // Keep reservation alive until provider content destruction.
-            drop(inner);
-            return Err(ProviderError::NotFound);
-        }
+        // Declare the owner before the guard so cancellation while waiting for the cache
+        // unlocks the fence before destroying the provider and its reservation.
         let vod: Arc<dyn VodContent> = Arc::new(crate::admission::Content(Arc::new(
             crate::admission::ContentOwner {
                 inner,
                 _reservation: reservation,
             },
         )));
+        let _finalizing = self.lifecycle.lock().await;
+        if self
+            .shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            drop(_finalizing);
+            drop(vod);
+            return Err(ProviderError::NotFound);
+        }
         let hls = self.session_policy().hls;
-        self.vod_cache
-            .lock()
-            .await
-            .insert(key, (vod.clone(), crate::session::monotonic_now(), hls));
+        let replaced = self.vod_cache.insert(key, &vod, hls).await;
+        drop(_finalizing);
+        drop(replaced);
         Ok((vod, hls))
     }
 
@@ -829,43 +842,13 @@ impl StreamManager {
     pub async fn forget_vod(&self, network: &str, id: &str, vod: &Arc<dyn VodContent>) {
         let id = &*self.canonical_id(network, id);
         let key = (network.to_string(), id.to_string());
-        let removed = {
-            let mut cache = self.vod_cache.lock().await;
-            if cache
-                .get(&key)
-                .is_some_and(|(cached, _, _)| Arc::ptr_eq(cached, vod))
-            {
-                cache.remove(&key)
-            } else {
-                None
-            }
-        };
-        // Content destruction may release the final provider reservation; never under the lock.
-        drop(removed);
+        drop(self.vod_cache.forget(&key, vod).await);
     }
 
-    /// A live (non-expired) cached VOD for `key` and its HLS geometry, refreshing its access time. Sweeps entries idle
-    /// longer than `grace` on the way, so the cache is bounded to VODs read within the last `grace`.
     async fn cached_vod(&self, key: &StreamKey) -> Option<(Arc<dyn VodContent>, HlsConfig)> {
-        let mut map = self.vod_cache.lock().await;
-        let now = crate::session::monotonic_now();
-        map.retain(|_, (_, at, _)| now.duration_since(*at) < self.grace);
-        map.get_mut(key).map(|(v, at, hls)| {
-            *at = now;
-            (v.clone(), *hls)
-        })
-    }
-
-    fn session_start_lock(&self, key: &StreamKey) -> Arc<Mutex<()>> {
-        let mut locks = self.session_start_locks.lock().unwrap();
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
-            return lock;
-        }
-
-        let lock = Arc::new(Mutex::new(()));
-        locks.insert(key.clone(), Arc::downgrade(&lock));
-        lock
+        let (hit, retired) = self.vod_cache.lookup(key, self.grace).await;
+        drop(retired);
+        hit
     }
 
     /// Keep initialization and its same-key lock owned after the caller is canceled.
@@ -878,7 +861,7 @@ impl StreamManager {
     {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let control = {
-            let _finalizing = self.hls_finalization.lock().await;
+            let _finalizing = self.lifecycle.lock().await;
             if self
                 .shutting_down
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -891,7 +874,7 @@ impl StreamManager {
             }
             // Register the generation before the spawned task can first be polled.
             // A stop after this public call becomes pending must already see it.
-            let transition = HlsTransition::begin(self.hls_transitions.clone(), key);
+            let transition = HlsTransition::begin(self.hls.transitions.clone(), key);
             let mut control = self.cleanup.spawn(move |cancel| async move {
                 let result = run(cancel, transition).await;
                 let _ = sender.send(result);
@@ -923,7 +906,7 @@ impl StreamManager {
             epoch,
         };
         {
-            let _finalizing = self.hls_finalization.lock().await;
+            let _finalizing = self.lifecycle.lock().await;
             if self
                 .shutting_down
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -991,7 +974,7 @@ impl StreamManager {
         session: &Arc<StreamSession>,
         subscription: crate::session::Subscription,
     ) -> crate::session::SupportPin {
-        let _sessions = self.sessions.lock().await;
+        let _sessions = self.live.sessions.lock().await;
         let pin = session.support_pin();
         drop(subscription);
         pin
@@ -1011,7 +994,7 @@ impl StreamManager {
         // The kind the session ran as, before its last pin goes (#745).
         let kind = crate::traffic::TrafficSource::traffic_kind(&*session);
         let (entry, retirement) = {
-            let _finalizing = self.hls_finalization.lock().await;
+            let _finalizing = self.lifecycle.lock().await;
             drop(pin);
             if session.cancellation_requested() {
                 let mut completion = session.completion_receiver();
@@ -1023,18 +1006,19 @@ impl StreamManager {
                 };
             }
             let pending = self
-                .hls_transitions
+                .hls
+                .transitions
                 .lock()
                 .unwrap()
                 .pending
                 .contains_key(&key);
-            let mut packagers = self.packagers.lock().await;
+            let mut packagers = self.hls.packagers.lock().await;
             let active_hls = packagers.get(&key).is_some_and(|entry| {
                 entry
                     .media
                     .was_accessed_within(crate::session::monotonic_now(), self.grace)
             });
-            let mut sessions = self.sessions.lock().await;
+            let mut sessions = self.live.sessions.lock().await;
             let completed = *session.completion_receiver().borrow();
             if pending
                 || (!completed
@@ -1060,17 +1044,13 @@ impl StreamManager {
             }
             (entry, retirement)
         };
-        let mut success = session.stop().await;
-        finish_traffic(retirement, &self.sessions().await).await;
-        if let Some(entry) = entry {
-            success &= entry.control.join().await;
+        KeyRetirement {
+            entry,
+            session: Some(retirement),
+            completions: Vec::new(),
         }
-        self.stop_completions(&key);
-        if success {
-            Ok(true)
-        } else {
-            Err(StopError::CleanupUnconfirmed)
-        }
+        .confirm(self, &key)
+        .await
     }
 
     pub async fn get_or_start(
@@ -1086,7 +1066,13 @@ impl StreamManager {
         {
             return Err(ProviderError::NotFound);
         }
-        if let Some(session) = self.sessions.lock().await.get(&(network.into(), id.into())) {
+        if let Some(session) = self
+            .live
+            .sessions
+            .lock()
+            .await
+            .get(&(network.into(), id.into()))
+        {
             return Ok(session.clone());
         }
         let manager = self.clone();
@@ -1162,7 +1148,7 @@ impl StreamManager {
             ));
         }
         {
-            let map = self.sessions.lock().await;
+            let map = self.live.sessions.lock().await;
             if let Some(s) = map.get(&key) {
                 // Serialize pin/result publication with the stop generation fence,
                 // including cancellation that arrived during map-lock acquisition.
@@ -1194,7 +1180,7 @@ impl StreamManager {
         }
         // Serialize same-key starts and re-check: direct and HLS callers share this lock, while
         // unrelated provider opens remain concurrent.
-        let start_lock = self.session_start_lock(&key);
+        let start_lock = self.live.start_lock(&key);
         let _starting = tokio::select! {
             biased;
             _ = cancel.changed() => return Err(ProviderStartFailure::new(StartFailureKind::Cancelled, ProviderError::NotFound)),
@@ -1215,7 +1201,7 @@ impl StreamManager {
             ));
         }
         {
-            let map = self.sessions.lock().await;
+            let map = self.live.sessions.lock().await;
             if let Some(s) = map.get(&key) {
                 // Serialize pin/result publication with the stop generation fence,
                 // including cancellation that arrived during map-lock acquisition.
@@ -1280,7 +1266,7 @@ impl StreamManager {
             inner,
             _reservation: reservation,
         });
-        let _finalizing = self.hls_finalization.lock().await;
+        let _finalizing = self.lifecycle.lock().await;
         if support
             .as_ref()
             .is_some_and(|attempt| attempt.current().is_none())
@@ -1303,7 +1289,7 @@ impl StreamManager {
             ));
         }
         let session = self.start_session(source, &self.session_policy());
-        let mut map = self.sessions.lock().await;
+        let mut map = self.live.sessions.lock().await;
         let session = match map.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1321,11 +1307,16 @@ impl StreamManager {
             network.to_owned(),
             self.canonical_id(network, id).into_owned(),
         );
-        self.packagers.lock().await.get(&key).is_some_and(|entry| {
-            entry
-                .media
-                .was_accessed_within(crate::session::monotonic_now(), self.grace)
-        })
+        self.hls
+            .packagers
+            .lock()
+            .await
+            .get(&key)
+            .is_some_and(|entry| {
+                entry
+                    .media
+                    .was_accessed_within(crate::session::monotonic_now(), self.grace)
+            })
     }
 
     /// Read the existing packager without starting one or extending native demand.
@@ -1357,7 +1348,8 @@ impl StreamManager {
 
     /// Every running session, copied out of the map for the event feed's snapshots.
     pub(crate) async fn sessions(&self) -> Vec<(StreamKey, Arc<StreamSession>)> {
-        self.sessions
+        self.live
+            .sessions
             .lock()
             .await
             .iter()
@@ -1457,7 +1449,8 @@ impl StreamManager {
     /// Peek at an already-running session without starting one.
     pub async fn get(&self, network: &str, id: &str) -> Option<Arc<StreamSession>> {
         let id = &*self.canonical_id(network, id);
-        self.sessions
+        self.live
+            .sessions
             .lock()
             .await
             .get(&(network.to_string(), id.to_string()))
@@ -1527,7 +1520,7 @@ impl StreamManager {
         {
             return Err(ProviderError::NotFound);
         }
-        let start_lock = self.session_start_lock(&key);
+        let start_lock = self.live.start_lock(&key);
 
         // Serialize only starts for this key. Unrelated provider opens, reap, and stop proceed.
         let _starting = tokio::select! {
@@ -1544,7 +1537,7 @@ impl StreamManager {
             return Err(ProviderError::NotFound);
         }
 
-        let existing_session = self.sessions.lock().await.get(&key).cloned();
+        let existing_session = self.live.sessions.lock().await.get(&key).cloned();
         // Dropped without `fail` (success or cancellation), the attempt record is removed.
         let mut _attempt = None;
         let mut source: Option<Box<dyn TsSource>> = if existing_session.is_none() {
@@ -1575,7 +1568,7 @@ impl StreamManager {
         };
 
         // Finalization is atomic with reap/stop, but contains no provider or other long I/O.
-        let _finalizing = self.hls_finalization.lock().await;
+        let _finalizing = self.lifecycle.lock().await;
         if *cancel.borrow()
             || transition.finish()
             || self
@@ -1594,7 +1587,7 @@ impl StreamManager {
         // One snapshot for the session and packager this request may create.
         let policy = self.session_policy();
         let session = {
-            let mut sessions = self.sessions.lock().await;
+            let mut sessions = self.live.sessions.lock().await;
             if let Some(session) = sessions.get(&key) {
                 session.clone()
             } else {
@@ -1612,7 +1605,7 @@ impl StreamManager {
         // Report it as HLS while it pins the start, never as a TS viewer.
         let transition_pin = session.subscribe_as(crate::session::Output::Hls);
         let pkg = {
-            let mut packagers = self.packagers.lock().await;
+            let mut packagers = self.hls.packagers.lock().await;
             packagers
                 .entry(key)
                 .or_insert_with(|| self.create_packager(&session, &policy))
@@ -1628,7 +1621,8 @@ impl StreamManager {
     /// Peek at an already-running HLS packager without starting a session or packager.
     pub async fn get_hls(&self, network: &str, id: &str) -> Option<Arc<HlsPackager>> {
         let id = &*self.canonical_id(network, id);
-        self.packagers
+        self.hls
+            .packagers
             .lock()
             .await
             .get(&(network.to_string(), id.to_string()))
@@ -1667,67 +1661,55 @@ impl StreamManager {
     pub(crate) async fn stop_checked(&self, network: &str, id: &str) -> Result<bool, StopError> {
         let id = &*self.canonical_id(network, id);
         let key = (network.to_string(), id.to_string());
-        let (entry, retirement, completions) = {
-            let _finalizing = self.hls_finalization.lock().await;
-            self.disable_support_controls(Some(&key));
-            {
-                let mut lifecycle = self.hls_transitions.lock().unwrap();
-                let pending = lifecycle
-                    .pending
-                    .get(&key)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .collect::<Vec<_>>();
-                for generation in pending {
-                    lifecycle.cancelled.insert((key.clone(), generation));
-                }
+        self.retire_key(&key).await.confirm(self, &key).await
+    }
+
+    async fn retire_key(&self, key: &StreamKey) -> KeyRetirement {
+        let _finalizing = self.lifecycle.lock().await;
+        self.disable_support_controls(Some(key));
+        {
+            let mut lifecycle = self.hls.transitions.lock().unwrap();
+            let pending = lifecycle
+                .pending
+                .get(key)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>();
+            for generation in pending {
+                lifecycle.cancelled.insert((key.clone(), generation));
             }
-            let entry = self.packagers.lock().await.remove(&key);
-            if let Some(entry) = &entry {
-                self.record_stop(&key, entry.control.completion_receiver());
-                entry.media.stop();
-                entry.control.cancel();
-            }
-            let variants = self.hls_variants.take_stream(&key);
-            drop(self.retire_hls_variants(variants.into_iter().map(|e| (key.clone(), e))));
-            let session = {
-                // Record the end while the map lock is held, as every retirement path does:
-                // a status read that misses the session then always finds its end record.
-                let mut sessions = self.sessions.lock().await;
-                let session = sessions.remove(&key);
-                if let Some(session) = &session {
-                    self.record_session_end(&key, session, EndReason::Stopped);
-                }
-                session
-            };
-            let retirement = session.as_ref().map(|session| {
-                let kind = crate::traffic::TrafficSource::traffic_kind(&**session);
-                self.traffic.begin_retire(session.clone(), kind)
-            });
+        }
+        let entry = self.hls.packagers.lock().await.remove(key);
+        if let Some(entry) = &entry {
+            self.record_stop(key, entry.control.completion_receiver());
+            entry.media.stop();
+            entry.control.cancel();
+        }
+        let variants = self.hls.variants.take_stream(key);
+        drop(self.retire_hls_variants(variants.into_iter().map(|e| (key.clone(), e))));
+        let session = {
+            // Record the end while the map lock is held, as every retirement path does:
+            // a status read that misses the session then always finds its end record.
+            let mut sessions = self.live.sessions.lock().await;
+            let session = sessions.remove(key);
             if let Some(session) = &session {
-                self.record_stop(&key, session.completion_receiver());
-                session.cancel();
+                self.record_session_end(key, session, EndReason::Stopped);
             }
-            (entry, retirement, self.stop_completions(&key))
+            session
         };
-        let mut success = true;
-        let existed = retirement.is_some() || !completions.is_empty();
-        if let Some(retirement) = retirement {
-            success &= retirement.session().stop().await;
-            finish_traffic(retirement, &self.sessions().await).await;
+        let retirement = session.as_ref().map(|session| {
+            let kind = crate::traffic::TrafficSource::traffic_kind(&**session);
+            self.traffic.begin_retire(session.clone(), kind)
+        });
+        if let Some(session) = &session {
+            self.record_stop(key, session.completion_receiver());
+            session.cancel();
         }
-        if let Some(entry) = entry {
-            success &= entry.control.join().await;
-        }
-        for mut completion in completions {
-            success &= wait_cleanup(&mut completion).await;
-        }
-        self.stop_completions(&key);
-        if success {
-            Ok(existed)
-        } else {
-            Err(StopError::CleanupUnconfirmed)
+        KeyRetirement {
+            entry,
+            session: retirement,
+            completions: self.stop_completions(key),
         }
     }
 
@@ -1735,6 +1717,7 @@ impl StreamManager {
     /// deliberately omitted. Stats are read after the session map lock is released.
     pub async fn session_stats(&self) -> Vec<(String, u64, crate::provider::SourceStats)> {
         let sessions: Vec<_> = self
+            .live
             .sessions
             .lock()
             .await
@@ -1750,7 +1733,8 @@ impl StreamManager {
 
     /// Active sessions as `(network, id, subscriber_count, metadata)`.
     pub async fn list(&self) -> Vec<(String, String, u64, StreamMetadata)> {
-        self.sessions
+        self.live
+            .sessions
             .lock()
             .await
             .iter()
@@ -1775,7 +1759,8 @@ impl StreamManager {
         crate::session::ClientSnapshot,
         StreamMetadata,
     )> {
-        self.sessions
+        self.live
+            .sessions
             .lock()
             .await
             .iter()
@@ -1798,25 +1783,13 @@ impl StreamManager {
 
     /// Fence and cancel idle entries under the lifecycle locks. Cleanup ownership is already
     /// recorded and transferred; the returned value only waits for confirmation.
-    async fn retire_idle_at(&self, now: Instant) -> IdleRetirement {
-        let expired: Vec<_> = {
-            let mut cache = self.vod_cache.lock().await;
-            let keys: Vec<_> = cache
-                .iter()
-                .filter(|(_, (_, at, _))| now.saturating_duration_since(*at) >= self.grace)
-                .map(|(key, _)| key.clone())
-                .collect();
-            keys.into_iter()
-                .filter_map(|key| cache.remove(&key))
-                .collect()
-        };
-        // Content destruction may release the final provider reservation; never do it
-        // while holding the cache lock. Active handles/ranges retain their own owner.
-        drop(expired);
+    async fn retire_idle_at(&self, now: Instant) -> BatchRetirement {
+        drop(self.vod_cache.sweep(now, self.grace).await);
         let (controls, retired_sessions) = {
-            let _finalizing = self.hls_finalization.lock().await;
+            let _finalizing = self.lifecycle.lock().await;
             let pending_hls: HashSet<_> = self
-                .hls_transitions
+                .hls
+                .transitions
                 .lock()
                 .unwrap()
                 .pending
@@ -1824,7 +1797,7 @@ impl StreamManager {
                 .cloned()
                 .collect();
             let active_hls: HashSet<_> = {
-                let packagers = self.packagers.lock().await;
+                let packagers = self.hls.packagers.lock().await;
                 packagers
                     .iter()
                     .filter(|(_, pkg)| pkg.media.was_accessed_within(now, self.grace))
@@ -1834,7 +1807,7 @@ impl StreamManager {
 
             let mut retired_sessions = Vec::new();
             let retained_sessions: HashSet<_> = {
-                let mut sessions = self.sessions.lock().await;
+                let mut sessions = self.live.sessions.lock().await;
                 let expired: Vec<_> = sessions
                     .iter()
                     .filter(|(key, session)| {
@@ -1860,7 +1833,7 @@ impl StreamManager {
                 sessions.keys().cloned().collect()
             };
 
-            let mut entries = self.packagers.lock().await;
+            let mut entries = self.hls.packagers.lock().await;
             let removed: Vec<_> = entries
                 .keys()
                 .filter(|key| !retained_sessions.contains(*key))
@@ -1875,10 +1848,10 @@ impl StreamManager {
                     controls.push(entry.control);
                 }
             }
-            controls.extend(self.retire_hls_variants(self.hls_variants.take_idle()));
+            controls.extend(self.retire_hls_variants(self.hls.variants.take_idle()));
             (controls, retired_sessions)
         };
-        IdleRetirement {
+        BatchRetirement {
             sessions: retired_sessions,
             controls,
         }
@@ -1929,11 +1902,17 @@ impl StreamManager {
     /// Fence publication and transfer cancellation under locks; join outside every lifecycle lock.
     /// False means at least one owned cleanup failed; failed source owners remain retained.
     pub async fn shutdown(&self) -> bool {
-        let mut success = true;
+        let mut success = self.retire_all().await.confirm().await;
+        success &= self.cleanup.drain().await;
+        self.stopping.lock().unwrap().clear();
+        success
+    }
+
+    async fn retire_all(&self) -> BatchRetirement {
         let mut controls = Vec::new();
         let mut sessions = Vec::new();
-        {
-            let _finalizing = self.hls_finalization.lock().await;
+        let retired_vod = {
+            let _finalizing = self.lifecycle.lock().await;
             self.shutting_down
                 .store(true, std::sync::atomic::Ordering::Release);
             // End every open event feed: HTTP drain waits on response bodies.
@@ -1944,16 +1923,16 @@ impl StreamManager {
                 reaper.cancel();
                 controls.push(reaper);
             }
-            let mut entries = self.packagers.lock().await;
+            let mut entries = self.hls.packagers.lock().await;
             for entry in entries.values() {
                 entry.media.stop();
                 entry.control.cancel();
             }
             controls.extend(entries.drain().map(|(_, entry)| entry.control));
-            controls.extend(self.retire_hls_variants(self.hls_variants.take_all()));
+            controls.extend(self.retire_hls_variants(self.hls.variants.take_all()));
             {
                 // Record each end under the map lock, as the other retirement paths do.
-                let mut map = self.sessions.lock().await;
+                let mut map = self.live.sessions.lock().await;
                 for (key, session) in map.drain() {
                     self.record_session_end(&key, &session, EndReason::Stopped);
                     let kind = crate::traffic::TrafficSource::traffic_kind(&*session);
@@ -1963,19 +1942,10 @@ impl StreamManager {
             for retirement in &sessions {
                 retirement.session().cancel();
             }
-            self.vod_cache.lock().await.clear();
-        }
-        // Every session is retiring, so none shares a coordinator with a running one.
-        for retirement in sessions {
-            success &= retirement.session().stop().await;
-            finish_traffic(retirement, &[]).await;
-        }
-        for control in controls {
-            success &= control.join().await;
-        }
-        success &= self.cleanup.drain().await;
-        self.stopping.lock().unwrap().clear();
-        success
+            self.vod_cache.take_all().await
+        };
+        drop(retired_vod);
+        BatchRetirement { sessions, controls }
     }
 }
 
@@ -1985,7 +1955,7 @@ fn settle_failed_open(attempt: crate::start_status::StartAttempt, failure: &Prov
     let not_a_failure = matches!(
         failure.kind,
         StartFailureKind::Cancelled
-            | StartFailureKind::Resolution(acestream_swarm::resolve::ResolveFailureKind::Cancelled)
+            | StartFailureKind::Resolution(stream_core::ResolveFailureKind::Cancelled)
     ) || matches!(failure.error, ProviderError::DirectHls(_));
     if !not_a_failure {
         attempt.fail(&failure.error);
@@ -1997,7 +1967,7 @@ impl Drop for StreamManager {
         if let Some(reaper) = self.reaper.get_mut().unwrap().as_ref() {
             reaper.cancel();
         }
-        for entry in self.packagers.get_mut().values() {
+        for entry in self.hls.packagers.get_mut().values() {
             entry.media.stop();
             entry.control.cancel();
         }

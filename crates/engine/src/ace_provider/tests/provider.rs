@@ -303,7 +303,7 @@ async fn bare_infohash_uses_the_verified_descriptors_geometry_and_pubkey() {
     let (transport, pubkey) = test_support::synthetic_live_transport(524_288);
     let verified = acestream_swarm::resolve::stream_info_from_transport(&transport).unwrap();
     let p = test_provider();
-    p.remember_live_descriptor(&verified);
+    p.remember_live_descriptor(&CatalogDescriptor::fixture(verified.clone()));
 
     // Hex ids are case-insensitive: an upper-case infohash must hit the same entry.
     let id = infohash_hex(&verified.infohash).to_ascii_uppercase();
@@ -532,7 +532,7 @@ async fn own_broadcast_wins_over_a_conflicting_index_entry() {
     let p = test_provider().with_seed_registry(seed);
     let evil = acestream_swarm::resolve::stream_info_from_transport(&patched).unwrap();
     assert_eq!(evil.trackers, vec!["udp://evil.invalid:80".to_string()]);
-    p.remember_live_descriptor(&evil);
+    p.remember_live_descriptor(&CatalogDescriptor::fixture(evil.clone()));
 
     let info = p
         .resolve_live_info(&infohash_hex(&bc.infohash))

@@ -82,19 +82,43 @@ impl ServeSlot {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Share the original allocation so accounting can identify a store across leases.
+    pub fn accounting(&self) -> stream_core::SeedSlot {
+        self.0.clone()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        stream_core::SeedAccounting::is_finished(&*self.0)
+    }
+    pub fn take_leech_uploads(&self) -> u64 {
+        stream_core::SeedAccounting::take_leech_uploads(&*self.0)
+    }
+    pub fn take_broadcast_uploads(&self) -> u64 {
+        stream_core::SeedAccounting::take_broadcast_uploads(&*self.0)
+    }
+}
+
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeedAccounting").finish_non_exhaustive()
+    }
+}
+
+impl stream_core::SeedAccounting for Inner {
     /// Whether the entry's last lease has dropped and every connection served from it has left,
     /// so nothing more will be uploaded. Check it before a final take, not after.
-    pub fn is_finished(&self) -> bool {
-        self.0.evicted.load(Ordering::Acquire)
+    fn is_finished(&self) -> bool {
+        self.evicted.load(Ordering::Acquire)
             && self
-                .coordinator()
+                .coordinator
+                .get()
                 .is_none_or(|coordinator| coordinator.is_finished())
     }
 
     /// The media bytes sent while no broadcast had owned the entry that no call returned yet.
-    pub fn take_leech_uploads(&self) -> u64 {
-        let mut counted = self.0.counted.lock().unwrap();
-        let total = self.uploaded_total();
+    fn take_leech_uploads(&self) -> u64 {
+        let mut counted = self.counted.lock().unwrap();
+        let total = self.coordinator.get().map_or(0, |c| c.uploaded_total());
         let sent = counted.broadcast_from.map_or(total, |from| from.min(total));
         let new = sent.saturating_sub(counted.leech);
         counted.leech += new;
@@ -102,12 +126,16 @@ impl ServeSlot {
     }
 
     /// The media bytes sent since a broadcast first owned the entry that no call returned yet.
-    pub fn take_broadcast_uploads(&self) -> u64 {
-        let mut counted = self.0.counted.lock().unwrap();
+    fn take_broadcast_uploads(&self) -> u64 {
+        let mut counted = self.counted.lock().unwrap();
         let Some(from) = counted.broadcast_from else {
             return 0;
         };
-        let sent = self.uploaded_total().saturating_sub(from);
+        let sent = self
+            .coordinator
+            .get()
+            .map_or(0, |c| c.uploaded_total())
+            .saturating_sub(from);
         let new = sent.saturating_sub(counted.broadcast);
         counted.broadcast += new;
         new

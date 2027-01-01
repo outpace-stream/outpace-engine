@@ -8,10 +8,10 @@ use crate::broadcast_pull::{
 };
 use crate::http::BroadcastState;
 use crate::test_dir::TestDir;
-use acestream_swarm::http_fetch::{FetchError, FetchPolicy};
 use acestream_swarm::listen::SeedRegistry;
 use async_trait::async_trait;
 use bytes::Bytes;
+use net::http_fetch::{FetchError, FetchPolicy};
 use std::future::pending;
 use std::io;
 use std::path::Path;

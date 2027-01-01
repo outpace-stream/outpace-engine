@@ -1,6 +1,6 @@
 use super::*;
-use acestream_swarm::http_fetch::{self, FetchLimits, FetchPolicy, FetchUrl};
 use bytes::Bytes;
+use net::http_fetch::{self, FetchLimits, FetchPolicy, FetchUrl};
 use rand::seq::SliceRandom;
 use std::{
     collections::VecDeque,
@@ -28,8 +28,7 @@ impl Transport for HttpTransport {
     fn fetch<'a>(&'a self, raw_url: &'a str, budget: &'a mut usize) -> FetchFuture<'a> {
         Box::pin(async move {
             if acestream_swarm::engine_profile::identity().is_some() {
-                return fetch_as_engine(raw_url, budget, acestream_swarm::user_agent::outbound())
-                    .await;
+                return fetch_as_engine(raw_url, budget, net::user_agent::outbound()).await;
             }
             // `http_fetch` sends the shared User-Agent.
             let policy = FetchPolicy::default();

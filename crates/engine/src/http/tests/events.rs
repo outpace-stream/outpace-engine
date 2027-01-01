@@ -145,13 +145,15 @@ impl TsSource for FeedSource {
     }
 }
 
+struct SharedFeed(Arc<FeedProvider>);
+
 #[async_trait]
-impl StreamProvider for Arc<FeedProvider> {
+impl StreamProvider for SharedFeed {
     fn network(&self) -> &'static str {
         "feed"
     }
     async fn open(&self, id: &str) -> Result<Box<dyn TsSource>, ProviderError> {
-        let control = self.control(id);
+        let control = self.0.control(id);
         let rx = control.rx.lock().unwrap().take().expect("opened once");
         Ok(Box::new(FeedSource {
             stats: Arc::new(FeedStats(control)),
@@ -163,7 +165,7 @@ impl StreamProvider for Arc<FeedProvider> {
 fn setup() -> (Arc<FeedProvider>, Arc<StreamManager>, Router, FeedProbe) {
     let provider = Arc::new(FeedProvider::default());
     let mut registry = ProviderRegistry::new();
-    registry.register(Arc::new(provider.clone()));
+    registry.register(Arc::new(SharedFeed(provider.clone())));
     let manager = StreamManager::new(registry);
     let (app, probe) = mount_for_test(manager.clone());
     (provider, manager, app, probe)
@@ -473,7 +475,7 @@ async fn status_distinguishes_startup_and_drained_live_cushion() {
 async fn status_reports_rates_and_outputs_in_use() {
     let provider = Arc::new(FeedProvider::default());
     let mut registry = ProviderRegistry::new();
-    registry.register(Arc::new(provider.clone()));
+    registry.register(Arc::new(SharedFeed(provider.clone())));
     let state = AppState {
         peer_policy: Default::default(),
         manager: StreamManager::new(registry),

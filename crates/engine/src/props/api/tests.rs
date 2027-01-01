@@ -384,8 +384,7 @@ async fn private_peer_settings_are_secret() {
 #[tokio::test]
 async fn set_follows_the_running_configuration() {
     let mut config = Config::default();
-    config.proxy.endpoint =
-        Some(acestream_swarm::proxy::ProxyEndpoint::parse(PROXY_SECRET).unwrap());
+    config.proxy.endpoint = Some(net::proxy::ProxyEndpoint::parse(PROXY_SECRET).unwrap());
     let snapshot = Snapshot::build_with(&Layers::default(), &config, &|_| None);
     let (_, body) = get(mount(Router::new(), snapshot), "/properties/proxy.url").await;
     assert_eq!(body["set"], true);

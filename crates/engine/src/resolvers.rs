@@ -20,7 +20,7 @@
 //! way and carry the provenance `bundle`.
 
 use crate::key_names::unix_now;
-use acestream_swarm::http_fetch::{self, ApiRequest, FetchPolicy, FetchUrl};
+use net::http_fetch::{self, ApiRequest, FetchPolicy, FetchUrl};
 use resolve::down::{DownMemory, Remembered, Timings};
 use resolve::record::{Claim, PayloadRules, RecordSet, ACESTREAM_TRANSPORT};
 use resolve::{

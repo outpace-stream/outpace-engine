@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
+#[cfg(test)]
 pub async fn serve_rtmp(
     bind: SocketAddr,
     broadcasts: BroadcastState,

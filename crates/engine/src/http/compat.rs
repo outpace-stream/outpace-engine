@@ -1,7 +1,7 @@
 use super::leases::{AceHlsView, WarmPoll};
 use super::*;
+use crate::ace_provider::ContentIdPreparation;
 use crate::hls::HlsHistoryError;
-use crate::provider::ContentIdPreparation;
 use acestream_swarm::resolve::HlsOrigin;
 
 pub(super) async fn ace_getstream(
@@ -1153,7 +1153,7 @@ pub(super) async fn resolve_server_api_selector(
             }
             let bytes = acestream_swarm::resolve::catalog_transport_bytes(&cid)
                 .await
-                .map_err(|e| ProviderError::from(e).to_string())?;
+                .map_err(|e| crate::ace_provider::provider_error(e).to_string())?;
             inspect_server_api_descriptor(&bytes, Some(cid))
         }
         Selector::Url(url) => {
@@ -1162,7 +1162,7 @@ pub(super) async fn resolve_server_api_selector(
             }
             let bytes = url_descriptor_bytes(&url)
                 .await
-                .map_err(|e| ProviderError::from(e).to_string())?;
+                .map_err(|e| crate::ace_provider::provider_error(e).to_string())?;
             inspect_server_api_descriptor(&bytes, None)
         }
 
@@ -1179,7 +1179,7 @@ pub(super) fn inspect_server_api_descriptor(
     content_id: Option<String>,
 ) -> Result<crate::server_api::ResolvedContent, String> {
     let inspection = acestream_swarm::resolve::inspect_descriptor(bytes)
-        .map_err(|e| ProviderError::from(e).to_string())?;
+        .map_err(|e| crate::ace_provider::provider_error(e).to_string())?;
     Ok(crate::server_api::ResolvedContent {
         protection: Some(inspection.protection),
         infohash: infohash_hex(&inspection.infohash),
@@ -1239,21 +1239,22 @@ pub(super) async fn resolve_ace_selection(
     let network = ace_network(s);
     if s.resolve_content_ids_in_getstream {
         if let Some(content_id) = selection.content_id.as_deref() {
-            let preparation = if let Some(network) = network.as_deref() {
-                match s.manager.prepare_live_content_id(network, content_id).await {
-                    Ok(preparation) => preparation,
-                    Err(ProviderError::DirectHls(origin)) => {
-                        return Ok(selection.with_hls_origin(*origin));
+            let preparation =
+                if let Some(catalog) = network.as_deref().and_then(|n| s.manager.catalog(n)) {
+                    match catalog.prepare_live_content_id(content_id).await {
+                        Ok(preparation) => preparation,
+                        Err(ProviderError::DirectHls(origin)) => {
+                            return Ok(selection.with_hls_origin(*origin));
+                        }
+                        Err(error) => return Err(error.to_string()),
                     }
-                    Err(error) => return Err(error.to_string()),
-                }
-            } else {
-                ContentIdPreparation::Unsupported
-            };
+                } else {
+                    ContentIdPreparation::Unsupported
+                };
             match preparation {
                 ContentIdPreparation::Catalog(info) => {
                     info.ensure_playable()
-                        .map_err(|e| ProviderError::from(e).to_string())?;
+                        .map_err(|e| crate::ace_provider::provider_error(e).to_string())?;
                     selection =
                         selection.with_resolved_stream(infohash_hex(&info.infohash), info.metadata);
                 }
@@ -1262,14 +1263,14 @@ pub(super) async fn resolve_ace_selection(
                     if s.peer_policy.is_private() {
                         return Err("catalog_disabled_in_private_mode".into());
                     }
-                    match crate::ace_provider::catalog_live_info(content_id).await {
-                        Ok(info) => {
-                            info.ensure_playable()
-                                .map_err(|e| ProviderError::from(e).to_string())?;
-                            // Legacy providers still receive only signed-catalog descriptors.
-                            if let Some(network) = network.as_deref() {
-                                s.manager.remember_live_descriptor(network, &info);
+                    match crate::ace_provider::CatalogDescriptor::fetch(content_id).await {
+                        Ok(descriptor) => {
+                            if let Some(catalog) =
+                                network.as_deref().and_then(|n| s.manager.catalog(n))
+                            {
+                                catalog.remember_live_descriptor(&descriptor);
                             }
+                            let info = descriptor.into_info();
                             selection = selection
                                 .with_resolved_stream(infohash_hex(&info.infohash), info.metadata);
                         }
@@ -1280,7 +1281,7 @@ pub(super) async fn resolve_ace_selection(
                             e @ (acestream_swarm::resolve::ResolveError::ProtectedContent
                             | acestream_swarm::resolve::ResolveError::InvalidProtection
                             | acestream_swarm::resolve::ResolveError::Transport(_)),
-                        ) => return Err(ProviderError::from(e).to_string()),
+                        ) => return Err(crate::ace_provider::provider_error(e).to_string()),
                         Err(e) => crate::alog!(
                             "[ace] content-id catalog resolution failed, falling back to cid: {e:?}"
                         ),
@@ -1293,19 +1294,19 @@ pub(super) async fn resolve_ace_selection(
         if let Some(url) = crate::transport_url::decode_transport_url(&selection.playback_id) {
             let bytes = url_descriptor_bytes(&url)
                 .await
-                .map_err(|e| ProviderError::from(e).to_string())?;
+                .map_err(|e| crate::ace_provider::provider_error(e).to_string())?;
             let info = match acestream_swarm::resolve::stream_info_from_transport(&bytes) {
                 Ok(info) => info,
                 Err(acestream_swarm::resolve::ResolveError::HlsOrigin(origin)) => {
                     return Ok(selection.with_hls_origin(*origin));
                 }
-                Err(e) => return Err(ProviderError::from(e).to_string()),
+                Err(e) => return Err(crate::ace_provider::provider_error(e).to_string()),
             };
             info.ensure_playable()
-                .map_err(|e| ProviderError::from(e).to_string())?;
-            if let Some(network) = network.as_deref() {
-                s.manager
-                    .remember_transport_url(network, &selection.playback_id, &info);
+                .map_err(|e| crate::ace_provider::provider_error(e).to_string())?;
+            if let Some(catalog) = network.as_deref().and_then(|n| s.manager.catalog(n)) {
+                catalog
+                    .remember_transport_url(&catalog.canonical_id(&selection.playback_id), &info);
             }
             selection.metadata = info.metadata;
         }

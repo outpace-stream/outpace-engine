@@ -425,7 +425,7 @@ impl Targets {
             }
         }
         if let Some(registry) = &self.broadcasts {
-            registry.set_source_policy(acestream_swarm::http_fetch::FetchPolicy {
+            registry.set_source_policy(net::http_fetch::FetchPolicy {
                 allow_non_global: config.allow_non_global_broadcast_source,
             });
             if previous.broadcast_options != config.broadcast_options {

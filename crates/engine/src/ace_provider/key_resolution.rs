@@ -314,7 +314,7 @@ impl AceProvider {
         let Name::Key { key, label } = name else {
             return Outcome::NotApplicable;
         };
-        if acestream_swarm::proxy::active().is_some() {
+        if net::proxy::active().is_some() {
             // The DHT has no proxied transport.
             return Outcome::Unavailable(KeyMiss::Dht);
         }

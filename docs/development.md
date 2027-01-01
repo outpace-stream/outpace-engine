@@ -21,9 +21,13 @@ GitHub [milestones](https://github.com/outpace-stream/outpace-engine/milestones)
 The live byte path is built and proven against real public swarms:
 
 - protocol recovery and interop vectors are in place;
-- the `acestream-wire`, `acestream-tracker`, `acestream-peer`, `acestream-swarm`, `media`, and
-  `engine` crates are in the workspace. The `acestream-*` crates implement the AceStream
-  network; plain names are shared code;
+- the `acestream-wire`, `acestream-tracker`, `acestream-peer`, `acestream-swarm`,
+  `acestream-provider`, `stream-core`, `streaming`, `media`, `net`, and `engine` crates are in
+  the workspace. The `acestream-*` crates implement the AceStream network; plain names are
+  shared code. `stream-core` holds the provider contracts, `streaming` the sessions, fan-out
+  and admission over them, and `acestream-provider` AceStream live and VOD playback; the engine
+  supplies policy and wraps live sources in its one startup buffer. `net` holds the networking every network
+  uses, including the one process-wide proxy, User-Agent and DNS resolver;
 - the `tvbus` crate plays public TVBus channels over TCP and UDP, behind the opt-in `tvbus`
   network ([#877](https://github.com/outpace-stream/outpace-engine/issues/877));
 - the daemon can discover peers, connect, download live media, and serve it over
@@ -49,9 +53,56 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-CI runs these same three commands on every pull request and on every push to `main`
+CI runs these commands on every pull request and on every push to `main`
 (`.github/workflows/ci.yml`, reported as the `Rust lint` and `Rust test` checks). The
 ignored live-network tests never run in CI.
+
+## Workspace boundaries
+
+The Rust lint job also checks dependency direction and requires `publish = false`
+on every workspace member. With the locked dependencies cached, run both checks offline.
+
+```bash
+python3 -m unittest discover -s tools/ci -p test_check_dependencies.py -v
+python3 tools/ci/check_dependencies.py
+```
+
+On a fresh checkout, run `cargo fetch --locked` once first. The checker uses
+`cargo metadata --locked --offline --all-features` without a platform filter.
+It follows normal and build dependencies by package ID across all targets, including
+optional dependencies, without cross-compiling. Dev-only edges are ignored so a
+test can use a network fixture. An edge also used in production still counts.
+
+New members default to shared libraries, including `lists`, `logging`, `media`,
+`net`, `resolve`, `stream-core` and `streaming`. They may not reach a network
+implementation even through another package. The `engine`, `fuzz-invariants`
+and workspace packages under `tools/` are integration consumers and may use
+networks directly. For a new network, extend `role()` in
+[`check_dependencies.py`](../tools/ci/check_dependencies.py) with its package
+name or prefix alongside `tvbus` and `acestream-*`, and add a failing path to
+the [fixtures](../tools/ci/test_check_dependencies.py).
+
+## Engine module boundaries
+
+The binary is a separate Rust crate. It enters the library through `engine::cli`,
+installs `panic_log` and tests the selected `allocator`. The library groups its
+modules in [lib.rs](../crates/engine/src/lib.rs) and re-exports selected paths
+for integration tests, which also compile separately.
+
+| Private group | Public modules and callers |
+| --- | --- |
+| Application | `cli`, `allocator` for the binary and `config`, `props`, `runtime` for configuration and process-policy tests |
+| Ingest | `broadcast` for broadcast registry tests |
+| Playback | `manager`, `session`, `hls`, `hls_audio`, `audio_normalize` for multi-client, history and FFmpeg tests |
+| Providers | `provider` for in-process sources and `testprovider` for the multi-client integration test |
+| Diagnostics | `panic_log` for the binary |
+
+The HTTP router stays at `engine::http` for application tests. Both `http` and
+the internal `ace_provider` have child modules with scoped visibility rooted at
+their declarations. Windows service and ACL helpers remain Windows-only and
+internal. Unit-test helpers use `cfg(test)`. The multi-client test links the
+ordinary library, so its synthetic provider must remain available there.
+No other workspace crate or tool imports the engine library.
 
 ## Live-network notes
 

@@ -680,14 +680,10 @@ fn lan_address_for(bind: IpAddr, renderer: Ipv4Addr) -> Result<Ipv4Addr, CastErr
     }
     match bind {
         IpAddr::V4(ip) if !ip.is_unspecified() => Ok(ip),
-        ip if ip.is_unspecified() => {
-            match acestream_swarm::portmap::local_ip_toward(IpAddr::V4(renderer)) {
-                Some(IpAddr::V4(local)) if !local.is_loopback() && !local.is_unspecified() => {
-                    Ok(local)
-                }
-                _ => Err(CastError::UnsupportedBind),
-            }
-        }
+        ip if ip.is_unspecified() => match net::portmap::local_ip_toward(IpAddr::V4(renderer)) {
+            Some(IpAddr::V4(local)) if !local.is_loopback() && !local.is_unspecified() => Ok(local),
+            _ => Err(CastError::UnsupportedBind),
+        },
         _ => Err(CastError::UnsupportedBind),
     }
 }
