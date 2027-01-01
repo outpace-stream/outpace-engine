@@ -906,6 +906,8 @@ impl Running {
         let bound = listener.local_addr().ok();
         if let Some(bound) = bound {
             self.shared.cast.set_http_bind(bound);
+        }
+        if let Ok(bound) = net::interfaces::Bound::of(&listener) {
             self.shared
                 .network
                 .update(|network| network.set_http(bound));

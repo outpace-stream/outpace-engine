@@ -92,14 +92,18 @@ async fn http_addresses_follow_the_bound_listener() {
     let app = mount(Router::new(), summary, manager);
     // Two listeners in a row, as after a reload that moved it: the cached list must follow.
     for port in [7001, 7002] {
-        network.update(|network| network.set_http(SocketAddr::from(([0, 0, 0, 0], port))));
+        let bound = Bound {
+            address: SocketAddr::from(([0, 0, 0, 0], port)),
+            ipv6_only: false,
+        };
+        network.update(|network| network.set_http(bound));
         let request = Request::get("/engine").body(Body::empty()).unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
-        let expected = http_addresses_json(SocketAddr::from(([0, 0, 0, 0], port)));
+        let expected = http_addresses_json(bound);
         assert_eq!(body["http_addresses"], expected);
     }
 }

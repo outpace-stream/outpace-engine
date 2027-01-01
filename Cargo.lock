@@ -1689,6 +1689,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "webpki-root-certs",
 ]

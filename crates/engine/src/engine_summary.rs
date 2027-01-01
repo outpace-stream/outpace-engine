@@ -22,6 +22,7 @@ use acestream_swarm::reachability::{CrossCheck, ReachabilityMonitor};
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
+use net::interfaces::Bound;
 use net::portmap::PortMapStatus;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -44,7 +45,7 @@ pub struct EngineSummary {
 pub struct NetworkHandles {
     private: bool,
     /// The bound HTTP listener, whose port differs from the configured one when that is 0.
-    http: Option<SocketAddr>,
+    http: Option<Bound>,
     port_map_backend: String,
     /// The bound inbound peer listener and whether its accept loop is running.
     inbound: Option<InboundListener>,
@@ -76,7 +77,7 @@ impl NetworkCell {
 }
 
 impl NetworkHandles {
-    pub(crate) fn set_http(&mut self, bound: SocketAddr) {
+    pub(crate) fn set_http(&mut self, bound: Bound) {
         self.http = Some(bound);
     }
 
@@ -286,7 +287,7 @@ const HTTP_ADDRESSES_TTL: Duration = Duration::from_secs(10);
 /// The adapter addresses of one HTTP listener, and when they were read.
 struct CachedAddresses {
     read: Instant,
-    bind: SocketAddr,
+    bound: Bound,
     addresses: Value,
 }
 
@@ -294,9 +295,14 @@ impl SummaryState {
     /// The adapter addresses another machine can reach the HTTP API on, for clients that build
     /// links to it. Re-read every [`HTTP_ADDRESSES_TTL`], so an adapter that comes up later
     /// appears, and at once when the listener moves.
-    fn http_addresses(&self, bound: Option<SocketAddr>, config: &Value) -> Value {
-        let bind = bound.or_else(|| config["listen"]["http"].as_str()?.parse().ok());
-        let Some(bind) = bind else {
+    fn http_addresses(&self, bound: Option<Bound>, config: &Value) -> Value {
+        let configured = || {
+            Some(Bound {
+                address: config["listen"]["http"].as_str()?.parse().ok()?,
+                ipv6_only: false,
+            })
+        };
+        let Some(bound) = bound.or_else(configured) else {
             return json!([]);
         };
         let mut cached = self
@@ -305,14 +311,14 @@ impl SummaryState {
             .unwrap_or_else(|poison| poison.into_inner());
         if let Some(cached) = cached
             .as_ref()
-            .filter(|cached| cached.bind == bind && cached.read.elapsed() < HTTP_ADDRESSES_TTL)
+            .filter(|cached| cached.bound == bound && cached.read.elapsed() < HTTP_ADDRESSES_TTL)
         {
             return cached.addresses.clone();
         }
-        let addresses = http_addresses_json(bind);
+        let addresses = http_addresses_json(bound);
         *cached = Some(CachedAddresses {
             read: Instant::now(),
-            bind,
+            bound,
             addresses: addresses.clone(),
         });
         addresses
@@ -406,15 +412,15 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
     }))
 }
 
-fn http_addresses_json(bind: SocketAddr) -> Value {
-    net::interfaces::reachable_addresses(bind.ip())
+fn http_addresses_json(bound: Bound) -> Value {
+    net::interfaces::reachable_addresses(bound)
         .into_iter()
         .map(|entry| {
             json!({
                 "interface": entry.interface,
                 "address": entry.address.to_string(),
                 "prefix_length": entry.prefix_length,
-                "port": bind.port(),
+                "port": bound.address.port(),
             })
         })
         .collect()

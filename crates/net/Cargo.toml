@@ -29,6 +29,8 @@ igd-next = { version = "0.18", features = ["aio_tokio"] }
 crab_nat = "0.8"
 # Adapter addresses for `GET /engine`. Uses only crates already linked (libc, windows-sys).
 if-addrs = "0.16"
+# Already linked through tokio; reads whether a listener is IPv6 only.
+socket2 = "0.6"
 serde = { version = "1", features = ["derive"] }
 async-trait = "0.1"
 
