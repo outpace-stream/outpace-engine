@@ -89,7 +89,7 @@ A shutdown delay of 0 is fine: when Dispatcharr disconnects, Outpace keeps the s
 least 30 seconds ([usually 30 to 60](Deployment#idle-streams)), so a quick re-tune doesn't start the
 swarm again.
 
-The first data arrives once Outpace's startup buffer releases (`OUTPACE_PREBUFFER_MS`, 30
+The first data arrives once Outpace's startup buffer releases (`OUTPACE_PREBUFFER_MS`, 20
 seconds of media by default, released early when the peers hold less history). Outpace then
 sends what it queued in one burst, so Dispatcharr's buffer fills quickly.
 

@@ -163,7 +163,7 @@ Other environment variables parsed by the daemon include:
   Only exact copies of the last 60 seconds are left out. `0` passes them on to the player.
 - `OUTPACE_SESSION_BUFFER` - per-client fan-out channel depth, default `256`;
   must be at least `1`.
-- `OUTPACE_PREBUFFER_MS` - target server-resident live startup queue duration, default `30000`.
+- `OUTPACE_PREBUFFER_MS` - target server-resident live startup queue duration, default `20000`.
   The server intentionally waits before sending the first media so clients begin with more
   tolerance for swarm jitter. `0` disables startup prebuffering and preserves the previous
   immediate-release behavior.
@@ -171,7 +171,7 @@ Other environment variables parsed by the daemon include:
   (128 MiB). Reaching it releases the available media early instead of exceeding the reservoir
   budget. Queue metadata and the rest of the daemon add memory overhead beyond this payload cap.
 - `OUTPACE_PREBUFFER_TIMEOUT_MS` - deadline after the first media byte for reaching the
-  target duration, default `15000`. It is absolute: a source gap or clock reset discards the
+  target duration, default `5000`. It is absolute: a source gap or clock reset discards the
   queued media but does not restart the deadline. On expiry, Outpace degrades gracefully by
   releasing the available queue; it does not turn a short advertised live window into a playback
   failure.
@@ -204,7 +204,7 @@ Other environment variables parsed by the daemon include:
 - `OUTPACE_HLS_WINDOW_SEGMENTS` - retained HLS live window size, default `8`.
 - `OUTPACE_HLS_SEGMENT_DURATION_MS` - requested PCR-timed HLS segment duration, default `5000`.
 - `OUTPACE_HLS_STARTUP_SEGMENTS` - completed segments retained before a new HLS playlist request
-  becomes ready, default `6`. `0` is accepted as a compatibility setting and behaves as `1`.
+  becomes ready, default `3`. `0` is accepted as a compatibility setting and behaves as `1`.
 - `OUTPACE_HLS_STARTUP_TIMEOUT_MS` - maximum HLS playlist startup wait, default `45000`; must be
   at least `OUTPACE_HLS_SEGMENT_DURATION_MS`. If the startup segment count is not reached, the
   request returns a retryable HTTP `503` at the deadline.

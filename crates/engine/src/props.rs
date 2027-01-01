@@ -452,7 +452,7 @@ props! {
         unit: "ms",
         apply: Live(New("sessions")),
         flags: NONE,
-        default: Fixed(Value::Uint(30_000)),
+        default: Fixed(Value::Uint(20_000)),
         get: |c| Value::Uint(c.startup_buffer.target_ms),
         doc: "Media duration buffered before playback starts; 0 disables.",
     }
@@ -474,7 +474,7 @@ props! {
         unit: "ms",
         apply: Live(New("sessions")),
         flags: NONE,
-        default: Fixed(Value::Uint(15_000)),
+        default: Fixed(Value::Uint(5_000)),
         get: |c| Value::Uint(c.startup_buffer.timeout_ms),
         doc: "Longest wait for the startup buffer to fill.",
     }
@@ -595,7 +595,7 @@ props! {
         unit: "segments",
         apply: Live(New("HLS packagers")),
         flags: NONE,
-        default: Fixed(Value::Uint(6)),
+        default: Fixed(Value::Uint(3)),
         get: |c| Value::Uint(c.hls.startup_segments as u64),
         doc: "Segments buffered before the first playlist is served.",
     }
