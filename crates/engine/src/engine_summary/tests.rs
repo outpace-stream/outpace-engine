@@ -67,6 +67,23 @@ async fn reports_version_sessions_and_default_features() {
 }
 
 #[tokio::test]
+async fn http_addresses_are_listed_only_for_a_reachable_bind() {
+    let mut config = Config::default();
+    assert!(config.bind.ip().is_loopback());
+    let (_, _, body) = get_engine(&config).await;
+    assert_eq!(body["http_addresses"], json!([]));
+
+    config.bind = "0.0.0.0:7000".parse().unwrap();
+    let (_, _, body) = get_engine(&config).await;
+    for entry in body["http_addresses"].as_array().unwrap() {
+        assert_eq!(entry["port"], 7000);
+        assert!(entry["interface"].is_string() && entry["prefix_length"].is_u64());
+        let address: std::net::IpAddr = entry["address"].as_str().unwrap().parse().unwrap();
+        assert!(!address.is_loopback());
+    }
+}
+
+#[tokio::test]
 async fn features_follow_what_is_mounted() {
     let mut config = Config {
         enable_cast: true,

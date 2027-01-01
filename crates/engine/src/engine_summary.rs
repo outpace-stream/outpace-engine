@@ -337,6 +337,7 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
     let traffic = state.manager.traffic().await;
     let summary = &state.summary;
     let (features, config, properties) = state.parts();
+    let http_addresses = http_addresses_json(&config);
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "build": build_json(),
@@ -351,10 +352,33 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
         },
         "features": features,
         "config": config,
+        "http_addresses": http_addresses,
         "network": network_json(&summary.network.current()),
         "traffic": traffic.to_json(),
         "properties": properties,
     }))
+}
+
+/// The adapter addresses another machine can reach the HTTP API on, for clients that build
+/// links to it. Read on every request, so an adapter that comes up later appears.
+fn http_addresses_json(config: &Value) -> Value {
+    let bind = config["listen"]["http"]
+        .as_str()
+        .and_then(|bind| bind.parse::<SocketAddr>().ok());
+    let Some(bind) = bind else {
+        return json!([]);
+    };
+    net::interfaces::reachable_addresses(bind.ip())
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "interface": entry.interface,
+                "address": entry.address.to_string(),
+                "prefix_length": entry.prefix_length,
+                "port": bind.port(),
+            })
+        })
+        .collect()
 }
 
 /// The live `network` object. Our own addresses (listener, mapped and observed public IP)
