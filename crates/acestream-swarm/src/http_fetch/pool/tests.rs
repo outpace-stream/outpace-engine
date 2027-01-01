@@ -16,7 +16,7 @@ fn key(port: u16) -> Key {
 
 fn build(counter: &AtomicUsize) -> Result<reqwest::Client, FetchError> {
     counter.fetch_add(1, Ordering::SeqCst);
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = super::super::ring_provider().install_default();
     reqwest::Client::builder()
         .no_proxy()
         .build()

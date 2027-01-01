@@ -471,13 +471,20 @@ async fn open_pinned(
     })
 }
 
+// rustls deprecated ring for lacking post-quantum support. Keep it for musl
+// cross-builds, which do not have the AWS-LC CMake toolchain.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// A client builder with the defaults every guarded outbound client shares: the ring
 /// provider (installed only when none is, so an embedding application's provider is never
 /// replaced), the bundled web PKI roots only, no redirects, no retries and no `Referer`.
 /// Callers add their own proxy, compression, pooling, HTTP version and timeout policy; the
 /// builder still honors system proxy variables until a caller sets `proxy` or `no_proxy`.
 pub(crate) fn guarded_client_builder() -> reqwest::ClientBuilder {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_provider().install_default();
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|cert| {
         reqwest::Certificate::from_der(cert.as_ref()).expect("bundled TLS root certificate")
     });

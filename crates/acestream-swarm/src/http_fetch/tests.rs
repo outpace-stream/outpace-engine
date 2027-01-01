@@ -734,7 +734,9 @@ async fn spawn_tls_once() -> TlsFixture {
             let signing_key = rustls::crypto::ring::sign::any_supported_type(&key).unwrap();
             let certified_key =
                 std::sync::Arc::new(rustls::sign::CertifiedKey::new(vec![cert], signing_key));
-            let mut config = rustls::ServerConfig::builder()
+            let mut config = rustls::ServerConfig::builder_with_provider(ring_provider().into())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_cert_resolver(std::sync::Arc::new(RecordingCertificateResolver {
                     key: certified_key,
