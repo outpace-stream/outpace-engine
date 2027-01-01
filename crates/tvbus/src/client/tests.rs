@@ -553,10 +553,7 @@ async fn reports_peers_position_and_the_block_window() {
     assert!(position.head.unwrap() > last);
     assert_eq!(position.buffer_pieces, 16);
     assert_eq!(position.buffer_pieces_ms, 16 * 500);
-    assert!(
-        position.delivered.is_none(),
-        "it would end the startup buffer"
-    );
+    assert_eq!(position.delivered, Some(pos));
 
     let (_, window) = stats.block_window().read(FRESH, WAIT).await.unwrap();
     assert_eq!((window.pos, window.to), (pos, last));

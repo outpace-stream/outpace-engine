@@ -38,6 +38,8 @@ work as they do for Ace Stream. From v1.9.0, so do the peer list, piece window a
 see [What the status shows](#what-the-status-shows).
 [Casting](Casting) accepts `{"network":"tvbus","id":"<id>"}`.
 The [startup buffer](Configuration#playback-and-startup-buffering) settings apply too.
+From v1.9.0, a channel whose peers keep less media than the buffer asks for starts as soon as all of
+it has arrived. Before, it waited for the whole `OUTPACE_PREBUFFER_TIMEOUT_MS`.
 
 To play without a server, give [`outpace play`](Command-Line#outpace-play) the whole address:
 
