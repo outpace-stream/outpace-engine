@@ -40,6 +40,18 @@ async fn groups_are_flattened_and_paged_to_the_end() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn paging_ends_at_the_last_page_the_service_accepts() {
+    let service = offline_replies(vec![page(20_000, 1), page(20_000, 1)]);
+    let source: &dyn SearchSource = &*service;
+    let before = source.search(&query(1, Some("9999.1"))).await.unwrap();
+    assert_eq!(before.next.as_deref(), Some("10000.1"));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let last = source.search(&query(1, Some("10000.1"))).await.unwrap();
+    assert_eq!(last.results.len(), 2);
+    assert_eq!(last.next, None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn failures_say_how_long_to_wait() {
     let service = offline_replies(vec![page(1, 1), Err(SearchError::Upstream)]);
     let source: &dyn SearchSource = &*service;

@@ -166,7 +166,7 @@ impl SearchService {
         // Public Rust callers receive the same admission bounds as HTTP callers.
         if !valid_text(&query.query, 256)
             || query.category.as_ref().is_some_and(|v| !valid_text(v, 64))
-            || query.page > 10_000
+            || query.page > MAX_PAGE
             || !(1..=MAX_PAGE_SIZE).contains(&query.page_size)
         {
             return Err(SearchError::InvalidQuery);

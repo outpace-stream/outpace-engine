@@ -1,6 +1,6 @@
 //! The AceStream service as one [`SearchSource`]. It reads the same validated, cached pages as
 //! the compatibility `GET /search`, so both share one cache, rate limit and cooldown.
-use super::{SearchError, SearchQuery, SearchService};
+use super::{SearchError, SearchQuery, SearchService, MAX_PAGE};
 use serde::Deserialize;
 use std::time::Duration;
 use stream_core::search::{
@@ -92,7 +92,8 @@ impl SearchSource for SearchService {
             .result;
         // The service counts groups, in `total` and in the page size.
         let seen = (u64::from(page) + 1) * page_size as u64;
-        let more = page_data.results.len() == page_size && seen < page_data.total;
+        let more =
+            page < MAX_PAGE && page_data.results.len() == page_size && seen < page_data.total;
         let results = page_data
             .results
             .into_iter()
