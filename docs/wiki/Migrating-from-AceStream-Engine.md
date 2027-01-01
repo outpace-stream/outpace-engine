@@ -46,7 +46,9 @@ handshake and work with compat off.
   [Configuration](Configuration#playback-and-startup-buffering).
 - **No config-file import.** Outpace reads only `OUTPACE_*` environment variables. Its identity is
   new; never copy the old engine's identity or account database across.
-- **Returned compat URLs are always `http://<Host>`.** See
+- **Returned compat URLs are `http://<Host>` by default.** (from v1.9.0) A client can choose
+  another start for them with `base_url`. It changes only URLs the engine makes: for an external
+  HLS source with managed HLS off, `playback_url` is the source's own URL. See
   [Deployment](Deployment#behind-a-reverse-proxy) if you proxy.
 
 ## Settings map

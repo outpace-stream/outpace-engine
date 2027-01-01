@@ -118,6 +118,21 @@ async fn play_status_stop_drive_av_transport_and_track_the_stream_fetch() {
 }
 
 #[tokio::test]
+async fn a_base_url_replaces_the_address_handed_to_the_renderer() {
+    let (addr, renderer) = fake_renderer(vec![(200, OK), (200, OK)]).await;
+    let cast = Arc::new(service("192.168.1.2:6878"));
+    cast.insert_target_for_test(test_support::target("t1", addr));
+    let base = Some("http://10.0.0.5:8080/e/home".to_string());
+    let started = cast
+        .play_detached("t1", "ace", "x", "t", (), base)
+        .await
+        .unwrap();
+    let url = format!("http://10.0.0.5:8080/e/home/cast/s/{}.ts", started.token);
+    assert_eq!(started.url, url);
+    assert!(renderer.await.unwrap()[0].1.contains(&url));
+}
+
+#[tokio::test]
 async fn loopback_bind_fails_before_contacting_the_renderer() {
     let (addr, renderer) = fake_renderer(vec![]).await;
     let cast = service("127.0.0.1:6878");
@@ -244,7 +259,7 @@ async fn a_dropped_play_request_still_cleans_up_a_failed_play() {
     let cast = Arc::new(service("192.168.1.2:6878"));
     cast.insert_target_for_test(test_support::target("t1", addr));
     let (hold, released) = tokio::sync::oneshot::channel::<()>();
-    let request = cast.play_detached("t1", "ace", "x", "t", hold);
+    let request = cast.play_detached("t1", "ace", "x", "t", hold, None);
     assert!(
         tokio::time::timeout(Duration::from_millis(100), request)
             .await
@@ -275,7 +290,7 @@ async fn a_dropped_play_request_still_starts_playback_it_registered() {
     let (addr, renderer) = fake_renderer_paced(vec![(200, OK, 300), (200, OK, 0)]).await;
     let cast = Arc::new(service("192.168.1.2:6878"));
     cast.insert_target_for_test(test_support::target("t1", addr));
-    let request = cast.play_detached("t1", "ace", "x", "t", ());
+    let request = cast.play_detached("t1", "ace", "x", "t", (), None);
     assert!(tokio::time::timeout(Duration::from_millis(100), request)
         .await
         .is_err());
@@ -303,11 +318,11 @@ async fn a_play_dropped_while_waiting_for_the_renderer_leaves_nothing_queued() {
     cast.insert_target_for_test(test_support::target("t1", addr));
     let first = tokio::spawn({
         let cast = cast.clone();
-        async move { cast.play_detached("t1", "ace", "x", "t", ()).await }
+        async move { cast.play_detached("t1", "ace", "x", "t", (), None).await }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     let (hold, released) = tokio::sync::oneshot::channel::<()>();
-    let second = cast.play_detached("t1", "ace", "y", "t", hold);
+    let second = cast.play_detached("t1", "ace", "y", "t", hold, None);
     assert!(
         tokio::time::timeout(Duration::from_millis(100), second)
             .await

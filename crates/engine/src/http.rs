@@ -45,6 +45,7 @@ async fn url_descriptor_bytes(
 
 use tokio::sync::broadcast::error::RecvError;
 
+mod base_url;
 mod broadcast;
 mod broadcast_source;
 mod cast;
@@ -62,6 +63,7 @@ mod streams;
 mod support;
 mod vod;
 
+use base_url::LinkBase;
 use broadcast::*;
 use broadcast_source::*;
 use compat::*;

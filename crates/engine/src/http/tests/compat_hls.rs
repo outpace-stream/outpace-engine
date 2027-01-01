@@ -163,7 +163,7 @@ async fn ace_hls_stalled_playlist_returns_retryable_503() {
 
     let response = ace_hls_playback_with_timeout(
         State(state),
-        axum::http::HeaderMap::new(),
+        LinkBase::default(),
         Path((playback_id, manifest)),
         Duration::from_millis(1),
     )
@@ -194,7 +194,7 @@ async fn normalization_http_compat_terminal_failure_is_retryable_and_private() {
 
     let response = ace_hls_playback_with_timeout(
         State(request_state),
-        axum::http::HeaderMap::new(),
+        LinkBase::default(),
         Path((playback_id, manifest)),
         Duration::from_secs(1),
     )
@@ -444,6 +444,51 @@ async fn ace_manifest_json_returns_documented_hls_control_urls() {
     assert!(wait_for_hls_playlist(&app, playback)
         .await
         .contains("/ace/c/"));
+}
+
+#[tokio::test]
+async fn base_url_reaches_the_control_urls_and_the_segment_links() {
+    let id = "0123456789abcdef0123456789abcdef01234567";
+    let app = router(ace_hls_state(Duration::from_secs(60), 8));
+    let path = format!("/ace/manifest.m3u8?id={id}&base_url=https%3A%2F%2Ftv.lan%2Fx%2F");
+    let response = app
+        .clone()
+        .oneshot(get_request(
+            format!("{path}&format=json"),
+            Some("localhost:6900"),
+        ))
+        .await
+        .unwrap();
+    let value: serde_json::Value = response_json(response).await;
+    let response = &value["response"];
+    assert!(response["stat_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://tv.lan/x/ace/stat/"));
+    let playback = response["playback_url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("https://tv.lan/x")
+        .unwrap();
+    assert!(wait_for_hls_playlist(&app, playback)
+        .await
+        .contains("https://tv.lan/x/ace/c/"));
+
+    // A redirect stays on the request's own host, and only carries the choice along.
+    let redirect = app
+        .clone()
+        .oneshot(get_request(path, Some("localhost:6900")))
+        .await
+        .unwrap();
+    assert_eq!(redirect.status(), StatusCode::FOUND);
+    let location = redirect.headers()[header::LOCATION].to_str().unwrap();
+    assert!(location.starts_with("http://localhost:6900/ace/m/"));
+    assert!(location.ends_with("?base_url=https%3A%2F%2Ftv.lan%2Fx"));
+
+    for route in ["manifest.m3u8", "getstream"] {
+        let refused = send_get(&app, format!("/ace/{route}?id={id}&base_url=//evil")).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{route}");
+    }
 }
 
 #[tokio::test]

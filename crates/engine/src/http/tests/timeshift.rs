@@ -444,7 +444,7 @@ async fn changed_view_interrupts_an_in_flight_manifest_wait() {
     let token = manifest.strip_suffix(".m3u8").unwrap().to_string();
     let response = ace_hls_playback_with_timeout(
         State(state.clone()),
-        HeaderMap::new(),
+        LinkBase::default(),
         Path((playback_id.clone(), manifest)),
         Duration::from_secs(30),
     );

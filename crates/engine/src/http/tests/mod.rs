@@ -403,7 +403,7 @@ fn spawn_stalled_hls_request(
     tokio::spawn(async move {
         ace_hls_playback_with_timeout(
             State(state),
-            axum::http::HeaderMap::new(),
+            LinkBase::default(),
             Path((playback_id, manifest)),
             Duration::from_secs(5),
         )

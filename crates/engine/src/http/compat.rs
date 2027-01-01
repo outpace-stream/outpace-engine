@@ -8,7 +8,7 @@ pub(super) async fn ace_getstream(
     State(s): State<AppState>,
     client: ClientAddr,
     method: axum::http::Method,
-    headers: HeaderMap,
+    base: LinkBase,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
     let params = match checked_source_query(params) {
@@ -34,7 +34,7 @@ pub(super) async fn ace_getstream(
         let ts = if mode == AceGetstreamMode::Json {
             origin_ts_lease_json(
                 &s,
-                &headers,
+                &base,
                 origin,
                 &selection.public_id,
                 selection.content_id.as_deref(),
@@ -49,7 +49,7 @@ pub(super) async fn ace_getstream(
         }
         return origin_hls_response(
             &s,
-            &headers,
+            &base,
             origin,
             selection.content_id.as_deref(),
             mode == AceGetstreamMode::Json,
@@ -65,7 +65,7 @@ pub(super) async fn ace_getstream(
         selection.session_key.clone(),
         preferred_audio_language(&params),
     );
-    let base = request_base(&headers);
+    let base = base.links();
     let playback_id = selection.playback_id;
     let public_id = selection.public_id;
     let metadata = selection.metadata;
@@ -137,7 +137,7 @@ pub(super) async fn ace_getstream(
 pub(super) async fn ace_manifest(
     State(s): State<AppState>,
     client: ClientAddr,
-    headers: HeaderMap,
+    base: LinkBase,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Response {
     let params = match checked_source_query(params) {
@@ -161,7 +161,7 @@ pub(super) async fn ace_manifest(
     if let Some(origin) = &selection.hls_origin {
         return origin_hls_response(
             &s,
-            &headers,
+            &base,
             origin,
             selection.content_id.as_deref(),
             json_mode,
@@ -189,7 +189,7 @@ pub(super) async fn ace_manifest(
         Err(ProviderError::DirectHls(origin)) => {
             return origin_hls_response(
                 &s,
-                &headers,
+                &base,
                 &origin,
                 selection.content_id.as_deref(),
                 json_mode,
@@ -218,13 +218,17 @@ pub(super) async fn ace_manifest(
         pin,
         variant,
     );
-    let base = request_base(&headers);
-    let playback_url = format!("{base}/ace/m/{}/{}.m3u8", selection.playback_id, token);
+    let playlist = format!(
+        "/ace/m/{}/{token}.m3u8{}",
+        selection.playback_id,
+        base.playlist_query()
+    );
 
     if format == "json" {
+        let base = base.links();
         return Json(json!({
             "response": {
-                "playback_url": playback_url,
+                "playback_url": format!("{base}{playlist}"),
                 "stat_url": format!("{base}/ace/stat/{}/{token}", selection.playback_id),
                 "command_url": format!("{base}/ace/cmd/{}/{token}", selection.playback_id),
                 "infohash": selection.public_id,
@@ -245,7 +249,7 @@ pub(super) async fn ace_manifest(
     (
         StatusCode::FOUND,
         [
-            (header::LOCATION, playback_url),
+            (header::LOCATION, format!("{}{playlist}", base.redirect())),
             (header::CACHE_CONTROL, "no-store".into()),
         ],
     )
@@ -255,30 +259,30 @@ pub(super) async fn ace_manifest(
 /// Tokenized HLS playlist returned by `/ace/manifest.m3u8` JSON/redirect modes.
 pub(super) async fn ace_hls_playback(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    base: LinkBase,
     Path((id, manifest)): Path<(String, String)>,
 ) -> Response {
     let timeout = s.manager.hls_startup_timeout();
-    ace_hls_playback_with_timeout(State(s), headers, Path((id, manifest)), timeout).await
+    ace_hls_playback_with_timeout(State(s), base, Path((id, manifest)), timeout).await
 }
 
 pub(super) async fn ace_hls_playback_with_timeout(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    base: LinkBase,
     Path((id, manifest)): Path<(String, String)>,
     timeout: Duration,
 ) -> Response {
     let Some(token) = manifest.strip_suffix(".m3u8") else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    ace_hls_view_playback(s, headers, &id, token, None, timeout).await
+    ace_hls_view_playback(s, base, &id, token, None, timeout).await
 }
 
 /// `GET /ace/t/{id}/{token}/{generation}.m3u8` — the generation-specific live or replay view
 /// returned by `timeshift_seek`/`timeshift_live`. An Outpace extension, not an engine URL.
 pub(super) async fn ace_timeshift_playback(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    base: LinkBase,
     Path((id, token, manifest)): Path<(String, String, String)>,
 ) -> Response {
     let Some(generation) = manifest
@@ -288,7 +292,7 @@ pub(super) async fn ace_timeshift_playback(
         return StatusCode::NOT_FOUND.into_response();
     };
     let timeout = s.manager.hls_startup_timeout();
-    ace_hls_view_playback(s, headers, &id, &token, Some(generation), timeout).await
+    ace_hls_view_playback(s, base, &id, &token, Some(generation), timeout).await
 }
 
 /// Resolve the view a playlist/segment URL may serve. `generation` is `None` for the
@@ -326,7 +330,7 @@ fn view_still_current(s: &AppState, id: &str, token: &str, view: &Option<AceHlsV
 
 async fn ace_hls_view_playback(
     s: AppState,
-    headers: HeaderMap,
+    base: LinkBase,
     id: &str,
     token: &str,
     generation: Option<u64>,
@@ -354,8 +358,8 @@ async fn ace_hls_view_playback(
     // Sampled proxies rewrite absolute engine URLs into their own segment catch-all route.
     // Reuse the playback/control URL policy without trusting additional proxy headers.
     let prefix = match generation {
-        None => format!("{}/ace/c/{token}", request_base(&headers)),
-        Some(generation) => format!("{}/ace/tc/{token}/{generation}", request_base(&headers)),
+        None => format!("{}/ace/c/{token}", base.links()),
+        Some(generation) => format!("{}/ace/tc/{token}/{generation}", base.links()),
     };
     let history = view.as_ref().and_then(|view| view.history.clone());
     let render = async {
@@ -902,7 +906,7 @@ fn spawn_warm_start(
 
 pub(super) async fn ace_command(
     State(s): State<AppState>,
-    headers: HeaderMap,
+    base: LinkBase,
     Path((id, token)): Path<(String, String)>,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
@@ -915,7 +919,7 @@ pub(super) async fn ace_command(
     {
         json!({ "response": null, "error": "duplicate command parameter" })
     } else {
-        ace_command_json(&s, &headers, &id, &token, &params).await
+        ace_command_json(&s, &base, &id, &token, &params).await
     };
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
@@ -926,7 +930,7 @@ fn command_error(error: &str) -> serde_json::Value {
 
 async fn ace_command_json(
     s: &AppState,
-    headers: &HeaderMap,
+    base: &LinkBase,
     id: &str,
     token: &str,
     params: &HashMap<String, String>,
@@ -1010,9 +1014,10 @@ async fn ace_command_json(
         return command_error("playback generation changed or expired");
     };
     let playback_url = format!(
-        "{}/ace/t/{id}/{token}/{}.m3u8",
-        request_base(headers),
-        view.generation
+        "{}/ace/t/{id}/{token}/{}.m3u8{}",
+        base.links(),
+        view.generation,
+        base.playlist_query()
     );
     json!({
         "response": {
@@ -1332,7 +1337,7 @@ pub(super) async fn resolve_ace_selection(
 /// and owns buffering; with it, the player gets a local lease plus an explicit stop URL.
 async fn origin_hls_response(
     s: &AppState,
-    headers: &HeaderMap,
+    base: &LinkBase,
     origin: &HlsOrigin,
     content_id: Option<&str>,
     json_mode: bool,
@@ -1360,7 +1365,7 @@ async fn origin_hls_response(
         "metadata": stream_metadata_json(&origin.metadata),
     });
     if let Some(playback) = managed {
-        let base = request_base(headers);
+        let base = base.links();
         response["playback_url"] = json!(format!("{base}{}", playback.playback_url));
         response["stop_url"] = json!(format!("{base}{}", playback.stop_url));
         response["command_url"] = json!(format!("{base}{}", playback.command_url));
@@ -1560,13 +1565,4 @@ fn ace_network(s: &AppState) -> Option<String> {
     } else {
         s.networks.first().cloned()
     }
-}
-
-pub(super) fn request_base(headers: &HeaderMap) -> String {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .filter(|h| !h.is_empty())
-        .unwrap_or("127.0.0.1:6878");
-    format!("http://{host}")
 }

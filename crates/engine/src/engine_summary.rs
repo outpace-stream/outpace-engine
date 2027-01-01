@@ -22,12 +22,13 @@ use acestream_swarm::reachability::{CrossCheck, ReachabilityMonitor};
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
+use net::interfaces::Bound;
 use net::portmap::PortMapStatus;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Facts about the engine that do not change after startup, and the live network handles.
 #[derive(Debug, Clone)]
@@ -43,6 +44,8 @@ pub struct EngineSummary {
 #[derive(Debug, Clone, Default)]
 pub struct NetworkHandles {
     private: bool,
+    /// The bound HTTP listener, whose port differs from the configured one when that is 0.
+    http: Option<Bound>,
     port_map_backend: String,
     /// The bound inbound peer listener and whether its accept loop is running.
     inbound: Option<InboundListener>,
@@ -74,6 +77,10 @@ impl NetworkCell {
 }
 
 impl NetworkHandles {
+    pub(crate) fn set_http(&mut self, bound: Bound) {
+        self.http = Some(bound);
+    }
+
     pub(crate) fn set_inbound(&mut self, listener: Option<InboundListener>) {
         self.inbound = listener;
     }
@@ -272,9 +279,53 @@ struct SummaryState {
     started: Instant,
     properties: Option<Arc<crate::props::store::PropertyStore>>,
     parts: Arc<std::sync::RwLock<Option<StaticParts>>>,
+    http_addresses: Arc<std::sync::Mutex<Option<CachedAddresses>>>,
+}
+
+/// How long `http_addresses` is reused. Listing the adapters takes the kernel up to a
+/// millisecond on a host with many container interfaces.
+const HTTP_ADDRESSES_TTL: Duration = Duration::from_secs(10);
+
+/// The adapter addresses of one HTTP listener, and when they were read.
+struct CachedAddresses {
+    read: Instant,
+    bound: Bound,
+    addresses: Value,
 }
 
 impl SummaryState {
+    /// The adapter addresses another machine can reach the HTTP API on, for clients that build
+    /// links to it. Re-read every [`HTTP_ADDRESSES_TTL`], so an adapter that comes up later
+    /// appears, and at once when the listener moves.
+    fn http_addresses(&self, bound: Option<Bound>, config: &Value) -> Value {
+        let configured = || {
+            Some(Bound {
+                address: config["listen"]["http"].as_str()?.parse().ok()?,
+                ipv6_only: false,
+            })
+        };
+        let Some(bound) = bound.or_else(configured) else {
+            return json!([]);
+        };
+        let mut cached = self
+            .http_addresses
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(cached) = cached
+            .as_ref()
+            .filter(|cached| cached.bound == bound && cached.read.elapsed() < HTTP_ADDRESSES_TTL)
+        {
+            return cached.addresses.clone();
+        }
+        let addresses = http_addresses_json(bound);
+        *cached = Some(CachedAddresses {
+            read: Instant::now(),
+            bound,
+            addresses: addresses.clone(),
+        });
+        addresses
+    }
+
     /// `features`, `config` and `properties` for the store's current revision (the startup
     /// ones without a store), all from one committed state.
     fn parts(&self) -> (Value, Value, Value) {
@@ -328,6 +379,7 @@ pub fn mount_with_properties(
         started: Instant::now(),
         properties,
         parts: Arc::default(),
+        http_addresses: Arc::default(),
     };
     app.route("/engine", get(engine).with_state(state))
 }
@@ -339,6 +391,8 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
     let traffic = state.manager.traffic().await;
     let summary = &state.summary;
     let (features, config, properties) = state.parts();
+    let network = summary.network.current();
+    let http_addresses = state.http_addresses(network.http, &config);
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "build": build_json(),
@@ -353,10 +407,25 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
         },
         "features": features,
         "config": config,
-        "network": network_json(&summary.network.current()),
+        "http_addresses": http_addresses,
+        "network": network_json(&network),
         "traffic": traffic.to_json(),
         "properties": properties,
     }))
+}
+
+fn http_addresses_json(bound: Bound) -> Value {
+    net::interfaces::reachable_addresses(bound)
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "interface": entry.interface,
+                "address": entry.address.to_string(),
+                "prefix_length": entry.prefix_length,
+                "port": bound.address.port(),
+            })
+        })
+        .collect()
 }
 
 /// The live `network` object. Our own addresses (listener, mapped and observed public IP)

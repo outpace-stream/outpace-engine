@@ -357,8 +357,17 @@ impl CastService {
         lock.lock_owned().await
     }
 
-    /// The URL a renderer at `renderer` can fetch `/cast/s/<token>.ts` from.
-    pub fn stream_url(&self, renderer: Ipv4Addr, token: &str) -> Result<String, CastError> {
+    /// The URL a renderer at `renderer` can fetch `/cast/s/<token>.ts` from: under `base_url`
+    /// when the client chose one, else on the engine address that routes to the renderer.
+    fn stream_url(
+        &self,
+        renderer: Ipv4Addr,
+        token: &str,
+        base_url: Option<&str>,
+    ) -> Result<String, CastError> {
+        if let Some(base) = base_url {
+            return Ok(format!("{base}/cast/s/{token}.ts"));
+        }
         let bind = self.http_bind().ok_or(CastError::UnsupportedBind)?;
         let ip = lan_address_for(bind.ip(), renderer)?;
         Ok(format!("http://{ip}:{}/cast/s/{token}.ts", bind.port()))
@@ -378,7 +387,8 @@ impl CastService {
     /// `play` dropped mid-sequence would leave its cast registered with no renderer playing
     /// it, and skip the cleanup a failed play does (removing the cast, a best-effort `Stop`).
     /// `hold` is dropped when the sequence ends, for example a viewer that keeps the stream
-    /// running while the renderer opens it.
+    /// running while the renderer opens it. `base_url` overrides where the renderer fetches
+    /// the stream from; it must already be validated.
     pub async fn play_detached(
         self: &Arc<Self>,
         target_id: &str,
@@ -386,6 +396,7 @@ impl CastService {
         id: &str,
         title: &str,
         hold: impl Send + 'static,
+        base_url: Option<String>,
     ) -> Result<Cast, CastError> {
         // Wait for the renderer's operation lock here, not in the task: a request dropped
         // while another operation holds the renderer leaves nothing queued behind it, and
@@ -399,7 +410,14 @@ impl CastService {
         let title = title.to_owned();
         let sequence = tokio::spawn(async move {
             let result = service
-                .play_holding(operation, &target_id, &network, &id, &title)
+                .play_holding(
+                    operation,
+                    &target_id,
+                    &network,
+                    &id,
+                    &title,
+                    base_url.as_deref(),
+                )
                 .await;
             drop(hold);
             result
@@ -424,7 +442,7 @@ impl CastService {
     ) -> Result<Cast, CastError> {
         self.check_bind()?;
         let operation = self.operation(target_id).await;
-        self.play_holding(operation, target_id, network, id, title)
+        self.play_holding(operation, target_id, network, id, title, None)
             .await
     }
 
@@ -436,10 +454,11 @@ impl CastService {
         network: &str,
         id: &str,
         title: &str,
+        base_url: Option<&str>,
     ) -> Result<Cast, CastError> {
         let target = self.target(target_id)?;
         let token = hex::encode(rand::random::<[u8; 16]>());
-        let url = self.stream_url(target.address, &token)?;
+        let url = self.stream_url(target.address, &token, base_url)?;
         let mut cast = Cast {
             target: target.id.clone(),
             token,
