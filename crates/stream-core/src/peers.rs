@@ -47,8 +47,8 @@ pub struct PeerSnapshot {
     pub client: PeerClient,
     /// Hops from the broadcaster in the peer's handshake (`0` is the source node).
     pub distance_from_source: Option<i64>,
-    pub min_piece: u64,
-    pub max_piece: u64,
+    /// The first and last piece the peer advertises; `None` when it advertises none.
+    pub window: Option<(u64, u64)>,
     pub peer_choking: bool,
     pub peer_interested: bool,
     pub am_choking: bool,

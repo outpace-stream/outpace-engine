@@ -1400,7 +1400,7 @@ async fn admitted_upstream_lists_its_statistics_until_dropped() {
     assert_eq!(row.source, Some(PeerSource::Pex));
     assert_eq!(row.client.version, Some(3));
     assert_eq!(row.client.platform, Some(2));
-    assert_eq!((row.min_piece, row.max_piece), (7, 8));
+    assert_eq!(row.window, Some((7, 8)));
     assert_eq!(row.downloaded, 100);
     assert!(!row.peer_choking && row.am_choking);
 
@@ -1422,7 +1422,7 @@ async fn admitted_upstream_lists_its_statistics_until_dropped() {
             .unwrap();
     }
     let row = &table.snapshot()[0];
-    assert_eq!((row.min_piece, row.max_piece), (12, 20));
+    assert_eq!(row.window, Some((12, 20)));
     assert!(row.peer_choking && row.peer_interested);
 
     drop(runtime);

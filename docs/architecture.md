@@ -39,6 +39,7 @@ graph TD
   acestream-provider --> stream-core
   streaming --> stream-core
   engine --> stream-core
+  tvbus --> stream-core
   acestream-swarm --> acestream-peer
   acestream-swarm --> acestream-tracker
   acestream-swarm --> acestream-wire

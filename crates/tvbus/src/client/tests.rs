@@ -4,6 +4,7 @@ use super::*;
 use crate::testing::{fake, media, record, Fake, Lan, Node, Script, CHANNEL, FIRST};
 use serde_json::json;
 use std::time::Duration;
+use stream_core::{PeerDirection, PeerSource};
 use tokio::time::sleep;
 
 const BEHIND: Duration = Duration::from_secs(15);
@@ -164,6 +165,7 @@ async fn reconnects_to_a_peer_that_keeps_closing() {
     // About five sessions, each followed by a 15 s wait that the start distance absorbs.
     assert_consecutive(&read(&mut stream, 400).await);
     assert!(fake.dials.load(Relaxed) >= 4);
+    assert!(stream.stats().snapshot().reconnects >= 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -514,4 +516,112 @@ async fn a_direct_connection_never_shows_the_proxied_identity() {
     // The next attempt goes through the proxy.
     assert_consecutive(&read(&mut stream, 5).await);
     assert_eq!(count(&source.live), 1);
+}
+
+const FRESH: Duration = Duration::ZERO;
+const WAIT: Duration = Duration::from_millis(300);
+
+#[tokio::test(start_paused = true)]
+async fn reports_peers_position_and_the_block_window() {
+    let fake = fake(vec![Script::default(); 2]);
+    let mut stream = open(&address(), fake, BEHIND).await.unwrap();
+    let stats = stream.stats();
+    assert!(stats.peers().is_empty() && stats.position().is_none());
+    read(&mut stream, 8).await;
+    // Nobody reads for a moment, so that the buffer fills.
+    sleep(Duration::from_secs(3)).await;
+
+    let peers = stats.peers();
+    assert_eq!(peers.len(), 2);
+    let position = stats.position().unwrap();
+    let (pos, last) = (position.pos.unwrap(), position.last.unwrap());
+    for row in &peers {
+        let peer = &row.peer;
+        assert!(peer.addr.is_some() && peer.connected_for > Duration::from_secs(3));
+        assert_eq!(peer.direction, PeerDirection::Outbound);
+        assert_eq!(peer.source, Some(PeerSource::Discovery));
+        assert!(peer.am_choking && !peer.peer_choking && !peer.peer_interested);
+        assert!(peer.downloaded > 0 && peer.uploaded == 0);
+        assert!(peer.delivery_ms.is_some() && peer.unanswered_timeouts == 0);
+        assert_eq!(row.has_percent, Some(100.0));
+        let (first, newest) = peer.window.unwrap();
+        assert!(first < pos && newest >= last);
+    }
+    let downloaded: u64 = peers.iter().map(|row| row.peer.downloaded).sum();
+    assert!(downloaded >= stats.snapshot().downloaded);
+    assert_eq!(last, pos + 15, "as far as requests may go");
+    assert!(position.head.unwrap() > last);
+    assert_eq!(position.buffer_pieces, 16);
+    assert_eq!(position.buffer_pieces_ms, 16 * 500);
+    assert!(
+        position.delivered.is_none(),
+        "it would end the startup buffer"
+    );
+
+    let (_, window) = stats.block_window().read(FRESH, WAIT).await.unwrap();
+    assert_eq!((window.pos, window.to), (pos, last));
+    assert_eq!(window.delivered, Some(pos));
+    assert_eq!(window.states, "p".repeat(16) + &"h".repeat(16));
+
+    let mut changes = PeerChanges::default();
+    stats.drain_peer_changes(&mut changes);
+    assert_eq!((changes.joined(), changes.dropped()), (2, 0));
+    assert!(changes.changes().iter().all(|change| change.addr.is_some()));
+    stream.shutdown().await;
+    assert!(stats.peers().is_empty());
+    stats.drain_peer_changes(&mut changes);
+    assert_eq!((changes.joined(), changes.dropped()), (0, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_block_window_shows_requests_nobody_answers() {
+    let stuck = FIRST + 80;
+    let script = Script {
+        silent: vec![stuck],
+        ..Script::default()
+    };
+    let fake = fake(vec![script]);
+    let mut stream = open(&address(), fake, BEHIND).await.unwrap();
+    let stats = stream.stats();
+    // The block before the one that never comes.
+    read(&mut stream, 8).await;
+    sleep(Duration::from_secs(1)).await;
+    let (_, window) = stats.block_window().read(FRESH, WAIT).await.unwrap();
+    assert_eq!(window.pos, u64::from(stuck));
+    assert!(window.states[16..].starts_with("rh"), "{}", window.states);
+    assert_eq!(window.in_flight, [(u64::from(stuck), 1)]);
+    sleep(Duration::from_secs(3)).await;
+    assert!(stats.peers()[0].peer.unanswered_timeouts > 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reports_peers_that_connected_to_us() {
+    let lan = Arc::new(Lan::default());
+    let source = fake(vec![Script::default(); 2]);
+    let first = join(&lan, [198, 51, 100, 1], &source, true, upload(1)).await;
+    let first_stats = first.stats();
+    let first = watch(first);
+    sleep(Duration::from_secs(20)).await;
+    let broker = only(&lan, [198, 51, 100, 1], 82, 2);
+    let second = join(&lan, [198, 51, 100, 2], &broker, false, upload(2)).await;
+    let second_stats = second.stats();
+    let second = watch(second);
+    sleep(Duration::from_secs(30)).await;
+
+    let peers = first_stats.peers();
+    let inbound = |row: &&PeerStatsRow| row.peer.direction == PeerDirection::Inbound;
+    let row = peers.iter().find(inbound).unwrap();
+    let (peer, rate) = (&row.peer, row.upload_rate);
+    assert_eq!(peer.source, Some(PeerSource::Incoming));
+    assert_eq!(peer.addr.unwrap().ip().octets(), [198, 51, 100, 2]);
+    assert_eq!(peer.client.version, Some(651));
+    assert!(peer.peer_interested && !peer.am_choking);
+    assert!(peer.uploaded > 0 && rate > 0);
+    assert_eq!(peer.uploaded, first_stats.snapshot().uploaded);
+    // The second heard of the scripted peers only from the first.
+    let sources: Vec<_> = second_stats.peers().iter().map(|r| r.peer.source).collect();
+    assert!(sources.contains(&Some(PeerSource::Discovery)));
+    assert!(sources.contains(&Some(PeerSource::Pex)));
+    first.abort();
+    second.abort();
 }

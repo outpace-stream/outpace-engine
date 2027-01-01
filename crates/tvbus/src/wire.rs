@@ -127,9 +127,11 @@ pub enum Message<'a> {
     Connect {
         channel: u32,
         from: PeerRecord,
+        version: u16,
     },
     Accept {
         channel_low: u32,
+        version: u16,
     },
     Deny {
         reason: u32,
@@ -264,6 +266,7 @@ pub fn parse(message: &[u8]) -> Result<Message<'_>, Malformed> {
                     link_type: u16_at(message, 28),
                     relay: None,
                 },
+                version: u16_at(message, 36),
             }
         }
         0x14 | 0x15 => Message::PeersWanted,
@@ -282,6 +285,7 @@ pub fn parse(message: &[u8]) -> Result<Message<'_>, Malformed> {
             need(20)?;
             Message::Accept {
                 channel_low: u32_at(message, 8) & 0x00ff_ffff,
+                version: u16_at(message, 4),
             }
         }
         0x02 => {
@@ -632,7 +636,10 @@ mod tests {
     fn parses_the_note_vectors() {
         assert_eq!(
             parse(&unhex("00140101 028b 0009 00 00000b 01020304 05060708")),
-            Ok(Message::Accept { channel_low: 11 })
+            Ok(Message::Accept {
+                channel_low: 11,
+                version: 651
+            })
         );
         assert_eq!(
             parse(&unhex("000c0102 00000002 00000000")),
@@ -704,7 +711,12 @@ mod tests {
         assert_eq!(peer_list(11, peers.iter()), list);
 
         let sent = connect(11, &me());
-        let Ok(Message::Connect { channel: 11, from }) = parse(&sent) else {
+        let Ok(Message::Connect {
+            channel: 11,
+            from,
+            version: VERSION,
+        }) = parse(&sent)
+        else {
             panic!()
         };
         assert_eq!((from.id, from.external), (me().peer_id, me().external));
