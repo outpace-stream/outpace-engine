@@ -335,7 +335,7 @@ curl http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/
 | --- | --- |
 | `from`, `to` | The first and last piece described by `states` (inclusive). `to` is the request head, or the playback cursor when that is further ahead, but at most 511 pieces past `pos`. At most 512 pieces are described. |
 | `pos` | The next piece Outpace outputs, as `livepos.pos` on `/status`. Up to 16 pieces behind it are included for context, when the pieces ahead leave room. |
-| `delivered` | The last piece handed to viewers, never ahead of `pos`, or `null` before the first output. |
+| `delivered` | The next piece that has not been fully handed to viewers; every piece before it has been handed over or skipped. Never ahead of `pos`, and `null` before the first output. |
 | `head`, `last` | The corroborated live head, and the request head: the highest piece Outpace may request. |
 | `live_first`, `live_last` | The range the unchoked peers advertise together, or `null` when none does. |
 | `truncated` | `true` when the span from `pos` to the request head is longer than 512 pieces. The window stays anchored on `pos` and `to` stops 511 pieces past it, so the pieces between `to` and the request head are not described. With the default `OUTPACE_MAX_REASM_PIECES_AHEAD` of 512, Outpace holds no piece that far ahead, so a truncated window still shows every held and requested piece. |
