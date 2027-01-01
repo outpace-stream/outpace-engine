@@ -38,6 +38,8 @@ work as they do for Ace Stream. From v1.9.0, so do the peer list, piece window a
 see [What the status shows](#what-the-status-shows).
 [Casting](Casting) accepts `{"network":"tvbus","id":"<id>"}`.
 The [startup buffer](Configuration#playback-and-startup-buffering) settings apply too.
+From v1.9.0, a channel whose peers keep less media than the buffer asks for starts as soon as all of
+it has arrived. Before, it waited for the whole `OUTPACE_PREBUFFER_TIMEOUT_MS`.
 
 To play without a server, give [`outpace play`](Command-Line#outpace-play) the whole address:
 
@@ -75,7 +77,6 @@ as one piece. Some values mean something slightly different:
 | `peer_interested` | `true` once the peer has asked Outpace for media on this connection. |
 | `window` | The oldest and newest block the peer offers, or `null` when it offers none. Blocks can be missing in between; `has_percent` counts only those it has. |
 | `livepos.head`, `lag` | The second-highest of the peers' newest blocks, so one peer alone cannot move it, or the only peer's newest block. It is an estimate: two peers need not both hold that block. |
-| `livepos.delivered` | Always `null` on `/status`. The piece window has it. |
 | `recovery.skipped_evicted_gaps` | Every jump over blocks that no peer could supply in time. |
 | `recovery.upstream_reconnects` | How often Outpace found a peer again after losing all of them. |
 

@@ -136,9 +136,8 @@ impl Scheduler {
         let ready = ready.count() as u64;
         LivePositionStats {
             pos: Some(inputs.pos),
-            // The startup buffer ends early when this reaches `last`. TVBus starts have always
-            // waited for the buffer to fill or time out.
-            delivered: None,
+            // The startup buffer ends early when this reaches `last`: the peers have nothing more.
+            delivered: inputs.delivered,
             last: Some(inputs.last),
             head: self.head.map(u64::from),
             live_first: inputs.coverage.map(|(first, _)| first),
