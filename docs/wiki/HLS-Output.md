@@ -44,9 +44,9 @@ that is being shut down still counts until it has stopped.
 
 ## Startup
 
-The first playlist waits until `OUTPACE_HLS_STARTUP_SEGMENTS` (default 6) segments are
-complete, so the player starts with a healthy buffer. With the defaults that is about 30 seconds
-of media after the swarm starts delivering.
+The first playlist waits until `OUTPACE_HLS_STARTUP_SEGMENTS` (default 3) segments are
+complete, so the player starts with a healthy buffer. With the defaults that is about 15 to 20
+seconds of media, which the startup prebuffer usually holds already.
 
 - If that doesn't happen within `OUTPACE_HLS_STARTUP_TIMEOUT_MS` (default 45 seconds), the
   request returns **`503` with `Retry-After: 1`**. Most players retry on their own.
@@ -74,8 +74,9 @@ Constraints the daemon checks at startup:
 The [startup prebuffer](Configuration#playback-and-startup-buffering) applies to the shared
 live source, so HLS goes through it as well. When the prebuffer releases, its queued media
 arrives in one burst, and several segments complete almost at once. With the defaults, an HLS
-start is roughly discovery time plus up to 15 seconds of prebuffering, or less when the peers
-hold a shorter backlog than the target. Setting
+start is roughly discovery time plus up to 5 seconds of prebuffering, or less when the peers
+deliver the target sooner. If the prebuffer holds less than the startup segments, HLS collects the
+rest in real time, so lowering `OUTPACE_PREBUFFER_MS` alone can make HLS start later. Setting
 `OUTPACE_PREBUFFER_MS=0` removes the prebuffer stage, and the startup segment count alone then
 decides how long HLS waits.
 

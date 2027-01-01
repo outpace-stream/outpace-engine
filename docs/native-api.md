@@ -393,7 +393,7 @@ An active stream status response has stable field names and numeric counters:
   "outputs": ["ts"],
   "buffer_ms": 0,
   "cushion": {
-    "startup": {"phase": "released", "reservoir_ms": 0, "target_ms": 30000},
+    "startup": {"phase": "released", "reservoir_ms": 0, "target_ms": 20000},
     "reassembler": {"buffer_pieces": 0, "buffer_pieces_ms": 0, "buffer_complete": true},
     "hls": null,
     "ts_ring": null
@@ -829,10 +829,10 @@ live edge. Compatibility `/ace/stat` omits `cushion`, `lag`, and `livepos.head`.
 
 ## Live startup buffering
 
-Direct MPEG-TS playback now defaults to a server-resident startup reservoir with a 30-second
-target (`OUTPACE_PREBUFFER_MS=30000`), a 128 MiB payload ceiling
-(`OUTPACE_PREBUFFER_BYTES=134217728`), and a 15-second collection deadline
-(`OUTPACE_PREBUFFER_TIMEOUT_MS=15000`). The target is media-clock duration when usable timing is
+Direct MPEG-TS playback now defaults to a server-resident startup reservoir with a 20-second
+target (`OUTPACE_PREBUFFER_MS=20000`), a 128 MiB payload ceiling
+(`OUTPACE_PREBUFFER_BYTES=134217728`), and a 5-second collection deadline
+(`OUTPACE_PREBUFFER_TIMEOUT_MS=5000`). The target is media-clock duration when usable timing is
 present, with the advertised bitrate as a fallback. This intentionally adds startup latency in
 exchange for resilience to transient swarm jitter. The server releases early when the byte limit
 or deadline is reached, so a short advertised live window degrades to the media collected so far
@@ -844,8 +844,8 @@ behavior. The byte budget must still hold at least one 188-byte MPEG-TS packet. 
 requires a nonzero timeout.
 
 HLS defaults to 5-second target segments (`OUTPACE_HLS_SEGMENT_DURATION_MS=5000`), an eight-segment
-retained window (`OUTPACE_HLS_WINDOW_SEGMENTS=8`), six completed startup segments
-(`OUTPACE_HLS_STARTUP_SEGMENTS=6`), and a 45-second playlist startup timeout
+retained window (`OUTPACE_HLS_WINDOW_SEGMENTS=8`), three completed startup segments
+(`OUTPACE_HLS_STARTUP_SEGMENTS=3`), and a 45-second playlist startup timeout
 (`OUTPACE_HLS_STARTUP_TIMEOUT_MS=45000`). A new playlist request waits for the startup count or
 the timeout. `OUTPACE_HLS_STARTUP_SEGMENTS=0` retains compatibility by behaving as one segment.
 The generated `EXT-X-START` points near the beginning of the retained startup window, but it is

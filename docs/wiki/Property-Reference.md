@@ -59,9 +59,9 @@ Columns:
 | `stream.session_buffer` | `OUTPACE_SESSION_BUFFER` | `uint (messages)` | `256` | now (new sessions) | live (new sessions) |  | Depth of each session's fan-out channel. |
 | `stream.prefetch_pieces` | `OUTPACE_PREFETCH_PIECES` | `uint (pieces)` | `(unset)` | now (new sessions) | live (new sessions) |  | Pieces behind the live edge to start at; unset derives it. |
 | `stream.skip_repeats` | `OUTPACE_SKIP_REPEATS` | `bool` | `true` | now (new sessions) | live (new sessions) |  | Leave out live video that the emitter sends a second time. |
-| `stream.prebuffer.duration_ms` | `OUTPACE_PREBUFFER_MS` | `uint (ms)` | `30000` | now (new sessions) | live (new sessions) |  | Media duration buffered before playback starts; 0 disables. |
+| `stream.prebuffer.duration_ms` | `OUTPACE_PREBUFFER_MS` | `uint (ms)` | `20000` | now (new sessions) | live (new sessions) |  | Media duration buffered before playback starts; 0 disables. |
 | `stream.prebuffer.max_bytes` | `OUTPACE_PREBUFFER_BYTES` | `uint (bytes)` | `134217728` | now (new sessions) | live (new sessions) |  | Byte ceiling of the startup buffer. |
-| `stream.prebuffer.timeout_ms` | `OUTPACE_PREBUFFER_TIMEOUT_MS` | `uint (ms)` | `15000` | now (new sessions) | live (new sessions) |  | Longest wait for the startup buffer to fill. |
+| `stream.prebuffer.timeout_ms` | `OUTPACE_PREBUFFER_TIMEOUT_MS` | `uint (ms)` | `5000` | now (new sessions) | live (new sessions) |  | Longest wait for the startup buffer to fill. |
 | `stream.recovery.request_timeout_ms` | `OUTPACE_REQUEST_TIMEOUT_MS` | `uint (ms)` | `1500` | now (new sessions) | live (new sessions) |  | Time a piece can go without a new chunk, of it or of a piece below it, from the peer that holds it before it is asked again. |
 | `stream.recovery.stale_upstream_timeout_ms` | `OUTPACE_STALE_UPSTREAM_TIMEOUT_MS` | `uint (ms)` | `12000` | now (new sessions) | live (new sessions) |  | After first output, rebuild the peer pool after this long without progress. Output and new chunks from peers working on their assigned pieces count as progress. Before first output, a new chunk does not extend the first-output deadline. |
 | `stream.recovery.request_check_interval_ms` | `OUTPACE_REQUEST_CHECK_INTERVAL_MS` | `uint (ms)` | `1000` | now (new sessions) | live (new sessions) |  | How often outstanding requests are checked for timeouts. |
@@ -72,7 +72,7 @@ Columns:
 | `stream.hls.segment_packets` | `OUTPACE_HLS_SEGMENT_PACKETS` | `uint (188-byte packets)` | `65536` | now (new HLS packagers) | live (new HLS packagers) |  | Largest HLS segment, in TS packets. |
 | `stream.hls.window_segments` | `OUTPACE_HLS_WINDOW_SEGMENTS` | `uint (segments)` | `8` | now (new HLS packagers) | live (new HLS packagers) |  | Segments kept in the live playlist. |
 | `stream.hls.segment_duration_ms` | `OUTPACE_HLS_SEGMENT_DURATION_MS` | `uint (ms)` | `5000` | now (new HLS packagers) | live (new HLS packagers) |  | Target HLS segment duration. |
-| `stream.hls.startup_segments` | `OUTPACE_HLS_STARTUP_SEGMENTS` | `uint (segments)` | `6` | now (new HLS packagers) | live (new HLS packagers) |  | Segments buffered before the first playlist is served. |
+| `stream.hls.startup_segments` | `OUTPACE_HLS_STARTUP_SEGMENTS` | `uint (segments)` | `3` | now (new HLS packagers) | live (new HLS packagers) |  | Segments buffered before the first playlist is served. |
 | `stream.hls.startup_timeout_ms` | `OUTPACE_HLS_STARTUP_TIMEOUT_MS` | `uint (ms)` | `45000` | now (new HLS packagers) | live (new HLS packagers) |  | Longest wait for the startup segments. |
 | `stream.hls.history.max_seconds` | `OUTPACE_HISTORY_SECONDS` | `uint (s)` | `0` | now (new HLS packagers) | live (new HLS packagers) |  | Retained HLS history (timeshift) per source; 0 is off. |
 | `stream.hls.history.max_bytes` | `OUTPACE_HISTORY_BYTES` | `uint (bytes)` | `134217728` | now (new HLS packagers) | live (new HLS packagers) |  | History byte budget per HLS source. |

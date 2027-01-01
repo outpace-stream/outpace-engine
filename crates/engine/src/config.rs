@@ -117,9 +117,10 @@ pub struct StartupBufferConfig {
 impl Default for StartupBufferConfig {
     fn default() -> Self {
         Self {
-            target_ms: 30_000,
+            // Enough for `HlsConfig::startup_segments`, or HLS collects the rest in real time.
+            target_ms: 20_000,
             max_bytes: 134_217_728,
-            timeout_ms: 15_000,
+            timeout_ms: 5_000,
         }
     }
 }
@@ -226,7 +227,7 @@ impl Default for HlsConfig {
             segment_packets: 65_536,
             window_segments: 8,
             segment_duration_ms: 5000,
-            startup_segments: 6,
+            startup_segments: 3,
             startup_timeout_ms: 45_000,
         }
     }
@@ -942,15 +943,17 @@ mod tests {
     }
 
     #[test]
-    fn playback_buffer_defaults_match_reference_candidate() {
+    fn playback_buffer_defaults() {
         let c = Config::default();
-        assert_eq!(c.startup_buffer.target_ms, 30_000);
+        assert_eq!(c.startup_buffer.target_ms, 20_000);
         assert_eq!(c.startup_buffer.max_bytes, 134_217_728);
-        assert_eq!(c.startup_buffer.timeout_ms, 15_000);
+        assert_eq!(c.startup_buffer.timeout_ms, 5_000);
         assert_eq!(c.prefetch_pieces, None);
         assert_eq!(c.hls.segment_duration_ms, 5_000);
         assert_eq!(c.hls.window_segments, 8);
-        assert_eq!(c.hls.startup_segments, 6);
+        assert_eq!(c.hls.startup_segments, 3);
+        let startup = c.hls.startup_segments as u64 * c.hls.segment_duration_ms;
+        assert!(c.startup_buffer.target_ms > startup, "it fills HLS too");
         assert_eq!(c.hls.startup_timeout_ms, 45_000);
     }
 
@@ -987,8 +990,8 @@ mod tests {
             .validate()
             .unwrap_err()
             .contains("OUTPACE_PREBUFFER_BYTES"));
-        assert_eq!(startup.target(), Duration::from_secs(30));
-        assert_eq!(startup.timeout(), Duration::from_secs(15));
+        assert_eq!(startup.target(), Duration::from_secs(20));
+        assert_eq!(startup.timeout(), Duration::from_secs(5));
     }
 
     #[test]
