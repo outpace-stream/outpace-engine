@@ -990,8 +990,8 @@ mod tests {
             .validate()
             .unwrap_err()
             .contains("OUTPACE_PREBUFFER_BYTES"));
-        assert_eq!(startup.target(), Duration::from_secs(30));
-        assert_eq!(startup.timeout(), Duration::from_secs(15));
+        assert_eq!(startup.target(), Duration::from_secs(20));
+        assert_eq!(startup.timeout(), Duration::from_secs(5));
     }
 
     #[test]

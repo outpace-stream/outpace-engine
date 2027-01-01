@@ -225,7 +225,7 @@ fn wired_properties_are_live_and_applied() {
         (&super::super::STREAM_SKIP_REPEATS, "0"),
         (&super::super::STREAM_PREBUFFER_DURATION_MS, "10000"),
         (&super::super::STREAM_PREBUFFER_MAX_BYTES, "1000000"),
-        (&super::super::STREAM_PREBUFFER_TIMEOUT_MS, "5000"),
+        (&super::super::STREAM_PREBUFFER_TIMEOUT_MS, "9000"),
         (&super::super::STREAM_RECOVERY_REQUEST_TIMEOUT_MS, "2000"),
         (
             &super::super::STREAM_RECOVERY_STALE_UPSTREAM_TIMEOUT_MS,
@@ -242,7 +242,7 @@ fn wired_properties_are_live_and_applied() {
         (&super::super::STREAM_HLS_SEGMENT_PACKETS, "32768"),
         (&super::super::STREAM_HLS_WINDOW_SEGMENTS, "10"),
         (&super::super::STREAM_HLS_SEGMENT_DURATION_MS, "4000"),
-        (&super::super::STREAM_HLS_STARTUP_SEGMENTS, "3"),
+        (&super::super::STREAM_HLS_STARTUP_SEGMENTS, "4"),
         (&super::super::STREAM_HLS_STARTUP_TIMEOUT_MS, "50000"),
         (&super::super::STREAM_HLS_HISTORY_MAX_SECONDS, "60"),
         (&super::super::STREAM_HLS_HISTORY_MAX_BYTES, "67108864"),
