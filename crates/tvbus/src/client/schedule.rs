@@ -162,7 +162,7 @@ pub(super) struct Scheduler {
     next_since: Instant,
     /// The block after the last one handed over.
     delivered: Option<u32>,
-    /// The newest block that the peers agreed on.
+    /// The last live head, as `edges` estimates it.
     head: Option<u32>,
     published_at: Instant,
     held: BTreeMap<u32, Bytes>,
