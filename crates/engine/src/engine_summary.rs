@@ -157,7 +157,9 @@ fn static_parts(config: &Config) -> (Value, Value) {
             "compat": compat,
             // The HLS-as-TS routes are mounted only inside the compat surface.
             "hls_as_ts": compat && config.hls_as_ts,
+            // `GET /search`: the AceStream source alone, as before there were others.
             "search": config.acestream_services.enabled && !private,
+            "search_sources": crate::search::enabled_sources(config),
             "cast": config.enable_cast,
             "metrics": config.metrics,
             "managed_hls": config.managed_hls,

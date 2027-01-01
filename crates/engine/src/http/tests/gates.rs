@@ -7,9 +7,9 @@ use tokio::sync::watch;
 
 fn gated_app() -> (GuardedApp, watch::Sender<Arc<HttpGuards>>) {
     let mut state = state();
-    state.search = Some(offline_service(Ok(
+    state.search = Some(Search::acestream_only(offline_service(Ok(
         br#"{"total":0,"time":0.0,"results":[]}"#.to_vec(),
-    )));
+    ))));
     let cast = Arc::new(crate::cast::CastService::new());
     cast.set_http_bind("192.168.1.2:6878".parse().unwrap());
     let manager = state.manager.clone();

@@ -194,7 +194,8 @@ impl SearchSettings {
 }
 mod native;
 mod service;
+mod source;
 pub use service::SearchService;
 
 #[cfg(test)]
-pub(crate) use service::tests::offline_service;
+pub(crate) use service::tests::{offline_replies, offline_service};

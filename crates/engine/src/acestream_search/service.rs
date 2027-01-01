@@ -157,6 +157,11 @@ impl SearchService {
             permits: Semaphore::new(2),
         })
     }
+    /// Time left before a new upstream request may start; zero when one may start now.
+    pub(super) fn cooldown(&self) -> Duration {
+        let next_start = self.state.lock().unwrap().next_start;
+        next_start.saturating_duration_since(Instant::now())
+    }
     pub async fn search(&self, query: SearchQuery) -> Result<Bytes, SearchError> {
         // Public Rust callers receive the same admission bounds as HTTP callers.
         if !valid_text(&query.query, 256)
