@@ -51,7 +51,7 @@ pub(super) async fn origin_ts_direct(
 /// JSON getstream for an origin: a `/ace/hlsts/{token}` lease with stat and command stubs.
 pub(super) fn origin_ts_lease_json(
     s: &AppState,
-    headers: &HeaderMap,
+    base: &LinkBase,
     origin: &HlsOrigin,
     public_id: &str,
     content_id: Option<&str>,
@@ -67,7 +67,7 @@ pub(super) fn origin_ts_lease_json(
         Ok(token) => token,
         Err(error) => return Some(origin_hls_error(error)),
     };
-    let base = format!("{}/ace/hlsts/{token}", request_base(headers));
+    let base = format!("{}/ace/hlsts/{token}", base.links());
     let mut body = ts_lease_json(
         public_id,
         &base,

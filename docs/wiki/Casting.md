@@ -25,6 +25,11 @@ OUTPACE_ENABLE_CAST=1 OUTPACE_BIND=0.0.0.0:6878 outpace serve
 With a wildcard bind, Outpace gives each renderer the local address the operating system
 would use to reach it. Discovery and renderer addresses are IPv4 only.
 
+(from v1.9.0) To hand the TV a different address, for example a NAT or container host address, add
+`"base_url":"http://192.168.1.5:6878"` to the `play` body. It may have a path, for a proxy with a
+prefix. The TV itself must be able to open it: an address only your phone or laptop can reach
+(such as a VPN address) won't work.
+
 Discovery and control requests send `User-Agent: outpace/<version> UPnP/1.1 DLNADOC/1.50`, or
 the [camouflage](Engine-Camouflage#user-agent) User-Agent with the same UPnP tokens.
 
@@ -85,7 +90,7 @@ All bodies are JSON. Every route answers `404` when `OUTPACE_ENABLE_CAST` is off
 | Route | Does |
 | --- | --- |
 | `GET /cast/targets` | Lists renderers that have an AVTransport service. Results are cached for 60 seconds; add `?refresh=1` to search again now. |
-| `POST /cast/targets/{target}/play` | Body `{"network":"ace","id":"<content id>"}`. Starts the live stream if it isn't running, then points the renderer at it and starts playback. |
+| `POST /cast/targets/{target}/play` | Body `{"network":"ace","id":"<content id>"}`, optionally with `base_url` (from v1.9.0). Starts the live stream if it isn't running, then points the renderer at it and starts playback. |
 | `POST /cast/targets/{target}/stop` | Stops playback. Answers `204` with no body. |
 | `GET /cast/targets/{target}/status` | The renderer's transport state, and whether it is still fetching the stream. |
 | `GET /cast/s/{token}.ts` | The stream URL handed to the renderer. Each `play` makes a new random token. `stop`, a failed `play` and a new `play` to the same TV retire it, which also ends a response the TV still has open. You don't call this yourself. |
@@ -158,6 +163,7 @@ Errors carry `{"error":"<code>","message":"<text>"}`.
 | Status | `error` | Meaning |
 | --- | --- | --- |
 | `400` | `invalid_request`, `unknown_network`, `invalid_id` | The `play` body is wrong, or isn't sent as `Content-Type: application/json`. |
+| `400` | `invalid_base_url` | `base_url` isn't an `http` or `https` URL, or has credentials, a query or a fragment. |
 | `403` | `cross_origin` | A browser sent `play` or `stop` from a page on another origin. |
 | `404` | `unknown_target` | No renderer with that id in the last search. Call `GET /cast/targets` first. |
 | `404` | `stream_not_found` | The stream couldn't be started. |

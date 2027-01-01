@@ -20,7 +20,7 @@ fn command_params(query: Option<&str>) -> Result<HashMap<String, String>, &'stat
     for (key, value) in entries {
         if !matches!(
             key.as_str(),
-            "method" | "back" | "position_ms" | "generation" | "api_version"
+            "method" | "back" | "position_ms" | "generation" | "api_version" | "base_url"
         ) {
             return Err("unsupported command parameter");
         }
@@ -57,7 +57,7 @@ pub(super) async fn origin_history_command(
     State(state): State<AppState>,
     Path(token): Path<String>,
     RawQuery(query): RawQuery,
-    headers: HeaderMap,
+    base: LinkBase,
 ) -> Response {
     let Some(relay) = state.origin_relay_for(&token) else {
         return origin_hls_error(OriginError::NotFound);
@@ -82,8 +82,7 @@ pub(super) async fn origin_history_command(
     let result = match method {
         "timeshift_status" if expected.is_none() => {
             relay.history_status(&token).map(|mut status| {
-                status.view.playback_url =
-                    format!("{}{}", request_base(&headers), status.view.playback_url);
+                status.view.playback_url = format!("{}{}", base.links(), status.view.playback_url);
                 json!({ "response": status, "error": null })
             })
         }
@@ -110,13 +109,13 @@ pub(super) async fn origin_history_command(
                 _ => return command_error("specify exactly one of back or position_ms"),
             };
             relay.seek(&token, target, expected).map(|mut view| {
-                view.playback_url = format!("{}{}", request_base(&headers), view.playback_url);
+                view.playback_url = format!("{}{}", base.links(), view.playback_url);
                 json!({ "response": { "playback_url": view.playback_url,
                     "reload_required": true, "view": view }, "error": null })
             })
         }
         "timeshift_live" => relay.live(&token, expected).map(|mut view| {
-            view.playback_url = format!("{}{}", request_base(&headers), view.playback_url);
+            view.playback_url = format!("{}{}", base.links(), view.playback_url);
             json!({ "response": { "playback_url": view.playback_url,
                 "reload_required": true, "view": view }, "error": null })
         }),

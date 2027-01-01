@@ -1,4 +1,5 @@
 //! Opt-in channel library. Only explicit subscription URLs cause outbound requests.
+use super::base_url;
 use axum::{
     extract::{Path, Query, State},
     http::{header, uri::Authority, HeaderMap, StatusCode},
@@ -376,6 +377,11 @@ struct Filter {
     q: Option<String>,
     group: Option<String>,
 }
+/// Export options that are not filters.
+#[derive(Deserialize)]
+struct Links {
+    base_url: Option<String>,
+}
 fn rows(
     records: &[Record],
     id: Option<Path<String>>,
@@ -405,14 +411,13 @@ async fn export(
     State(s): State<Arc<Store>>,
     id: Option<Path<String>>,
     Query(filter): Query<Filter>,
+    Query(links): Query<Links>,
     headers: HeaderMap,
 ) -> Result<Response, Error> {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<Authority>().ok())
-        .filter(|a| a.as_str().len() <= 261 && !a.as_str().contains('@'))
-        .ok_or(bad("invalid_host"))?;
+    let base = match links.base_url {
+        Some(raw) => base_url::parse(&raw).map_err(bad)?,
+        None => host_base(&headers)?,
+    };
     let tvbus = s.tvbus;
     let snapshot = read(s);
     Ok((
@@ -420,12 +425,19 @@ async fn export(
             (header::CONTENT_TYPE, "audio/x-mpegurl; charset=utf-8"),
             (header::CACHE_CONTROL, "private, no-store"),
         ],
-        lists::playlist(
-            &format!("http://{host}"),
-            rows(&snapshot, id, filter, tvbus)?,
-        ),
+        lists::playlist(&base, rows(&snapshot, id, filter, tvbus)?),
     )
         .into_response())
+}
+/// `http://` plus the request's `Host`, the address the player already reached.
+fn host_base(headers: &HeaderMap) -> Result<String, Error> {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<Authority>().ok())
+        .filter(|a| a.as_str().len() <= 261 && !a.as_str().contains('@'))
+        .ok_or(bad("invalid_host"))?;
+    Ok(format!("http://{host}"))
 }
 
 #[cfg(test)]
@@ -548,6 +560,36 @@ mod tests {
         assert!(call(&app, "GET", "/playlist.m3u", Value::Null, 200)
             .await
             .contains(ID));
+    }
+
+    #[tokio::test]
+    async fn export_links_start_with_the_chosen_base_url() {
+        let dir = crate::test_dir::TestDir::new("lists-base-url");
+        let app = router(dir.join("lists.json"), false).await.unwrap();
+        call(
+            &app,
+            "POST",
+            "/lists",
+            json!({"name":"A","content":ID}),
+            200,
+        )
+        .await;
+        let at = |path: &str| format!("{path}base_url=https%3A%2F%2Fdash.lan%2Fe%2Fhome%2F");
+        let link = format!("\nhttps://dash.lan/e/home/streams/ace/{ID}\n");
+        for path in [at("/playlist.m3u?"), at("/playlist.m3u?q=&")] {
+            assert!(call(&app, "GET", &path, Value::Null, 200)
+                .await
+                .contains(&link));
+        }
+        let error = call(
+            &app,
+            "GET",
+            "/playlist.m3u?base_url=ftp://x",
+            Value::Null,
+            422,
+        )
+        .await;
+        assert_eq!(error, "invalid_base_url");
     }
 
     #[test]

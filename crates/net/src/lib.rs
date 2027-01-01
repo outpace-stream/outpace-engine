@@ -10,6 +10,7 @@
 pub(crate) use logging::alog;
 
 pub mod http_fetch;
+pub mod interfaces;
 pub mod portmap;
 pub mod proxy;
 pub mod resolver;
