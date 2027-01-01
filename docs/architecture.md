@@ -120,15 +120,17 @@ The start runs in a task the manager owns, so a client that disconnects does not
 
 `AceProvider` ([ace_provider.rs](../crates/engine/src/ace_provider.rs)) turns the id into a `StreamInfo`: infohash, piece geometry, trackers and the source's public key.
 
-| Identifier | Where the descriptor comes from |
+| Id given to the provider | Where the descriptor comes from |
 | --- | --- |
 | `local:…` | Descriptors the operator installed |
 | `cid:…` | The catalog cache, this daemon's own broadcasts, then the signed catalog alongside any configured resolvers and bundles |
 | A transport-file URL | That URL, unless private peer mode is on |
 | `key:…` | A signed pointer, through the configured resolvers or the DHT |
-| A bare 40-hex id | A descriptor already verified for that infohash, then the catalog alongside any configured resolvers |
+| A bare 40-hex infohash | A descriptor already verified for that infohash, then the catalog alongside any configured resolvers |
 
-A bare infohash says nothing about piece sizes or signing keys. Without a verified descriptor the start fails; Outpace never guesses. The answering source travels with the stream as its provenance.
+These are the provider's ids, not the HTTP syntax. On native `/streams/ace/` routes a bare 40-hex id is a **content id**, and an infohash needs the `ih:` prefix. The HTTP layer translates both before calling the manager: the first becomes `cid:…`, and the second loses its prefix.
+
+An infohash on its own says nothing about piece sizes or signing keys. Without a verified descriptor the start fails; Outpace never guesses. The answering source travels with the stream as its provenance.
 
 A descriptor can also name an ordinary HLS URL. That is not a swarm, so the provider returns `DirectHls` and the HTTP layer hands the player that URL or uses the optional relay.
 
@@ -140,7 +142,7 @@ A descriptor can also name an ordinary HLS URL. That is not a swarm, so the prov
 - **One pool actor makes every decision.** It schedules requests, reassembles pieces, replaces lagging peers and orders the output ([pool/actor.rs](../crates/acestream-swarm/src/live_session/pool/actor.rs)). Its jobs are split into child modules, but they all run in one event loop.
 - **The scheduler is pure code** with no I/O ([scheduler.rs](../crates/acestream-swarm/src/scheduler.rs)), so it is tested without a network.
 
-If a descriptor carries a source key, each completed piece must pass its signature check before it is used. If one fails, the piece is fetched again from a single peer, so a second failure identifies who sent bad data.
+If a descriptor carries a source key, each completed piece must pass its signature check before it is used. If one fails, the piece is normally fetched again from a single peer, so a second failure identifies who sent bad data. At most 64 pieces are tracked this way; past that, a failed piece is retried from the whole pool and nobody is blamed.
 
 A completed piece goes to the piece store before it is sent to the viewer. Storing it is not a condition for playback: if the write fails, the stream continues.
 
