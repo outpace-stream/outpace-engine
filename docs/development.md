@@ -4,7 +4,8 @@ Contributor notes: the local gate, live-network testing, the Rust API surface an
 
 ## Project docs
 
-- [`superpowers/specs/2026-06-28-acestream-engine-reimplementation-design.md`](superpowers/specs/2026-06-28-acestream-engine-reimplementation-design.md): original architecture and scope.
+- [`architecture.md`](architecture.md): the crates, how media flows through them, and runtime ownership.
+- [`superpowers/specs/2026-06-28-acestream-engine-reimplementation-design.md`](superpowers/specs/2026-06-28-acestream-engine-reimplementation-design.md): original design and scope, kept as a historical record.
 - [`protocol/wire-protocol.md`](protocol/wire-protocol.md): consolidated peer-wire protocol notes.
 - [`protocol/transport-file.md`](protocol/transport-file.md): transport container and infohash math.
 - [`protocol/open-resolver-v1.md`](protocol/open-resolver-v1.md): open resolver protocol v1 (names, records, `/v1` API, bundles).
