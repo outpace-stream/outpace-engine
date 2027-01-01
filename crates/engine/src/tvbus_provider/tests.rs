@@ -37,9 +37,13 @@ fn seeding(config: &Config) -> Seeding {
 }
 
 fn provider(fake: Arc<Fake>) -> TvbusProvider {
+    provider_with_target(fake, 0)
+}
+
+fn provider_with_target(fake: Arc<Fake>, target_ms: u64) -> TvbusProvider {
     let policy = SessionPolicy {
         startup_buffer: StartupBufferConfig {
-            target_ms: 0,
+            target_ms,
             ..StartupBufferConfig::default()
         },
         ..SessionPolicy::default()
@@ -75,7 +79,7 @@ async fn plays_a_channel_and_reports_statistics() {
     // The startup buffer passes everything on.
     let handle = source.stats_handle().unwrap();
     let position = stats.livepos.unwrap();
-    assert!(position.pos.is_some() && position.head.is_some() && position.delivered.is_none());
+    assert!(position.pos.is_some() && position.head.is_some() && position.delivered.is_some());
     assert_eq!(stats.recent_piece_duration.unwrap().duration_ms, 500);
     assert_eq!(stats.recovery.unwrap().active_upstreams, 1);
     assert_eq!(handle.log_counters(), (1, 0));
@@ -90,6 +94,25 @@ async fn plays_a_channel_and_reports_statistics() {
     source.shutdown().await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(fake.live.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn starts_once_everything_the_peers_have_has_arrived() {
+    // The peers keep about 53 s, and a start stays out of the oldest quarter, so 40 s is the most
+    // there is. Waiting for the other 60 s would only collect media as fast as it plays.
+    let fake = channel(vec![Script::default(); 2], packets);
+    let mut source = provider_with_target(fake, 100_000).open(ID).await.unwrap();
+    let opened = tokio::time::Instant::now();
+    let first = first_id(&source.next().await.unwrap());
+    assert_eq!(first, FIRST + 26);
+    let waited = opened.elapsed();
+    assert!(waited < Duration::from_secs(3), "{waited:?}");
+    // All of that was collected, so that none of it is left to wait for.
+    let released = tokio::time::Instant::now();
+    for id in first + 1..FIRST + 104 {
+        assert_eq!(first_id(&source.next().await.unwrap()), id);
+    }
+    assert_eq!(released.elapsed(), Duration::ZERO);
 }
 
 #[tokio::test(start_paused = true)]
