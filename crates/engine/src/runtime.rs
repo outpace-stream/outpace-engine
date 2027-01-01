@@ -37,17 +37,19 @@ use crate::{
 };
 #[cfg(test)]
 use configuration::{
-    apply_broadcast_options_env, apply_inbound_per_stream_env, classify_tracker_entry,
-    env_override, utf8_value, TrackerEntryClass, DEFAULT_BROADCAST_TRACKERS,
+    apply_broadcast_options_env, apply_inbound_per_stream_env, classify_tracker_entry, utf8_value,
+    TrackerEntryClass, DEFAULT_BROADCAST_TRACKERS,
 };
 #[cfg(test)]
-use disk::{prepare_disk_cache_paths, validate_cache_budget_for_object_limit, DISK_CACHE_SENTINEL};
+use disk::{prepare_disk_cache_paths, validate_cache_budget_for_object_limit};
 use net::http_fetch::FetchPolicy;
 #[cfg(test)]
 use providers::ace_provider_from_config;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+#[cfg(all(test, unix))]
+use {configuration::env_override, disk::DISK_CACHE_SENTINEL};
 
 /// How often the daemon logs its public-reachability status (issue #22). Slow-changing signal,
 /// so a couple of minutes keeps the noise low (cf. the 4-min seeder self-announce cadence).
