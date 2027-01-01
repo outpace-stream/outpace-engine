@@ -29,7 +29,12 @@ pub(super) fn parse(raw: &str) -> Result<String, &'static str> {
         .filter(|scheme| scheme == "http" || scheme == "https")
         .ok_or(INVALID_BASE_URL)?;
     let authority = uri.authority().ok_or(INVALID_BASE_URL)?.as_str();
-    let host = uri.host().filter(|host| !host.is_empty());
+    let host = uri.host().filter(|host| match host.strip_prefix('[') {
+        Some(rest) => rest
+            .strip_suffix(']')
+            .is_some_and(|literal| literal.parse::<std::net::Ipv6Addr>().is_ok()),
+        None => !host.is_empty(),
+    });
     let port_ok = host
         .and_then(|host| authority.strip_prefix(host))
         .is_some_and(|rest| {
@@ -149,6 +154,8 @@ mod tests {
             "http://",
             "http://user:pass@a",
             "http://user@a:1",
+            "http://[]:6878/x",
+            "http://[not-an-ip]:6878",
             "http://a:",
             "http://a:0",
             "http://a:99999",

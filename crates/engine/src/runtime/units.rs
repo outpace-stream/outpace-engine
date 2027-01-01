@@ -899,13 +899,16 @@ impl Running {
         Ok(())
     }
 
-    /// Serve the API on `listener`, tell casting its address, and stop accepting on the listener before it. Connections that one accepted run to
+    /// Serve the API on `listener`, tell casting and `GET /engine` its address, and stop accepting on the listener before it. Connections that one accepted run to
     /// completion, the reload request itself among them, so they are not waited for here.
     async fn serve_http(&mut self, listener: TcpListener) {
         let Some(app) = &self.app else { return };
         let bound = listener.local_addr().ok();
         if let Some(bound) = bound {
             self.shared.cast.set_http_bind(bound);
+            self.shared
+                .network
+                .update(|network| network.set_http(bound));
         }
         let started = HttpListener::start(listener, app.subscribe(), self.serving.clone());
         let Some(mut old) = self.http.replace(started) else {

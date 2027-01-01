@@ -84,6 +84,27 @@ async fn http_addresses_are_listed_only_for_a_reachable_bind() {
 }
 
 #[tokio::test]
+async fn http_addresses_follow_the_bound_listener() {
+    let config = Config::default();
+    let summary = EngineSummary::from_config(&config, vec!["ace".to_owned()]);
+    let network = summary.network();
+    let manager = StreamManager::new(ProviderRegistry::new());
+    let app = mount(Router::new(), summary, manager);
+    // Two listeners in a row, as after a reload that moved it: the cached list must follow.
+    for port in [7001, 7002] {
+        network.update(|network| network.set_http(SocketAddr::from(([0, 0, 0, 0], port))));
+        let request = Request::get("/engine").body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let expected = http_addresses_json(SocketAddr::from(([0, 0, 0, 0], port)));
+        assert_eq!(body["http_addresses"], expected);
+    }
+}
+
+#[tokio::test]
 async fn features_follow_what_is_mounted() {
     let mut config = Config {
         enable_cast: true,

@@ -43,6 +43,8 @@ pub struct EngineSummary {
 #[derive(Debug, Clone, Default)]
 pub struct NetworkHandles {
     private: bool,
+    /// The bound HTTP listener, whose port differs from the configured one when that is 0.
+    http: Option<SocketAddr>,
     port_map_backend: String,
     /// The bound inbound peer listener and whether its accept loop is running.
     inbound: Option<InboundListener>,
@@ -74,6 +76,10 @@ impl NetworkCell {
 }
 
 impl NetworkHandles {
+    pub(crate) fn set_http(&mut self, bound: SocketAddr) {
+        self.http = Some(bound);
+    }
+
     pub(crate) fn set_inbound(&mut self, listener: Option<InboundListener>) {
         self.inbound = listener;
     }
@@ -288,10 +294,8 @@ impl SummaryState {
     /// The adapter addresses another machine can reach the HTTP API on, for clients that build
     /// links to it. Re-read every [`HTTP_ADDRESSES_TTL`], so an adapter that comes up later
     /// appears, and at once when the listener moves.
-    fn http_addresses(&self, config: &Value) -> Value {
-        let bind = config["listen"]["http"]
-            .as_str()
-            .and_then(|bind| bind.parse::<SocketAddr>().ok());
+    fn http_addresses(&self, bound: Option<SocketAddr>, config: &Value) -> Value {
+        let bind = bound.or_else(|| config["listen"]["http"].as_str()?.parse().ok());
         let Some(bind) = bind else {
             return json!([]);
         };
@@ -379,7 +383,8 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
     let traffic = state.manager.traffic().await;
     let summary = &state.summary;
     let (features, config, properties) = state.parts();
-    let http_addresses = state.http_addresses(&config);
+    let network = summary.network.current();
+    let http_addresses = state.http_addresses(network.http, &config);
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "build": build_json(),
@@ -395,7 +400,7 @@ async fn engine(State(state): State<SummaryState>) -> Json<Value> {
         "features": features,
         "config": config,
         "http_addresses": http_addresses,
-        "network": network_json(&summary.network.current()),
+        "network": network_json(&network),
         "traffic": traffic.to_json(),
         "properties": properties,
     }))

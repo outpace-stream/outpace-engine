@@ -14,8 +14,8 @@ pub struct InterfaceAddress {
 const MAX_ADDRESSES: usize = 64;
 
 /// The adapter addresses a listener bound to `bind` accepts connections on, other than
-/// loopback and link-local ones. An IPv4 wildcard covers IPv4 addresses and an IPv6 wildcard
-/// both families. Empty when the system can't list its adapters.
+/// loopback and link-local ones. An IPv4 wildcard covers IPv4 addresses. An IPv6 wildcard covers
+/// both families where the system makes such a socket dual-stack. Empty when the system can't list its adapters.
 pub fn reachable_addresses(bind: IpAddr) -> Vec<InterfaceAddress> {
     let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
     let all = interfaces
@@ -29,14 +29,27 @@ pub fn reachable_addresses(bind: IpAddr) -> Vec<InterfaceAddress> {
             },
             interface: interface.name,
         });
-    select(bind, all)
+    select(bind, IPV6_ACCEPTS_IPV4, all)
 }
 
-fn select(bind: IpAddr, all: impl Iterator<Item = InterfaceAddress>) -> Vec<InterfaceAddress> {
-    let listens = |address: IpAddr| match bind {
+/// Whether a `[::]` socket also accepts IPv4 by default (`IPV6_V6ONLY` off). Windows and the
+/// BSDs default to IPv6 only, and the engine keeps the system's default.
+const IPV6_ACCEPTS_IPV4: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+));
+
+fn select(
+    bind: IpAddr,
+    dual_stack: bool,
+    all: impl Iterator<Item = InterfaceAddress>,
+) -> Vec<InterfaceAddress> {
+    // `::ffff:0.0.0.0` is the IPv4 wildcard.
+    let listens = |address: IpAddr| match bind.to_canonical() {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED) => address.is_ipv4(),
-        IpAddr::V6(Ipv6Addr::UNSPECIFIED) => true,
-        bind => bind.to_canonical() == address,
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED) => dual_stack || address.is_ipv6(),
+        bind => bind == address,
     };
     all.filter(|entry| listens(entry.address) && linkable(entry.address))
         .take(MAX_ADDRESSES)
@@ -65,6 +78,10 @@ mod tests {
     }
 
     fn selected(bind: &str) -> Vec<String> {
+        selected_with(bind, true)
+    }
+
+    fn selected_with(bind: &str, dual_stack: bool) -> Vec<String> {
         let all = [
             entry("127.0.0.1", 8),
             entry("192.168.1.19", 24),
@@ -74,7 +91,7 @@ mod tests {
             entry("fe80::1", 64),
             entry("fd00::19", 64),
         ];
-        select(bind.parse().unwrap(), all.into_iter())
+        select(bind.parse().unwrap(), dual_stack, all.into_iter())
             .into_iter()
             .map(|entry| entry.address.to_string())
             .collect()
@@ -87,6 +104,8 @@ mod tests {
             selected("::"),
             ["192.168.1.19", "192.168.100.25", "fd00::19"]
         );
+        assert_eq!(selected_with("::", false), ["fd00::19"]);
+        assert_eq!(selected("::ffff:0.0.0.0"), selected("0.0.0.0"));
         assert_eq!(selected("192.168.100.25"), ["192.168.100.25"]);
         assert_eq!(selected("::ffff:192.168.1.19"), ["192.168.1.19"]);
         assert!(selected("127.0.0.1").is_empty());
@@ -97,7 +116,7 @@ mod tests {
     fn the_report_is_bounded() {
         let many = (0..200u8).map(|host| entry(&format!("10.0.0.{host}"), 24));
         assert_eq!(
-            select(IpAddr::V4(Ipv4Addr::UNSPECIFIED), many).len(),
+            select(IpAddr::V4(Ipv4Addr::UNSPECIFIED), true, many).len(),
             MAX_ADDRESSES
         );
     }
