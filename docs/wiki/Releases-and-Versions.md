@@ -65,9 +65,12 @@ build.
 
 ## v1.9.0 changes
 
-A minor release with one new setting, off by default, and no changed defaults. See the
+A minor release with one new setting, off by default, and smaller startup buffers. See the
 [1.9.0 notes](https://github.com/outpace-stream/outpace-engine/blob/main/docs/releases/1.9.0.md):
 
+- Playback starts with [20 seconds of media](Configuration#playback-and-startup-buffering) instead of
+  30, after waiting at most 5 seconds instead of 15, and HLS with three segments instead of six
+  (#951).
 - [TVBus](TVBus) is no longer experimental. It stays off until you set `OUTPACE_ENABLE_TVBUS=1`.
 - TVBus channels have a [peer list, piece window, live position](TVBus#what-the-status-shows) and
   recovery counters, like Ace Stream (#947). A peer's `window` can now be `null`.
