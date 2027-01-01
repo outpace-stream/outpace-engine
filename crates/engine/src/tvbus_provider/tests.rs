@@ -72,6 +72,21 @@ async fn plays_a_channel_and_reports_statistics() {
     assert!(stats.downloaded >= 100 * 7 * 188);
     assert!(stats.download_rate > 0);
     assert_eq!(stats.bitrate, stats.download_rate * 8);
+    // The startup buffer passes everything on.
+    let handle = source.stats_handle().unwrap();
+    let position = stats.livepos.unwrap();
+    assert!(position.pos.is_some() && position.head.is_some() && position.delivered.is_none());
+    assert_eq!(stats.recent_piece_duration.unwrap().duration_ms, 500);
+    assert_eq!(stats.recovery.unwrap().active_upstreams, 1);
+    assert_eq!(handle.log_counters(), (1, 0));
+    let peers = handle.peers();
+    assert_eq!((peers.len(), peers[0].peer.addr.is_some()), (1, true));
+    let mut changes = PeerChanges::default();
+    handle.drain_peer_changes(&mut changes);
+    assert_eq!((changes.joined(), changes.dropped()), (1, 0));
+    let wait = Duration::from_millis(300);
+    let window = handle.piece_window().unwrap().read(wait, wait).await;
+    assert!(window.unwrap().1.states.contains('h'));
     source.shutdown().await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(fake.live.load(std::sync::atomic::Ordering::Relaxed), 0);

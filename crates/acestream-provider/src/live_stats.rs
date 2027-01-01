@@ -1,65 +1,15 @@
 //! Small, independently readable live metrics. No source lock is held by readers.
 use acestream_swarm::live_session::{PeerSnapshot, PeerTable, PieceWindowCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use stream_core::{LivePositionStats, PeerStatsRow, PieceDuration, SourceStats, StatsReader};
+use stream_core::{
+    LivePositionStats, PeerStatsRow, PieceDuration, RateMeter, SourceStats, StatsReader,
+};
 use tokio::time::Instant;
 
-const WINDOW: Duration = Duration::from_secs(5);
 const PIECE_DURATION_MAX_AGE: Duration = Duration::from_secs(30);
-
-struct RateMeter {
-    samples: VecDeque<(Instant, u64)>,
-}
-impl RateMeter {
-    fn new(now: Instant, total: u64) -> Self {
-        Self {
-            samples: VecDeque::from([(now, total)]),
-        }
-    }
-    fn observe(&mut self, now: Instant, total: u64) {
-        if let Some(&(last, old)) = self.samples.back() {
-            if now < last {
-                return;
-            }
-            if total < old {
-                self.samples.clear();
-            } else if now == last {
-                self.samples.pop_back();
-            }
-        }
-        self.samples.push_back((now, total));
-        while self.samples.len() > 6 {
-            self.samples.pop_front();
-        }
-    }
-    fn rate(&self, now: Instant, total: u64) -> u64 {
-        let Some(&(last_at, last_total)) = self.samples.back() else {
-            return 0;
-        };
-        if total < last_total || now < last_at {
-            return 0;
-        }
-        let cutoff = now.checked_sub(WINDOW).unwrap_or(now);
-        if last_at <= cutoff && total == last_total {
-            return 0;
-        }
-        let &(at, baseline) = self
-            .samples
-            .iter()
-            .rev()
-            .find(|(at, _)| *at <= cutoff)
-            .or_else(|| self.samples.front())
-            .expect("meter always has a baseline");
-        let elapsed = now.saturating_duration_since(at).as_secs_f64();
-        if elapsed == 0.0 {
-            return 0;
-        }
-        (total.saturating_sub(baseline) as f64 / elapsed) as u64
-    }
-}
 
 struct Measurement {
     down: RateMeter,
@@ -223,8 +173,11 @@ impl LiveMetrics {
 /// that `peer` advertises, held pieces included.
 fn window_share(peer: &PeerSnapshot, (pos, last): (u64, u64)) -> f64 {
     let wanted = last - pos + 1;
-    let first = peer.min_piece.max(pos);
-    let end = peer.max_piece.min(last);
+    let Some((min_piece, max_piece)) = peer.window else {
+        return 0.0;
+    };
+    let first = min_piece.max(pos);
+    let end = max_piece.min(last);
     let covered = if end >= first { end - first + 1 } else { 0 };
     covered as f64 * 100.0 / wanted as f64
 }
@@ -616,43 +569,6 @@ mod tests {
     }
 
     #[test]
-    fn rate_measures_flow_and_expires() {
-        let start = Instant::now();
-        let mut meter = RateMeter::new(start, 0);
-        for second in 1..=10 {
-            let now = start + Duration::from_secs(second);
-            meter.observe(now, second * 1024);
-            assert_eq!(meter.rate(now, second * 1024), 1024);
-        }
-        assert_eq!(meter.rate(start + Duration::from_secs(15), 10240), 0);
-    }
-    #[test]
-    fn rate_reads_are_pure() {
-        let start = Instant::now();
-        let meter = RateMeter::new(start, 0);
-        let now = start + Duration::from_secs(1);
-        assert_eq!(meter.rate(now, 1024), 1024);
-        assert_eq!(meter.rate(now, 1024), 1024);
-        assert_eq!(meter.samples.len(), 1);
-    }
-    #[test]
-    fn rate_reset_is_not_traffic() {
-        let start = Instant::now();
-        let mut meter = RateMeter::new(start, 10000);
-        assert_eq!(meter.rate(start + Duration::from_secs(1), 5), 0);
-        meter.observe(start + Duration::from_secs(1), 5);
-        assert_eq!(meter.rate(start + Duration::from_secs(2), 1029), 1024);
-    }
-    #[test]
-    fn rate_history_is_bounded() {
-        let start = Instant::now();
-        let mut meter = RateMeter::new(start, 0);
-        for second in 1..=10000 {
-            meter.observe(start + Duration::from_secs(second), second);
-            assert!(meter.samples.len() <= 6);
-        }
-    }
-    #[test]
     fn bitrate_saturates_without_changing_totals() {
         let now = Instant::now();
         let received = Arc::new(AtomicU64::new(0));
@@ -764,11 +680,11 @@ mod tests {
         });
         let row = &metrics.peers()[0];
         assert_eq!(row.has_percent, Some(20.0), "pieces 18..=19");
-        assert_eq!((row.peer.min_piece, row.peer.max_piece), (18, 30));
+        assert_eq!(row.peer.window, Some((18, 30)));
         peer.set_window(25, 40);
         let row = &metrics.peers()[0];
         assert_eq!(row.has_percent, Some(0.0));
-        assert_eq!((row.peer.min_piece, row.peer.max_piece), (25, 40));
+        assert_eq!(row.peer.window, Some((25, 40)));
 
         drop(peer);
         metrics.sample();

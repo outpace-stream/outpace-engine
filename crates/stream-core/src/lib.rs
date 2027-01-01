@@ -2,10 +2,12 @@
 mod metadata;
 mod peers;
 pub mod playback;
+mod rate;
 mod start;
 mod window;
 pub use metadata::*;
 pub use peers::*;
+pub use rate::*;
 pub use start::*;
 pub use window::*;
 

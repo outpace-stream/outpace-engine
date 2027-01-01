@@ -5,9 +5,10 @@ use crate::Transport;
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddrV4;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use stream_core::{LivePositionStats, PeerChanges, PeerStatsRow, PieceWindowCell};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -34,6 +35,27 @@ struct Store {
     bytes: usize,
 }
 
+/// What the scheduler last showed to readers. Locked only to copy it.
+#[derive(Default)]
+pub(crate) struct View {
+    pub at: Option<Instant>,
+    pub position: Option<LivePositionStats>,
+    /// Accepted peers, the oldest connection first.
+    pub peers: Vec<PeerStatsRow>,
+    /// Peers that came and went since they were last read.
+    pub changes: PeerChanges,
+}
+
+/// What a session notes about its peer, for the scheduler to report.
+#[derive(Default)]
+pub(crate) struct Traffic {
+    pub uploaded: AtomicU64,
+    /// The peer's player version, or 0 while unknown.
+    pub version: AtomicU16,
+    /// Whether the peer has asked for blocks.
+    pub asked: AtomicBool,
+}
+
 #[derive(Default)]
 pub(crate) struct Counters {
     pub peers: AtomicU32,
@@ -43,10 +65,15 @@ pub(crate) struct Counters {
     pub buffered_blocks: AtomicU32,
     pub block_ms: AtomicU32,
     pub skips: AtomicU64,
+    /// Times a peer accepted us after all the earlier ones were gone.
+    pub reconnects: AtomicU64,
     pub download_rate: AtomicU32,
     pub upload_rate: AtomicU32,
     pub peak_download_rate: AtomicU32,
     pub peak_upload_rate: AtomicU32,
+    pub view: Mutex<View>,
+    /// The blocks around the next one to output, when a reader asks for them.
+    pub window: PieceWindowCell,
 }
 
 impl Counters {
@@ -81,7 +108,7 @@ pub(crate) struct Shared {
     window: Mutex<(u32, usize)>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

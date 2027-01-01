@@ -197,8 +197,10 @@ impl PeerStats {
             client: facts.client,
             distance_from_source: (facts.distance_from_source >= 0)
                 .then_some(facts.distance_from_source),
-            min_piece: self.min_piece.load(Ordering::Relaxed),
-            max_piece: self.max_piece.load(Ordering::Relaxed),
+            window: Some((
+                self.min_piece.load(Ordering::Relaxed),
+                self.max_piece.load(Ordering::Relaxed),
+            )),
             peer_choking: flags & PEER_UNCHOKED == 0,
             peer_interested: flags & PEER_INTERESTED != 0,
             am_choking: flags & AM_UNCHOKED == 0,
@@ -438,7 +440,7 @@ mod tests {
         assert_eq!(row.source, Some(PeerSource::Incoming));
         assert_eq!(row.client.version, Some(3));
         assert_eq!(row.distance_from_source, Some(2));
-        assert_eq!((row.min_piece, row.max_piece), (10, 25));
+        assert_eq!(row.window, Some((10, 25)));
         assert_eq!((row.downloaded, row.uploaded), (150, 7));
         assert!(!row.peer_choking && row.peer_interested && !row.am_choking);
         let row = &rows[1];
@@ -446,8 +448,8 @@ mod tests {
         assert_eq!(row.source, Some(PeerSource::WarmCache));
         assert!(row.peer_choking && !row.peer_interested && row.am_choking);
         assert_eq!(
-            (row.min_piece, row.max_piece),
-            (30, 40),
+            row.window,
+            Some((30, 40)),
             "a new window moves the lower bound; the upper bound never moves back"
         );
         assert_eq!(row.uploaded, 9);
@@ -468,10 +470,7 @@ mod tests {
             id: 10,
             payload: [[0; 4], piece.to_be_bytes()].concat(),
         };
-        let bounds = || {
-            let row = &table.snapshot()[0];
-            (row.min_piece, row.max_piece)
-        };
+        let bounds = || table.snapshot()[0].window.unwrap();
         // The frame carries `min_piece + 1`: the peer now holds 15..=20.
         entry.stats().observe_received(&trailing(16));
         assert_eq!(bounds(), (15, 20));

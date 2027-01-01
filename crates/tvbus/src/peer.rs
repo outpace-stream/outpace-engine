@@ -1,7 +1,7 @@
 //! One peer session, over any transport. It turns the peer's messages into [`Event`]s for the
 //! scheduler, and serves the peer's own requests from the shared store.
 
-use crate::shared::Shared;
+use crate::shared::{Shared, Traffic};
 use crate::wire::{self, Identity, Malformed, Message, PeerRecord};
 use crate::PeerStream;
 use bytes::{Bytes, BytesMut};
@@ -85,6 +85,13 @@ impl Window {
         self.get(id).is_some_and(|(available, _)| available)
     }
 
+    /// The first and last available block.
+    pub fn bounds(&self) -> Option<(u32, u32)> {
+        let mut available = self.available().map(|(id, _)| id);
+        let first = available.next()?;
+        Some((first, available.next_back().unwrap_or(first)))
+    }
+
     pub fn available(&self) -> impl DoubleEndedIterator<Item = (u32, bool)> + '_ {
         let start = self.start;
         let entries = self.blocks.iter().enumerate();
@@ -111,6 +118,7 @@ pub(crate) struct Session {
     pub key: u64,
     pub channel: u32,
     pub shared: Arc<Shared>,
+    pub traffic: Arc<Traffic>,
     /// Who we are to this peer, which has to fit the route that the connection took.
     pub me: Identity,
     pub opening: Opening,
@@ -142,6 +150,9 @@ struct Outbox {
     mapped: bool,
     /// The peer, until it has been sent media.
     unserved: Option<[u8; 8]>,
+    traffic: Arc<Traffic>,
+    /// Media bytes put in `buffer` so far. `traffic` shows them once all have been written.
+    queued: u64,
 }
 
 impl Outbox {
@@ -201,6 +212,7 @@ impl Outbox {
             }
         }
         self.media = (added, self.buffer.len());
+        self.queued += added as u64;
     }
 
     /// The peer has taken `len` more bytes. Counts the media among them, and never too much:
@@ -213,6 +225,9 @@ impl Outbox {
         let sent = std::mem::replace(media, left) - left;
         if sent > 0 {
             shared.counters.uploaded.fetch_add(sent as u64, Relaxed);
+            if left == 0 {
+                self.traffic.uploaded.store(self.queued, Relaxed);
+            }
             if let Some(id) = self.unserved.take() {
                 shared.add_served(id);
             }
@@ -246,6 +261,8 @@ impl Session {
             moving_at: Instant::now(),
             mapped: false,
             unserved: None,
+            traffic: self.traffic.clone(),
+            queued: 0,
         };
         let me = self.me;
         // Whatever ended it, the scheduler treats every peer failure the same way.
@@ -395,10 +412,17 @@ impl Session {
         out: &mut Outbox,
     ) -> Option<Option<PeerRecord>> {
         match (self.opening, message) {
-            (Opening::Call(remote), Message::Accept { channel_low }) => {
+            (
+                Opening::Call(remote),
+                Message::Accept {
+                    channel_low,
+                    version,
+                },
+            ) => {
                 if *channel_low != self.channel & 0x00ff_ffff {
                     return None;
                 }
+                self.traffic.version.store(*version, Relaxed);
                 out.push(wire::header_request(self.channel, me))?;
                 Some(Some(remote))
             }
@@ -413,8 +437,10 @@ impl Session {
                 Message::Connect {
                     channel,
                     from: claimed,
+                    version,
                 },
             ) => {
+                self.traffic.version.store(*version, Relaxed);
                 out.key = wire::scramble_key(claimed.internal_port);
                 if *channel != self.channel {
                     out.push(wire::deny_other_channel())?;
@@ -465,6 +491,7 @@ impl Session {
             Message::PeersWanted => out.push(self.peer_list(wire::MAX_LISTED)),
             Message::StatisticsWanted => out.push(self.shared.statistics(self.channel)),
             Message::BlocksWanted(wanted) => {
+                self.traffic.asked.store(true, Relaxed);
                 out.uploads.retain(|id| *id >= wanted.window_start);
                 let mut declined = 0;
                 for id in wanted.blocks() {
@@ -646,6 +673,7 @@ mod tests {
             key: 1,
             channel: 11,
             shared,
+            traffic: Arc::default(),
             me: identity(1),
             opening: Opening::Answer {
                 from: SocketAddrV4::new([203, 0, 113, 9].into(), 4100),
@@ -700,6 +728,8 @@ mod tests {
             moving_at: Instant::now(),
             mapped: true,
             unserved: Some([1; 8]),
+            traffic: Arc::default(),
+            queued: 0,
         };
         shared.keep(9, vec![2; 5000].into(), false);
         assert!(evicted.is_unique());
@@ -724,6 +754,7 @@ mod tests {
         out.wrote(1, &shared);
         out.wrote(13, &shared);
         assert_eq!(counted(), (5000, 1));
+        assert_eq!(out.traffic.uploaded.load(Relaxed), 5000);
 
         shared.add_served([1; 8]);
         shared.add_served([1; 8]);
@@ -779,6 +810,53 @@ mod tests {
         }
         assert_eq!(done, ROUNDS);
         let rate = (BLOCK * ROUNDS) as f64 / began.elapsed().as_secs_f64() / 1e6;
+        println!("{rate:.0} MB/s");
+    }
+
+    /// Serving throughput: `cargo test --release --locked -p tvbus serving_measurement --
+    /// --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "benchmark"]
+    async fn serving_measurement() {
+        const BLOCK: usize = 120_000;
+        const ROUNDS: usize = 20_000;
+        let upload = crate::Upload {
+            retention: Duration::from_secs(1),
+            max_bytes: 1 << 20,
+            max_inbound: tokio::sync::watch::channel(0).1,
+        };
+        let transport = crate::testing::fake(vec![]);
+        let shared = Shared::new(Identity::random(), Some(upload), transport);
+        shared.keep(1, vec![0x47; BLOCK].into(), false);
+        let mut out = Outbox {
+            key: 0x5a,
+            room: TCP_MESSAGE,
+            buffer: Vec::new(),
+            written: 0,
+            uploads: VecDeque::new(),
+            sending: None,
+            offset: 0,
+            media: (0, 0),
+            moving_at: Instant::now(),
+            mapped: true,
+            unserved: Some([1; 8]),
+            traffic: Arc::default(),
+            queued: 0,
+        };
+        let began = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            out.uploads.push_back(1);
+            while !out.uploads.is_empty() || out.sending.is_some() || !out.is_empty() {
+                out.refill(&shared);
+                // As much as a socket takes at once.
+                let len = (out.buffer.len() - out.written).min(TCP_MESSAGE);
+                std::hint::black_box(&out.buffer[out.written..]);
+                out.wrote(len, &shared);
+            }
+        }
+        let uploaded = shared.counters.uploaded.load(Relaxed);
+        assert_eq!(uploaded, (BLOCK * ROUNDS) as u64);
+        let rate = uploaded as f64 / began.elapsed().as_secs_f64() / 1e6;
         println!("{rate:.0} MB/s");
     }
 }

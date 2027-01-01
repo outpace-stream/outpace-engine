@@ -1,11 +1,13 @@
 //! Chooses peers, requests blocks and puts them in order.
 
+mod view;
+
 use super::{register, Block, OpenError, Registration, Sockets, StreamError};
 use crate::address::Address;
 use crate::broker::{self, Verb};
 use crate::datagram::{kcp::Kcp, Host, MAX_MESSAGE};
 use crate::peer::{Event, Opening, Request, Session, Window, TCP_MESSAGE};
-use crate::shared::Shared;
+use crate::shared::{Shared, Traffic};
 use crate::wire::{self, Datagrams, Identity, PeerRecord, RESERVED_BLOCKS};
 use crate::{Listener, PeerStream, Transport};
 use bytes::Bytes;
@@ -16,6 +18,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
+use stream_core::PeerSource;
 use tokio::sync::{mpsc, watch, OnceCell};
 use tokio::task::JoinSet;
 use tokio::time::{interval, timeout, Instant};
@@ -74,6 +77,7 @@ const INBOUND: u64 = 1 << 32;
 /// `Closed`, and only that clears `active`, so keys never refer to an old session.
 struct Candidate {
     record: PeerRecord,
+    source: PeerSource,
     active: bool,
     failures: u32,
     not_before: Instant,
@@ -90,6 +94,7 @@ struct Peer {
     window: Window,
     denied: Vec<(u32, Instant)>,
     timeouts: u32,
+    report: view::Report,
 }
 
 /// A connected transport.
@@ -134,6 +139,8 @@ pub(super) struct Scheduler {
     max_inbound: usize,
     called_over_tcp: bool,
     next_inbound: u64,
+    /// Sessions so far.
+    sessions_begun: u64,
     output: mpsc::Sender<Block>,
     events: mpsc::Sender<(u64, Event)>,
     incoming: mpsc::Receiver<(u64, Event)>,
@@ -153,6 +160,11 @@ pub(super) struct Scheduler {
     /// The next block to output, once a start has been chosen.
     next: Option<u32>,
     next_since: Instant,
+    /// The block after the last one handed over.
+    delivered: Option<u32>,
+    /// The newest block that the peers agreed on.
+    head: Option<u32>,
+    published_at: Instant,
     held: BTreeMap<u32, Bytes>,
     held_bytes: usize,
     assigned: HashMap<u32, (u64, Instant)>,
@@ -187,6 +199,7 @@ impl Scheduler {
             max_inbound: 0,
             called_over_tcp: false,
             next_inbound: INBOUND,
+            sessions_begun: 0,
             output,
             events,
             incoming,
@@ -202,6 +215,9 @@ impl Scheduler {
             window_at: None,
             next: None,
             next_since: now,
+            delivered: None,
+            head: None,
+            published_at: now,
             held: BTreeMap::new(),
             held_bytes: 0,
             assigned: HashMap::new(),
@@ -211,7 +227,7 @@ impl Scheduler {
             progress_at: now,
         };
         scheduler.set_block_ms(registration.block_ms);
-        scheduler.add_candidates(registration.peers);
+        scheduler.add_candidates(registration.peers, PeerSource::Discovery);
         scheduler
     }
 
@@ -219,7 +235,7 @@ impl Scheduler {
         let ended = self.drive().await;
         // Closing the request channels makes each session say goodbye and finish. Keep
         // draining events meanwhile, so that none blocks on a full channel.
-        self.peers.clear();
+        self.publish_end();
         self.registering.abort_all();
         self.reporting.abort_all();
         self.listening.abort_all();
@@ -289,7 +305,7 @@ impl Scheduler {
                     Ok(Ok(registration)) => {
                         self.address = registration.address;
                         self.set_block_ms(registration.block_ms);
-                        self.add_candidates(registration.peers);
+                        self.add_candidates(registration.peers, PeerSource::Discovery);
                     }
                     Ok(Err(OpenError::Offline)) if self.accepted() == 0 && self.held.is_empty() => {
                         return StreamError::Offline;
@@ -322,7 +338,7 @@ impl Scheduler {
         (ours.count() - accepted, accepted)
     }
 
-    fn add_candidates(&mut self, records: Vec<PeerRecord>) {
+    fn add_candidates(&mut self, records: Vec<PeerRecord>, source: PeerSource) {
         let me = self.shared.me();
         let udp = self.sockets.enet.is_some();
         for record in records {
@@ -335,6 +351,7 @@ impl Scheduler {
             }
             let fresh = Candidate {
                 record,
+                source,
                 active: false,
                 failures: 0,
                 not_before: Instant::now(),
@@ -387,7 +404,7 @@ impl Scheduler {
                 for record in &mut records {
                     record.relay = relay.map(|relay| relay.external).or(record.relay);
                 }
-                self.add_candidates(records);
+                self.add_candidates(records, PeerSource::Pex);
                 return None;
             }
             _ => {}
@@ -397,9 +414,14 @@ impl Scheduler {
             return None;
         }
         if let Event::Accepted(record) = &event {
+            // Before `admit`, which may replace another connection to the same peer.
+            let alone = self.accepted_any && self.accepted() == 0;
             if !self.admit(key, record.id) {
                 self.forget_peer(key);
                 return None;
+            }
+            if alone {
+                self.shared.counters.reconnects.fetch_add(1, Relaxed);
             }
         }
         let peer = self.peers.get_mut(&key)?;
@@ -407,11 +429,13 @@ impl Scheduler {
             Event::Accepted(record) => {
                 let outbound = peer.from.is_none();
                 peer.record = Some(record);
+                peer.report.accepted(now);
                 self.shared.add_peer(key, record);
                 self.accepted_any = true;
                 if outbound {
                     self.candidates[key as usize].failures = 0;
                 }
+                self.note_change(&self.peers[&key], true);
             }
             Event::Header {
                 media_type,
@@ -440,9 +464,12 @@ impl Scheduler {
             }
             Event::Block { id, media } => {
                 peer.timeouts = 0;
-                if let Some((_, asked)) = self.assigned.remove(&id).filter(|(by, _)| *by == key) {
-                    peer.pace = (peer.pace * 3 + (now - asked)) / 4;
+                let asked = self.assigned.remove(&id).filter(|(by, _)| *by == key);
+                let after = asked.map(|(_, asked)| now - asked);
+                if let Some(after) = after {
+                    peer.pace = (peer.pace * 3 + after) / 4;
                 }
+                peer.report.received(media.len(), after);
                 let keyframe = peer.window.get(id).is_some_and(|(_, keyframe)| keyframe);
                 self.shared.keep(id, media.clone(), keyframe);
                 self.received_any = true;
@@ -493,7 +520,9 @@ impl Scheduler {
 
     /// Dropping the request channel ends the session, which then reports `Closed`.
     fn forget_peer(&mut self, key: u64) {
-        self.peers.remove(&key);
+        if let Some(peer) = self.peers.remove(&key).filter(|peer| peer.record.is_some()) {
+            self.note_change(&peer, false);
+        }
         self.shared.remove_peer(key);
         self.assigned.retain(|_, (owner, _)| *owner != key);
     }
@@ -513,6 +542,7 @@ impl Scheduler {
         counters
             .buffered_blocks
             .store(self.held.len() as u32, Relaxed);
+        self.publish(now);
         // A slow reader is not a stalled channel.
         if self.next.is_some_and(|next| self.held.contains_key(&next)) {
             self.progress_at = now;
@@ -667,6 +697,8 @@ impl Scheduler {
         let (down, up) = (totals.downloaded - downloaded, totals.uploaded - uploaded);
         store(down, &counters.download_rate, &counters.peak_download_rate);
         store(up, &counters.upload_rate, &counters.peak_upload_rate);
+        let accepted = self.peers.values_mut().filter(|peer| peer.record.is_some());
+        accepted.for_each(|peer| peer.report.measure(now));
     }
 
     fn connect(&mut self, now: Instant) {
@@ -758,6 +790,13 @@ impl Scheduler {
         from: Option<SocketAddrV4>,
     ) -> impl FnOnce(Link, Identity) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send {
         let (requests, receiver) = mpsc::channel(REQUESTS_PER_PEER);
+        let traffic = Arc::<Traffic>::default();
+        let source = if from.is_some() {
+            PeerSource::Incoming
+        } else {
+            self.candidates[key as usize].source
+        };
+        self.sessions_begun += 1;
         self.peers.insert(
             key,
             Peer {
@@ -768,6 +807,7 @@ impl Scheduler {
                 window: Window::default(),
                 denied: Vec::new(),
                 timeouts: 0,
+                report: view::Report::new(self.sessions_begun, source, traffic.clone()),
             },
         );
         let (channel, shared, events) = (
@@ -780,6 +820,7 @@ impl Scheduler {
                 key,
                 channel,
                 shared,
+                traffic,
                 me,
                 opening,
                 room: link.room,
@@ -839,6 +880,9 @@ impl Scheduler {
     fn set_next(&mut self, next: Option<u32>, now: Instant) {
         self.next = next;
         self.next_since = now;
+        if next.is_none() {
+            self.delivered = None;
+        }
         let keep = next.unwrap_or(u32::MAX);
         self.held.retain(|id, _| *id >= keep);
         self.held_bytes = self.held.values().map(Bytes::len).sum();
@@ -873,6 +917,7 @@ impl Scheduler {
         let media = self.held.remove(&next)?;
         self.held_bytes -= media.len();
         self.next = next.checked_add(1).filter(|id| *id < RESERVED_BLOCKS);
+        self.delivered = self.next;
         self.next_since = now;
         // An empty block is complete, but there is nothing to output.
         (!media.is_empty()).then_some(media)
@@ -1028,7 +1073,7 @@ mod tests {
             drop(scheduler.session(INBOUND, opening, Some(from)));
             return INBOUND;
         }
-        scheduler.add_candidates(vec![record]);
+        scheduler.add_candidates(vec![record], PeerSource::Discovery);
         drop(scheduler.session(0, Opening::Call(record), None));
         0
     }
@@ -1042,6 +1087,8 @@ mod tests {
                     let key = add(&mut scheduler, theirs, inbound);
                     scheduler.handle(key, Event::Accepted(record(theirs)));
                 }
+                let reconnects = &scheduler.shared.counters.reconnects;
+                assert_eq!(reconnects.load(Relaxed), 0);
                 let kept: Vec<_> = scheduler.peers.keys().copied().collect();
                 assert_eq!(kept, [if kept_inbound { INBOUND } else { 0 }]);
             }
@@ -1075,7 +1122,7 @@ mod tests {
             other.external.set_port(5000 + key as u16);
             others.push(other);
         }
-        scheduler.add_candidates(others.clone());
+        scheduler.add_candidates(others.clone(), PeerSource::Discovery);
         for (key, other) in (1..extra).zip(others.iter().copied()) {
             drop(scheduler.session(key, Opening::Call(other), None));
             scheduler.handle(key, Event::Accepted(other));
@@ -1110,5 +1157,62 @@ mod tests {
         let ours = add(&mut scheduler, [2; 8], false);
         let ended = scheduler.handle(ours, header(2));
         assert_eq!(ended, Some(StreamError::UnsupportedMedia));
+    }
+
+    #[tokio::test]
+    async fn one_peer_cannot_move_the_live_head() {
+        let mut scheduler = scheduler();
+        let windows = [(1000, 8), (1002, 8), (900_000, 8), (5, 0)];
+        for (key, (start, len)) in (0..).zip(windows) {
+            let mut other = record([key as u8; 8]);
+            other.external.set_port(5000 + key as u16);
+            scheduler.add_candidates(vec![other], PeerSource::Discovery);
+            drop(scheduler.session(key, Opening::Call(other), None));
+            scheduler.handle(key, Event::Accepted(other));
+            let blocks = vec![(true, false); len];
+            scheduler.handle(key, Event::Map(Window { start, blocks }));
+        }
+        scheduler.set_next(Some(1004), Instant::now());
+        scheduler.published_at = Instant::now() - Duration::from_secs(1);
+        scheduler.publish(Instant::now());
+        let view = crate::shared::lock(&scheduler.shared.counters.view);
+        let position = view.position.as_ref().unwrap();
+        assert_eq!(position.head, Some(1009));
+        assert_eq!(position.last, Some(1004 + u64::from(LOOKAHEAD) - 1));
+        let (first, last) = (position.live_first, position.live_last);
+        assert_eq!((first, last), (Some(1000), Some(900_007)));
+        let shares: Vec<_> = view.peers.iter().map(|row| row.has_percent).collect();
+        assert_eq!(shares, [Some(25.0), Some(37.5), Some(0.0), Some(0.0)]);
+        assert_eq!(view.peers[3].peer.window, None);
+    }
+
+    /// One copy of everything readers can see, which happens four times a second, with the
+    /// most peers there can be: `cargo test --release --locked -p tvbus publish_measurement
+    /// -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "benchmark"]
+    async fn publish_measurement() {
+        const ROUNDS: u32 = 20_000;
+        let mut scheduler = scheduler();
+        for key in 0..MAX_PEERS as u64 + 64 {
+            let mut other = record([key as u8; 8]);
+            other.external.set_port(5000 + key as u16);
+            scheduler.add_candidates(vec![other], PeerSource::Discovery);
+            drop(scheduler.session(key, Opening::Call(other), None));
+            scheduler.peers.get_mut(&key).unwrap().record = Some(other);
+            let blocks = vec![(true, false); 112];
+            let map = Event::Map(Window {
+                start: 1000,
+                blocks,
+            });
+            scheduler.handle(key, map);
+        }
+        scheduler.set_next(Some(1050), Instant::now());
+        let began = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            scheduler.published_at = Instant::now() - Duration::from_secs(1);
+            scheduler.publish(Instant::now());
+        }
+        println!("{:?} per copy", began.elapsed() / ROUNDS);
     }
 }

@@ -286,7 +286,7 @@ curl http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/
 | `seeder` | `true` when the peer is the broadcaster (`distance_from_source` is `0`). A live stream has no complete copies, so this is the closest meaning. |
 | `am_choking`, `am_interested` | Outpace's side: whether it still chokes the peer (it unchokes peers it serves back while seeding), and whether it asked for data (always `true` for a connected source). |
 | `peer_choking`, `peer_interested` | The peer's side: whether it chokes Outpace, and whether it asked Outpace for data. |
-| `window` | The range of pieces the peer advertises, kept current as the peer updates it: a full window update moves both ends, a live HAVE raises `max_piece`, and a trailing-edge frame raises `min_piece` as the peer drops old pieces. `max_piece` never moves back. |
+| `window` | `null` when the peer advertises no pieces, which only happens on [TVBus](TVBus#what-the-status-shows). Otherwise, the range of pieces the peer advertises, kept current as the peer updates it: a full window update moves both ends, a live HAVE raises `max_piece`, and a trailing-edge frame raises `min_piece` as the peer drops old pieces. `max_piece` never moves back. |
 | `has_percent` | Share of the piece range Outpace is requesting, from the next piece it outputs (`livepos.pos`) to its request head (`livepos.last`), that the peer advertises. Pieces Outpace already holds in that range still count. `null` until the stream has a position, and while the request head is behind the next piece to output. |
 | `download_rate`, `upload_rate` | Bytes per second over the last few seconds, sampled once a second. A peer that just connected shows `0` until its second sample. |
 | `downloaded`, `uploaded` | Piece-message payload bytes received from the peer, and written to it while seeding. |
@@ -294,7 +294,10 @@ curl http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/
 | `delivery_ms` | Exponentially weighted moving average of clean, unhedged piece request-to-completion time in milliseconds, or `null` before this peer has completed one. Available from v1.7.0. |
 | `unanswered_timeouts` | Consecutive request timeouts recorded against this peer without a new chunk; resets to `0` as soon as it delivers a fresh chunk. Available from v1.7.0. |
 
-The list covers the peers the stream downloads from. Peers that only download from Outpace
+(from v1.9.0) [TVBus](TVBus#what-the-status-shows) channels list their peers too. Some fields mean
+something slightly different there.
+
+For Ace streams, the list covers the peers the stream downloads from. Peers that only download from Outpace
 through the seeding listener are not listed; `peers_served` on `/status` counts reciprocal
 serving only, as before.
 
@@ -347,7 +350,8 @@ answers when it next publishes its statistics. When it doesn't answer within 250
 while the session is quiet or stalled, or its peer pool isn't running because it is still
 looking for peers or reconnecting, the request waits the full 250 ms and then returns the
 previous snapshot with a larger `age_ms`, or `"window": null` when there was none yet. A source
-that has no piece window at all returns `"window": null` at once.
+that has no piece window at all returns `"window": null` at once. From v1.9.0,
+[TVBus](TVBus#what-the-status-shows) channels have one, with one piece per block.
 
 ### Stream log
 
