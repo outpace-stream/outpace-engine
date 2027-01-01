@@ -74,7 +74,7 @@ as one piece. Some values mean something slightly different:
 | `am_choking` | `true` only when seeding is off, because Outpace then declines every request. |
 | `peer_interested` | `true` once the peer has asked Outpace for media on this connection. |
 | `window` | The oldest and newest block the peer offers, or `null` when it offers none. Blocks can be missing in between; `has_percent` counts only those it has. |
-| `livepos.head`, `lag` | The newest block that at least two peers offer, or the only peer's newest block. |
+| `livepos.head`, `lag` | The second-highest of the peers' newest blocks, so one peer alone cannot move it, or the only peer's newest block. It is an estimate: two peers need not both hold that block. |
 | `livepos.delivered` | Always `null` on `/status`. The piece window has it. |
 | `recovery.skipped_evicted_gaps` | Every jump over blocks that no peer could supply in time. |
 | `recovery.upstream_reconnects` | How often Outpace found a peer again after losing all of them. |

@@ -78,8 +78,9 @@ impl Scheduler {
         view.changes.record(PeerChange { joined, addr });
     }
 
-    /// The first and last block that accepted peers offer between them, and the newest one
-    /// that two of them have. With a single peer, its word has to do.
+    /// The first and last block that accepted peers offer between them, and the
+    /// second-highest of their newest ones, which no peer can move alone. With a single peer,
+    /// its word has to do.
     fn edges(&self) -> Option<((u32, u32), u32)> {
         let mut first = u32::MAX;
         let (mut last, mut confirmed) = (None, None);
