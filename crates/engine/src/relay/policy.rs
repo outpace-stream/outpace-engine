@@ -168,3 +168,99 @@ pub(super) fn stale_if_error(entry: &cache::Entry, ttl: u64, now: u64) -> u64 {
         None => limit,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(ttl: u64, expires_at: Option<u64>, stale_limit: u64) -> cache::Entry {
+        cache::Entry::timing(1_000, ttl, expires_at, stale_limit)
+    }
+
+    #[test]
+    fn fresh_ttl_ends_at_the_ttl_or_the_signed_expiry() {
+        // (ttl, expires_at, now, remaining)
+        for (ttl, expires_at, now, expected) in [
+            (60, None, 1_000, Some(60)),
+            (60, None, 1_059, Some(1)),
+            (60, None, 1_060, None),
+            (60, Some(1_030), 1_000, Some(30)),
+            (60, Some(1_030), 1_029, Some(1)),
+            (60, Some(1_030), 1_030, None),
+            (60, Some(2_000), 1_010, Some(50)),
+            (0, None, 1_000, None),
+        ] {
+            assert_eq!(
+                fresh_ttl(&entry(ttl, expires_at, 0), now),
+                expected,
+                "ttl={ttl} expires_at={expires_at:?} now={now}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_use_is_bounded_by_the_limit_and_the_signed_expiry() {
+        // (expires_at, stale_limit, now, allowed); the ttl runs out at 1_060.
+        for (expires_at, stale_limit, now, expected) in [
+            (None, 0, 1_060, true),
+            (None, 0, 1_061, false),
+            (None, 100, 1_160, true),
+            (None, 100, 1_161, false),
+            (None, u64::MAX, 1_060 + STALE_LIMIT, true),
+            (None, u64::MAX, 1_061 + STALE_LIMIT, false),
+            (Some(1_100), 100, 1_099, true),
+            (Some(1_100), 100, 1_100, false),
+        ] {
+            assert_eq!(
+                stale_allowed(&entry(60, expires_at, stale_limit), now),
+                expected,
+                "expires_at={expires_at:?} stale_limit={stale_limit} now={now}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_if_error_never_passes_the_signed_expiry() {
+        for (expires_at, stale_limit, expected) in [
+            (None, 100, 100),
+            (None, u64::MAX, STALE_LIMIT),
+            (Some(1_100), 100, 40),
+            (Some(1_030), 100, 0),
+        ] {
+            assert_eq!(
+                stale_if_error(&entry(60, expires_at, stale_limit), 60, 1_000),
+                expected,
+                "expires_at={expires_at:?} stale_limit={stale_limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_older_pointer_never_supersedes_an_unexpired_one() {
+        let pointer = |seq, source, expires_at| {
+            let mut entry = entry(60, Some(expires_at), 0);
+            entry.seq = Some(seq);
+            entry.source = source;
+            entry
+        };
+        // (new seq, new source, held seq, held source, held expiry, replaces) at 1_000.
+        for (new, by, held, from, expires_at, expected) in [
+            (2, DHT_SOURCE, 1, DHT_SOURCE, 2_000, true),
+            (1, DHT_SOURCE, 2, DHT_SOURCE, 2_000, false),
+            (1, DHT_SOURCE, 2, DHT_SOURCE, 1_000, true),
+            (1, DHT_SOURCE, 1, DHT_SOURCE, 2_000, true),
+            (1, DHT_SOURCE, 1, PUT_SOURCE, 2_000, false),
+            (1, PUT_SOURCE, 1, PUT_SOURCE, 2_000, true),
+        ] {
+            assert_eq!(
+                supersedes(
+                    &pointer(new, by, 2_000),
+                    &pointer(held, from, expires_at),
+                    1_000
+                ),
+                expected,
+                "new={new}/{by} held={held}/{from} expires_at={expires_at}"
+            );
+        }
+    }
+}

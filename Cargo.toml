@@ -17,3 +17,10 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# The live pool's per-piece path spans several modules here and the codecs below it. One
+# codegen unit keeps its inlining independent of how those files are split.
+[profile.release.package.acestream-swarm]
+codegen-units = 1
+[profile.release.package.acestream-wire]
+codegen-units = 1

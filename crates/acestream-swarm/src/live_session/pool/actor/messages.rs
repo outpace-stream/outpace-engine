@@ -198,7 +198,7 @@ impl PoolActor<'_> {
                         .await;
                 record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
             }
-            m @ PeerMessage::Piece { .. } => match self.on_piece(peer_id, addr, m).await {
+            ref m @ PeerMessage::Piece { .. } => match self.on_piece(peer_id, addr, m).await {
                 PieceOutcome::Skip => {
                     return PeerEventOutcome::Continue {
                         scan_requests: false,

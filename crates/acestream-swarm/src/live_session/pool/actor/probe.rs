@@ -507,7 +507,7 @@ impl PoolActor<'_> {
                     self.on_source_announce(job.addr, &payload)
                 }
                 message if recovery_piece.is_some() => {
-                    self.on_piece(job.peer_id, job.addr, message).await;
+                    self.on_piece(job.peer_id, job.addr, &message).await;
                 }
                 _ => unreachable!("only reciprocal and discovery messages are deferred"),
             }

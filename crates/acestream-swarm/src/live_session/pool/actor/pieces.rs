@@ -7,13 +7,13 @@ impl PoolActor<'_> {
         &mut self,
         peer_id: u64,
         addr: SocketAddrV4,
-        m: PeerMessage,
+        m: &PeerMessage,
     ) -> PieceOutcome {
         let mut made_activity = false;
         let made_output = false;
         let mut piece_completed = false;
 
-        if let Some(lc) = LiveChunk::borrow_from_message(&m) {
+        if let Some(lc) = LiveChunk::borrow_from_message(m) {
             let received_at = self.continuity.output_clock.now(Instant::now());
             self.continuity.skip_far_behind_live(received_at);
             let piece = lc.piece as u64;
@@ -41,51 +41,8 @@ impl PoolActor<'_> {
             ) {
                 Ok(outcome) => outcome,
                 Err(e) => {
-                    let signature_rejected = e == acestream_wire::WireError::SignatureRejected;
-                    if signature_rejected {
-                        self.continuity
-                            .recovery_event(RecoveryEvent::SignatureReject);
-                    }
-                    // A malformed block, or a completed piece whose live-source signature
-                    // didn't verify (#10): drop it rather than emit unauthenticated bytes.
-                    // The piece stays incomplete, so it's re-requested from the pool.
-                    crate::alog!(
-                        "[ace] {addr}: dropped piece {piece} block: {e:?}",
-                        addr = self.seed.peer_policy.log_endpoint(addr)
-                    );
-                    // A block refused before it wrote anything (a bad offset or length) leaves
-                    // the piece as it was. Its offsets are what tells a new chunk from a repeat,
-                    // so keep them: dropping them would make the same valid prefix new again
-                    // after every bad block. The outstanding request stays and times out as
-                    // usual. A piece whose assembly failed no longer holds a partial and is
-                    // released below.
-                    if !signature_rejected && self.continuity.reasm.has_partial(piece) {
-                        return PieceOutcome::Skip;
-                    }
-                    // Read the evidence before the piece's bookkeeping is released.
-                    let solo_owner = signature_rejected
-                        && !self.continuity.solo.is_empty()
-                        && self.continuity.solo.owned_by(piece, peer_id, addr);
-                    let single_source =
-                        signature_rejected && self.continuity.single_source(piece, addr);
-                    self.continuity.release_rejected_piece(piece);
-                    if signature_rejected {
-                        self.attribute_signature_failure(
-                            peer_id,
-                            addr,
-                            piece,
-                            solo_owner,
-                            single_source,
-                        )
-                        .await;
-                    }
-                    let newly_lost = advance_pool_requests(
-                        &mut self.peers,
-                        self.continuity,
-                        self.chunks_per_piece,
-                    )
-                    .await;
-                    record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
+                    // Boxed so that this rare path does not grow the future of every chunk.
+                    Box::pin(self.on_rejected_block(peer_id, addr, piece, e)).await;
                     return PieceOutcome::Skip;
                 }
             };
@@ -190,6 +147,51 @@ impl PoolActor<'_> {
             completed: piece_completed,
         }
     }
+
+    /// Handle a block that did not verify or could not be assembled.
+    async fn on_rejected_block(
+        &mut self,
+        peer_id: u64,
+        addr: SocketAddrV4,
+        piece: u64,
+        e: acestream_wire::WireError,
+    ) {
+        let signature_rejected = e == acestream_wire::WireError::SignatureRejected;
+        if signature_rejected {
+            self.continuity
+                .recovery_event(RecoveryEvent::SignatureReject);
+        }
+        // A malformed block, or a completed piece whose live-source signature
+        // didn't verify (#10): drop it rather than emit unauthenticated bytes.
+        // The piece stays incomplete, so it's re-requested from the pool.
+        crate::alog!(
+            "[ace] {addr}: dropped piece {piece} block: {e:?}",
+            addr = self.seed.peer_policy.log_endpoint(addr)
+        );
+        // A block refused before it wrote anything (a bad offset or length) leaves
+        // the piece as it was. Its offsets are what tells a new chunk from a repeat,
+        // so keep them: dropping them would make the same valid prefix new again
+        // after every bad block. The outstanding request stays and times out as
+        // usual. A piece whose assembly failed no longer holds a partial and is
+        // released below.
+        if !signature_rejected && self.continuity.reasm.has_partial(piece) {
+            return;
+        }
+        // Read the evidence before the piece's bookkeeping is released.
+        let solo_owner = signature_rejected
+            && !self.continuity.solo.is_empty()
+            && self.continuity.solo.owned_by(piece, peer_id, addr);
+        let single_source = signature_rejected && self.continuity.single_source(piece, addr);
+        self.continuity.release_rejected_piece(piece);
+        if signature_rejected {
+            self.attribute_signature_failure(peer_id, addr, piece, solo_owner, single_source)
+                .await;
+        }
+        let newly_lost =
+            advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece).await;
+        record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
+    }
+
     /// A completed piece failed its source signature (#561). The piece goes solo, so
     /// the next peer fetches all of it alone. Only a failed solo fetch proves its owner
     /// bad: that peer is disconnected and kept out of selection. A first failure, from
