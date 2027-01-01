@@ -207,6 +207,7 @@ The [user wiki](https://github.com/outpace-stream/outpace-engine/wiki) and the
 
 Technical reference:
 
+- [Architecture](docs/architecture.md)
 - **Interfaces:**
   - [native API](docs/native-api.md)
   - [Ace HTTP subset](docs/protocol/compat-matrix.md)
