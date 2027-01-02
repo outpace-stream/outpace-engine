@@ -315,7 +315,11 @@ impl PoolActor<'_> {
             // Whatever a hostile peer means by it, it loses only this connection.
             PeerMessage::Unknown {
                 id: live_id::CLOSE, ..
-            } => return self.on_peer_loss(peer_id, PeerLossReason::TurnedAway).await,
+            } => {
+                // Boxed: the loss path is rare and would enlarge the future of every message.
+                let loss = self.on_peer_loss(peer_id, PeerLossReason::TurnedAway);
+                return Box::pin(loss).await;
+            }
             // Explicit no-ops so they don't spam the "unhandled msg" log: status we don't act
             // on, and a bandwidth probe that we deliberately leave unanswered (note 79).
             PeerMessage::Unknown {
