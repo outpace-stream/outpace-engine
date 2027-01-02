@@ -3,7 +3,8 @@
 //! Callers retain connection eligibility, transport writes and accounting. In particular,
 //! reciprocal serving is outside the inbound coordinator budget and can serve before interest.
 use crate::store::PieceStore;
-use acestream_wire::live_codec::build_piece;
+use acestream_wire::live_codec::{build_piece, live_lost};
+use acestream_wire::live_id;
 use acestream_wire::message::PeerMessage;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -16,6 +17,7 @@ pub(crate) enum ServeProfile {
     Reciprocal,
 }
 
+/// An answer to one request: the data, or `LOST` with no media bytes for an evicted piece.
 pub(crate) struct PreparedReply {
     pub(crate) message: PeerMessage,
     /// Stored payload bytes, excluding the live wire header; used at caller success boundaries.
@@ -29,22 +31,37 @@ pub(crate) async fn prepare_reply(
 ) -> Option<PreparedReply> {
     let store = store?;
     match request {
-        PeerMessage::Unknown { id: 6, payload } if payload.len() >= 10 => {
+        PeerMessage::Unknown {
+            id: live_id::REQUEST,
+            payload,
+        } if payload.len() >= 10 => {
             let requested_stream = u32::from_be_bytes(payload[0..4].try_into().ok()?);
             let piece = u32::from_be_bytes(payload[4..8].try_into().ok()?);
             let chunk = u16::from_be_bytes(payload[8..10].try_into().ok()?);
             let reciprocal;
             let ordinary;
-            let (data, stored_header): (&[u8], [u8; 8]) = match profile {
+            let found: Option<(&[u8], [u8; 8])> = match profile {
                 ServeProfile::Reciprocal => {
                     reciprocal =
-                        PieceStore::shared_reciprocal_chunk(store, piece as u64, chunk).await?;
-                    (reciprocal.data(), reciprocal.header)
+                        PieceStore::shared_reciprocal_chunk(store, piece as u64, chunk).await;
+                    reciprocal
+                        .as_ref()
+                        .map(|found| (found.data(), found.header))
                 }
                 ServeProfile::Inbound { .. } => {
-                    ordinary = PieceStore::shared_serving_chunk(store, piece as u64, chunk).await?;
-                    (&ordinary.0, ordinary.1)
+                    ordinary = PieceStore::shared_serving_chunk(store, piece as u64, chunk).await;
+                    ordinary.as_ref().map(|(data, header)| (&data[..], *header))
                 }
+            };
+            let Some((data, stored_header)) = found else {
+                // `LOST` takes the whole piece off the peer's list until a HAVE, and we send none
+                // below the announced head. So say it only for a piece that is gone, and stay
+                // silent for one that may still arrive, or that we hold without this chunk.
+                let passed = store.lock().await.has_passed(piece as u64);
+                return passed.then(|| PreparedReply {
+                    message: live_lost(piece),
+                    media_bytes: 0,
+                });
             };
             let (stream, header) = match profile {
                 ServeProfile::Inbound { fallback_header } => (

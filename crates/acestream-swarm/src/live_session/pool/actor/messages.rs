@@ -1,7 +1,7 @@
 //! Dispatch peer events, referrals and changes to the runtime window.
 
 use super::*;
-use crate::live_session::support::read_trailing_edge;
+use crate::live_session::support::read_live_piece;
 
 impl PoolActor<'_> {
     pub(super) async fn on_peer_event(&mut self, event: PeerEvent) -> PeerEventOutcome {
@@ -123,10 +123,54 @@ impl PoolActor<'_> {
         ) {
             return false;
         }
+        self.schedule_requests().await;
+        true
+    }
+
+    /// Live HAVE: the peer's window reaches `piece`, and a `LOST` for that piece is over.
+    async fn on_have(&mut self, peer_id: u64, piece: u64) -> bool {
+        let regained = self.continuity.active_peers.note_have(peer_id, piece);
+        if let Some(min_piece) = regained {
+            self.set_min_piece(peer_id, min_piece);
+        }
+        let advanced = self.on_runtime_window(peer_id, 0, piece).await;
+        if regained.is_some() && !advanced {
+            self.schedule_requests().await;
+        }
+        advanced
+    }
+
+    /// Live `LOST` (#962): the peer does not have `piece`, because it evicted it or because we
+    /// asked for a piece it lacks. Only that piece stops being requested from this peer, and a
+    /// request it holds for the piece moves to another peer now, not at the request timeout.
+    /// Returns whether a request was released.
+    async fn on_lost(&mut self, peer_id: u64, addr: SocketAddrV4, piece: u64) -> bool {
+        let cursor = self.continuity.reasm.next_needed();
+        let peers = &mut self.continuity.active_peers;
+        if let Some(min_piece) = peers.note_lost(peer_id, piece, cursor) {
+            self.set_min_piece(peer_id, min_piece);
+        }
+        let released = self.continuity.release_lost_request(peer_id, addr, piece);
+        if released {
+            self.schedule_requests().await;
+            if self.continuity.free_untaken_piece(piece) {
+                self.schedule_requests().await;
+            }
+        }
+        released
+    }
+
+    fn set_min_piece(&mut self, peer_id: u64, min_piece: u64) {
+        if let Some(peer) = self.peers.get_mut(&peer_id) {
+            peer.min_piece = min_piece;
+            peer.stats.stats().set_min_piece(min_piece);
+        }
+    }
+
+    async fn schedule_requests(&mut self) {
         let newly_lost =
             advance_pool_requests(&mut self.peers, self.continuity, self.chunks_per_piece).await;
         record_pool_losses(self.candidates, &mut self.loss_count, newly_lost);
-        true
     }
 
     pub(super) async fn on_message(
@@ -139,7 +183,9 @@ impl PoolActor<'_> {
         let mut made_output = false;
         let mut scan_requests = true;
         let bounds = match &msg {
-            PeerMessage::Unknown { id: 10, .. } => None,
+            PeerMessage::Unknown {
+                id: live_id::LOST, ..
+            } => None,
             PeerMessage::Extended { payload, .. } | PeerMessage::Unknown { payload, .. } => {
                 observe_live_window(self.continuity, peer_id, payload)
             }
@@ -191,6 +237,13 @@ impl PoolActor<'_> {
             }
             PeerMessage::Have(p) => {
                 let old_head = self.continuity.request_head();
+                if let Some(min) = self
+                    .continuity
+                    .active_peers
+                    .note_have(peer_id, u64::from(p))
+                {
+                    self.set_min_piece(peer_id, min);
+                }
                 update_runtime_window(&mut self.peers, self.continuity, peer_id, 0, u64::from(p));
                 made_activity |= self.continuity.request_head() > old_head;
                 let newly_lost =
@@ -215,35 +268,44 @@ impl PoolActor<'_> {
                 }
             },
             PeerMessage::Interested => self.on_interested(peer_id).await,
-            PeerMessage::Unknown { id: 6, payload } if self.seed.enabled => {
+            PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                payload,
+            } if self.seed.enabled => {
                 self.queue_reciprocal(peer_id, &payload);
             }
-            PeerMessage::Unknown { id: 4, ref payload } if payload.len() == 8 => {
-                let piece = u64::from(u32::from_be_bytes([
-                    payload[4], payload[5], payload[6], payload[7],
-                ]));
-                made_activity = self.on_runtime_window(peer_id, 0, piece).await;
-            }
             PeerMessage::Unknown {
-                id: 10,
+                id: live_id::HAVE,
                 ref payload,
-            } => {
-                if let Some(min_piece) = read_trailing_edge(payload) {
-                    made_activity = self.on_runtime_window(peer_id, min_piece, min_piece).await;
+            } if payload.len() == 8 => {
+                if let Some(piece) = read_live_piece(payload) {
+                    made_activity = self.on_have(peer_id, piece).await;
                 }
             }
             PeerMessage::Unknown {
-                id: 12,
+                id: live_id::LOST,
+                ref payload,
+            } => {
+                // Says what the peer cannot send: never progress, and without a released
+                // request there is nothing new to schedule.
+                scan_requests = match read_live_piece(payload) {
+                    Some(piece) => self.on_lost(peer_id, addr, piece).await,
+                    None => false,
+                };
+            }
+            PeerMessage::Unknown {
+                id: live_id::PEERS,
                 ref payload,
             } => self.on_peer_exchange(addr, payload),
             PeerMessage::Unknown {
-                id: 36,
+                id: live_id::BROADCAST,
                 ref payload,
             } => self.on_source_announce(addr, payload),
             // Peer telemetry we don't act on: id=11 bencode stats, id=13 keepalive, id=34
             // counter. Explicit no-ops so they don't spam the "unhandled msg" log.
             PeerMessage::Unknown {
-                id: 11 | 13 | 34, ..
+                id: live_id::MYINFO | live_id::CLOSE | live_id::PING,
+                ..
             } => {}
             PeerMessage::Extended { ref payload, .. }
             | PeerMessage::Unknown { ref payload, .. } => {

@@ -96,6 +96,25 @@ cargo run -p swarmtest -- run --scenario mixed --warmup-secs 60 --window-secs 75
 cargo run -p swarmtest -- run --engine-dir /path/to/extracted/engine
 ```
 
+### Scripted peer (`probe`)
+
+`swarmtest probe` connects to one running node as a live peer, sends the steps it is given, and
+prints every message with its time. It is for finding out what a node does with a message, for
+instance how the official engine answers a request for a piece it evicted
+([note 79](../protocol/notes/79-live-lost-and-control-messages.md)). It starts no containers.
+
+```bash
+# Stay 30 s; ask for the oldest piece at 2 s and for one ahead of the head at 3 s.
+cargo run -p swarmtest -- probe 10.0.0.11:7764 --transport test.acelive --seconds 30 \
+  --do 1:interested --do 2:request:min --do 3:request:max+5
+```
+
+With `--claim` the probe offers pieces itself, and with `--answer-requests 10` it refuses each
+request with `LOST`. `--then-have-ms` offers a refused piece again after a delay.
+
+`cargo run -p swarmtest -- probe --help` lists the actions and the window options. Its output names
+the swarm's peers, so do not commit it.
+
 ### Exit codes
 
 - `0` — every scenario passed.

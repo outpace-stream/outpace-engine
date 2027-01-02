@@ -12,7 +12,8 @@ use acestream_wire::extended::{ExtendedHandshake, LivePosition, OutgoingExtended
 use acestream_wire::identity::Identity;
 #[cfg(test)]
 use acestream_wire::live_codec::live_have;
-use acestream_wire::live_codec::{live_bitfield, live_have_frame, live_trailing_edge_frame};
+use acestream_wire::live_codec::{live_bitfield, live_have_frame, live_lost_frame};
+use acestream_wire::live_id;
 use acestream_wire::message::PeerMessage;
 use protocol::{prepare_reply, ServeProfile};
 use std::collections::HashMap as StdHashMap;
@@ -55,11 +56,11 @@ impl SeederSession {
     /// message) will proceed at all — then advertise held pieces with Acestream's live
     /// bitfield, then answer each available Acestream chunk-request (id=6
     /// `[stream u32][piece u32][chunk u16]`) with a `Piece` built from the store. Requests for
-    /// unavailable chunks are left unanswered, matching the legacy engine's retry behavior.
-    /// Unchoking is
+    /// a piece that the store lacks are answered with `LOST` (id=10), and so is each advertised
+    /// piece when the store evicts it, as the engine does (note 79). Unchoking is
     /// gated by `coordinator` when `Some` — the peer is unchoked/choked as the coordinator's
     /// `max_unchoked` policy flips its watch, so a choked peer's chunk-requests are dropped
-    /// (`Unknown { id: 6, .. }` requires `unchoked`). When `coordinator` is `None`, falls back to
+    /// (`Unknown { id: live_id::REQUEST, .. }` requires `unchoked`). When `coordinator` is `None`, falls back to
     /// legacy behavior: unchoke inline on the peer's first `Interested` and never choke again.
     /// `piece_header` is the fallback 8-byte per-piece timestamp header used only when the store
     /// has no header for that piece (note 33). Returns on close.
@@ -106,15 +107,15 @@ impl SeederSession {
         // Advertise our identity + current live window using the profile observed from an
         // official local source node (note 32). SeederSession backs the standalone inbound
         // listener (S2) today; S1's reciprocal path retains its own connection loop.
-        let complete_window = if let Some(store) = &store {
-            let pieces = store.lock().await.have_pieces();
-            piece_window(&pieces)
+        let complete = if let Some(store) = &store {
+            store.lock().await.have_pieces()
         } else {
-            None
+            Vec::new()
         };
+        let mut advertised = Advertised::new(&complete);
         // A resumed broadcaster can tell peers where to start while its store is empty.
         // Availability still comes from the bitfield and subsequent HAVEs.
-        let window = complete_window.or(broadcast_start.map(|start| (start, start)));
+        let window = piece_window(&complete).or(broadcast_start.map(|start| (start, start)));
         let (min, max) = window.unwrap_or((0, 0));
         if debug {
             crate::alog!(
@@ -166,12 +167,6 @@ impl SeederSession {
         // out on the id the peer advertised for `ut_metadata`. A later handshake that omits the
         // mapping keeps the current one; an explicit 0 disables it.
         let mut peer_ut_metadata_id: Option<u8> = None;
-        let mut advertised_window = AdvertisedWindow {
-            min: window.map(|(min, _)| min),
-            // The bitfield seeds the highest complete piece we advertised. A handshake
-            // with only a starting cursor must leave room for that piece's first HAVE.
-            max: None,
-        };
         // Poll the shared store for pieces that complete after connect: the serve loop is otherwise
         // purely reactive to inbound frames, so without this a growing broadcast/reseed store would
         // never be advertised past the connect-time window.
@@ -222,7 +217,7 @@ impl SeederSession {
                     session,
                     &store,
                     advertised_bitfields,
-                    &mut advertised_window,
+                    &mut advertised,
                     debug,
                 )
                 .await?;
@@ -260,12 +255,10 @@ impl SeederSession {
                             // Seed the live edge from the very snapshot the bitfield advertises,
                             // so a piece that completes between here and the first poll still
                             // gets a HAVE.
-                            if let Some((min, max)) =
-                                advertise_live_bitfields(session, store, debug).await?
-                            {
-                                advertised_window.max = Some(max);
-                                advertised_window.advance_min(session, min, debug).await?;
-                            }
+                            let pieces = advertise_live_bitfields(session, store, debug).await?;
+                            // Evicted since the handshake, whose window still offers it.
+                            advertised.evict(session, &pieces, debug).await?;
+                            advertised = Advertised::new(&pieces);
                         }
                         advertised_bitfields = true;
                     }
@@ -320,7 +313,11 @@ impl SeederSession {
                         c.set_interested(id, false);
                     }
                 }
-                request @ (PeerMessage::Unknown { id: 6, .. } | PeerMessage::Request { .. })
+                request @ (PeerMessage::Unknown {
+                    id: live_id::REQUEST,
+                    ..
+                }
+                | PeerMessage::Request { .. })
                     if unchoked =>
                 {
                     if let Some(reply) = prepare_reply(
@@ -344,7 +341,15 @@ impl SeederSession {
                         if let Some(uploaded) = &uploaded {
                             uploaded.fetch_add(reply.media_bytes as u64, Ordering::Relaxed);
                         }
-                        if debug && matches!(request, PeerMessage::Unknown { id: 6, .. }) {
+                        if debug
+                            && matches!(
+                                request,
+                                PeerMessage::Unknown {
+                                    id: live_id::REQUEST,
+                                    ..
+                                }
+                            )
+                        {
                             if let PeerMessage::Piece {
                                 index: stream,
                                 begin: piece,
@@ -367,12 +372,12 @@ impl SeederSession {
 }
 
 /// Advertise every complete piece held right now with Acestream's live bitfield (id=5).
-/// Returns the bounds of that snapshot so subsequent updates can pick up where it left off.
+/// Returns that snapshot so subsequent updates can pick up where it left off.
 async fn advertise_live_bitfields<S: AsyncRead + AsyncWrite + Unpin>(
     session: &mut PeerSession<S>,
     store: &Arc<Mutex<PieceStore>>,
     debug: bool,
-) -> Result<Option<(u64, u64)>> {
+) -> Result<Vec<u64>> {
     let pieces = store.lock().await.have_pieces();
     if debug && !pieces.is_empty() {
         crate::alog!(
@@ -380,76 +385,94 @@ async fn advertise_live_bitfields<S: AsyncRead + AsyncWrite + Unpin>(
             pieces.len()
         );
     }
-    let window = piece_window(&pieces);
-    let mut ranges = pieces.into_iter().peekable();
-    while let Some(first) = ranges.next() {
-        let mut last = first;
-        while matches!(ranges.peek(), Some(next) if *next == last + 1) {
-            last = ranges.next().expect("peeked");
-        }
+    for (first, last) in Advertised::new(&pieces).runs {
         let count = (last - first + 1).min(u32::MAX as u64) as u32;
         session.send(&live_bitfield(first as u32, count)).await?;
     }
-    Ok(window)
+    Ok(pieces)
 }
 
-struct AdvertisedWindow {
-    min: Option<u64>,
+/// What this connection told its peer we hold, as sorted inclusive runs. A live store is one
+/// run, or a few when pieces are missing.
+#[derive(Default)]
+struct Advertised {
+    runs: Vec<(u64, u64)>,
+    /// The highest piece ever advertised here. It stays when that piece is evicted, and a
+    /// handshake with only a starting cursor leaves it unset for that piece's first HAVE.
     max: Option<u64>,
 }
 
-impl AdvertisedWindow {
-    async fn advance_min<S: AsyncRead + AsyncWrite + Unpin>(
+impl Advertised {
+    /// `pieces` sorted, as [`PieceStore::have_pieces`] returns them.
+    fn new(pieces: &[u64]) -> Self {
+        let mut advertised = Self::default();
+        for &piece in pieces {
+            advertised.push(piece);
+        }
+        advertised
+    }
+
+    /// Add a piece above every one advertised so far.
+    fn push(&mut self, piece: u64) {
+        match self.runs.last_mut() {
+            Some((_, last)) if *last + 1 == piece => *last = piece,
+            _ => self.runs.push((piece, piece)),
+        }
+        self.max = Some(piece);
+    }
+
+    /// Say `LOST` for each advertised piece below the oldest of `held`, lowest first: the
+    /// store evicts its lowest piece first. A connection never says it twice for a piece.
+    async fn evict<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         session: &mut PeerSession<S>,
-        min: u64,
+        held: &[u64],
         debug: bool,
     ) -> Result<()> {
-        if let Some(previous) = self.min {
-            if min <= previous {
-                return Ok(());
+        while let Some((first, last)) = self.runs.first_mut() {
+            if held.first().is_some_and(|&oldest| *first >= oldest) {
+                break;
             }
-            if let Some(frame) = live_trailing_edge_frame(min) {
-                session.send_frame(&frame).await?;
-                if debug {
-                    crate::alog!("[seed-session] -> live trailing edge min={min}");
-                }
+            let piece = *first;
+            if first == last {
+                self.runs.remove(0);
+            } else {
+                *first += 1;
+            }
+            session.send_frame(&live_lost_frame(piece as u32)).await?;
+            if debug {
+                crate::alog!("[seed-session] -> live LOST piece={piece}");
             }
         }
-        self.min = Some(min);
         Ok(())
     }
 }
 
-/// Send id=4 live HAVEs for newly completed pieces beyond the advertised head and id=10 when
-/// the oldest complete piece moves forward. Both edges come from the same store snapshot.
+/// Send id=4 live HAVEs for newly completed pieces beyond the advertised head, and id=10
+/// (`LOST`) for each advertised piece the store evicted. Both come from one store snapshot.
 async fn advance_live_edge<S: AsyncRead + AsyncWrite + Unpin>(
     session: &mut PeerSession<S>,
     store: &Option<Arc<Mutex<PieceStore>>>,
-    advertised: bool,
-    advertised_window: &mut AdvertisedWindow,
+    bootstrapped: bool,
+    advertised: &mut Advertised,
     debug: bool,
 ) -> Result<()> {
     let Some(store) = store else { return Ok(()) };
-    if !advertised {
+    if !bootstrapped {
         return Ok(());
     }
     let pieces = store.lock().await.have_pieces();
-    let min = pieces.first().copied();
-    for piece in pieces {
-        if advertised_window.max.is_none_or(|max| piece > max) {
+    for &piece in &pieces {
+        if advertised.max.is_none_or(|max| piece > max) {
             let frame = live_have_frame(piece as u32);
             session.send_frame(&frame).await?;
-            advertised_window.max = Some(piece);
+            advertised.push(piece);
             if debug {
                 crate::alog!("[seed-session] -> live HAVE piece={piece}");
             }
         }
     }
-    if let Some(min) = min {
-        advertised_window.advance_min(session, min, debug).await?;
-    }
-    Ok(())
+    advertised.evict(session, &pieces, debug).await
 }
 
 fn piece_window(pieces: &[u64]) -> Option<(u64, u64)> {
@@ -499,7 +522,10 @@ fn seed_message_summary(msg: &PeerMessage) -> String {
                 hex_preview(payload)
             )
         }
-        PeerMessage::Unknown { id: 6, payload } if payload.len() >= 10 => {
+        PeerMessage::Unknown {
+            id: live_id::REQUEST,
+            payload,
+        } if payload.len() >= 10 => {
             let stream = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
             let piece = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
             let chunk = u16::from_be_bytes([payload[8], payload[9]]);
@@ -879,7 +905,13 @@ mod tests {
                     .unwrap();
                 let have = loop {
                     let msg = peer.read_message().await.unwrap();
-                    if matches!(msg, PeerMessage::Unknown { id: 4, .. }) {
+                    if matches!(
+                        msg,
+                        PeerMessage::Unknown {
+                            id: live_id::HAVE,
+                            ..
+                        }
+                    ) {
                         break msg;
                     }
                 };
@@ -897,13 +929,13 @@ mod tests {
                 },
                 ServeProfile::Reciprocal,
             ] {
-                assert!(prepare_reply(
+                let absent = prepare_reply(
                     &acestream_wire::live_codec::chunk_request(7, 0),
                     Some(&store),
-                    profile
+                    profile,
                 )
-                .await
-                .is_none());
+                .await;
+                assert!(absent.is_none(), "7 is still to come");
                 let reply = prepare_reply(
                     &acestream_wire::live_codec::chunk_request(8, 1),
                     Some(&store),
@@ -993,7 +1025,13 @@ mod tests {
                     .unwrap();
                 let have = loop {
                     let msg = peer.read_message().await.unwrap();
-                    if matches!(msg, PeerMessage::Unknown { id: 4, .. }) {
+                    if matches!(
+                        msg,
+                        PeerMessage::Unknown {
+                            id: live_id::HAVE,
+                            ..
+                        }
+                    ) {
                         break msg;
                     }
                 };
@@ -1011,13 +1049,13 @@ mod tests {
                 },
                 ServeProfile::Reciprocal,
             ] {
-                assert!(prepare_reply(
+                let absent = prepare_reply(
                     &acestream_wire::live_codec::chunk_request(7, 0),
                     Some(&store),
-                    profile
+                    profile,
                 )
-                .await
-                .is_none());
+                .await;
+                assert!(absent.is_none(), "7 is still to come");
                 let reply = prepare_reply(
                     &acestream_wire::live_codec::chunk_request(8, 1),
                     Some(&store),
@@ -1363,7 +1401,10 @@ mod tests {
     #[test]
     fn debug_summary_keeps_full_short_unknown_payload() {
         let payload = (0u8..20).collect::<Vec<_>>();
-        let summary = seed_message_summary(&PeerMessage::Unknown { id: 11, payload });
+        let summary = seed_message_summary(&PeerMessage::Unknown {
+            id: live_id::MYINFO,
+            payload,
+        });
 
         assert!(
             summary.contains("head=000102030405060708090a0b0c0d0e0f10111213"),
@@ -1870,7 +1911,10 @@ mod tests {
         async fn next_live_have(peer: &mut PeerSession<tokio::io::DuplexStream>) -> u32 {
             loop {
                 match tokio::time::timeout(Duration::from_secs(2), peer.read_message()).await {
-                    Ok(Ok(PeerMessage::Unknown { id: 4, payload })) => {
+                    Ok(Ok(PeerMessage::Unknown {
+                        id: live_id::HAVE,
+                        payload,
+                    })) => {
                         assert_eq!(payload.len(), 8, "id=4 live-HAVE is 8 bytes");
                         assert_eq!(
                             &payload[0..4],

@@ -17,6 +17,8 @@ mod ineligible_tests;
 mod live_have_tests;
 #[cfg(test)]
 mod live_head_tests;
+#[cfg(test)]
+mod lost_tests;
 mod messages;
 #[cfg(test)]
 mod output_bench;

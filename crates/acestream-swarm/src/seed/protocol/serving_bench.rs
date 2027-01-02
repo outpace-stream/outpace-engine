@@ -21,7 +21,7 @@ async fn fixture() -> Arc<Mutex<PieceStore>> {
 #[ignore = "bounded synthetic serving benchmark; run explicitly in release mode"]
 async fn shared_serving_measurement() {
     let request = PeerMessage::Unknown {
-        id: 6,
+        id: live_id::REQUEST,
         payload: [
             3_u32.to_be_bytes().as_slice(),
             7_u32.to_be_bytes().as_slice(),

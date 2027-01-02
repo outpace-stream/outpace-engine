@@ -23,6 +23,7 @@ pub mod config;
 pub mod engine;
 pub mod httpd;
 pub mod peers;
+pub mod probe;
 pub mod report;
 pub mod scenario;
 pub mod tracker;

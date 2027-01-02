@@ -1,5 +1,7 @@
 use super::protocol::{prepare_reply, ServeProfile};
 use crate::store::PieceStore;
+use acestream_wire::live_codec::live_lost;
+use acestream_wire::live_id;
 use acestream_wire::message::PeerMessage;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -18,7 +20,10 @@ fn id6(stream: u32, piece: u32, chunk: u16) -> PeerMessage {
     let mut payload = Vec::from(stream.to_be_bytes());
     payload.extend_from_slice(&piece.to_be_bytes());
     payload.extend_from_slice(&chunk.to_be_bytes());
-    PeerMessage::Unknown { id: 6, payload }
+    PeerMessage::Unknown {
+        id: live_id::REQUEST,
+        payload,
+    }
 }
 
 #[tokio::test]
@@ -129,17 +134,27 @@ async fn zero_stored_header_uses_inbound_fallback_and_reciprocal_zero() {
 }
 
 #[tokio::test]
-async fn short_unavailable_and_storeless_id6_requests_are_silent_but_trailing_bytes_are_accepted() {
+async fn only_evicted_pieces_are_lost_and_other_unanswerable_id6_requests_stay_silent() {
     let short = PeerMessage::Unknown {
-        id: 6,
+        id: live_id::REQUEST,
         payload: vec![0; 9],
     };
     let mut trailing_payload = id6(0x1234, 7, 0);
-    let PeerMessage::Unknown { id: 6, payload } = &mut trailing_payload else {
+    let PeerMessage::Unknown {
+        id: live_id::REQUEST,
+        payload,
+    } = &mut trailing_payload
+    else {
         unreachable!()
     };
     payload.push(0xaa);
-    let store = store_with_chunk([1; 8]).await;
+    let store = Arc::new(Mutex::new(PieceStore::new(32, 16, 64)));
+    for piece in [3, 5, 7] {
+        for chunk in 0..2 {
+            let data = b"0123456789abcdef";
+            store.lock().await.put_chunk(piece, chunk, data);
+        }
+    }
     for profile in [
         ServeProfile::Inbound {
             fallback_header: [0; 8],
@@ -147,9 +162,22 @@ async fn short_unavailable_and_storeless_id6_requests_are_silent_but_trailing_by
         ServeProfile::Reciprocal,
     ] {
         assert!(prepare_reply(&short, Some(&store), profile).await.is_none());
-        assert!(prepare_reply(&id6(0, 9, 0), Some(&store), profile)
-            .await
-            .is_none());
+        // 3 was evicted, and 2 is older still.
+        for piece in [2, 3] {
+            let reply = prepare_reply(&id6(0, piece, 0), Some(&store), profile)
+                .await
+                .unwrap();
+            assert_eq!(reply.message, live_lost(piece));
+            assert_eq!(reply.media_bytes, 0);
+        }
+        // A gap, a piece that is still arriving, and one ahead of the head may all come yet.
+        store.lock().await.put_chunk(8, 0, b"");
+        for request in [id6(0, 6, 0), id6(0, 8, 1), id6(0, 9, 0)] {
+            assert!(prepare_reply(&request, Some(&store), profile)
+                .await
+                .is_none());
+        }
+        // A chunk index past the end of a complete piece does not disown the piece.
         assert!(prepare_reply(&id6(0, 7, 2), Some(&store), profile)
             .await
             .is_none());

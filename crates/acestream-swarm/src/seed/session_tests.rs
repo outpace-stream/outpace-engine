@@ -1,8 +1,9 @@
 use super::test_support::ServeDuplex;
 use super::*;
+use acestream_wire::live_codec::{chunk_request, live_lost};
 
 #[tokio::test(start_paused = true)]
-async fn serve_reports_trailing_edge_eviction_before_the_next_piece_completes() {
+async fn serve_reports_an_evicted_piece_before_the_next_piece_completes() {
     let store = Arc::new(Mutex::new(PieceStore::new(8, 4, 16)));
     for piece in 128..=129 {
         let mut store = store.lock().await;
@@ -30,9 +31,10 @@ async fn serve_reports_trailing_edge_eviction_before_the_next_piece_completes() 
     assert_eq!(
         peer.read_message().await.unwrap(),
         PeerMessage::Unknown {
-            id: 10,
-            payload: vec![0, 0, 0, 0, 0, 0, 0, 130],
-        }
+            id: live_id::LOST,
+            payload: vec![0, 0, 0, 0, 0, 0, 0, 128],
+        },
+        "the evicted piece itself: 129 is still served"
     );
 
     // Finishing it produces the usual HAVE, with no repeat of the eviction.
@@ -44,6 +46,110 @@ async fn serve_reports_trailing_edge_eviction_before_the_next_piece_completes() 
             .is_err()
     );
     task.abort();
+}
+
+/// Requests sent at once after an unchoke, against a store that lost pieces in between.
+#[tokio::test(start_paused = true)]
+async fn serve_names_every_evicted_piece_once_and_every_request_for_one() {
+    let store = Arc::new(Mutex::new(PieceStore::new(8, 4, 32)));
+    for piece in [128, 129, 131] {
+        put_piece(&store, piece).await;
+    }
+    let (client, serve) = ServeDuplex::live(store.clone()).open();
+    let task = tokio::spawn(serve);
+    let mut peer = PeerSession::new(client).with_timeout(std::time::Duration::from_secs(2));
+    peer.read_message().await.unwrap(); // signed handshake, which offers 128..=131
+
+    // Gone between the handshake and the bitfield.
+    put_piece(&store, 132).await;
+    put_piece(&store, 133).await;
+    peer.send(&PeerMessage::Extended {
+        ext_id: 0,
+        payload: b"de".to_vec(),
+    })
+    .await
+    .unwrap();
+    for expected in [live_bitfield(129, 1), live_bitfield(131, 3), live_lost(128)] {
+        assert_eq!(peer.read_message().await.unwrap(), expected);
+    }
+
+    // Two polls' worth of eviction at once. 130 was never offered, so it is not named.
+    for piece in [134, 135] {
+        put_piece(&store, piece).await;
+    }
+    for expected in [
+        live_have(134),
+        live_have(135),
+        live_lost(129),
+        live_lost(131),
+    ] {
+        assert_eq!(peer.read_message().await.unwrap(), expected);
+    }
+
+    // Choked: no answer at all. Unchoked: one answer per evicted piece, and none for a piece
+    // that may still come.
+    peer.send(&chunk_request(131, 0)).await.unwrap();
+    peer.send(&PeerMessage::Interested).await.unwrap();
+    assert_eq!(peer.read_message().await.unwrap(), PeerMessage::Unchoke);
+    for piece in [131, 130, 9_000, 133] {
+        peer.send(&chunk_request(piece, 1)).await.unwrap();
+    }
+    for piece in [131, 130] {
+        assert_eq!(peer.read_message().await.unwrap(), live_lost(piece));
+    }
+    assert!(matches!(
+        peer.read_message().await.unwrap(),
+        PeerMessage::Piece { begin: 133, .. }
+    ));
+    task.abort();
+}
+
+/// 8 is still arriving when 9 completes and is announced. No HAVE will name 8, so a `LOST` for
+/// it would hide it from this peer for good.
+#[tokio::test(start_paused = true)]
+async fn a_piece_that_completes_below_the_announced_head_can_still_be_requested() {
+    let store = Arc::new(Mutex::new(PieceStore::new(8, 4, 1024)));
+    put_piece(&store, 7).await;
+    let (client, serve) = ServeDuplex::live(store.clone()).open();
+    let task = tokio::spawn(serve);
+    let mut peer = PeerSession::new(client).with_timeout(std::time::Duration::from_secs(2));
+    peer.read_message().await.unwrap(); // signed handshake
+    peer.send(&PeerMessage::Extended {
+        ext_id: 0,
+        payload: b"de".to_vec(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(peer.read_message().await.unwrap(), live_bitfield(7, 1));
+    peer.send(&PeerMessage::Interested).await.unwrap();
+    assert_eq!(peer.read_message().await.unwrap(), PeerMessage::Unchoke);
+
+    store.lock().await.put_chunk(8, 0, b"data");
+    put_piece(&store, 9).await;
+    assert_eq!(peer.read_message().await.unwrap(), live_have(9));
+    for piece in [8, 9] {
+        peer.send(&chunk_request(piece, 1)).await.unwrap();
+    }
+    assert!(
+        matches!(
+            peer.read_message().await.unwrap(),
+            PeerMessage::Piece { begin: 9, .. }
+        ),
+        "no answer for 8 yet"
+    );
+    store.lock().await.put_chunk(8, 1, b"data");
+    peer.send(&chunk_request(8, 1)).await.unwrap();
+    assert!(matches!(
+        peer.read_message().await.unwrap(),
+        PeerMessage::Piece { begin: 8, .. }
+    ));
+    task.abort();
+}
+
+async fn put_piece(store: &Arc<Mutex<PieceStore>>, piece: u64) {
+    let mut store = store.lock().await;
+    store.put_chunk(piece, 0, b"data");
+    store.put_chunk(piece, 1, b"data");
 }
 
 #[tokio::test]
@@ -114,7 +220,7 @@ async fn choked_peer_id6_and_bt_request_are_unanswered() {
     id6.extend_from_slice(&7u32.to_be_bytes());
     id6.extend_from_slice(&0u16.to_be_bytes());
     peer.send(&PeerMessage::Unknown {
-        id: 6,
+        id: live_id::REQUEST,
         payload: id6,
     })
     .await
@@ -182,7 +288,7 @@ async fn coordinated_serve_tracks_the_peer_its_client_and_sent_bytes() {
     id6.extend_from_slice(&7u32.to_be_bytes());
     id6.extend_from_slice(&0u16.to_be_bytes());
     peer.send(&PeerMessage::Unknown {
-        id: 6,
+        id: live_id::REQUEST,
         payload: id6,
     })
     .await

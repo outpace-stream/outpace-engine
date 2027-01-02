@@ -2,6 +2,7 @@
 use super::*;
 use acestream_swarm::discover::discover_peers_from_sources_incremental;
 use acestream_swarm::discover::MAX_DISCOVERY_PEERS;
+use acestream_wire::live_id;
 use std::sync::atomic::AtomicBool;
 
 mod sparse_recovery;
@@ -356,7 +357,7 @@ async fn startup_progress_recovery(
                     }
                 }
                 message = session.read_message() => match message {
-                    Ok(PeerMessage::Unknown { id: 6, payload }) => {
+                    Ok(PeerMessage::Unknown { id: live_id::REQUEST, payload }) => {
                         if requests.fetch_add(1, Ordering::Relaxed) == 0 {
                             *first_request_at_server.lock().unwrap() = Some(Instant::now());
                         }
@@ -472,7 +473,7 @@ async fn startup_progress_recovery(
                         message = session.read_message() => match message {
                             Ok(PeerMessage::Extended { ext_id: 0, .. }) => saw_signed_extension = true,
                             Ok(PeerMessage::Interested) => saw_interested = true,
-                            Ok(PeerMessage::Unknown { id: 6, .. }) => {
+                            Ok(PeerMessage::Unknown { id: live_id::REQUEST, .. }) => {
                                 b_first_requests_server.fetch_add(1, Ordering::Relaxed);
                             }
                             Ok(_) => {}
@@ -491,7 +492,7 @@ async fn startup_progress_recovery(
             }
 
             while let Ok(message) = session.read_message().await {
-                if let PeerMessage::Unknown { id: 6, payload } = message {
+                if let PeerMessage::Unknown { id: live_id::REQUEST, payload } = message {
                     let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                     let wire_piece = &b_pieces[piece as usize % b_pieces.len()];
                     if session
@@ -1090,7 +1091,7 @@ async fn startup_progress_full_four_peer_pool(cancel_after_publish: bool) -> Ful
                     message = session.read_message() => match message {
                         Ok(PeerMessage::Extended { ext_id: 0, .. }) => saw_signed_extension = true,
                         Ok(PeerMessage::Interested) => saw_interested = true,
-                        Ok(PeerMessage::Unknown { id: 6, payload }) => {
+                        Ok(PeerMessage::Unknown { id: live_id::REQUEST, payload }) => {
                             if requests_server.fetch_add(1, Ordering::Relaxed) == 0 {
                                 request_notify_server.notify_one();
                             }
@@ -1150,7 +1151,11 @@ async fn startup_progress_full_four_peer_pool(cancel_after_publish: bool) -> Ful
             return;
         }
         while let Ok(message) = session.read_message().await {
-            if let PeerMessage::Unknown { id: 6, payload } = message {
+            if let PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                payload,
+            } = message
+            {
                 let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                 let wire_piece = &b_pieces[piece as usize % b_pieces.len()];
                 if session
@@ -1416,7 +1421,11 @@ async fn late_candidate_media_control(late: bool, silent_slot: bool, fail_first:
                     let _ = session.send(&PeerMessage::Unchoke).await;
                     while let Ok(msg) = session.read_message().await {
                         if healthy {
-                            if let PeerMessage::Unknown { id: 6, payload } = msg {
+                            if let PeerMessage::Unknown {
+                                id: live_id::REQUEST,
+                                payload,
+                            } = msg
+                            {
                                 let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                                 if session
                                     .send(&build_piece(0, piece, 0, [0; 8], &media_piece(0x66)))
@@ -1566,7 +1575,11 @@ async fn completed_empty_generation_control(mode: InitialGeneration) {
             .unwrap();
         session.send(&PeerMessage::Unchoke).await.unwrap();
         while let Ok(message) = session.read_message().await {
-            if let PeerMessage::Unknown { id: 6, payload } = message {
+            if let PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                payload,
+            } = message
+            {
                 let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                 if session
                     .send(&build_piece(0, piece, 0, [0; 8], &media_piece(0x66)))
@@ -2626,7 +2639,7 @@ async fn late_candidate_at_full_active_cap_survives_for_pool_rebuild() {
                     loop {
                         let message=tokio::select! {_=close.notified(),if index==0=>return,message=session.read_message()=>message};
                         let Ok(message)=message else {return;};
-                        if let PeerMessage::Unknown {id:6,payload}=message {
+                        if let PeerMessage::Unknown {id:live_id::REQUEST,payload}=message {
                             let piece=u32::from_be_bytes(payload[4..8].try_into().unwrap());
                             if session.send(&build_piece(0,piece,0,[0;8],&media_piece(if index==0 {0x55}else {0x66}))).await.is_err(){return;}
                         }
@@ -2730,7 +2743,10 @@ async fn observe_request(
     match tokio::time::timeout(bound, async {
         loop {
             match session.read_message().await {
-                Ok(PeerMessage::Unknown { id: 6, payload }) => {
+                Ok(PeerMessage::Unknown {
+                    id: live_id::REQUEST,
+                    payload,
+                }) => {
                     return RequestObservation::Request(payload);
                 }
                 Ok(_) => {}
@@ -3297,7 +3313,10 @@ async fn unchoke_ordering_early_incoming_does_not_suppress_reciprocal_seed_uncho
         let reciprocal = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 match session.read_message().await {
-                    Ok(PeerMessage::Unknown { id: 6, .. }) => continue,
+                    Ok(PeerMessage::Unknown {
+                        id: live_id::REQUEST,
+                        ..
+                    }) => continue,
                     other => return other.ok(),
                 }
             }
@@ -3414,7 +3433,11 @@ async fn surviving_peer_capacity_control(active_cap: usize) {
                         let Ok(message) = message else {
                             return;
                         };
-                        if let PeerMessage::Unknown { id: 6, payload } = message {
+                        if let PeerMessage::Unknown {
+                            id: live_id::REQUEST,
+                            payload,
+                        } = message
+                        {
                             let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                             if session
                                 .send(&build_piece(
@@ -3573,7 +3596,11 @@ async fn prepared_peer_after_output_control(newer_window: bool) {
                     }
                     let _ = session.send(&PeerMessage::Unchoke).await;
                     while let Ok(msg) = session.read_message().await {
-                        if let PeerMessage::Unknown { id: 6, payload } = msg {
+                        if let PeerMessage::Unknown {
+                            id: live_id::REQUEST,
+                            payload,
+                        } = msg
+                        {
                             let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                             if !delayed && piece != 9 {
                                 continue;
@@ -3726,7 +3753,11 @@ async fn initial_silent_candidate_control(parallel: usize, cancel: bool) {
             .unwrap();
         session.send(&PeerMessage::Unchoke).await.unwrap();
         while let Ok(message) = session.read_message().await {
-            if let PeerMessage::Unknown { id: 6, payload } = message {
+            if let PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                payload,
+            } = message
+            {
                 let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                 if session
                     .send(&build_piece(0, piece, 0, [0; 8], &media_piece(0x66)))

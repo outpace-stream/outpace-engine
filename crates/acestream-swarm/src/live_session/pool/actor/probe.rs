@@ -166,7 +166,7 @@ impl PoolActor<'_> {
         }
     }
 
-    fn pool_delivery_stalled(&self, now: Instant, cursor: u64) -> bool {
+    pub(super) fn pool_delivery_stalled(&self, now: Instant, cursor: u64) -> bool {
         if self.continuity.playback_hold() {
             return false;
         }
@@ -180,7 +180,10 @@ impl PoolActor<'_> {
         self.windows_exhausted(cursor)
             || (cursor_age >= delivery_timeout
                 && now.duration_since(self.continuity.last_progress) >= delivery_timeout
-                && self.continuity.requested_at.contains_key(&cursor))
+                && (self.continuity.requested_at.contains_key(&cursor)
+                    // Nobody is asked because nobody has it, e.g. after `LOST` from every
+                    // peer that covered it (#962).
+                    || !self.continuity.active_peers.any_unchoked_covers(cursor)))
     }
 
     fn windows_exhausted(&self, cursor: u64) -> bool {
@@ -500,12 +503,14 @@ impl PoolActor<'_> {
                     self.peer_stat(job.peer_id, |stats| stats.observe_received(&message));
                     self.on_interested(job.peer_id).await
                 }
-                PeerMessage::Unknown { id: 12, payload } => {
-                    self.on_peer_exchange(job.addr, &payload)
-                }
-                PeerMessage::Unknown { id: 36, payload } => {
-                    self.on_source_announce(job.addr, &payload)
-                }
+                PeerMessage::Unknown {
+                    id: live_id::PEERS,
+                    payload,
+                } => self.on_peer_exchange(job.addr, &payload),
+                PeerMessage::Unknown {
+                    id: live_id::BROADCAST,
+                    payload,
+                } => self.on_source_announce(job.addr, &payload),
                 message if recovery_piece.is_some() => {
                     self.on_piece(job.peer_id, job.addr, &message).await;
                 }

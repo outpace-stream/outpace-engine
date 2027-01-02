@@ -197,7 +197,7 @@ mod tests {
                 peer_id: 3,
                 addr,
                 msg: PeerMessage::Unknown {
-                    id: 6,
+                    id: live_id::REQUEST,
                     payload: payload(75),
                 },
             })
@@ -515,6 +515,16 @@ impl Reciprocal {
         }
     }
 }
+fn is_lost(message: &PeerMessage) -> bool {
+    matches!(
+        message,
+        PeerMessage::Unknown {
+            id: live_id::LOST,
+            ..
+        }
+    )
+}
+
 impl PoolActor<'_> {
     pub(super) fn prune_reciprocal(&mut self) {
         self.reciprocal
@@ -545,7 +555,10 @@ impl PoolActor<'_> {
             payload.extend_from_slice(&request.piece.to_be_bytes());
             payload.extend_from_slice(&request.chunk.to_be_bytes());
             let reply = prepare_reply(
-                &PeerMessage::Unknown { id: 6, payload },
+                &PeerMessage::Unknown {
+                    id: live_id::REQUEST,
+                    payload,
+                },
                 Some(&store),
                 ServeProfile::Reciprocal,
             )
@@ -573,12 +586,17 @@ impl PoolActor<'_> {
         if self.tx.is_closed() || !self.peers.contains_key(&id) {
             return;
         }
+        // Like the engine, tell only a peer that we unchoked which pieces we lack (note 79).
+        let reply = reply.filter(|reply| {
+            !is_lost(&reply.message) || self.peers.get(&id).is_some_and(|peer| peer.unchoked_peer)
+        });
         if let Some(reply) = reply {
             // A full queue, or one already holding its share of replies, drops this
             // reply uncounted. A closed worker's loss is accounted by its terminal
             // event, not here.
             if send_peer_reply(id, reply.message, &mut self.peers, self.continuity).await
                 == PeerSend::Queued
+                && reply.media_bytes > 0
             {
                 self.uploaded
                     .fetch_add(reply.media_bytes as u64, Ordering::Relaxed);

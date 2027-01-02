@@ -9,7 +9,8 @@
 //! [`PEER_JOURNAL_CAPACITY`] entries plus two counters, which the engine's stream log drains
 //! about once a second ([`PeerTable::drain_changes`]). Writing it copies one small entry or
 //! bumps a counter: no allocation, no extra lock.
-use super::support::read_trailing_edge;
+use super::support::read_live_piece;
+use acestream_wire::live_id;
 use acestream_wire::message::PeerMessage;
 use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -94,13 +95,12 @@ impl PeerStats {
         match msg {
             PeerMessage::Piece { block, .. } => self.add_downloaded(block.len()),
             PeerMessage::Have(piece) => self.raise_max_piece(u64::from(*piece)),
-            PeerMessage::Unknown { id: 4, payload } if payload.len() == 8 => {
-                let piece = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                self.raise_max_piece(u64::from(piece));
-            }
-            PeerMessage::Unknown { id: 10, payload } => {
-                if let Some(min_piece) = read_trailing_edge(payload) {
-                    self.raise_min_piece(min_piece);
+            PeerMessage::Unknown {
+                id: live_id::HAVE,
+                payload,
+            } => {
+                if let Some(piece) = read_live_piece(payload) {
+                    self.raise_max_piece(piece);
                 }
             }
             PeerMessage::Choke => self.set_flag(PEER_UNCHOKED, false),
@@ -124,11 +124,10 @@ impl PeerStats {
         self.max_piece.fetch_max(piece, Ordering::Relaxed);
     }
 
-    /// Advance the trailing edge, never back, and keep `min <= max`.
-    #[inline]
-    fn raise_min_piece(&self, piece: u64) {
-        self.min_piece.fetch_max(piece, Ordering::Relaxed);
-        self.raise_max_piece(piece);
+    /// The lower edge of the peer's window moved because it said which pieces it lacks. The
+    /// pool actor sets it: only the actor knows the holes that decide where the edge is.
+    pub(crate) fn set_min_piece(&self, piece: u64) {
+        self.min_piece.store(piece, Ordering::Relaxed);
     }
 
     /// A full window the peer advertised (`mi`): both bounds move, the upper one never back.
@@ -174,7 +173,7 @@ impl PeerStats {
         self.origin.store(source | direction, Ordering::Relaxed);
     }
 
-    fn snapshot(&self, now: Instant, redact: bool) -> PeerSnapshot {
+    pub(super) fn snapshot(&self, now: Instant, redact: bool) -> PeerSnapshot {
         let flags = self.flags.load(Ordering::Relaxed);
         let origin = self.origin.load(Ordering::Relaxed);
         let facts = &self.facts;
@@ -418,7 +417,7 @@ mod tests {
             .set_origin(PeerDirection::Inbound, PeerSource::Incoming);
         second.stats().observe_received(&PeerMessage::Choke);
         second.stats().observe_received(&PeerMessage::Unknown {
-            id: 4,
+            id: live_id::HAVE,
             payload: [0, 0, 0, 0, 0, 0, 0, 40].to_vec(),
         });
         second.stats().set_window(30, 35);
@@ -460,32 +459,6 @@ mod tests {
         assert_eq!(rows[0].addr, Some(facts(2).addr));
         drop(second);
         assert!(table.snapshot().is_empty());
-    }
-
-    #[test]
-    fn trailing_edge_frames_advance_the_lower_bound() {
-        let table = PeerTable::new();
-        let entry = table.register(facts(4));
-        let trailing = |piece: u32| PeerMessage::Unknown {
-            id: 10,
-            payload: [[0; 4], piece.to_be_bytes()].concat(),
-        };
-        let bounds = || table.snapshot()[0].window.unwrap();
-        // The frame carries `min_piece + 1`: the peer now holds 15..=20.
-        entry.stats().observe_received(&trailing(16));
-        assert_eq!(bounds(), (15, 20));
-        // Never back, and malformed frames are ignored.
-        entry.stats().observe_received(&trailing(12));
-        entry.stats().observe_received(&PeerMessage::Unknown {
-            id: 10,
-            payload: vec![0, 0, 0, 30],
-        });
-        assert_eq!(bounds(), (15, 20));
-        // An edge past the advertised head keeps the window ordered.
-        entry.stats().observe_received(&trailing(26));
-        assert_eq!(bounds(), (25, 25));
-        entry.stats().observe_received(&trailing(0));
-        assert_eq!(bounds(), (25, 25));
     }
 
     #[test]

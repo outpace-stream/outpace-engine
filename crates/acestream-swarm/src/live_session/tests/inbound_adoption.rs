@@ -80,7 +80,11 @@ async fn start() -> Harness {
                     continue;
                 }
             };
-            if let PeerMessage::Unknown { id: 6, payload } = msg {
+            if let PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                payload,
+            } = msg
+            {
                 let index = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                 let chunk = u16::from_be_bytes(payload[8..10].try_into().unwrap());
                 let begin = chunk as usize * chunk_len;
@@ -322,11 +326,10 @@ async fn an_adopted_inbound_peer_gets_live_haves_and_the_reciprocal_unchoke() {
             match adopted.read_message().await.unwrap() {
                 PeerMessage::Unchoke => unchoked = true,
                 // Live HAVE (id=4): [stream u32][piece u32].
-                PeerMessage::Unknown { id: 4, payload }
-                    if payload[..] == [0, 0, 0, 0, 0, 0, 0, 8] =>
-                {
-                    have = true
-                }
+                PeerMessage::Unknown {
+                    id: live_id::HAVE,
+                    payload,
+                } if payload[..] == [0, 0, 0, 0, 0, 0, 0, 8] => have = true,
                 _ => {}
             }
         }

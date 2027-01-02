@@ -545,9 +545,13 @@ async fn queue_credit_admits_a_default_256_piece_burst_across_worker_turns() {
                     .await
                 {
                     Ok(Ok(_)) => match PeerMessage::decode(&frame) {
-                        Ok(Some((PeerMessage::Unknown { id: 6, payload }, used)))
-                            if used == frame.len() && payload.len() == 10 =>
-                        {
+                        Ok(Some((
+                            PeerMessage::Unknown {
+                                id: live_id::REQUEST,
+                                payload,
+                            },
+                            used,
+                        ))) if used == frame.len() && payload.len() == 10 => {
                             let observed_piece =
                                 u32::from_be_bytes(payload[4..8].try_into().unwrap()) as u64;
                             request_frames_valid &= observed_piece == expected_piece;

@@ -7,26 +7,26 @@ use super::*;
 
 const PIECE: u64 = 0;
 
-fn addr(host: u8) -> SocketAddrV4 {
+pub(super) fn addr(host: u8) -> SocketAddrV4 {
     SocketAddrV4::new(std::net::Ipv4Addr::new(10, 0, 0, host), 1)
 }
 
-fn window() -> WireLivePosition {
+fn window(head: u64) -> WireLivePosition {
     WireLivePosition {
         min_piece: 0,
-        max_piece: 0,
+        max_piece: head as i64,
         position: 0,
         distance_from_source: 1,
     }
 }
 
-fn peer(host: u8) -> (PeerRuntime, mpsc::Receiver<PeerCommand>) {
+fn peer(host: u8, head: u64) -> (PeerRuntime, mpsc::Receiver<PeerCommand>) {
     let (commands, requests) = mpsc::channel(64);
     (
         PeerRuntime {
             addr: addr(host),
             min_piece: 0,
-            max_piece: 0,
+            max_piece: head,
             unchoked_peer: false,
             produced_output: false,
             seen_ids: HashSet::new(),
@@ -38,7 +38,7 @@ fn peer(host: u8) -> (PeerRuntime, mpsc::Receiver<PeerCommand>) {
     )
 }
 
-fn take_requests(requests: &mut mpsc::Receiver<PeerCommand>) -> Vec<u64> {
+pub(super) fn take_requests(requests: &mut mpsc::Receiver<PeerCommand>) -> Vec<u64> {
     let mut pieces = Vec::new();
     while let Ok(command) = requests.try_recv() {
         match command {
@@ -54,6 +54,15 @@ fn take_requests(requests: &mut mpsc::Receiver<PeerCommand>) -> Vec<u64> {
 /// `peers` unchoked peers, ids `1..=peers`, each advertising only piece 0.
 async fn with_peers<R>(
     peers: u64,
+    f: impl AsyncFnOnce(&mut PoolActor<'_>, &mut [mpsc::Receiver<PeerCommand>]) -> R,
+) -> R {
+    with_window(peers, PIECE, f).await
+}
+
+/// [`with_peers`], each advertising the pieces `0..=head`.
+pub(super) async fn with_window<R>(
+    peers: u64,
+    head: u64,
     f: impl AsyncFnOnce(&mut PoolActor<'_>, &mut [mpsc::Receiver<PeerCommand>]) -> R,
 ) -> R {
     let store = Arc::new(tokio::sync::Mutex::new(PieceStore::new(4, 2, 4096)));
@@ -87,7 +96,7 @@ async fn with_peers<R>(
     };
     let (tx, _output) = mpsc::channel(8);
     let counters = TestCounters::default();
-    let (mut continuity, _) = Continuity::fresh(&info, 0, 0, 0, policy);
+    let (mut continuity, _) = Continuity::fresh(&info, 0, head, head, policy);
     assert!(continuity.startup_deadline.is_none(), "steady state");
     assert_eq!(continuity.reasm.next_needed(), PIECE);
     let mut candidates = SessionCandidates::default();
@@ -96,9 +105,9 @@ async fn with_peers<R>(
     let mut runtimes = BTreeMap::new();
     let mut requests = Vec::new();
     for id in 1..=peers {
-        let (runtime, request_rx) = peer(id as u8);
+        let (runtime, request_rx) = peer(id as u8, head);
         let endpoint = runtime.addr;
-        continuity.register_active_peer(id, endpoint, window());
+        continuity.register_active_peer(id, endpoint, window(head));
         runtimes.insert(id, runtime);
         requests.push(request_rx);
     }

@@ -79,7 +79,7 @@ async fn spawn_peer(
             }
             while let Ok(message) = session.read_message().await {
                 let PeerMessage::Unknown {
-                    id: 6,
+                    id: live_id::REQUEST,
                     payload: request,
                 } = message
                 else {

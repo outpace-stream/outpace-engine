@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 acestream-wire = { path = "../../crates/acestream-wire" }
 acestream-tracker = { path = "../../crates/acestream-tracker" }
+acestream-peer = { path = "../../crates/acestream-peer" }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

@@ -37,7 +37,7 @@ pub(super) fn update_runtime_window(
         return false;
     };
     let min_piece = peer.min_piece.max(min_piece);
-    let max_piece = peer.max_piece.max(max_piece).max(min_piece);
+    let max_piece = peer.max_piece.max(max_piece);
     let new_requests_possible = max_piece > peer.max_piece || max_piece > continuity.request_head();
     continuity.advertised_head = continuity.advertised_head.max(max_piece);
     if min_piece != peer.min_piece || max_piece != peer.max_piece {
@@ -325,7 +325,10 @@ pub(super) fn stale_gossip_job_with_policy(
             }
             for _ in 0..32 {
                 match upstream.session.read_message().await {
-                    Ok(PeerMessage::Unknown { id: 12, payload }) => {
+                    Ok(PeerMessage::Unknown {
+                        id: live_id::PEERS,
+                        payload,
+                    }) => {
                         for peer in
                             acestream_wire::peer_exchange::parse_peer_exchange_detailed(&payload)
                         {
@@ -338,7 +341,10 @@ pub(super) fn stale_gossip_job_with_policy(
                             }
                         }
                     }
-                    Ok(PeerMessage::Unknown { id: 36, payload }) => {
+                    Ok(PeerMessage::Unknown {
+                        id: live_id::BROADCAST,
+                        payload,
+                    }) => {
                         if let Some(addr) =
                             acestream_wire::peer_exchange::parse_peer_announce(&payload)
                         {
@@ -789,6 +795,11 @@ pub(super) async fn retransmit_stalled_requests(
             "[ace] next needed piece evicted from all upstream windows; skipping ahead to {floor}"
         );
         changed = true;
+    }
+    for (id, row) in continuity.note_refusals(now) {
+        if let Some(peer) = peers.get(&id) {
+            peer.stats.stats().set_unanswered_timeouts(row);
+        }
     }
     hedge_cursor_request(peers, continuity, chunks_per_piece, now);
     // Expiring parked owners must not reserve a backup slot in this sweep.

@@ -53,7 +53,11 @@ async fn rejected_signed_piece_retries_through_full_peer_pool() {
                 let mut chunks = Vec::new();
                 while chunks.len() < 2 {
                     let msg = session.read_message().await.unwrap();
-                    if let PeerMessage::Unknown { id: 6, payload } = msg {
+                    if let PeerMessage::Unknown {
+                        id: live_id::REQUEST,
+                        payload,
+                    } = msg
+                    {
                         assert_eq!(u32::from_be_bytes(payload[4..8].try_into().unwrap()), 7);
                         chunks.push(u16::from_be_bytes(payload[8..10].try_into().unwrap()));
                     }
@@ -180,14 +184,14 @@ async fn rejected_signed_piece_retries_through_full_peer_pool() {
             },
         )
         .await
-        .is_some();
+        .is_some_and(|reply| reply.media_bytes > 0);
         let rejected_reciprocal = crate::seed::protocol::prepare_reply(
             &request,
             Some(&observed_store),
             crate::seed::protocol::ServeProfile::Reciprocal,
         )
         .await
-        .is_some();
+        .is_some_and(|reply| reply.media_bytes > 0);
         allow_tx.send(()).unwrap();
         let output = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await

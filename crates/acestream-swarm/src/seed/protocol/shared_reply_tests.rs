@@ -20,7 +20,7 @@ async fn shared_preparation_preserves_exact_wire_profiles_and_block_replies() {
                 .await
                 .unwrap();
             let request = PeerMessage::Unknown {
-                id: 6,
+                id: live_id::REQUEST,
                 payload: [
                     5_u32.to_be_bytes().as_slice(),
                     7_u32.to_be_bytes().as_slice(),
