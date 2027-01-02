@@ -173,9 +173,9 @@ Other environment variables parsed by the daemon include:
   The server intentionally waits before sending the first media so clients begin with more
   tolerance for swarm jitter. `0` disables startup prebuffering and preserves the previous
   immediate-release behavior.
-- `OUTPACE_PREBUFFER_BYTES` - startup release threshold, also limited by the ring capacity, default `134217728`
+- `OUTPACE_PREBUFFER_BYTES` - startup release threshold, also limited by the ring reserve, default `134217728`
   (128 MiB). Reaching it releases the available media early instead of exceeding the reservoir
-  budget. Queue metadata and the rest of the daemon add memory overhead beyond this payload cap.
+  budget. Startup uses up to seven eighths of the session ring byte cap (at least one TS packet) and three quarters of its entry limit. Queue metadata and the rest of the daemon add memory overhead beyond this payload cap.
 - `OUTPACE_PREBUFFER_TIMEOUT_MS` - deadline after the first media byte for reaching the
   target duration, default `5000`. It is absolute: a source gap or clock reset discards the
   queued media but does not restart the deadline. On expiry, Outpace degrades gracefully by

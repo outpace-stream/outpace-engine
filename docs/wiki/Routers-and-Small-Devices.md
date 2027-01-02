@@ -51,7 +51,8 @@ the player and engine together may have less headroom than a router with the sam
 | `OUTPACE_HLS_WINDOW_SEGMENTS` | `6` | `8` |
 
 At 8 Mbit/s, 8 MiB holds about 8.4 seconds of media. At 16 Mbit/s it holds about
-4.2 seconds. A smaller startup buffer can mean waiting for more live media before the
+4.2 seconds. Startup reserves about one eighth of that capacity for incoming data.
+A smaller startup buffer can mean waiting for more live media before the
 first HLS playlist appears. Keep the startup segment count at or below the window size.
 
 HLS also keeps completed segments and builds the next one. At 8 Mbit/s with five-second

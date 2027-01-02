@@ -839,7 +839,7 @@ target (`OUTPACE_PREBUFFER_MS=20000`), a 128 MiB startup release threshold
 present, with the advertised bitrate as a fallback. This intentionally adds startup latency in
 exchange for resilience to transient swarm jitter. The server releases early when the byte limit
 or deadline is reached, so a short advertised live window degrades to the media collected so far
-rather than waiting indefinitely. The shared ring limits startup to at most `OUTPACE_SESSION_RING_BYTES` (24 MiB by default). This limit covers retained payload only. Other costs include allocation metadata,
+rather than waiting indefinitely. The default 24 MiB session ring reserves about 3 MiB for incoming media, so startup typically releases by 21 MiB or earlier. This limit covers retained payload only. Other costs include allocation metadata,
 the seed store, HLS segments, and other daemon state.
 
 Set `OUTPACE_PREBUFFER_MS=0` to join at the live edge with immediate-release
