@@ -73,6 +73,65 @@ async fn a_lost_reply_moves_the_request_to_another_peer_at_once() {
     .await;
 }
 
+/// Peer 1 let its request time out and keeps the slot, peer 2 took the retry and lacks the
+/// piece. The old slot is no live request, so peer 3 is asked at once.
+#[tokio::test]
+async fn a_lost_retry_moves_on_although_a_silent_peer_keeps_its_slot() {
+    with_window(3, 0, async |actor, requests| {
+        unchoke(actor, 1).await;
+        assert_eq!(take_requests(&mut requests[0]), [0]);
+        unchoke(actor, 2).await;
+        let timeout = actor.live_recovery.request_timeout();
+        let started = actor.continuity.requested_at[&0].0;
+        let now = started + timeout;
+        actor.continuity.hedged_cursor = Some(0);
+        actor.continuity.cursor_hedges = Continuity::MAX_CURSOR_HEDGES;
+        retransmit_stalled_requests(&mut actor.peers, actor.continuity, 2, now).await;
+        assert_eq!(take_requests(&mut requests[1]), [0], "the retry");
+        unchoke(actor, 3).await;
+        assert!(actor.continuity.active_peers.has_in_flight(1, 0));
+
+        // From the silent peer it changes nothing: peer 2 still has a live request.
+        let mut silent = actor.continuity.active_peers.clone();
+        silent.cancel_assignment(1, 0);
+        assert!(silent.has_live_request(0));
+
+        lost(actor, 2, 0).await;
+        assert_eq!(take_requests(&mut requests[2]), [0]);
+        assert!(take_requests(&mut requests[0]).is_empty());
+
+        // Now only the silent peer is left: it is asked again as a last resort.
+        lost(actor, 3, 0).await;
+        assert_eq!(take_requests(&mut requests[0]), [0]);
+        assert!(actor.continuity.active_peers.has_live_request(0));
+    })
+    .await;
+}
+
+/// A hedge is a second live request, so losing one of the two asks nobody else.
+#[tokio::test]
+async fn a_lost_reply_leaves_a_hedged_piece_with_its_other_peer() {
+    with_window(3, 0, async |actor, requests| {
+        unchoke(actor, 1).await;
+        assert_eq!(take_requests(&mut requests[0]), [0]);
+        for peer in [2, 3] {
+            unchoke(actor, peer).await;
+        }
+        let Continuity {
+            active_peers,
+            scheduler,
+            ..
+        } = &mut *actor.continuity;
+        assert!(active_peers.claim(2, 0, scheduler));
+        lost(actor, 2, 0).await;
+        for requests in requests {
+            assert!(take_requests(requests).is_empty());
+        }
+        assert!(actor.continuity.requested_at.contains_key(&0));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn chunks_received_before_the_lost_are_kept_for_the_next_peer() {
     with_window(2, 0, async |actor, requests| {
@@ -222,7 +281,7 @@ async fn answer(
 }
 
 #[tokio::test]
-async fn a_pool_peer_we_serve_back_is_told_which_pieces_we_lack() {
+async fn a_pool_peer_we_serve_back_is_told_which_pieces_we_evicted() {
     with_window(1, 0, async |actor, requests| {
         let sent = &mut requests[0];
         assert_eq!(answer(actor, sent, 7).await, None, "still choked");
@@ -231,6 +290,14 @@ async fn a_pool_peer_we_serve_back_is_told_which_pieces_we_lack() {
             sent.try_recv(),
             Ok(PeerCommand::Send(PeerMessage::Unchoke))
         ));
+        assert_eq!(answer(actor, sent, 7).await, None, "7 may still arrive");
+        {
+            let mut store = actor.store.lock().await;
+            while !store.has_passed(7) {
+                let next = store.window().map_or(7, |(_, max)| max + 1);
+                store.put_chunk(next, 0, &[1, 2]);
+            }
+        }
         let lost = acestream_wire::live_codec::live_lost(7);
         assert_eq!(answer(actor, sent, 7).await, Some(lost));
         assert_eq!(actor.uploaded.load(Ordering::Relaxed), 0);
