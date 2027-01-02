@@ -1,4 +1,4 @@
-//! Live HLS packaging and playlist state over a session's TS broadcast.
+//! Live HLS packaging and playlist state over a session's TS ring.
 //!
 //! [`HlsPackager`] consumes [`crate::session::StreamSession`] events in a background task,
 //! tracks PCR timing and discontinuities, and owns startup readiness, the retained segment
@@ -71,6 +71,8 @@ struct HlsState {
     deadline: Option<tokio::time::Instant>,
     // Keep this across generation changes, even when consecutive gaps interrupt recovery.
     startup_complete: bool,
+    replay_pending: bool,
+    replay_deadline: Option<tokio::time::Instant>,
     strict: bool,
     source_generation: bool,
     generation_segments: usize,
@@ -149,6 +151,8 @@ impl HlsPackager {
                 status: HlsStatus::Starting,
                 deadline: None,
                 startup_complete: false,
+                replay_pending: false,
+                replay_deadline: None,
                 strict: false,
                 source_generation: false,
                 generation_segments: 0,
@@ -409,6 +413,45 @@ impl HlsPackager {
         st.status
     }
 
+    /// Only the first playlist waits for replay. Start its extra budget when a
+    /// complete playlist first exists, so short history costs no additional wait.
+    pub(crate) fn start_replay(&self, pending: bool) {
+        self.state.lock().unwrap().replay_pending = pending;
+    }
+
+    pub(crate) fn finish_replay(&self) {
+        let mut st = self.state.lock().unwrap();
+        self.expire(&mut st);
+        st.replay_pending = false;
+        st.replay_deadline = None;
+        self.publish_if_ready(&mut st);
+    }
+
+    fn publish_if_ready(&self, st: &mut HlsState) {
+        if !matches!(st.status, HlsStatus::Starting | HlsStatus::Recovering) {
+            return;
+        }
+        let count = if st.strict || st.source_generation {
+            st.generation_segments
+        } else {
+            st.segments.len()
+        };
+        let resumed = st.status == HlsStatus::Recovering && st.startup_complete;
+        if !resumed && count < self.startup_segments {
+            return;
+        }
+        if !st.startup_complete && st.replay_pending {
+            if st.replay_deadline.is_none() {
+                st.replay_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(500));
+                self.ready.notify_waiters();
+            }
+            return;
+        }
+        st.startup_complete = true;
+        st.status = HlsStatus::Ready;
+        self.ready.notify_waiters();
+    }
+
     fn expire(&self, st: &mut HlsState) {
         if (st.strict || st.source_generation)
             && matches!(st.status, HlsStatus::Starting | HlsStatus::Recovering)
@@ -418,6 +461,15 @@ impl HlsPackager {
         {
             st.status = HlsStatus::Failed(HlsFailure::Deadline);
             self.ready.notify_waiters();
+        }
+        if st
+            .replay_deadline
+            .is_some_and(|d| tokio::time::Instant::now() >= d)
+        {
+            st.replay_pending = false;
+            st.replay_deadline = None;
+            crate::alog!("[hls] startup ring replay timed out after 500 ms");
+            self.publish_if_ready(st);
         }
     }
 
@@ -448,18 +500,18 @@ impl HlsPackager {
                 self.expire(&mut st);
                 (
                     st.status,
-                    if st.strict || st.source_generation {
-                        st.deadline
-                    } else {
-                        None
-                    },
+                    st.replay_deadline
+                        .into_iter()
+                        .chain(st.deadline.filter(|_| st.strict || st.source_generation))
+                        .min(),
                 )
             };
             if !matches!(status, HlsStatus::Starting | HlsStatus::Recovering) {
                 return status;
             }
             let until = deadline.map_or(request_deadline, |d| d.min(request_deadline));
-            if tokio::time::timeout_at(until, notified).await.is_err() {
+            if tokio::time::timeout_at(until, notified).await.is_err() && until == request_deadline
+            {
                 return self.status();
             }
         }
@@ -495,11 +547,13 @@ impl HlsPackager {
 
     pub(crate) async fn run_native(
         self: Arc<Self>,
-        mut rx: tokio::sync::broadcast::Receiver<StreamEvent>,
+        rx: impl Into<crate::session::Events>,
         mut cancel: tokio::sync::watch::Receiver<bool>,
         mut source_state: Option<crate::audio_normalize::PlaybackStateHandle>,
     ) {
         use tokio::sync::broadcast::error::RecvError;
+        let mut rx = rx.into();
+        let mut replay = !rx.replay_complete();
         fn source_failure(
             state: &Option<crate::audio_normalize::PlaybackStateHandle>,
         ) -> Option<HlsFailure> {
@@ -543,6 +597,10 @@ impl HlsPackager {
                         return;
                     }
                 }
+            }
+            if replay && rx.replay_complete() {
+                replay = false;
+                self.finish_replay();
             }
         }
         // A failure published before source EOF must survive that simultaneous close.
@@ -1026,19 +1084,7 @@ impl HlsPackager {
         });
         st.generation_segments = st.generation_segments.saturating_add(1);
         if !was_ready {
-            let count = if st.strict || st.source_generation {
-                st.generation_segments
-            } else {
-                st.segments.len()
-            };
-            // A published playlist can resume at the first complete segment after a gap.
-            // Before initial publication, retained segments cannot satisfy the new generation.
-            let resumed = st.status == HlsStatus::Recovering && st.startup_complete;
-            if resumed || count >= self.startup_segments {
-                st.startup_complete = true;
-                st.status = HlsStatus::Ready;
-                self.ready.notify_waiters();
-            }
+            self.publish_if_ready(st);
         }
         st.max_segment_duration = st.max_segment_duration.max(duration);
         st.scanned_packets = 0;

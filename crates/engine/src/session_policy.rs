@@ -18,7 +18,8 @@ pub type SessionPolicyRx = watch::Receiver<Arc<SessionPolicy>>;
 /// `skip_repeats`, `prebuffer.*`, `recovery.*`, `hls.*` except the shared history total, and `audio.*`).
 #[derive(Clone, Debug)]
 pub struct SessionPolicy {
-    /// Depth of each session's fan-out channel.
+    pub session_ring_bytes: usize,
+    /// Legacy fan-out depth, now a limit on ring entries.
     pub session_buffer: usize,
     /// Exact live prefetch depth; `None` derives it per stream.
     pub prefetch_pieces: Option<u64>,
@@ -42,6 +43,7 @@ impl Default for SessionPolicy {
     fn default() -> Self {
         Self {
             session_buffer: DEFAULT_SESSION_BUFFER,
+            session_ring_bytes: streaming::session::DEFAULT_RING_BYTES,
             prefetch_pieces: None,
             skip_repeats: true,
             startup_buffer: StartupBufferConfig::default(),
@@ -65,6 +67,7 @@ impl SessionPolicy {
         let live_normalizer = normalizer.filter(|_| config.live_audio_normalize);
         Self {
             session_buffer: config.session_buffer,
+            session_ring_bytes: config.session_ring_bytes,
             prefetch_pieces: config.prefetch_pieces,
             skip_repeats: config.skip_repeats,
             startup_buffer: config.startup_buffer,

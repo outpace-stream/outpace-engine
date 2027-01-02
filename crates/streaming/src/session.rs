@@ -1,13 +1,18 @@
-//! One shared download per stream, fanned out to many subscribers via a broadcast channel.
+//! One shared download per stream, fanned out to many subscribers via a bounded history.
 //! Exactly one [`TsSource`] is pulled regardless of how many clients are attached.
 
+use crate::ring::Ring;
+pub use crate::ring::{Receiver, RingConfig, RingStats, DEFAULT_RING_BYTES};
+use crate::startup::{StartupBufferConfig, StartupBufferedSource};
 use bytes::Bytes;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 use stream_core::StreamMetadata;
 use stream_core::{SourceStats, StatsHandle, TsSource};
-use tokio::sync::{broadcast, watch, Mutex};
+#[cfg(test)]
+use tokio::sync::broadcast;
+use tokio::sync::{watch, Mutex};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamEvent {
@@ -22,7 +27,8 @@ pub enum StreamEvent {
 
 /// A live session: pulls from one `TsSource` and broadcasts TS chunks to subscribers.
 pub struct Session<C = ()> {
-    tx: broadcast::WeakSender<StreamEvent>,
+    ring: std::sync::Weak<Ring>,
+    startup: Option<StartupBufferConfig>,
     /// Every live [`Subscription`]: the subscriber count is this registry's length, so the
     /// count and the client list can never disagree.
     clients: Arc<std::sync::Mutex<ClientRegistry>>,
@@ -143,7 +149,7 @@ pub fn monotonic_now() -> std::time::Instant {
 /// only with state that exists anyway; reporting is capped separately.
 struct ClientRegistry {
     next_id: u64,
-    entries: Vec<(u64, ClientInfo)>,
+    entries: Vec<(u64, ClientInfo, Arc<AtomicU64>)>,
     idle_since: Option<std::time::Instant>,
 }
 
@@ -232,7 +238,7 @@ fn coarse_monotonic_ms() -> u64 {
 /// A subscription that removes its client entry (and so decrements the live subscriber
 /// count) on drop.
 pub struct Subscription {
-    pub rx: broadcast::Receiver<StreamEvent>,
+    pub rx: Receiver,
     clients: Arc<std::sync::Mutex<ClientRegistry>>,
     id: u64,
 }
@@ -242,7 +248,7 @@ impl Subscription {
     /// per subscription, never per chunk.
     pub fn set_client_address(&self, address: IpAddr) {
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, info)) = clients.entries.iter_mut().find(|(id, _)| *id == self.id) {
+        if let Some((_, info, _)) = clients.entries.iter_mut().find(|(id, _, _)| *id == self.id) {
             info.address = Some(address.to_canonical());
         }
     }
@@ -251,7 +257,7 @@ impl Subscription {
     /// Called when the HTTP layer opens it or switches its view, never per chunk.
     pub fn set_output(&self, output: Output) {
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, info)) = clients.entries.iter_mut().find(|(id, _)| *id == self.id) {
+        if let Some((_, info, _)) = clients.entries.iter_mut().find(|(id, _, _)| *id == self.id) {
             info.output = output;
         }
     }
@@ -265,6 +271,9 @@ pub struct SupportPin<C = ()> {
 impl<C> Drop for SupportPin<C> {
     fn drop(&mut self) {
         self.session.support_pins.fetch_sub(1, Ordering::SeqCst);
+        if let Some(ring) = self.session.ring.upgrade() {
+            ring.support.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -277,7 +286,7 @@ impl<C> SupportPin<C> {
 impl Drop for Subscription {
     fn drop(&mut self) {
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(index) = clients.entries.iter().position(|(id, _)| *id == self.id) {
+        if let Some(index) = clients.entries.iter().position(|(id, _, _)| *id == self.id) {
             clients.entries.remove(index);
             if clients.entries.is_empty() {
                 clients.idle_since = Some(monotonic_now());
@@ -294,6 +303,9 @@ impl<C> Session<C> {
 
     pub fn support_pin(self: &Arc<Self>) -> SupportPin<C> {
         self.support_pins.fetch_add(1, Ordering::SeqCst);
+        if let Some(ring) = self.ring.upgrade() {
+            ring.support.fetch_add(1, Ordering::Relaxed);
+        }
         SupportPin {
             session: self.clone(),
         }
@@ -304,8 +316,7 @@ impl<C> Session<C> {
     }
 
     /// Start pulling from `source` in a background task, broadcasting chunks. The pump stops
-    /// when the source ends. `buffer` is the broadcast backlog (how far a slow/late receiver
-    /// may lag before it drops old chunks).
+    /// when the source ends. Standalone sources have no startup delay or replay.
     pub fn start(source: Box<dyn TsSource>, buffer: usize) -> Arc<Self>
     where
         C: Default,
@@ -317,24 +328,65 @@ impl<C> Session<C> {
     }
 
     pub fn start_with_cleanup(
-        mut source: Box<dyn TsSource>,
+        source: Box<dyn TsSource>,
         buffer: usize,
         cleanup: &crate::worker::CleanupTracker,
     ) -> Arc<Self>
     where
         C: Default,
     {
-        let (tx, _rx) = broadcast::channel(buffer);
+        Self::start_ring(
+            source,
+            RingConfig {
+                startup: StartupBufferConfig {
+                    target_ms: 0,
+                    ..Default::default()
+                },
+                depth: buffer,
+                max_bytes: DEFAULT_RING_BYTES,
+            },
+            cleanup,
+            None,
+        )
+    }
+
+    pub fn start_ring(
+        source: Box<dyn TsSource>,
+        config: RingConfig,
+        cleanup: &crate::worker::CleanupTracker,
+        resolved_at: Option<std::time::Instant>,
+    ) -> Arc<Self>
+    where
+        C: Default,
+    {
+        let ring = Ring::new(config);
+        let weak_ring = Arc::downgrade(&ring);
         let stats = Arc::new(Mutex::new(SourceStats::default()));
         let metadata = source.metadata();
         let resolution = source.resolution();
+        // Keep individual low-rate audio pieces within the five seconds
+        // reserved above the target. Large reads still yield between parts.
+        let piece_bytes =
+            metadata
+                .bitrate
+                .filter(|rate| *rate > 0)
+                .map_or(config.max_bytes, |rate| {
+                    usize::try_from(rate.saturating_mul(5))
+                        .unwrap_or(usize::MAX)
+                        .max(media::mpegts::TS_PACKET_LEN)
+                        .min(config.max_bytes)
+                });
         let live_stats = source.stats_handle();
         let has_live_stats = live_stats.is_some();
         let playback_state = source.playback_state();
-        // Media handles must not keep a completed source's output channel alive.
-        // The pump is the sole strong sender; late subscriptions observe EOF.
-        let weak_tx = tx.downgrade();
-        let pump_tx = tx;
+        let mut input = StartupBufferedSource::for_session(
+            source,
+            config,
+            metadata.bitrate,
+            resolved_at.unwrap_or_else(std::time::Instant::now),
+        );
+        let startup =
+            (resolved_at.is_some() || config.startup.target_ms > 0).then_some(config.startup);
         let pump_stats = stats.clone();
         let output_clock = OutputClock::new();
         let last_output = Arc::new(AtomicU64::new(0));
@@ -354,12 +406,35 @@ impl<C> Session<C> {
                     pump_last_output.store(output_clock.now(), Ordering::Release);
                     *unstamped = 0;
                 };
+                let released = tokio::select! {
+                    biased;
+                    _ = cancel.wait_for(|v|*v)=>return,
+                    ready=input.prefill(&ring,&pump_stats)=>ready,
+                };
+                if released {
+                    stamp(&mut unstamped);
+                    // Give cold readers a turn before an already-ready producer can
+                    // overwrite the just-opened window. Never await reader progress.
+                    tokio::task::yield_now().await;
+                }
+                if input.ended {
+                    return;
+                }
+                // Coalesce lock acquisitions only for a burst of already-ready small
+                // chunks. The first chunk, any wait, a gap and EOF flush immediately.
+                // At most eight 4 KiB reads can be in flight, with no timer or task.
+                const BATCH: usize = 8;
+                let mut batch = Vec::new();
+                let mut gap = false;
                 loop {
-                    let chunk = {
-                        let mut next = source.next();
+                    let chunk = if let Some(chunk) = input.deferred.take() {
+                        Some(chunk)
+                    } else {
+                        let mut next = input.inner.next();
                         let next = std::future::poll_fn(|cx| {
                             let poll = std::future::Future::poll(next.as_mut(), cx);
                             if poll.is_pending() && unstamped != 0 {
+                                ring.flush(&mut batch);
                                 stamp(&mut unstamped);
                             }
                             poll
@@ -378,29 +453,71 @@ impl<C> Session<C> {
                         break;
                     }
                     if !has_live_stats {
-                        *pump_stats.lock().await = source.stats();
+                        if let Ok(mut stats) = pump_stats.try_lock() {
+                            *stats = input.inner.stats();
+                        } else {
+                            ring.flush(&mut batch);
+                            *pump_stats.lock().await = input.inner.stats();
+                        }
                     }
                     if *cancel.borrow() {
                         break;
                     }
-                    if source.take_discontinuity() {
-                        let _ = pump_tx.send(StreamEvent::Discontinuity);
+                    gap |= input.inner.take_discontinuity();
+                    if gap || chunk.len() > 4096 || chunk.is_empty() {
+                        ring.flush(&mut batch);
                     }
-                    // Err just means no live receivers right now; keep pulling (live).
-                    let event = match source.chunk_generation() {
-                        Some(generation) => StreamEvent::NormalizedData {
-                            bytes: chunk,
-                            generation,
-                        },
-                        None => StreamEvent::Data(chunk),
-                    };
-                    let _ = pump_tx.send(event);
+                    if chunk.is_empty() {
+                        // A converter may need to stop a failed generation immediately,
+                        // even when the next packet will not arrive for some time.
+                        if gap {
+                            let generation = input.inner.chunk_generation();
+                            ring.append(input.live_entry(chunk, true, generation));
+                            gap = false;
+                        }
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                    let generation = input.inner.chunk_generation();
+                    let mut chunk = chunk;
+                    let cap = piece_bytes;
+                    while chunk.len() > cap {
+                        let split = cap / 188 * 188;
+                        let part = Bytes::copy_from_slice(&chunk[..split]);
+                        chunk = chunk.slice(split..);
+                        ring.append(input.live_entry(part, std::mem::take(&mut gap), generation));
+                        stamp(&mut unstamped);
+                        tokio::task::yield_now().await;
+                        if *cancel.borrow() {
+                            return;
+                        }
+                        if chunk.len() <= cap {
+                            chunk = Bytes::copy_from_slice(&chunk);
+                        }
+                    }
+                    let small = chunk.len() <= 4096 && cap >= 65536 && !gap;
+                    let entry = input.live_entry(chunk, std::mem::take(&mut gap), generation);
+                    if small && pump_last_output.load(Ordering::Relaxed) != 0 {
+                        if batch.capacity() == 0 {
+                            batch.reserve_exact(BATCH);
+                        }
+                        batch.push(entry);
+                        if batch.len() == BATCH {
+                            ring.flush(&mut batch);
+                        }
+                    } else {
+                        ring.append(entry);
+                    }
                     unstamped += 1;
                     if unstamped >= OUTPUT_STAMP_EVERY
                         || pump_last_output.load(Ordering::Relaxed) == 0
                     {
+                        ring.flush(&mut batch);
                         stamp(&mut unstamped);
                     }
+                }
+                if !*cancel.borrow() {
+                    ring.flush(&mut batch);
                 }
                 if unstamped != 0 {
                     stamp(&mut unstamped);
@@ -410,8 +527,9 @@ impl<C> Session<C> {
             .await;
             // EOF is independent of potentially slow source cleanup. Published
             // broadcast backlog remains drainable by existing receivers.
-            drop(pump_tx);
-            if let Err(panic) = crate::worker::shutdown_source(source, &failed_sources).await {
+            ring.close();
+            drop(ring);
+            if let Err(panic) = crate::worker::shutdown_source(input.inner, &failed_sources).await {
                 std::panic::resume_unwind(panic);
             }
             if pull_result.is_err() {
@@ -424,7 +542,8 @@ impl<C> Session<C> {
         // owners to explicitly stop or drop the session.
         control.transfer();
         Arc::new(Session {
-            tx: weak_tx,
+            ring: weak_ring,
+            startup,
             clients: Arc::default(),
             support_pins: AtomicU64::new(0),
             context: C::default(),
@@ -480,7 +599,7 @@ impl<C> Session<C> {
     /// [`Self::subscribe`] recorded as `output` from the start, so no client snapshot ever
     /// shows it as a TS viewer.
     pub fn subscribe_as(&self, output: Output) -> Subscription {
-        let rx = self.raw_receiver();
+        let rx = Receiver::subscribe(&self.ring, false);
         let since = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -495,6 +614,7 @@ impl<C> Session<C> {
                 since,
                 output,
             },
+            rx.progress(),
         ));
         drop(clients);
         Subscription {
@@ -549,34 +669,42 @@ impl<C> Session<C> {
                 .entries
                 .iter()
                 .take(CLIENT_LIST_CAP)
-                .map(|(_, info)| *info)
+                .map(|(_, info, _)| *info)
                 .collect(),
-            outputs: clients
-                .entries
-                .iter()
-                .fold(Outputs::default(), |mut outputs, (_, info)| {
+            outputs: clients.entries.iter().fold(
+                Outputs::default(),
+                |mut outputs, (_, info, _)| {
                     outputs.insert(info.output);
                     outputs
-                }),
+                },
+            ),
         }
     }
 
     /// Whether the source has ended: the pump dropped its sender, so a new receiver would only
     /// see EOF.
     pub fn source_ended(&self) -> bool {
-        self.tx.strong_count() == 0
+        self.ring.upgrade().is_none_or(|r| r.closed())
     }
 
-    /// A receiver that does NOT count as a client (used by internal consumers like the HLS
-    /// packager, which must not pin the session open against idle teardown).
-    pub fn raw_receiver(&self) -> broadcast::Receiver<StreamEvent> {
-        if let Some(tx) = self.tx.upgrade() {
-            tx.subscribe()
-        } else {
-            let (tx, rx) = broadcast::channel(1);
-            drop(tx);
-            rx
-        }
+    /// Internal HLS packagers replay the oldest usable retained access point without
+    /// registering an HTTP viewer or extending the idle grace period.
+    pub fn raw_receiver(&self) -> Receiver {
+        Receiver::subscribe(&self.ring, true)
+    }
+
+    pub fn ring_stats(&self) -> RingStats {
+        let Some(ring) = self.ring.upgrade() else {
+            return RingStats::default();
+        };
+        let clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        ring.stats(
+            clients
+                .entries
+                .iter()
+                .filter(|(_, info, _)| matches!(info.output, Output::Ts | Output::Cast))
+                .map(|(_, _, p)| p.load(Ordering::Relaxed)),
+        )
     }
 
     /// Connected peers of a live source, read lock-free from its statistics handle (#700).
@@ -650,10 +778,29 @@ impl<C> Session<C> {
     }
 
     pub async fn stats(&self) -> SourceStats {
-        if let Some(reader) = &self.live_stats {
-            return reader.snapshot();
+        let mut stats = match &self.live_stats {
+            Some(reader) => reader.snapshot(),
+            None => self.stats.lock().await.clone(),
+        };
+        if let Some(config) = self.startup {
+            let startup = self.ring.upgrade().map_or_else(
+                || stream_core::StartupPrebufferStats {
+                    phase: if config.target_ms == 0 {
+                        stream_core::StartupPrebufferPhase::Disabled
+                    } else {
+                        stream_core::StartupPrebufferPhase::Released
+                    },
+                    reservoir_ms: 0,
+                    target_ms: config.target_ms,
+                },
+                |r| r.startup(),
+            );
+            if startup.phase == stream_core::StartupPrebufferPhase::Collecting {
+                stats.buffer_ms = startup.reservoir_ms;
+            }
+            stats.startup_prebuffer = Some(startup);
         }
-        self.stats.lock().await.clone()
+        stats
     }
 
     pub fn metadata(&self) -> &StreamMetadata {

@@ -1,5 +1,4 @@
-//! Engine side of a live start: snapshots the session policy for the provider crate and wraps
-//! its source in the one startup buffer.
+//! Engine side of a live start: snapshots the session policy for the provider crate.
 use super::*;
 use acestream_provider::live::LiveOpen;
 
@@ -28,8 +27,7 @@ impl AceProvider {
     ) -> Result<Box<dyn TsSource>, ProviderError> {
         // One snapshot for this session; a later policy change reaches only later sessions.
         let policy = self.session_policy();
-        let startup_buffer = policy.startup_buffer;
-        let bitrate = info.metadata.bitrate;
+
         let source = LiveOpen {
             peer_policy: &self.peer_policy,
             bootstrap_peers: &self.bootstrap_peers,
@@ -46,11 +44,6 @@ impl AceProvider {
         }
         .open(id, info, discovery, resolved_at)
         .await?;
-        Ok(StartupBufferedSource::for_live(
-            Box::new(source),
-            startup_buffer,
-            bitrate,
-            resolved_at,
-        ))
+        Ok(Box::new(source))
     }
 }

@@ -65,6 +65,7 @@ pub static WIRED: &[&Prop] = &[
     &super::DIAGNOSTICS_METRICS_ENABLED,
     // The session scope: read when a session, packager or relay lease is created.
     &super::STREAM_SESSION_BUFFER,
+    &super::STREAM_SESSION_RING_BYTES,
     &super::STREAM_PREFETCH_PIECES,
     &super::STREAM_SKIP_REPEATS,
     &super::STREAM_PREBUFFER_DURATION_MS,
@@ -240,6 +241,9 @@ fn apply_wired(effective: &mut Config, next: &Config, prop: &Prop) {
         path if path == STREAM_ORIGIN_HLS_AS_TS.path => effective.hls_as_ts = next.hls_as_ts,
         path if path == CAST_ENABLED.path => effective.enable_cast = next.enable_cast,
         path if path == DIAGNOSTICS_METRICS_ENABLED.path => effective.metrics = next.metrics,
+        path if path == STREAM_SESSION_RING_BYTES.path => {
+            effective.session_ring_bytes = next.session_ring_bytes
+        }
         path if path == STREAM_SESSION_BUFFER.path => {
             effective.session_buffer = next.session_buffer
         }

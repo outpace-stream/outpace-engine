@@ -258,6 +258,11 @@ impl TsResync {
                 } else {
                     selected.push(i..i + TS_PACKET_LEN);
                 }
+                if out.is_empty() {
+                    // Reserve only once sync is confirmed. One packet stays
+                    // behind as lookahead for the next call.
+                    out.reserve_exact((n - i - TS_PACKET_LEN) / TS_PACKET_LEN * TS_PACKET_LEN);
+                }
                 out.extend_from_slice(&self.buf[i..i + TS_PACKET_LEN]);
                 self.locked = true;
                 self.acquired_sync = true;
@@ -296,6 +301,7 @@ impl TsResync {
             self.buf.drain(0..excess);
             consumed += excess;
         }
+        out.shrink_to_fit();
         TsResyncOutput {
             selected,
             consumed,
@@ -473,10 +479,20 @@ impl VideoAccessPointState {
         pids
     }
 
+    /// Follow the same opening rule as the direct TS gate, including audio-only programs.
+    pub fn observe_start(&mut self, packet: &[u8; TS_PACKET_LEN]) -> bool {
+        self.observe(packet) || self.starts_audio_pes(packet)
+    }
+
     fn starts_audio_pes(&self, packet: &[u8]) -> bool {
         self.audio_pat_valid
             && self.audio_only_pid == Some(ts_pid(packet))
             && audio_pes_start(packet)
+    }
+
+    /// The latest program tables, before any per-viewer SDT is synthesized.
+    pub fn program_tables(&self) -> Option<(&[u8], &[u8])> {
+        Some((self.cached_pat.as_deref()?, self.cached_pmt.as_deref()?))
     }
 
     pub fn table_prefix(&self) -> Option<Vec<u8>> {
@@ -658,7 +674,13 @@ impl KeyframeGate {
 
     pub fn push_report(&mut self, data: &[u8]) -> KeyframeGateOutput {
         self.buf.extend_from_slice(data);
-        let mut out = Vec::new();
+        // Passthrough is the common path. Geometric growth from one packet
+        // needlessly pins spare capacity for every piece in session history.
+        let mut out = if self.locked {
+            Vec::with_capacity(self.buf.len() / TS_PACKET_LEN * TS_PACKET_LEN)
+        } else {
+            Vec::new()
+        };
         let mut forwarded: Vec<std::ops::Range<usize>> = Vec::new();
         let mut withheld_bytes = 0;
         let mut resumed = None;
@@ -744,6 +766,9 @@ impl KeyframeGate {
             i += TS_PACKET_LEN;
         }
         self.buf.drain(0..i);
+        // A gate opening part way through a piece, or an injected table,
+        // changes the output length. Keep only the actual published bytes.
+        out.shrink_to_fit();
         KeyframeGateOutput {
             forwarded,
             bytes: out,

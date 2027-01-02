@@ -402,6 +402,7 @@ pub(crate) fn spawn_worker(
     tracker: &CleanupTracker,
 ) -> WorkerControl {
     let rx = session.raw_receiver();
+    media.start_replay(!rx.replay_complete());
     let source_state = session.playback_state();
     let deadline = Instant::now() + Duration::from_millis(config.startup_timeout_ms);
     tracker.spawn(move |cancel| async move {
@@ -411,7 +412,7 @@ pub(crate) fn spawn_worker(
                 let mut worker = EnabledWorker {
                     media: media.clone(),
                     prepared,
-                    source: PacketSource::new(rx),
+                    source: PacketSource::replaying(rx, &media),
                     recovery: RecoveryWindow::new(),
                     config,
                     deadline,
@@ -442,7 +443,7 @@ enum SourceItem {
     Closed,
 }
 enum PacketReader {
-    Broadcast(broadcast::Receiver<StreamEvent>),
+    Ring(crate::session::Events),
     Direct {
         source: Option<Box<dyn crate::provider::TsSource>>,
         stats: Option<Arc<std::sync::Mutex<crate::provider::SourceStats>>>,
@@ -472,6 +473,7 @@ impl SourceChunk {
 
 struct PacketSource {
     rx: PacketReader,
+    replay: Option<std::sync::Weak<HlsPackager>>,
     chunk: Option<SourceChunk>,
     offset: usize,
     partial: [u8; 188],
@@ -485,12 +487,18 @@ struct PacketSourceProbe {
     retained_bytes: std::sync::atomic::AtomicUsize,
 }
 impl PacketSource {
-    fn new(rx: broadcast::Receiver<StreamEvent>) -> Self {
-        Self::from_reader(PacketReader::Broadcast(rx))
+    fn new(rx: impl Into<crate::session::Events>) -> Self {
+        Self::from_reader(PacketReader::Ring(rx.into()))
+    }
+    fn replaying(rx: streaming::session::Receiver, media: &Arc<HlsPackager>) -> Self {
+        let mut source = Self::new(rx);
+        source.replay = Some(Arc::downgrade(media));
+        source
     }
     fn from_reader(rx: PacketReader) -> Self {
         Self {
             rx,
+            replay: None,
             chunk: None,
             offset: 0,
             partial: [0; 188],
@@ -544,7 +552,17 @@ impl PacketSource {
                 }
             } else {
                 let (event, gap) = match &mut self.rx {
-                    PacketReader::Broadcast(rx) => (rx.recv().await, false),
+                    PacketReader::Ring(rx) => {
+                        // Only acknowledge the previous chunk after the classifier and
+                        // converter have taken its packets, never on dequeue alone.
+                        if self.replay.is_some() && rx.replay_complete() {
+                            if let Some(media) = self.replay.take().and_then(|weak| weak.upgrade())
+                            {
+                                media.finish_replay();
+                            }
+                        }
+                        (rx.recv().await, false)
+                    }
                     PacketReader::Direct { source, stats } => {
                         let source = source
                             .as_mut()

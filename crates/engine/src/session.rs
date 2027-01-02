@@ -6,6 +6,40 @@ pub use streaming::session::{
 pub type StreamSession = streaming::session::Session<crate::traffic::TrafficCursor>;
 pub type SupportPin = streaming::session::SupportPin<crate::traffic::TrafficCursor>;
 
+/// Unit tests can inject ordered converter events independently of a session.
+pub(crate) enum Events {
+    Ring(streaming::session::Receiver),
+    #[cfg(test)]
+    Fixture(tokio::sync::broadcast::Receiver<StreamEvent>),
+}
+impl From<streaming::session::Receiver> for Events {
+    fn from(rx: streaming::session::Receiver) -> Self {
+        Self::Ring(rx)
+    }
+}
+#[cfg(test)]
+impl From<tokio::sync::broadcast::Receiver<StreamEvent>> for Events {
+    fn from(rx: tokio::sync::broadcast::Receiver<StreamEvent>) -> Self {
+        Self::Fixture(rx)
+    }
+}
+impl Events {
+    pub async fn recv(&mut self) -> Result<StreamEvent, tokio::sync::broadcast::error::RecvError> {
+        match self {
+            Self::Ring(rx) => rx.recv().await,
+            #[cfg(test)]
+            Self::Fixture(rx) => rx.recv().await,
+        }
+    }
+    pub fn replay_complete(&self) -> bool {
+        match self {
+            Self::Ring(rx) => rx.replay_complete(),
+            #[cfg(test)]
+            Self::Fixture(_) => true,
+        }
+    }
+}
+
 impl crate::traffic::TrafficSource for StreamSession {
     fn traffic_cursor(&self) -> &crate::traffic::TrafficCursor {
         self.context()

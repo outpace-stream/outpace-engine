@@ -49,6 +49,7 @@ pub(crate) fn checked_config() -> Result<Config, Box<dyn std::error::Error>> {
     crate::broadcast_options::validate_broadcast_options(&config.broadcast_options)?;
     crate::broadcast::validate_key_labels(&config)?;
     validate_session_buffer(config.session_buffer)?;
+    validate_ring_bytes(config.session_ring_bytes)?;
     validate_descriptor_fallback_entries(config.descriptor_fallback_entries)?;
     if let Some(relay) = &config.relay {
         relay.validate()?;
@@ -169,6 +170,10 @@ fn env_config() -> Result<Config, Box<dyn std::error::Error>> {
         &mut config.startup_buffer.timeout_ms,
         &props::STREAM_PREBUFFER_TIMEOUT_MS,
     )?;
+    if let Some(n) = parse_env::<usize>(&props::STREAM_SESSION_RING_BYTES)? {
+        validate_ring_bytes(n)?;
+        config.session_ring_bytes = n;
+    }
     if let Some(n) = parse_env::<usize>(&props::STREAM_SESSION_BUFFER)? {
         validate_session_buffer(n)?;
         config.session_buffer = n;
@@ -486,8 +491,13 @@ where
     Ok(())
 }
 
-/// `stream.session_buffer` bounds. A session allocates every slot of its channel when it starts,
-/// and tokio panics on a capacity it cannot hold, so the depth has a ceiling.
+fn validate_ring_bytes(bytes: usize) -> Result<(), String> {
+    if bytes < media::mpegts::TS_PACKET_LEN {
+        return Err("OUTPACE_SESSION_RING_BYTES must be >= 188".into());
+    }
+    Ok(())
+}
+
 fn validate_session_buffer(depth: usize) -> Result<(), String> {
     use crate::config::MAX_SESSION_BUFFER;
     if !(1..=MAX_SESSION_BUFFER).contains(&depth) {
@@ -686,6 +696,7 @@ pub(crate) fn validate_live_fields(config: &Config) -> Result<(), Box<dyn std::e
     // The session scope's cross-field rules, which a value set without any layer (an
     // embedder's `Config`) takes part in too.
     validate_session_buffer(config.session_buffer)?;
+    validate_ring_bytes(config.session_ring_bytes)?;
     config.startup_buffer.validate()?;
     config.live_recovery.validate()?;
     config.hls.validate()?;

@@ -106,46 +106,7 @@ impl LiveRecoveryConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct StartupBufferConfig {
-    pub target_ms: u64,
-    pub max_bytes: usize,
-    pub timeout_ms: u64,
-}
-
-impl Default for StartupBufferConfig {
-    fn default() -> Self {
-        Self {
-            // Enough for `HlsConfig::startup_segments`, or HLS collects the rest in real time.
-            target_ms: 20_000,
-            max_bytes: 134_217_728,
-            timeout_ms: 5_000,
-        }
-    }
-}
-
-impl StartupBufferConfig {
-    pub fn target(&self) -> Duration {
-        Duration::from_millis(self.target_ms)
-    }
-
-    pub fn timeout(&self) -> Duration {
-        Duration::from_millis(self.timeout_ms)
-    }
-
-    pub fn validate(&self) -> Result<(), String> {
-        if self.target_ms > 0 && self.timeout_ms == 0 {
-            return Err(
-                "OUTPACE_PREBUFFER_TIMEOUT_MS must be >= 1 when OUTPACE_PREBUFFER_MS > 0".into(),
-            );
-        }
-        if self.max_bytes < 188 {
-            return Err("OUTPACE_PREBUFFER_BYTES must be >= 188".into());
-        }
-        Ok(())
-    }
-}
+pub use streaming::startup::StartupBufferConfig;
 
 /// Upper bound for `OUTPACE_HISTORY_SECONDS`.
 pub const HLS_HISTORY_MAX_SECONDS: u64 = 3600;
@@ -463,7 +424,9 @@ config_with_root_redaction! {
     pub prefetch_pieces: Option<u64>,
     /// Leave out stretches of a live stream that its emitter sent before (#826).
     pub skip_repeats: bool,
-    /// Depth of the per-session fan-out broadcast channel (messages buffered per client).
+    /// Session ring payload limit in bytes.
+    pub session_ring_bytes: usize,
+    /// Legacy depth, limiting ring metadata to 32 entries per message.
     /// Between 1 and [`MAX_SESSION_BUFFER`].
     pub session_buffer: usize,
     /// Live lag-recovery policy and active upstream bounds.
@@ -652,6 +615,7 @@ impl Default for Config {
             prefetch_pieces: None,
             skip_repeats: true,
             session_buffer: 256,
+            session_ring_bytes: streaming::session::DEFAULT_RING_BYTES,
             live_recovery: LiveRecoveryConfig::default(),
             startup_buffer: StartupBufferConfig::default(),
             hls: HlsConfig::default(),

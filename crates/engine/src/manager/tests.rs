@@ -1964,27 +1964,42 @@ async fn reap_returns_while_native_hls_is_pending_then_observes_activity() {
 
 #[tokio::test]
 async fn compatibility_hls_is_retained_only_by_returned_pin() {
-    let m = StreamManager::new(registry());
+    // EOF bypasses idle grace. Use a pending source for the entire test.
+    let (m, _, _) = blocking_manager();
     let (_pkg, _session, pin) = m
-        .get_or_start_compatibility_hls("test", "compatibility-only-hls")
+        .get_or_start_compatibility_hls("blocking", "fast-compatibility-only-hls")
         .await
         .unwrap();
 
     m.reap_idle_at(Instant::now()).await;
-    assert!(m.get("test", "compatibility-only-hls").await.is_some());
-    assert!(m.get_hls("test", "compatibility-only-hls").await.is_some());
+    assert!(m
+        .get("blocking", "fast-compatibility-only-hls")
+        .await
+        .is_some());
+    assert!(m
+        .get_hls("blocking", "fast-compatibility-only-hls")
+        .await
+        .is_some());
 
     drop(pin);
     m.reap_idle_at(Instant::now()).await;
     assert!(
-        m.get("test", "compatibility-only-hls").await.is_some(),
+        m.get("blocking", "fast-compatibility-only-hls")
+            .await
+            .is_some(),
         "session must survive within idle grace after last viewer drops"
     );
     m.reap_idle_at(Instant::now() + m.grace + Duration::from_secs(1))
         .await;
 
-    assert!(m.get("test", "compatibility-only-hls").await.is_none());
-    assert!(m.get_hls("test", "compatibility-only-hls").await.is_none());
+    assert!(m
+        .get("blocking", "fast-compatibility-only-hls")
+        .await
+        .is_none());
+    assert!(m
+        .get_hls("blocking", "fast-compatibility-only-hls")
+        .await
+        .is_none());
 }
 
 #[tokio::test]

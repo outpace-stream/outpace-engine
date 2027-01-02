@@ -87,6 +87,9 @@ impl TsSource for Source {
     fn metadata(&self) -> stream_core::StreamMetadata {
         self.inner.metadata()
     }
+    fn resolved_at(&self) -> Option<std::time::Instant> {
+        self.inner.resolved_at()
+    }
     fn set_resolution(&mut self, resolution: stream_core::ResolutionProvenance) {
         self.inner.set_resolution(resolution);
     }

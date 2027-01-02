@@ -1079,7 +1079,7 @@ async fn measured_stats_schema_reports_units_positions_and_null_timestamps() {
                 "buffer_complete": true,
             },
             "hls": null,
-            "ts_ring": null,
+            "ts_ring": {"retained_bytes":0,"retained_ms":0,"max_viewer_lag_ms":0},
         })
     );
     assert_eq!(native["recovery"]["upstream_reconnects"], 2);
