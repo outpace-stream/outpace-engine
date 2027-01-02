@@ -50,10 +50,13 @@ curl --get --data-urlencode 'query=synthetic-demo' http://127.0.0.1:6878/search/
 
 Every result has its `source`, and a `network` and `id` to play at `/streams/<network>/<id>`. The
 `sources` list in the answer says which sources were asked and whether one failed; the results of
-the others are still there. Pass `next` back as `cursor` for more results.
+the others are still there. For more results, send the same `query` and `sources` again with `next`
+as `cursor`.
 
-With no source on, `/search/streams` returns `404` and `/search/sources` shows which setting to
-change. In [private peer mode](Private-Peer-Mode) the AceStream source is not available.
+With no source on, `/search/streams` returns `404` unless you name one in `sources`. A named source
+that is off is listed with the error `search_source_disabled`, and `/search/sources` shows which
+setting turns it on. In [private peer mode](Private-Peer-Mode) the AceStream source is not
+available: `/search/sources` does not list it.
 
 The [native API reference](https://github.com/outpace-stream/outpace-engine/blob/main/docs/native-api.md#search-sources)
 lists every parameter, field and error code.
