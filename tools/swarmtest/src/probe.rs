@@ -39,7 +39,7 @@ pub struct ProbeArgs {
     /// With `--claim`, announce one more piece every this many milliseconds.
     #[arg(long, requires = "claim")]
     grow_ms: Option<u64>,
-    /// Request every chunk of each piece the node announces.
+    /// Request every chunk of each piece the node announces, by BITFIELD or HAVE.
     #[arg(long)]
     follow: bool,
     /// Send MYINFO every second with our position at the newest known piece.
@@ -146,12 +146,31 @@ impl Window {
         (i64::from(base) + offset).clamp(0, i64::from(u32::MAX)) as u32
     }
 
+    fn have(&mut self, piece: u32) {
+        self.lost.remove(&piece);
+        self.max = self.max.max(piece);
+    }
+
     fn lose(&mut self, piece: u32) {
         self.lost.insert(piece);
         while self.min < self.max && self.lost.remove(&self.min) {
             self.min += 1;
         }
     }
+}
+
+/// The pieces that a live BITFIELD, `[stream][first][count][bits]`, says are held.
+fn held_pieces(payload: &[u8]) -> Vec<u32> {
+    let (Some(first), Some(count)) = (word(payload, 4), word(payload, 8)) else {
+        return Vec::new();
+    };
+    let bits = payload[12..]
+        .iter()
+        .flat_map(|byte| (0..8).map(move |bit| byte << bit & 0x80 != 0));
+    (first..=u32::MAX)
+        .zip(bits.take(count as usize))
+        .filter_map(|(piece, held)| held.then_some(piece))
+        .collect()
 }
 
 fn piece_message(id: u8, piece: u32, chunk: Option<u16>) -> PeerMessage {
@@ -161,6 +180,10 @@ fn piece_message(id: u8, piece: u32, chunk: Option<u16>) -> PeerMessage {
         payload.extend(chunk.to_be_bytes());
     }
     PeerMessage::Unknown { id, payload }
+}
+
+fn request_piece(piece: u32, chunks: u16) -> impl Iterator<Item = PeerMessage> {
+    (0..chunks).map(move |chunk| piece_message(live_id::REQUEST, piece, Some(chunk)))
 }
 
 fn takes_chunk(id: u8) -> bool {
@@ -375,14 +398,20 @@ pub async fn run(args: ProbeArgs) -> Result<()> {
                     window.max = mi(b"max_piece").unwrap_or(0).max(0) as u32;
                 }
             }
+            PeerMessage::Bitfield(payload) => {
+                for piece in held_pieces(payload) {
+                    window.have(piece);
+                    if args.follow {
+                        out.extend(request_piece(piece, chunks));
+                    }
+                }
+            }
             PeerMessage::Interested if claim.is_some() => out.push(PeerMessage::Unchoke),
             PeerMessage::Unknown { id, payload } => match (*id, word(payload, 4)) {
                 (live_id::HAVE, Some(piece)) => {
-                    window.max = window.max.max(piece);
+                    window.have(piece);
                     if args.follow {
-                        out.extend(
-                            (0..chunks).map(|c| piece_message(live_id::REQUEST, piece, Some(c))),
-                        );
+                        out.extend(request_piece(piece, chunks));
                     }
                 }
                 (live_id::LOST, Some(piece)) => window.lose(piece),
@@ -465,6 +494,36 @@ fn myinfo(position: u32, held: Option<u32>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_have_ends_the_lost_of_its_piece() {
+        let mut window = Window {
+            min: 10,
+            max: 20,
+            ..Window::default()
+        };
+        window.lose(12);
+        window.have(12);
+        window.lose(10);
+        window.lose(11);
+        assert_eq!((window.min, window.max), (12, 20));
+        window.have(21);
+        assert_eq!((window.min, window.max), (12, 21));
+    }
+
+    #[test]
+    fn a_bitfield_names_the_held_pieces() {
+        let PeerMessage::Bitfield(mut payload) = live_bitfield(7, 10) else {
+            unreachable!()
+        };
+        assert_eq!(held_pieces(&payload), (7..17).collect::<Vec<_>>());
+        payload[12] = 0b1010_0000;
+        assert_eq!(held_pieces(&payload), [7, 9, 15, 16]);
+        // A count beyond the bits sent, and a header cut short.
+        payload[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(held_pieces(&payload), [7, 9, 15, 16]);
+        assert!(held_pieces(&payload[..11]).is_empty());
+    }
 
     #[test]
     fn steps_parse_and_pieces_resolve_against_the_window() {
