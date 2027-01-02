@@ -1329,7 +1329,9 @@ impl Scheduler {
     #[inline(always)]
     fn prune(&mut self, next_needed: u64) {
         // Drop bookkeeping for pieces we've moved past.
-        self.requested.retain(|&p| p >= next_needed);
+        if self.requested.first().is_some_and(|&p| p < next_needed) {
+            self.requested.retain(|&p| p >= next_needed);
+        }
         // Usually output has drained past every remembered piece: clear without a search.
         if self
             .completed

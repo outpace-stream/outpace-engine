@@ -464,12 +464,13 @@ async fn left_pieces_sweep_measurement() {
             actor
                 .on_message(2, addr(2), chunk_message(held as u32, 0))
                 .await;
+            // One second of chunks a millisecond apart, over and over.
+            let base = Instant::now();
             let mut runs = [0.0; 7];
             for run in &mut runs {
                 let start = std::time::Instant::now();
                 for turn in 0..TURNS {
-                    // Chunks a millisecond apart.
-                    let now = Instant::now() + Duration::from_millis(u64::from(turn % 1_000));
+                    let now = base + Duration::from_millis(u64::from(turn % 1_000));
                     retransmit_stalled_requests(
                         &mut actor.peers,
                         actor.continuity,
