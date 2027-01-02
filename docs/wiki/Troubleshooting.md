@@ -117,10 +117,13 @@ again and then carry on. Outpace recognises the copy, leaves it out and logs:
 ```
 
 This is on by default. Check that [`OUTPACE_SKIP_REPEATS`](Configuration#playback-and-startup-buffering)
-isn't set to `0`. Only exact copies from the last 60 seconds are left out, also when the
-broadcaster restarts its clock and sends them with new timestamps. A broadcaster that encodes the
-same scene again, or goes back further, still shows it twice. A stream that keeps
-repeating itself for more than 30 seconds is treated as a loop and shown as it is.
+isn't set to `0`. Only copies of the same encoded video from the last 60 seconds are left out, also
+when the broadcaster restarts its clock and sends them with new timestamps. After v1.9.0, a copy
+is also recognised when the broadcaster's software packed the same video into MPEG-TS packets
+again. The sound can then skip or repeat for a fraction of a second where the copy ends. A
+broadcaster that encodes the same scene again, or goes back further, still shows it twice. A
+stream that keeps repeating itself for more than 30 seconds is treated as a loop and shown as it
+is.
 
 Leaving out a repeat can turn it into a short pause, because the copy was hiding the
 broadcaster's stall. A larger `OUTPACE_PREBUFFER_MS` covers longer stalls.

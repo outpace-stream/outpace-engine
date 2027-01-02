@@ -276,6 +276,15 @@ fn repeats(data: &[u8], chunk_size: usize, jump: Option<usize>) {
             kept.extend_from_slice(&pending[range.clone()]);
             last = range.end;
         }
+        for &(at, sent) in &output.trimmed {
+            // Only the start of the payload is gone, and the rest is where it was.
+            let (had, has) = (&mut kept[at..][..TS_PACKET_LEN], &output.bytes[at..]);
+            assert!(at.is_multiple_of(TS_PACKET_LEN) && sent < TS_PACKET_LEN);
+            assert_eq!(mpegts::ts_pid(had), mpegts::ts_pid(has));
+            assert!(had[3] & 0x20 == 0 || usize::from(had[4]) + 5 <= sent);
+            assert_eq!(had[sent..], has[sent..TS_PACKET_LEN]);
+            had.copy_from_slice(&has[..TS_PACKET_LEN]);
+        }
         for &at in &output.marked {
             assert!(at.is_multiple_of(TS_PACKET_LEN));
             kept[at + 5] |= 0x80;

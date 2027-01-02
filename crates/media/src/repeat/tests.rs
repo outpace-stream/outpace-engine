@@ -1,9 +1,9 @@
 use super::*;
 use crate::mpegts::{TsResync, TS_PACKET_LEN as PKT};
 
-const FRAME: u64 = 3_600; // 25 fps
-const VIDEO: u16 = 0x100;
-const AUDIO: u16 = 0x101;
+pub(super) const FRAME: u64 = 3_600; // 25 fps
+pub(super) const VIDEO: u16 = 0x100;
+pub(super) const AUDIO: u16 = 0x101;
 
 /// Synthetic program: PAT/PMT before each keyframe, video frames of several packets and
 /// one audio packet per frame. Every packet's content is unique to its frame and `seed`.
@@ -65,13 +65,13 @@ impl Source {
 }
 
 /// An adaptation field with a program clock reference.
-fn pcr(dts: u64) -> [u8; 8] {
+pub(super) fn pcr(dts: u64) -> [u8; 8] {
     let t = dts & ((1 << 33) - 1);
     let [a, b, c, d] = ((t >> 1) as u32).to_be_bytes();
     [7, 0x10, a, b, c, d, (t as u8) << 7 | 0x7e, 0]
 }
 
-fn pes(id: u8, dts: u64) -> Vec<u8> {
+pub(super) fn pes(id: u8, dts: u64) -> Vec<u8> {
     let mut p = vec![0, 0, 1, id, 0, 0, 0x80, 0xc0, 10];
     for (tag, t) in [(0x31, dts + 2 * FRAME), (0x11, dts)] {
         p.extend([
@@ -85,14 +85,14 @@ fn pes(id: u8, dts: u64) -> Vec<u8> {
     p
 }
 
-struct Run {
-    bytes: Vec<u8>,
-    gaps: Vec<usize>,
-    skipped: Vec<SkippedRepeat>,
+pub(super) struct Run {
+    pub(super) bytes: Vec<u8>,
+    pub(super) gaps: Vec<usize>,
+    pub(super) skipped: Vec<SkippedRepeat>,
 }
 
 /// The production order: raw bytes, packet alignment, then the filter.
-fn run_at(raw: &[u8], chunk: usize, mut clock: impl FnMut(usize) -> Duration) -> Run {
+pub(super) fn run_at(raw: &[u8], chunk: usize, mut clock: impl FnMut(usize) -> Duration) -> Run {
     let (mut resync, mut filter) = (TsResync::new(), RepeatFilter::new());
     let start = Instant::now();
     let mut run = Run {
@@ -117,12 +117,12 @@ fn run_at(raw: &[u8], chunk: usize, mut clock: impl FnMut(usize) -> Duration) ->
     run
 }
 
-fn run(raw: &[u8]) -> Run {
+pub(super) fn run(raw: &[u8]) -> Run {
     run_at(raw, 1 << 20, |_| Duration::ZERO)
 }
 
 /// What an uninterrupted stream looks like after alignment (one packet stays buffered).
-fn aligned(raw: &[u8]) -> Vec<u8> {
+pub(super) fn aligned(raw: &[u8]) -> Vec<u8> {
     TsResync::new().push(raw)
 }
 
@@ -144,7 +144,7 @@ fn key(frames: u64) -> usize {
     Source::new(1).frames(0..frames, 0).len()
 }
 
-fn assert_same(got: &[u8], want: &[u8]) {
+pub(super) fn assert_same(got: &[u8], want: &[u8]) {
     let at = got.iter().zip(want).position(|(a, b)| a != b);
     assert!(
         got == want,
