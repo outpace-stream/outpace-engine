@@ -17,22 +17,33 @@
 //! above. The first program clock reference after it is marked as a discontinuity.
 //!
 //! A copy may also be packetized again (#967), so what identifies a frame is its video, not
-//! how that is split into packets or continued in PES packets without a timestamp. Without
-//! the same packets, one frame is not proof enough: a black picture of an encoder that started
-//! again is the same too. Two frames in a row must each have been sent exactly once lately,
-//! with the same time between them, and together be larger than blank pictures are. The copy is
-//! then followed by its frames, and the one that was cut by the bytes sent of it. Where the
-//! stream goes on within a packet, the bytes before that place become stuffing.
+//! how that is split into packets or continued in PES packets without a timestamp of their
+//! own. Without the same packets, one frame is not proof enough: an encoder that starts again
+//! with a blank or still picture sends the same frames too. So several in a row must be the
+//! ones that were sent in a row, with the same time between them, and hold enough media
+//! without padding, of which no frame counts for much. The first must have been sent once
+//! lately, and not right after its clock started. The copy is then followed by its frames,
+//! and the one that was cut by the bytes sent of it. Where the stream goes on within a packet,
+//! the bytes before that place become stuffing, and the continuity counters of the video go on
+//! from there.
+//!
+//! What cannot be told from a copy is a source that plays files and starts the clock with each
+//! one: an ident shown again after an advert can be left out, whatever its packets. So can a
+//! still picture that takes many bytes in every frame. With other packets, both are kept if the
+//! clock showed where they started before.
 //!
 //! Not found are copies that are encoded again, whose elementary stream was changed (parameter
-//! sets or delimiters added or removed), that group several timed frames in one PES packet
-//! differently, or whose time steps were rounded differently. Audio is not compared by its
-//! content: around the end of a copy that was packetized again, as much of it may repeat or be
-//! missing as the two differ in how they interleave it with the video.
+//! sets or delimiters added or removed), that group several frames with different times in one
+//! PES packet differently, or whose time steps were rounded differently. With other packets,
+//! neither are copies of fewer than eight frames, from where a clock started, or often of video
+//! at about 300 kbit/s or less. Audio is not compared by its content: around the end of a copy
+//! that was packetized again, as much of it may repeat or be missing as the two differ in how
+//! they interleave it with the video, and its continuity counters jump.
 //!
 //! Nothing is held back while the clock advances. One frame is held while a copy is being
-//! checked, or two if its packets differ, and the packets around a loss until the next video
-//! frame starts, because emitters cut inside a packet and that is how a repeat usually begins.
+//! checked, or up to twelve if its packets differ, and the packets around a loss until the next
+//! video frame starts, because emitters cut inside a packet and that is how a repeat usually
+//! begins.
 
 use crate::mpegts::{ts_payload_offset, ts_pid, TsResyncBoundary, TsResyncOutput, TS_PACKET_LEN};
 use std::collections::VecDeque;
@@ -65,10 +76,18 @@ const MAX_HOLD: Duration = Duration::from_secs(5);
 const SENT: usize = 1024;
 /// Packets in a row that identify a place among them.
 const MATCH: usize = 8;
-/// Least media in the two frames that prove a copy with other packets. Encoders that start
-/// again with a blank picture make the same small frames: up to 4.7 KB for two of them in 4K.
-/// Recorded keyframes alone had more than 20 KB.
-const MIN_PROOF: usize = 6 << 10;
+/// What proves a copy with other packets: this much media in frames that match one after the
+/// other, of which each counts up to [`PROOF_FRAME`]. So it takes at least eight frames, and
+/// neither the keyframe of a still picture nor a few blank frames are enough. Most encoders
+/// that start with a still picture make up to 11 KB in [`PROOF_FRAMES`] by this count; two
+/// recordings have at least 19 KB from any frame on.
+const PROOF: usize = 16 << 10;
+const PROOF_FRAME: usize = 2 << 10;
+/// Most frames held for it, half a second of most streams.
+const PROOF_FRAMES: usize = 12;
+/// Media that repeats after this many bytes is padding: filler is one byte over and over, and
+/// other padding has a period of three.
+const PADDING_PERIOD: usize = 24;
 const CLOCK_BITS: u32 = 33;
 const CLOCK_MASK: u64 = (1 << CLOCK_BITS) - 1;
 
@@ -103,6 +122,8 @@ pub struct RepeatOutput {
     /// Packets in `bytes` whose first part had been sent before and is now stuffing, by offset
     /// and the length of that part with the packet header.
     pub trimmed: Vec<(usize, usize)>,
+    /// From each offset in `bytes` on, what was added to the continuity counters of the video.
+    pub renumbered: Vec<(usize, u8)>,
 }
 
 impl RepeatOutput {
@@ -163,12 +184,12 @@ struct Print {
     shape: NonZeroU32,
 }
 
-/// A first frame that was sent before in other packets.
+/// Frames in a row that were sent before in other packets.
 struct Candidate {
-    frame: Frame,
-    len: usize,
-    /// Index of the frame it is a copy of.
+    frames: Vec<Frame>,
+    /// Index of the frame that the first one is a copy of.
     sent: usize,
+    proof: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,6 +212,8 @@ struct Current {
     dts: u64,
     media: Media,
     shape: u32,
+    /// Continuity counter of the last packet.
+    counter: u8,
     damaged: bool,
     expect: Expect,
 }
@@ -200,6 +223,7 @@ impl Current {
         (!self.damaged).then(|| Shown {
             len: self.media.len,
             hash: self.media.hash(),
+            counter: self.counter,
         })
     }
 }
@@ -209,6 +233,22 @@ impl Current {
 struct Shown {
     len: usize,
     hash: u64,
+    /// Continuity counter of its last packet.
+    counter: u8,
+}
+
+/// Where a copy with other packets gets past what was sent of the frame that was cut.
+struct Resume {
+    /// Offset of the packet with the last byte that was sent.
+    packet: usize,
+    /// How much of that packet was sent, with its header.
+    sent: usize,
+    /// Offset of the next packet to forward.
+    next: usize,
+    /// Continuity counter that the packet at `next` follows.
+    counter: u8,
+    /// Continuity counter of the last packet sent.
+    shown: u8,
 }
 
 enum Reached {
@@ -246,6 +286,8 @@ struct Behind {
     restarted: bool,
     /// The copy has other packets, so only whole frames can be followed.
     repacketized: bool,
+    /// Media in the frames left out, counted as for [`PROOF`] and until it is reached.
+    proof: usize,
 }
 
 /// Hashes of the latest elementary-stream packets.
@@ -299,6 +341,10 @@ pub struct RepeatFilter {
     frames: VecDeque<Frame>,
     current: Option<Current>,
     candidate: Option<Candidate>,
+    /// Added to the continuity counters of the video, so they go on after a copy with other
+    /// packets.
+    renumber: u8,
+    weak_proof: bool,
     /// What was sent of the last frame that ended.
     ended: Option<Shown>,
     last_dts: Option<u64>,
@@ -327,6 +373,21 @@ impl RepeatFilter {
         Self {
             stale_after: Some(timeout),
             ..Self::default()
+        }
+    }
+
+    /// Take less media as proof, so that inputs of a few KB reach all of the filter.
+    #[doc(hidden)]
+    pub fn with_weak_proof(mut self) -> Self {
+        self.weak_proof = true;
+        self
+    }
+
+    fn least_proof(&self) -> usize {
+        if self.weak_proof {
+            PROOF / 8
+        } else {
+            PROOF
         }
     }
 
@@ -397,6 +458,7 @@ impl RepeatFilter {
         };
         let mut out = RepeatOutput {
             marked: Vec::from_iter(self.mark_clock.then_some(0)),
+            renumbered: Vec::from_iter((self.renumber != 0).then_some((0, self.renumber))),
             ..RepeatOutput::default()
         };
         let mut losses = losses.into_iter().peekable();
@@ -467,6 +529,15 @@ impl RepeatFilter {
         for &(at, sent) in &out.trimmed {
             trim(&mut out.bytes[at..at + TS_PACKET_LEN], sent);
         }
+        let mut to = out.bytes.len();
+        for &(from, add) in out.renumbered.iter().rev() {
+            for packet in out.bytes[from..to].as_chunks_mut::<TS_PACKET_LEN>().0 {
+                if self.video_pid == Some(ts_pid(packet)) {
+                    packet[3] = packet[3] & 0xf0 | packet[3].wrapping_add(add) & 0x0f;
+                }
+            }
+            to = from;
+        }
         for from in std::mem::take(&mut out.marked) {
             let packets = out.bytes[from..].as_chunks::<TS_PACKET_LEN>().0;
             let clock = packets.iter().position(|packet| has_pcr(packet));
@@ -526,7 +597,10 @@ impl RepeatFilter {
                 self.learn(pid, *id);
                 media = media_offset(packet, payload);
                 // Video without a timestamp is checked together with the frame before it.
-                if let Some(dts) = decode_time(rest).filter(|_| self.video_pid == Some(pid)) {
+                // So is a second field with the same decode time.
+                let dts = decode_time(rest).filter(|_| self.video_pid == Some(pid));
+                let same = |dts: &u64| self.current.as_ref().is_some_and(|c| c.dts == *dts);
+                if let Some(dts) = dts.filter(|dts| !same(dts)) {
                     self.frame(dts, data, at, now, out);
                 }
             }
@@ -538,6 +612,7 @@ impl RepeatFilter {
             Some(current) if self.video_pid == Some(pid) => {
                 let head = packet_head(packet, media);
                 current.shape = (current.shape.rotate_left(5) ^ head).wrapping_mul(0x9e37_79b1);
+                current.counter = packet[3] & 0x0f;
                 current.media.add(&packet[media..], head)
             }
             _ => packet_hash(packet, media),
@@ -622,9 +697,6 @@ impl RepeatFilter {
 
     /// Forward what is held because it is not a copy.
     fn forward_held(&mut self, at: usize, out: &mut RepeatOutput) {
-        if let Some(candidate) = self.candidate.take() {
-            self.remember(candidate.frame);
-        }
         self.interrupted = false;
         if let Some(behind) = &mut self.behind {
             if let Some(skipped) = behind.skipping.take() {
@@ -632,6 +704,14 @@ impl RepeatFilter {
                 out.skipped.push(skipped);
             }
             behind.forwarded = true;
+        }
+        if let Some(candidate) = self.candidate.take() {
+            // The clock restarted, and what follows is new. Another frame that looks the same,
+            // maybe with the same packets, would prove no more than these did.
+            self.behind = None;
+            for frame in candidate.frames {
+                self.remember(frame);
+            }
         }
         out.keep_to(at, &mut self.losses);
         self.holding = false;
@@ -665,6 +745,7 @@ impl RepeatFilter {
                 looping,
                 restarted: false,
                 repacketized: false,
+                proof: 0,
             });
         }
         if self.behind.is_some() && !self.holding {
@@ -681,6 +762,7 @@ impl RepeatFilter {
             dts,
             media: Media::default(),
             shape: 0,
+            counter: 0,
             damaged: false,
             expect,
         });
@@ -713,13 +795,21 @@ impl RepeatFilter {
             }
             Expect::Cut => match self.resume_at(&data[out.consumed..at]) {
                 // Other packets, but they begin with what was sent of the frame.
-                Some((packet, sent)) => {
-                    let packet = out.consumed + packet;
-                    out.drop_to(packet, &mut self.losses);
+                Some(resume) => {
+                    let start = out.consumed;
+                    out.drop_to(start + resume.packet, &mut self.losses);
                     self.end_skip(true, false, out);
-                    if sent > 0 {
-                        out.trimmed.push((out.len(), sent));
-                        out.take(packet + TS_PACKET_LEN);
+                    let mut last = resume.shown.wrapping_add(self.renumber);
+                    if resume.sent < TS_PACKET_LEN {
+                        last = last.wrapping_add(1);
+                    }
+                    self.renumber = last.wrapping_sub(resume.counter) & 0x0f;
+                    out.renumbered.push((out.len(), self.renumber));
+                    if resume.sent < TS_PACKET_LEN {
+                        out.trimmed.push((out.len(), resume.sent));
+                        out.take(start + resume.next);
+                    } else {
+                        out.drop_to(start + resume.next, &mut self.losses);
                     }
                 }
                 // Nothing in it was sent before the cut: another frame with the same timestamp.
@@ -728,8 +818,15 @@ impl RepeatFilter {
             // A loss inside a copy already under way is the emitter stopping short.
             Expect::Copy(sent)
                 if print == Some(sent)
-                    || (self.skipping() && (print.is_none() || same_media(sent))) =>
+                    || (self.skipping()
+                        && (print.is_none() || (same_media(sent) && self.proven()))) =>
             {
+                if print.is_some() && !self.proven() {
+                    let proof = self.proof_in(&data[out.consumed..at]);
+                    if let Some(behind) = &mut self.behind {
+                        behind.proof += proof;
+                    }
+                }
                 if let Some(behind) = self.behind.as_mut().filter(|_| print.is_some()) {
                     behind.repacketized |= print != Some(sent);
                 }
@@ -739,43 +836,54 @@ impl RepeatFilter {
             }
             Expect::Copy(_) | Expect::Restart => {
                 let looping = self.behind.as_ref().is_some_and(|b| b.looping);
-                let found = print.and_then(|print| self.find_sent(print.media));
-                if let Some(sent) = found {
-                    if self.frames[sent].print == print || looping {
-                        self.move_clock(dts, sent);
-                        if !looping {
-                            self.leave_out(dts, now, out);
-                            return;
-                        }
-                    } else {
-                        // Other packets: the next frame has to match as well.
-                        self.candidate = Some(Candidate {
-                            frame: Frame { dts, print },
-                            len: current.media.len,
-                            sent,
-                        });
+                let exact = print.and_then(|print| self.find_sent(|sent| sent == print));
+                if let Some(sent) = exact {
+                    self.move_clock(dts, sent);
+                    if !looping {
+                        self.leave_out(dts, now, out);
                         return;
                     }
                 }
+                let other = match current.expect {
+                    _ if exact.is_some() => None,
+                    // Within a copy, its time tells which frame it is.
+                    Expect::Copy(sent) if self.skipping() && same_media(sent) => {
+                        self.frames.iter().rposition(|frame| frame.dts == dts)
+                    }
+                    _ => self.find_sent(same_media),
+                };
+                if let Some(sent) = other.filter(|_| looping) {
+                    self.move_clock(dts, sent);
+                } else if let Some(sent) = other.filter(|&sent| self.follows_on(sent)) {
+                    // Other packets: the next frames have to match as well.
+                    let before = self.behind.as_ref().map_or(0, |b| b.proof);
+                    self.candidate = Some(Candidate {
+                        frames: vec![Frame { dts, print }],
+                        sent,
+                        proof: before + self.proof_in(&data[out.consumed..at]),
+                    });
+                    return;
+                }
                 self.forward_held(at, out);
-                if matches!(current.expect, Expect::Copy(sent) if print.is_some() && !same_media(sent))
-                {
-                    // Old timestamps with new pictures: the clock restarted.
+                let old_clock = matches!(current.expect, Expect::Copy(_)) && print.is_some();
+                if old_clock || (other.is_some() && !looping) {
+                    // Old timestamps with new pictures, or the same start: the clock restarted.
                     self.behind = None;
                 }
             }
             Expect::Confirm => {
-                let found = print.and_then(|print| self.find_sent(print.media));
-                let copied = self.candidate.take_if(|first| {
-                    found == Some(first.sent + 1) && first.len + current.media.len >= MIN_PROOF
-                });
-                if let Some(first) = copied {
-                    self.move_clock(first.frame.dts, first.sent);
-                    if let Some(behind) = &mut self.behind {
-                        behind.repacketized = true;
+                if self.confirm(Frame { dts, print }, &data[out.consumed..at]) {
+                    let least = self.least_proof();
+                    if let Some(copy) = self.candidate.take_if(|copy| copy.proof >= least) {
+                        self.move_clock(copy.frames[0].dts, copy.sent);
+                        if let Some(behind) = &mut self.behind {
+                            behind.repacketized = true;
+                            behind.proof = copy.proof;
+                        }
+                        for frame in copy.frames {
+                            self.leave_out(frame.dts, now, out);
+                        }
                     }
-                    self.leave_out(first.frame.dts, now, out);
-                    self.leave_out(dts, now, out);
                     return;
                 }
                 self.forward_held(at, out);
@@ -785,37 +893,99 @@ impl RepeatFilter {
         self.remember(Frame { dts, print });
     }
 
-    /// Where the held frame that was cut, if it has other packets now, gets past what was sent
-    /// of it: a packet in `held`, and how much of that packet was sent.
-    fn resume_at(&self, held: &[u8]) -> Option<(usize, usize)> {
+    /// Whether the copy being dropped has as much media as one with other packets needs.
+    fn proven(&self) -> bool {
+        let proof = self.behind.as_ref().map_or(0, |b| b.proof);
+        proof >= self.least_proof()
+    }
+
+    /// Whether the frame at index `sent` went on from the one before it. Where a clock started,
+    /// an encoder did too, and it may start with the same pictures every time.
+    fn follows_on(&self, sent: usize) -> bool {
+        let before = sent.checked_sub(1).map(|before| self.frames[before].dts);
+        before.is_none_or(|dts| (0..=MAX_STEP).contains(&clock_delta(dts, self.frames[sent].dts)))
+    }
+
+    /// Add the frame after the [`Candidate`] to it, if it is a copy of the next one sent and
+    /// enough proof can still come.
+    fn confirm(&mut self, frame: Frame, held: &[u8]) -> bool {
+        let proof = self.proof_in(held);
+        let Some(copy) = &self.candidate else {
+            return false;
+        };
+        let sent = copy.sent + copy.frames.len();
+        let media = |print: Option<Print>| print.map(|print| print.media);
+        let next = self.frames.get(sent).and_then(|frame| media(frame.print));
+        if next.is_none() || next != media(frame.print) {
+            return false;
+        }
+        // What was sent more than once says nothing.
+        let unique = self.find_sent(|print| Some(print.media) == next) == Some(sent);
+        let least = self.least_proof();
+        self.candidate.as_mut().is_some_and(|copy| {
+            copy.proof += if unique { proof } else { 0 };
+            copy.frames.push(frame);
+            copy.proof >= least || copy.frames.len() < PROOF_FRAMES
+        })
+    }
+
+    /// Media without padding in the last frame of `held`, up to [`PROOF_FRAME`].
+    fn proof_in(&self, held: &[u8]) -> usize {
+        let mut proof = 0;
+        for packet in held.as_chunks::<TS_PACKET_LEN>().0.iter().rev() {
+            let Some(start) = self.video_pid.and_then(|pid| self.media_of(packet, pid)) else {
+                continue;
+            };
+            let media = &packet[start..];
+            let later = media.get(PADDING_PERIOD..).unwrap_or_default();
+            proof += media.iter().zip(later).filter(|(a, b)| a != b).count();
+            let first = packet[1] & 0x40 != 0 && {
+                let payload = ts_payload_offset(packet).unwrap_or(start);
+                matches!(&packet[payload..], [0, 0, 1, _, rest @ ..] if decode_time(rest).is_some())
+            };
+            if first || proof >= PROOF_FRAME {
+                break;
+            }
+        }
+        proof.min(PROOF_FRAME)
+    }
+
+    /// Where the held frame that was cut gets past what was sent of it, if it has other packets
+    /// now.
+    fn resume_at(&self, held: &[u8]) -> Option<Resume> {
         let cut = &self.behind.as_ref()?.cut;
         let shown = cut.shown?;
         let mut media = Media::default();
         let mut packets = held.as_chunks::<TS_PACKET_LEN>().0.iter().enumerate();
-        let (at, sent) = packets.by_ref().find_map(|(i, packet)| {
+        let (at, sent, counter) = packets.by_ref().find_map(|(i, packet)| {
             let start = self.media_of(packet, self.video_pid?)?;
             let end = TS_PACKET_LEN.min(start + shown.len - media.len);
             media.add(&packet[start..end], 0);
-            (media.len == shown.len).then_some((i, end))
+            (media.len == shown.len).then_some((i, end, packet[3] & 0x0f))
         })?;
         if media.hash() != shown.hash {
             return None;
         }
-        if sent < TS_PACKET_LEN {
-            return Some((at * TS_PACKET_LEN, sent));
-        }
-        // Sound that was sent after the last of the video comes again too. Program tables after
-        // it may belong to new video.
-        let mut new = at + 1;
-        for (i, packet) in packets {
-            if let Some(media) = self.media_of(packet, ts_pid(packet)) {
-                if !cut.sent.contains(&packet_hash(packet, media)) {
-                    break;
+        let mut next = at + 1;
+        if sent == TS_PACKET_LEN {
+            // Sound that was sent after the last of the video comes again too. Program tables
+            // after it may belong to new video.
+            for (i, packet) in packets {
+                if let Some(media) = self.media_of(packet, ts_pid(packet)) {
+                    if !cut.sent.contains(&packet_hash(packet, media)) {
+                        break;
+                    }
+                    next = i + 1;
                 }
-                new = i + 1;
             }
         }
-        Some((new * TS_PACKET_LEN, 0))
+        Some(Resume {
+            packet: at * TS_PACKET_LEN,
+            sent,
+            next: next * TS_PACKET_LEN,
+            counter,
+            shown: shown.counter,
+        })
     }
 
     /// Where the media starts in a packet of `pid` that can be compared.
@@ -839,12 +1009,12 @@ impl RepeatFilter {
         }
     }
 
-    /// The frame with this media among those sent in the minute before the cut.
-    fn find_sent(&self, media: u64) -> Option<usize> {
+    /// The only frame that `is` true for among those sent in the minute before the cut.
+    fn find_sent(&self, is: impl Fn(Print) -> bool) -> Option<usize> {
         let behind = self.behind.as_ref()?;
         let mut same = (0..self.frames.len()).rev().filter(|&i| {
             let frame = &self.frames[i];
-            frame.print.is_some_and(|print| print.media == media)
+            frame.print.is_some_and(&is)
                 && (0..=MAX_BACK).contains(&clock_delta(frame.dts, behind.cut.dts))
         });
         let sent = same.next()?;
@@ -879,11 +1049,13 @@ impl RepeatFilter {
 
     /// Place the frame starting at `at` relative to what was sent.
     fn classify(&mut self, dts: u64, at: usize, now: Instant, out: &mut RepeatOutput) -> Expect {
-        if let Some(first) = &self.candidate {
+        if let Some(copy) = &self.candidate {
             let step = |from: u64, to: u64| to.wrapping_sub(from) & CLOCK_MASK;
-            let sent = |i: usize| self.frames.get(i).filter(|f| f.print.is_some());
-            let sent = sent(first.sent).zip(sent(first.sent + 1));
-            if sent.is_some_and(|(a, b)| step(a.dts, b.dts) == step(first.frame.dts, dts)) {
+            let next = copy.sent + copy.frames.len();
+            let sent = self.frames.get(next).filter(|frame| frame.print.is_some());
+            let sent = sent.map(|frame| step(self.frames[next - 1].dts, frame.dts));
+            let came = copy.frames.last().map(|last| step(last.dts, dts));
+            if sent.is_some() && sent == came {
                 return Expect::Confirm;
             }
             self.forward_held(at, out);

@@ -71,8 +71,9 @@ struct Mux {
     header: u8,
     /// Program tables come before every frame that is a multiple of this, and within it.
     tables: u64,
-    /// Clock references come with every frame that is a multiple of this.
+    /// Clock references come with every frame that is a multiple of this after the first ones.
     clock: u64,
+    first_clock: u64,
 }
 
 const A: Mux = Mux {
@@ -81,6 +82,7 @@ const A: Mux = Mux {
     header: 0,
     tables: 25,
     clock: 2,
+    first_clock: 0,
 };
 const B: Mux = Mux {
     stuffing: 61,
@@ -88,6 +90,7 @@ const B: Mux = Mux {
     header: 3,
     tables: 4,
     clock: 1,
+    first_clock: 0,
 };
 
 struct Muxer {
@@ -168,7 +171,7 @@ impl Muxer {
         };
         let (first, second) = media.split_at(self.mux.first_pes.min(media.len()));
         let timed = [&header(pes(0xe0, dts), self.mux.header), first].concat();
-        let clock = n.is_multiple_of(self.mux.clock).then_some(dts);
+        let clock = (n % self.mux.clock == self.mux.first_clock).then_some(dts);
         self.pes(VIDEO, &timed, clock, tables && self.mux.tables != A.tables);
         if !second.is_empty() {
             let untimed = header(vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0], self.mux.header);
@@ -261,11 +264,13 @@ fn a_repacketized_copy_goes_on_at_the_byte_where_the_stream_was_cut() {
                 let got = run_at(&raw, chunk, |_| Duration::ZERO);
                 assert!(got.gaps.is_empty(), "{label}: {:?}", got.gaps);
                 assert_eq!(got.skipped.len(), 1, "{label}");
+                let counters_go_on = counters_go_on(&got.bytes);
                 let (got, want) = (
                     elementary(&got.bytes, VIDEO),
                     elementary(&aligned(&whole), VIDEO),
                 );
                 assert!(got == want, "{label}: {} of {}", got.len(), want.len());
+                assert!(counters_go_on, "{label}");
             }
         }
     }
@@ -376,30 +381,196 @@ fn a_still_picture_or_a_short_group_sent_over_and_over_is_kept() {
     }
 }
 
-/// An encoder that starts with two seconds of black, each frame of which is different from the
-/// others but the same every time it starts, and then sends its program.
-fn encoder(codec: Codec, seed: u64, mux: Mux, clock: u64) -> Vec<u8> {
+/// Whether no continuity counter of the video jumps.
+fn counters_go_on(bytes: &[u8]) -> bool {
+    let video = bytes.chunks(PKT).filter(|packet| ts_pid(packet) == VIDEO);
+    let counters: Vec<u8> = video.map(|packet| packet[3] & 15).collect();
+    counters.windows(2).all(|two| two[1] == (two[0] + 1) & 15)
+}
+
+/// An encoder that starts with the same `lead` every time, and then sends its program.
+fn encoder(codec: Codec, seed: u64, mux: Mux, clock: u64, lead: &[Vec<u8>]) -> Vec<u8> {
     let mut muxer = Muxer::new(mux);
-    for n in 0..150 {
-        // The sizes of black frames in 4K.
-        let media = match n {
-            0 => picture(codec, true, 1, 4_400),
-            1..50 => picture(codec, false, n, 280),
-            _ => moving(codec, seed, n),
-        };
+    for n in 0..lead.len() as u64 + 100 {
+        let program = || moving(codec, seed, n);
+        let media = lead.get(n as usize).cloned().unwrap_or_else(program);
         muxer.frame(n, clock + n * FRAME, &media);
     }
     muxer.out
 }
 
+/// Two seconds of frames with these sizes: the first one, other keyframes, and the rest.
+fn lead(codec: Codec, [first, key, other]: [usize; 3]) -> Vec<Vec<u8>> {
+    let size = |n: u64| match n {
+        0 => first,
+        _ if n.is_multiple_of(GROUP) => key,
+        _ => other,
+    };
+    let frame = |n: u64| picture(codec, n.is_multiple_of(GROUP), n + 1, size(n));
+    (0..50).map(frame).collect()
+}
+
+/// Other packets, in all frames or only in those that have a clock reference.
+const OTHER: [Mux; 4] = [
+    B,
+    Mux {
+        first_clock: 1,
+        ..A
+    },
+    Mux {
+        clock: 3,
+        first_clock: 1,
+        ..A
+    },
+    Mux {
+        clock: 5,
+        first_clock: 3,
+        ..A
+    },
+];
+
+/// What encoders that start again send first is kept, whether the filter noticed the first
+/// start by its clock or not.
+fn assert_starts_are_kept(codec: Codec, lead: &[Vec<u8>], label: &str) {
+    for (i, mux) in OTHER.into_iter().enumerate() {
+        for clock in [0, 20 * FRAME, RESTARTED] {
+            let first = encoder(codec, 1, A, 0, lead);
+            let second = encoder(codec, 2, mux, clock, lead);
+            let label = format!("{codec:?} {label}, muxer {i}, clock {clock}");
+            assert_untouched(&[first, second].concat(), &label);
+        }
+    }
+}
+
 #[test]
 fn black_frames_of_an_encoder_that_starts_again_are_kept() {
     for codec in CODECS {
+        // Measured with x265 in 4K and with x264 in 1080p.
+        for sizes in [[4_400, 280, 280], [1_170, 470, 75]] {
+            assert_starts_are_kept(codec, &lead(codec, sizes), "black");
+        }
+    }
+}
+
+#[test]
+fn padding_is_no_proof() {
+    for codec in CODECS {
+        let filler: &[u8] = match codec {
+            Codec::H264 => &[0, 0, 1, 12],
+            Codec::Hevc => &[0, 0, 1, 38 << 1, 1],
+        };
+        let mut filled = lead(codec, [1_170, 470, 75]);
+        let mut words = filled.clone();
+        for frame in &mut filled {
+            frame.extend_from_slice(filler);
+            frame.resize(12_000, 0xff);
+            frame.push(0x80);
+        }
+        for frame in &mut words {
+            frame.extend([0, 0, 3].repeat(4_000));
+        }
+        assert_starts_are_kept(codec, &filled, "filler");
+        assert_starts_are_kept(codec, &words, "zero words");
+    }
+}
+
+#[test]
+fn the_keyframe_of_a_still_picture_is_no_proof() {
+    for codec in CODECS {
+        for sizes in [[225_000, 200_000, 300], [30_000, 30_000, 900]] {
+            assert_starts_are_kept(codec, &lead(codec, sizes), "still picture");
+        }
+    }
+}
+
+#[test]
+fn an_encoder_that_starts_with_the_same_large_frames_is_kept() {
+    // At a constant rate even a still picture takes many bytes in every frame. There the first
+    // start has to be known from its clock.
+    for codec in CODECS {
+        let lead = lead(codec, [34_000, 30_000, 7_000]);
+        for mux in OTHER {
+            let raw = [
+                stream(codec, 3, A, 0..50, RESTARTED),
+                encoder(codec, 1, A, 0, &lead),
+                encoder(codec, 2, mux, 0, &lead),
+            ]
+            .concat();
+            assert_untouched(&raw, &format!("{codec:?}"));
+        }
+    }
+}
+
+#[test]
+fn one_frame_with_the_same_packets_does_not_make_others_a_copy() {
+    // Frame 0 has the same packets, frame 2 has not. The same rule as for other first frames
+    // without a clock drops the first two, and then the proof is missing.
+    let codec = Codec::H264;
+    let lead = lead(codec, [4_400, 280, 280]);
+    let second = encoder(codec, 2, Mux { clock: 4, ..A }, 0, &lead);
+    let raw = [encoder(codec, 1, A, 0, &lead), second].concat();
+    let got = run(&raw);
+    assert_eq!(got.skipped.iter().map(|s| s.frames).sum::<u32>(), 2);
+    assert_eq!(got.gaps.len(), 1);
+}
+
+#[test]
+fn a_copy_that_is_too_short_for_the_proof_is_shown() {
+    for codec in CODECS {
         for clock in [0, RESTARTED] {
-            let raw = [encoder(codec, 1, A, 0), encoder(codec, 2, B, clock)].concat();
+            let a = stream(codec, 1, A, 0..200, 0);
+            let copy = stream(codec, 1, B, 100..107, clock);
+            let new = stream(codec, 2, B, 107..200, clock);
+            let raw = [&a[..], &copy, &new].concat();
             assert_untouched(&raw, &format!("{codec:?} clock {clock}"));
         }
     }
+}
+
+/// Every picture twice: as two fields with one decode time, or one after the other.
+fn twice(mux: [Mux; 2], range: std::ops::Range<u64>, clock: u64, apart: u64) -> Vec<u8> {
+    let mut muxer = Muxer::new(mux[0]);
+    for n in range {
+        for field in 0..2 {
+            muxer.mux = mux[field as usize];
+            let dts = clock + n * FRAME + field * apart;
+            muxer.frame(n, dts, &moving(Codec::H264, 1, n));
+        }
+    }
+    muxer.out
+}
+
+#[test]
+fn two_fields_with_one_decode_time_are_one_frame() {
+    for clock in [0, RESTARTED] {
+        for other in [A, B] {
+            let raw = [
+                twice([A, A], 0..200, 0, 0),
+                twice([other, other], 100..300, clock, 0),
+            ]
+            .concat();
+            let got = run(&raw);
+            assert_eq!(got.skipped.len(), 1, "clock {clock}");
+            assert!(got.gaps.is_empty(), "clock {clock}");
+            let want = elementary(&aligned(&twice([A, A], 0..300, 0, 0)), VIDEO);
+            assert!(elementary(&got.bytes, VIDEO) == want, "clock {clock}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_with_the_same_packets_needs_only_those_to_be_unique() {
+    // The two that show one picture have different packets.
+    let raw = [
+        twice([A, B], 0..200, 0, FRAME / 2),
+        twice([A, B], 100..300, RESTARTED, FRAME / 2),
+    ]
+    .concat();
+    let got = run(&raw);
+    assert_eq!(got.skipped.len(), 1);
+    assert!(got.gaps.is_empty());
+    let want = elementary(&aligned(&twice([A, B], 0..300, 0, FRAME / 2)), VIDEO);
+    assert!(elementary(&got.bytes, VIDEO) == want);
 }
 
 #[test]
@@ -526,6 +697,7 @@ fn random_cuts_muxers_and_read_sizes_leave_the_original_video() {
             header: below(20) as u8,
             tables: 1 + below(25) as u64,
             clock: 1 + below(5) as u64,
+            first_clock: 0,
         };
         let (first, second) = (mux(), mux());
         let sent = stream(codec, 1, first, 0..90, 0);

@@ -254,7 +254,7 @@ fn gate(data: &[u8], chunk_size: usize) -> Vec<u8> {
 /// Whatever the packets say, the filter only removes whole runs of them: what it keeps is in
 /// order, accounted for, and nothing disappears unless it reports a repeat.
 fn repeats(data: &[u8], chunk_size: usize, jump: Option<usize>) {
-    let (mut parser, mut filter) = (TsResync::new(), RepeatFilter::new());
+    let (mut parser, mut filter) = (TsResync::new(), RepeatFilter::new().with_weak_proof());
     let now = std::time::Instant::now();
     let mut pending = Vec::new();
     for (index, chunk) in data.chunks(chunk_size).enumerate() {
@@ -284,6 +284,20 @@ fn repeats(data: &[u8], chunk_size: usize, jump: Option<usize>) {
             assert!(had[3] & 0x20 == 0 || usize::from(had[4]) + 5 <= sent);
             assert_eq!(had[sent..], has[sent..TS_PACKET_LEN]);
             had.copy_from_slice(&has[..TS_PACKET_LEN]);
+        }
+        // Nothing but the continuity counters of one stream, and all by the same number.
+        for (i, &(from, add)) in output.renumbered.iter().enumerate() {
+            let to = output
+                .renumbered
+                .get(i + 1)
+                .map_or(kept.len(), |next| next.0);
+            assert!(from <= to && from.is_multiple_of(TS_PACKET_LEN) && add < 16);
+            for at in (from..to).step_by(TS_PACKET_LEN) {
+                if kept[at + 3] != output.bytes[at + 3] {
+                    let renumbered = kept[at + 3].wrapping_add(add) & 0x0f;
+                    kept[at + 3] = kept[at + 3] & 0xf0 | renumbered;
+                }
+            }
         }
         for &at in &output.marked {
             assert!(at.is_multiple_of(TS_PACKET_LEN));
