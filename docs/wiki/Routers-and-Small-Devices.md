@@ -55,7 +55,8 @@ At 8 Mbit/s, 8 MiB holds about 8.4 seconds of media. At 16 Mbit/s it holds about
 Short converter writes can hit the entry limit first. With `OUTPACE_SESSION_BUFFER=64`,
 2,048 writes of 1,504 bytes hold only about 3.1 seconds at 8 Mbit/s. If retained
 bytes stay below the cap, check the entry limit before increasing the byte budget.
-A smaller startup buffer can mean waiting for more live media before the
+If a burst fills the ring before the player drains the initial media, playback can
+skip ahead even during startup. A smaller startup buffer can mean waiting for more live media before the
 first HLS playlist appears. Keep the startup segment count at or below the window size.
 
 HLS also keeps completed segments and builds the next one. At 8 Mbit/s with five-second

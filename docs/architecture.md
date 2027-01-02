@@ -169,6 +169,13 @@ limit. Initial HLS replay looks back up to the target plus four seconds. After
 lag, the packager rebases on its next read using half the byte and entry budgets
 and at most the target duration. This leaves space for arrivals during recovery.
 
+The reserve absorbs a bounded burst. A reader cannot pin startup data beyond the
+hard limits. In the [paced-reader test](../crates/streaming/tests/pump.rs), an 8 MiB
+ring receives ten nearly 1 MB chunks before the second read. The reader consumes
+chunk one, gets one lag notification and resumes at chunk five, leaving room for
+incoming media. The next ten reads keep pace. This uses simulated time and synthetic
+chunks. A decoder may need to skip further to reach a keyframe.
+
 The startup collector transfers its queue to the ring on release. Standalone
 `outpace play` uses the collector in pull mode. With converted audio, exhausting
 provider history only means the converter received its input. The collector ignores

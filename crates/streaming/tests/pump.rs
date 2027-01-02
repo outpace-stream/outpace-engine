@@ -148,3 +148,54 @@ async fn converted_ring_memory_measurement() {
         }
     }
 }
+
+/// At 1 MB/s, a reader consumes one of these pieces per second. Feed the
+/// remaining backlog before that second elapses, then resume at playback speed.
+#[tokio::test(start_paused = true)]
+async fn tv_cold_reader_recovers_once_after_a_burst_exceeds_the_reserve() {
+    use streaming::session::{RingConfig, StreamEvent};
+    use tokio::sync::broadcast::error::RecvError;
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let cleanup = streaming::worker::CleanupTracker::default();
+    let cap = 8 << 20;
+    let session = Session::<()>::start_ring(
+        Box::new(Converted(Feed(rx))),
+        RingConfig {
+            startup: Default::default(),
+            max_bytes: cap,
+            depth: 64,
+        },
+        &cleanup,
+        Some(std::time::Instant::now()),
+    );
+    let mut viewer = session.subscribe();
+    let size = 1_000_000 / 188 * 188;
+    let piece = |n| Bytes::from(vec![n; size]);
+    for n in 1..=8 {
+        tx.send(piece(n)).await.unwrap();
+    }
+    let sequence = |event| match event {
+        StreamEvent::NormalizedData { bytes, .. } => {
+            assert_eq!(bytes.len(), size);
+            bytes[0]
+        }
+        _ => panic!("expected converted media"),
+    };
+    assert_eq!(sequence(viewer.rx.recv().await.unwrap()), 1);
+    for n in 9..=10 {
+        tx.send(piece(n)).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(session.ring_stats().retained_bytes, 8 * size);
+    let Err(RecvError::Lagged(skipped)) = viewer.rx.recv().await else {
+        panic!("reader must detect eviction");
+    };
+    assert_eq!(skipped, 3);
+    for n in 11..=20 {
+        tx.send(piece(n)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(session.ring_stats().retained_bytes <= cap);
+        assert_eq!(sequence(viewer.rx.recv().await.unwrap()), n - 6);
+    }
+    assert!(session.stop().await);
+}
