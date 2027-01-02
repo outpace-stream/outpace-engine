@@ -9,7 +9,8 @@
 //! packagers, and [`hls`] maintains the live segment window, readiness, and playlists.
 //! [`http`] handles playlist and segment requests.
 //!
-//! The binary calls [`cli`] and [`panic_log`] and checks [`allocator`]. Other public
+//! The binary calls [`cli`] and [`panic_log`] and checks [`allocator`]. The
+//! shared library (`engine-ffi`) calls [`embed`] and [`panic_log`]. Other public
 //! modules support integration tests that construct the application in process.
 //! The private groups below share the source directory to keep existing module
 //! files and their submodules together.
@@ -26,6 +27,7 @@ mod application {
     pub mod cli;
     pub mod config;
     pub(crate) mod dir_sync;
+    pub mod embed;
     pub(crate) mod engine_identity;
     pub(crate) mod outbound_proxy;
     pub(crate) mod private_network;
@@ -37,7 +39,7 @@ mod application {
     #[cfg(windows)]
     pub(crate) mod win_service;
 }
-pub use application::{allocator, cli, config, props, runtime};
+pub use application::{allocator, cli, config, embed, props, runtime};
 pub(crate) use application::{
     dir_sync, engine_identity, outbound_proxy, private_network, store_policy,
 };

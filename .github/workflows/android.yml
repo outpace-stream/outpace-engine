@@ -12,6 +12,7 @@ on:
       - Cargo.lock
       - rust-toolchain.toml
       - tools/ci/smoke_daemon.sh
+      - tools/ci/smoke_library.c
   workflow_dispatch:
 
 permissions:
@@ -68,3 +69,18 @@ jobs:
           export SMOKE_RUNNER="${!runner_var:-}"
           echo "runner: ${SMOKE_RUNNER:-native}"
           sh tools/ci/smoke_daemon.sh "target/$TARGET/release/outpace"
+
+      - name: Build shared library
+        run: cargo build --locked --release -p engine-ffi --target "$TARGET"
+
+      - name: Load the library, start, stop and restart it
+        shell: bash
+        run: |
+          set -euo pipefail
+          runner_var="CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$TARGET")_RUNNER"
+          cc_var="CC_$(tr - _ <<<"$TARGET")"
+          work=$(mktemp -d)
+          "${!cc_var}" -Wall -Wextra -Werror -o "$work/smoke" tools/ci/smoke_library.c
+          mkdir "$work/data"
+          # shellcheck disable=SC2086 # The runner is intentionally word-split.
+          ${!runner_var:-} "$work/smoke" "$PWD/target/$TARGET/release/liboutpace_engine.so" "$work/data"

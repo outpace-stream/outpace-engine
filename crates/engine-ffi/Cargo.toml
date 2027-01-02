@@ -1,0 +1,16 @@
+[package]
+name = "engine-ffi"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "The Outpace engine as a shared library with a C interface"
+
+[lib]
+name = "outpace_engine"
+crate-type = ["cdylib"]
+
+[dependencies]
+engine = { path = "../engine" }
+logging = { path = "../logging" }

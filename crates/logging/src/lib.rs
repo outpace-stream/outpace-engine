@@ -25,7 +25,35 @@
 //! The library crates (`media`, `acestream-peer`, `acestream-tracker`, `acestream-wire`) log nothing:
 //! they return errors and let the caller decide. Keep it that way.
 
+use std::fs::File;
+use std::io::Write as _;
+use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Where log lines go instead of stderr; `None` is stderr.
+static FILE: RwLock<Option<File>> = RwLock::new(None);
+
+/// Send every later log line to `file`, or back to stderr with `None`. For a process that only
+/// hosts the engine, whose stderr is not ours to redirect; the daemon always logs to stderr.
+pub fn set_file(file: Option<File>) {
+    *FILE.write().unwrap_or_else(|poison| poison.into_inner()) = file;
+}
+
+/// Write one line to the log file. `None` when there is no log file.
+fn write_to_file(args: std::fmt::Arguments<'_>) -> Option<std::io::Result<()>> {
+    let file = FILE.read().unwrap_or_else(|poison| poison.into_inner());
+    // One write per line, so lines from several threads do not mix.
+    let mut file = file.as_ref()?;
+    Some(file.write_all(format!("{} {}\n", now(), args).as_bytes()))
+}
+
+/// What [`alog!`] calls. A failed write to a log file is ignored; on stderr it panics, as
+/// `eprintln!` does.
+pub fn log(args: std::fmt::Arguments<'_>) {
+    if write_to_file(args).is_none() {
+        eprintln!("{} {}", now(), args);
+    }
+}
 
 /// Wall-clock UTC `HH:MM:SS.mmm` for a log-line prefix.
 pub fn now() -> String {
@@ -43,7 +71,7 @@ pub fn now() -> String {
 #[macro_export]
 macro_rules! alog {
     ($($arg:tt)*) => {
-        eprintln!("{} {}", $crate::now(), format_args!($($arg)*))
+        $crate::log(format_args!($($arg)*))
     };
 }
 
@@ -54,7 +82,9 @@ macro_rules! alog {
 /// panic would abort) and the final `[serve]` line (where it would turn exit code 1 into 101).
 /// Everything else keeps using [`alog!`].
 pub fn try_log(args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
-    use std::io::Write as _;
+    if let Some(written) = write_to_file(args) {
+        return written;
+    }
     writeln!(std::io::stderr().lock(), "{} {}", now(), args)
 }
 

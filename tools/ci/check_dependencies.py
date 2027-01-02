@@ -9,7 +9,7 @@ import sys
 
 def role(package, root):
     name = package["name"]
-    if name in {"engine", "fuzz-invariants"} or Path(
+    if name in {"engine", "engine-ffi", "fuzz-invariants"} or Path(
         package["manifest_path"]
     ).is_relative_to(root / "tools"):
         return "consumer"

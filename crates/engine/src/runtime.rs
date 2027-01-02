@@ -199,9 +199,9 @@ pub async fn serve_http(runtime: EngineRuntime) -> Result<(), Box<dyn std::error
 }
 
 /// [`serve_http`] with a caller-supplied shutdown trigger instead of Ctrl+C/SIGTERM, for
-/// service managers that deliver stop requests another way (the Windows SCM).
+/// callers that deliver stop requests another way (the Windows SCM, [`crate::embed`]). It
+/// installs no signal handler.
 /// `ready` runs once every listener is bound and startup has succeeded, just before serving.
-#[cfg(windows)]
 pub async fn serve_http_with_shutdown(
     runtime: EngineRuntime,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,

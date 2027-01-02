@@ -3,12 +3,13 @@
 For an automatically updated M3U source, enable [channel lists](Channel-Lists) and use
 `http://outpace:6878/playlist.m3u` with a reachable engine address.
 
-Kodi can play Outpace streams three ways:
+Kodi can play Outpace streams these ways:
 
 | Way | Works? |
 | --- | --- |
 | [PVR IPTV Simple Client](#pvr-iptv-simple-client-recommended) with an M3U playlist of native URLs | Yes. Recommended. |
 | [Opening a URL directly](#opening-a-url-directly) (native TS or HLS, or `/ace/getstream?id=`) | Yes |
+| An add-on that [runs Outpace inside Kodi](Shared-Library) on Android | For add-on authors. |
 | [Horus](#horus) and other add-ons written for the Ace Stream engine | Yes, including streams that aren't running yet. Outpace 1.3.0 played only a running stream; see [Horus](#horus). |
 
 Examples use the placeholder id `0123456789abcdef0123456789abcdef01234567` and an Outpace host
