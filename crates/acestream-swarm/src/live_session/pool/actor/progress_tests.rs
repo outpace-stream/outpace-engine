@@ -428,8 +428,11 @@ async fn pieces_left_with_their_holder_are_not_checked_again_on_every_turn() {
         let old = ago(actor.continuity, Duration::from_secs(10));
         actor.continuity.requested_at.insert(1, old);
         let now = Instant::now();
-        retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, now).await;
-        assert!(take_requests(&mut requests[0]).is_empty());
+        for turn in 0..3 {
+            let when = now + Duration::from_millis(turn);
+            retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, when).await;
+            assert!(take_requests(&mut requests[0]).is_empty());
+        }
         let mut due = |after| {
             let at = actor.continuity.output_clock.now(now + after);
             actor.continuity.timed_out_requests(at)

@@ -692,11 +692,11 @@ impl Continuity {
         queue_room: impl Fn(u64) -> usize,
     ) -> Vec<u64> {
         let mut waiting = Vec::new();
-        self.left_at = None;
-        self.left_due.clear();
         if due.is_empty() {
             return waiting;
         }
+        self.left_at = None;
+        self.left_due.clear();
         for &(piece, id, _) in &self.chunk_at {
             self.active_peers.settle_before(id, piece);
         }
