@@ -10,6 +10,10 @@ use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+/// How long a stop waits for open HTTP requests. The host waits in [`Engine::stop`], often while it
+/// exits itself, so a client must not decide how long that takes.
+const HTTP_DRAIN: Duration = Duration::from_secs(3);
+
 /// How long a stop waits for blocking work that is still running after serving has ended.
 const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(5);
 
@@ -80,13 +84,15 @@ fn run(
     crate::props::layers::load(options)?.install();
     let config = crate::runtime::config_from_env()?;
     ProcessSettings::of(&config).check()?;
+    crate::runtime::reset_process_policy(&config);
     crate::props::layers::log_installed();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let result = runtime.block_on(async move {
         let peers = crate::runtime::bootstrap_peers_from_env();
-        let engine = crate::runtime::build_runtime(config, peers).await?;
+        let mut engine = crate::runtime::build_runtime(config, peers).await?;
+        engine.http_drain_limit = Some(HTTP_DRAIN);
         crate::runtime::serve_http_with_shutdown(
             engine,
             async move {

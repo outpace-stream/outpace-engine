@@ -42,7 +42,7 @@ with your own software.
 | Function | Does |
 | --- | --- |
 | `outpace_start(config_path, settings, log_path, error, error_size)` | Starts the engine and returns once it accepts connections |
-| `outpace_stop(error, error_size)` | Stops it and waits for cleanup |
+| `outpace_stop(error, error_size)` | Stops it and waits for cleanup. Open requests get 3 seconds to finish |
 | `outpace_running()` | `1` while it runs |
 | `outpace_version()` | The engine version |
 | `outpace_abi_version()` | The interface version, now `1` |
@@ -57,6 +57,9 @@ read, and the log goes to standard error, which Android discards.
 
 ```python
 import ctypes
+
+# A directory in the app's private storage that holds the library.
+private_dir = "/data/user/0/org.xbmc.kodi/files/outpace"
 
 lib = ctypes.CDLL(private_dir + "/liboutpace_engine.so")
 assert lib.outpace_abi_version() == 1

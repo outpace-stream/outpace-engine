@@ -657,6 +657,16 @@ pub(crate) fn install_process_policy(config: &mut Config) {
     config.seed_debug = acestream_swarm::seed::seed_debug();
 }
 
+/// Give the process-wide settings of [`install_process_policy`] the values of `config`, defaults
+/// included. That function only opts in, so an engine that starts again in the same process
+/// ([`crate::embed`]) would otherwise keep what an earlier one allowed.
+pub(crate) fn reset_process_policy(config: &Config) {
+    acestream_swarm::catalog_hosts::install(&config.catalog_hosts);
+    acestream_swarm::discover::set_tracker_allow_non_global(config.tracker_allow_non_global);
+    acestream_swarm::resolve::set_transport_allow_non_global(config.transport_allow_non_global);
+    acestream_swarm::seed::set_seed_debug(config.seed_debug);
+}
+
 /// Move the process-wide settings of [`install_process_policy`] from `previous` to `config`,
 /// writing only those that changed: every later announce, transport fetch and catalog lookup,
 /// and every seeding session that starts afterwards, uses them.

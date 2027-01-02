@@ -51,7 +51,7 @@ int outpace_start(const char *config_path, const char *settings, const char *log
                   char *error, size_t error_size);
 
 /*
- * Stop the engine and wait for its cleanup. OUTPACE_ERROR means that it has stopped, but failed
+ * Stop the engine and wait for its cleanup. Open HTTP requests get 3 seconds to finish. OUTPACE_ERROR means that it has stopped, but failed
  * while running or stopping.
  */
 int outpace_stop(char *error, size_t error_size);
