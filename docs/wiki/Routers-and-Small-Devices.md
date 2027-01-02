@@ -48,15 +48,17 @@ the player and engine together may have less headroom than a router with the sam
 | `OUTPACE_SEED_STORE_BYTES` | `33554432` (32 MiB) | `67108864` (64 MiB) |
 | `OUTPACE_PREBUFFER_BYTES` | `8388608` (8 MiB) | `16777216` (16 MiB) |
 | `OUTPACE_SESSION_RING_BYTES` | `8388608` (8 MiB) | `16777216` (16 MiB) |
-| `OUTPACE_HLS_WINDOW_SEGMENTS` | `4` | `8` |
+| `OUTPACE_HLS_WINDOW_SEGMENTS` | `6` | `8` |
 
 At 8 Mbit/s, 8 MiB holds about 8.4 seconds of media. At 16 Mbit/s it holds about
 4.2 seconds. A smaller startup buffer can mean waiting for more live media before the
 first HLS playlist appears. Keep the startup segment count at or below the window size.
 
 HLS also keeps completed segments and builds the next one. At 8 Mbit/s with five-second
-segments, four completed segments average about 20 MB and eight about 40 MB per packager.
-A shorter window gives a slow player less time to fetch each segment. If your player
+segments, six completed segments average about 30 MB and eight about 40 MB per packager.
+A shorter window gives a slow player less time to fetch each segment. With only four
+segments, uneven durations can also leave too little history for the `EXT-X-START`
+hint. Six gives more room for variation. If your player
 supports direct TS, try that first to avoid this cost.
 
 These figures describe media payloads. Check peak process memory during startup, after
