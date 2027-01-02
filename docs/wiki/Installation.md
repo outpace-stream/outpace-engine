@@ -295,7 +295,7 @@ budget, is capped at about 512 MiB. A conservative start for a small device:
 ```bash
 OUTPACE_CACHE_TYPE=disk \
 OUTPACE_SEED_STORE_BYTES=67108864 \
-OUTPACE_SESSION_BUFFER=64 \
+OUTPACE_SESSION_RING_BYTES=8388608 OUTPACE_SESSION_BUFFER=64 \
 outpace serve
 ```
 

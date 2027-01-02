@@ -150,13 +150,23 @@ A completed piece goes to the piece store before it is sent to the viewer. Stori
 
 ### 4. Buffer once
 
-The provider crate returns an unbuffered source. The engine wraps it in the one startup buffer ([startup_buffer.rs](../crates/engine/src/startup_buffer.rs)), which holds media back until there is enough to start smoothly. Providers must not add a second one. If audio conversion is enabled for TS output, the converter wraps the buffered source.
+Providers return unbuffered media. Optional TS audio conversion runs before the shared
+ring. The session holds back delivery until the startup target, byte threshold, deadline,
+exhausted history or end of stream releases it. Writing to the ring alone does not mean
+the session is playing.
 
 ### 5. Fan out
 
-`Session` ([session.rs](../crates/streaming/src/session.rs)) runs one pump task that reads the source and publishes to a broadcast channel, 256 chunks deep by default. Chunks are reference-counted, so publishing to another viewer does not copy them.
+[`Session`](../crates/streaming/src/session.rs) runs one source pump. Readers advance
+independent cursors through shared media. Retention aims for the startup target plus
+five seconds of headroom, subject to payload and entry limits. A slow reader cannot
+hold up the pump. If eviction overtakes its cursor, the reader gets a discontinuity
+and resumes at a usable position. Converter recovery invalidates the old generation.
 
-**A slow viewer never slows the others.** If it falls more than the channel's depth behind, it loses the oldest chunks. The TS response then waits for a keyframe before resuming, and the HLS packager handles its own lag separately.
+A direct TS join needs program tables and a usable random access point. HLS can use
+older retained history to build its first playlist. The replay boundary is fixed at
+subscription or startup release, whichever comes later. Incoming media cannot move
+that boundary. A replay timeout leaves the normal segment readiness check in force.
 
 #### Accounting for live memory
 
@@ -215,7 +225,7 @@ Signing keys and piece numbers are saved, so a restarted broadcast keeps its ide
 
 ## TVBus
 
-`TvbusProvider` ([tvbus_provider.rs](../crates/engine/src/tvbus_provider.rs)) is off by default. It implements the same trait as AceStream, so everything from the startup buffer onward is shared. Use it as the example when adding a network.
+`TvbusProvider` ([tvbus_provider.rs](../crates/engine/src/tvbus_provider.rs)) is off by default. It implements the same trait as AceStream, so everything from session buffering onward is shared. Use it as the example when adding a network.
 
 ## Resolver relay
 
@@ -247,7 +257,7 @@ These are easy to break by accident:
 2. Implement `StreamProvider`. Only `network` and `open` are required; [minimal.rs](../crates/stream-core/tests/minimal.rs) is the smallest working example.
 3. Return a `TsSource` that reports discontinuities and finishes its work in `shutdown`.
 4. Route all outbound connections through `net`, so the proxy and address rules apply.
-5. Register the provider in [runtime/providers.rs](../crates/engine/src/runtime/providers.rs) and wrap live sources in the startup buffer.
+5. Register the provider in [runtime/providers.rs](../crates/engine/src/runtime/providers.rs) and return unbuffered live sources to the session.
 6. Add the crate to `role()` in [check_dependencies.py](../tools/ci/check_dependencies.py).
 
 ## Adding a search source

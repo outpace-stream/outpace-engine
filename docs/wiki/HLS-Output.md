@@ -71,14 +71,16 @@ Constraints the daemon checks at startup:
 - segment ceiling ≥ 3 packets;
 - the whole window must fit the platform's memory limit (relevant on 32-bit).
 
-The [startup prebuffer](Configuration#playback-and-startup-buffering) applies to the shared
-live source, so HLS goes through it as well. When the prebuffer releases, its queued media
-arrives in one burst, and several segments complete almost at once. With the defaults, an HLS
-start is roughly discovery time plus up to 5 seconds of prebuffering, or less when the peers
-deliver the target sooner. If the prebuffer holds less than the startup segments, HLS collects the
-rest in real time, so lowering `OUTPACE_PREBUFFER_MS` alone can make HLS start later. Setting
-`OUTPACE_PREBUFFER_MS=0` removes the prebuffer stage, and the startup segment count alone then
-decides how long HLS waits.
+On a running session the packager can build segments from the oldest usable keyframe
+in the [shared ring](Configuration#playback-and-startup-buffering). It waits for the
+normal startup segment count and replays up to the media available when it joined.
+On a cold start that point is set when startup buffering releases. If replay times out,
+the segment count still applies.
+
+The byte cap takes priority over startup speed. At 8 Mbit/s an 8 MiB ring holds about
+8.4 seconds. Three five-second segments may take another seven seconds or more to
+collect live. Setting `OUTPACE_PREBUFFER_MS=0` skips the initial wait and starts at
+the live edge. HLS still needs complete segments.
 
 ## Recovery and errors
 

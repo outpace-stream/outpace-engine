@@ -101,7 +101,7 @@ A status response looks like this:
     "startup": {"phase": "released", "reservoir_ms": 0, "target_ms": 20000},
     "reassembler": {"buffer_pieces": 0, "buffer_pieces_ms": 0, "buffer_complete": true},
     "hls": {"retained_ms": 12000},
-    "ts_ring": null
+    "ts_ring": {"retained_ms": 8000, "retained_bytes": 8000000, "max_viewer_lag_ms": 250}
   },
   "uploaded": 1048576,
   "peers_served": 2,
@@ -129,7 +129,7 @@ A status response looks like this:
 | `download_bps`, `upload_bps` | Measured download and upload rates of the stream in bits per second, over the same five seconds. `download_bps` equals `bitrate`; `upload_bps` is what Outpace serves back to other peers. `0` in the short record replies. Available from v1.6.0. |
 | `outputs` | How the stream is being watched right now, from `ts` (a direct MPEG-TS player), `hls` (native HLS fetched in the last 30 seconds, or a compatibility HLS lease on the live edge), `timeshift` (a compatibility HLS lease [replaying history](Timeshift)) and `cast` (a [cast](Casting) renderer). Empty when nothing is attached, for example a stream [started without a viewer](#starting-a-stream-without-a-viewer). VOD and HLS-as-TS playback are not live sessions and never appear. Available from v1.6.0. |
 | `buffer_ms` | Estimated media duration in the server's startup reservoir during collection and draining, then at the reassembler cursor. It can correctly be zero during healthy playback. |
-| `cushion` | Separate server observations for the startup reservoir, ready pieces, and the HLS playlist window. Each branch is `null` if unavailable. Attempt and retirement records without a session report `cushion: null`. `ts_ring` currently returns `null` and is reserved for shared TS metrics. Available from v1.7.0. |
+| `cushion` | Separate server observations for the startup reservoir, ready pieces, and the HLS playlist window. Each branch is `null` if unavailable. Attempt and retirement records without a session report `cushion: null`. `ts_ring` shows retained time and bytes and the largest unread duration among direct TS and casting viewers. This measures server backlog, not player memory. |
 | `uploaded`, `peers_served` | What you have uploaded to other peers. |
 | `recovery` | Counters for reconnects, pool rebuilds, skipped gaps and rejected pieces. Rising numbers mean a struggling swarm. `skipped_behind_live` counts the jumps forward made after falling behind the live edge, from v1.8.0. |
 | `lag` | How far behind the live edge the stream is, for live streams. `head_pieces` counts pieces between what Outpace needs next (`cursor`) and the live edge its peers agree on (`head`; before playback starts a single peer's claim can set it); `request_pieces` does the same for the furthest piece it may ask for (`request_head`). `head_ms` estimates the duration of `head_pieces`. From v1.7.0, it can reuse a measurement for up to 30 seconds when the reassembler drains. It returns `null` when no eligible measurement exists, including after a discontinuity until a fresh one is available. `lag` is `null` until the stream has a live position. From v1.5.0. |

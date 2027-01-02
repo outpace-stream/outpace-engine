@@ -161,13 +161,19 @@ Other environment variables parsed by the daemon include:
   back to `32` pieces when the bitrate is unavailable.
 - `OUTPACE_SKIP_REPEATS` - leave out live video that the emitter sends a second time, default `1`.
   Only exact copies of the last 60 seconds are left out. `0` passes them on to the player.
-- `OUTPACE_SESSION_BUFFER` - per-client fan-out channel depth, default `256`;
-  must be at least `1`.
+- `OUTPACE_SESSION_BUFFER` sets the metadata limit in units of 32 ring entries. The
+  default of `256` allows 8192 entries. This legacy setting no longer counts messages
+  a reader may fall behind.
+- `OUTPACE_SESSION_RING_BYTES` (`stream.session_ring_bytes`) limits retained live media
+  per session to `25165824` bytes (24 MiB) by default. Minimum 188 bytes. The ring
+  keeps up to the startup target plus five seconds, subject to both limits. At a zero
+  target, readers join live and the ring absorbs brief delays.
+
 - `OUTPACE_PREBUFFER_MS` - target server-resident live startup queue duration, default `20000`.
   The server intentionally waits before sending the first media so clients begin with more
   tolerance for swarm jitter. `0` disables startup prebuffering and preserves the previous
   immediate-release behavior.
-- `OUTPACE_PREBUFFER_BYTES` - hard byte ceiling for the startup queue, default `134217728`
+- `OUTPACE_PREBUFFER_BYTES` - startup release threshold, also limited by the ring capacity, default `134217728`
   (128 MiB). Reaching it releases the available media early instead of exceeding the reservoir
   budget. Queue metadata and the rest of the daemon add memory overhead beyond this payload cap.
 - `OUTPACE_PREBUFFER_TIMEOUT_MS` - deadline after the first media byte for reaching the

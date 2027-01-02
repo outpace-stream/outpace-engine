@@ -47,6 +47,7 @@ the player and engine together may have less headroom than a router with the sam
 | `OUTPACE_MAX_SESSIONS` | `1` | `1` |
 | `OUTPACE_SEED_STORE_BYTES` | `33554432` (32 MiB) | `67108864` (64 MiB) |
 | `OUTPACE_PREBUFFER_BYTES` | `8388608` (8 MiB) | `16777216` (16 MiB) |
+| `OUTPACE_SESSION_RING_BYTES` | `8388608` (8 MiB) | `16777216` (16 MiB) |
 | `OUTPACE_HLS_WINDOW_SEGMENTS` | `4` | `8` |
 
 At 8 Mbit/s, 8 MiB holds about 8.4 seconds of media. At 16 Mbit/s it holds about

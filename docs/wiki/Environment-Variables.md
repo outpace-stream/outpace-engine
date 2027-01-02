@@ -119,7 +119,8 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_SEED_RETENTION_SECS`](Configuration#storage-and-cache) | `store.seed.retention_secs` | `45` | all | Seconds of recent pieces kept per live stream. |
 | [`OUTPACE_SEED_STORE_BYTES`](Configuration#storage-and-cache) | `store.seed.max_bytes` | 128 MiB | all | Ceiling on retained pieces per stream. |
 | [`OUTPACE_SEED_TTL_SECS`](Configuration#seeding-and-inbound-peers) | `store.seed.ttl_secs` | `300` | all | Safety net that frees seeding data nothing owns. |
-| [`OUTPACE_SESSION_BUFFER`](Configuration#playback-and-startup-buffering) | `stream.session_buffer` | `256` | all | Shared session fan-out queue depth. |
+| [`OUTPACE_SESSION_BUFFER`](Configuration#playback-and-startup-buffering) | `stream.session_buffer` | `256` | all | Metadata limit in units of 32 entries per session. |
+| [`OUTPACE_SESSION_RING_BYTES`](Configuration#playback-and-startup-buffering) | `stream.session_ring_bytes` | 24 MiB | all | Shared live payload limit per session. |
 | [`OUTPACE_SKIP_REPEATS`](Configuration#playback-and-startup-buffering) | `stream.skip_repeats` | `true` | 1.6.0 | Leave out live video that the broadcaster sends twice. |
 | [`OUTPACE_SRT_BIND`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.bind` | unset (off) | srt build | SRT ingest address (UDP). |
 | [`OUTPACE_SRT_LATENCY_MS`](Configuration#broadcasting-and-ingest) | `broadcast.ingest.srt.latency_ms` | `120` | srt build | SRT receiver latency, 20–2000 ms. |
