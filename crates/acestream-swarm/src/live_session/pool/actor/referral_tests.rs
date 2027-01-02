@@ -30,7 +30,7 @@ fn seed_config() -> SeedConfig {
     }
 }
 
-fn announce_payload(addr: SocketAddrV4) -> Vec<u8> {
+pub(super) fn announce_payload(addr: SocketAddrV4) -> Vec<u8> {
     let mut payload = vec![0u8; 14];
     payload[8..12].copy_from_slice(&addr.ip().octets());
     payload[12..14].copy_from_slice(&addr.port().to_be_bytes());

@@ -1008,10 +1008,15 @@ async fn a_probed_peer_that_says_close_leaves_its_list_and_backs_off() {
     reserve_probe(&mut actor, CANDIDATE);
     let mut remote = PeerSession::new(refill(&mut actor, CANDIDATE, 98).await);
     let list = super::referral_tests::pex_payload(&[LAGGARD]);
+    let source = SocketAddrV4::new([10, 0, 0, 99].into(), 8621);
     for message in [
         PeerMessage::Unknown {
             id: live_id::PEERS,
             payload: list,
+        },
+        PeerMessage::Unknown {
+            id: live_id::BROADCAST,
+            payload: super::referral_tests::announce_payload(source),
         },
         super::close_tests::close(&[]),
     ] {
@@ -1023,7 +1028,7 @@ async fn a_probed_peer_that_says_close_leaves_its_list_and_backs_off() {
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(actor.peers.len(), 4, "the incumbents stay");
     assert_eq!(actor.refresh.evictions, 0);
-    assert_eq!(actor.candidates.eligible(Instant::now()), [LAGGARD]);
+    assert_eq!(actor.candidates.eligible(Instant::now()), [source, LAGGARD]);
     pool_support::shutdown_peer_pool(&mut actor.peers, actor.continuity).await;
 }
 

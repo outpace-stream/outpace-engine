@@ -3029,15 +3029,8 @@ async fn turn_away(listener: &tokio::net::TcpListener, named: Option<SocketAddrV
     closed.elapsed()
 }
 
-#[tokio::test]
-async fn a_full_source_is_left_at_once_for_its_peers_and_retried_while_alone() {
-    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let [source_addr, other_addr] = [&source, &other].map(|l| match l.local_addr().unwrap() {
-        std::net::SocketAddr::V4(addr) => addr,
-        _ => unreachable!(),
-    });
-    let info = StreamInfo {
+fn close_info() -> StreamInfo {
+    StreamInfo {
         protection: None,
         infohash: [0; 20],
         piece_length: 4,
@@ -3046,8 +3039,11 @@ async fn a_full_source_is_left_at_once_for_its_peers_and_retried_while_alone() {
         metadata: Default::default(),
         sig_len: 0,
         source_pubkey: vec![],
-    };
-    let seed = SeedConfig {
+    }
+}
+
+fn close_seed() -> SeedConfig {
+    SeedConfig {
         peer_policy: Default::default(),
         metrics: None,
         registry: SeedRegistry::new(),
@@ -3057,10 +3053,20 @@ async fn a_full_source_is_left_at_once_for_its_peers_and_retried_while_alone() {
         skip_repeats: true,
         live_recovery: default_live_recovery(),
         warm_peers: WarmPeerCache::memory(),
-    };
+    }
+}
+
+#[tokio::test]
+async fn a_full_source_is_left_at_once_for_its_peers_and_retried_while_alone() {
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let [source_addr, other_addr] = [&source, &other].map(|l| match l.local_addr().unwrap() {
+        std::net::SocketAddr::V4(addr) => addr,
+        _ => unreachable!(),
+    });
     let (tx, output) = mpsc::channel(1);
     let follower = tokio::spawn(follow_live_session(
-        info,
+        close_info(),
         vec![source_addr],
         Arc::new(Identity::generate()),
         tx,
@@ -3068,7 +3074,7 @@ async fn a_full_source_is_left_at_once_for_its_peers_and_retried_while_alone() {
         Arc::default(),
         Arc::default(),
         Arc::default(),
-        seed,
+        close_seed(),
         completed_discovery(|_| async { vec![] }),
         None,
     ));
@@ -3104,6 +3110,79 @@ async fn a_full_source_is_left_at_once_for_its_peers_and_retried_while_alone() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// Each peer names the next one and says CLOSE. Only the first step may be immediate, or a
+/// hostile peer could drive a rebuild loop with an endless supply of ports.
+#[tokio::test]
+async fn a_chain_of_closes_cannot_drive_a_rebuild_loop() {
+    let mut listeners = Vec::new();
+    for _ in 0..12 {
+        listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+    }
+    let addrs: Vec<_> = listeners
+        .iter()
+        .map(|l| match l.local_addr().unwrap() {
+            std::net::SocketAddr::V4(addr) => addr,
+            _ => unreachable!(),
+        })
+        .collect();
+    let reached = Arc::new(AtomicU32::new(0));
+    let mut servers = tokio::task::JoinSet::new();
+    for (i, listener) in listeners.into_iter().enumerate() {
+        let (named, reached) = (addrs.get(i + 1).copied(), reached.clone());
+        servers.spawn(async move {
+            turn_away(&listener, named).await;
+            reached.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    let (tx, output) = mpsc::channel(1);
+    let follower = tokio::spawn(follow_live_session(
+        close_info(),
+        vec![addrs[0]],
+        Arc::new(Identity::generate()),
+        tx,
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+        close_seed(),
+        completed_discovery(|_| async { vec![] }),
+        None,
+    ));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    // The first, the one it named, and no third before its dropped dial's reservation ends.
+    assert_eq!(reached.load(Ordering::Relaxed), 2);
+    drop(output);
+    tokio::time::timeout(Duration::from_secs(3), follower)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Some peers may say CLOSE before they tell us their window.
+#[tokio::test]
+async fn a_close_before_the_window_ends_the_dial_at_once() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut session = PeerSession::new(stream);
+        session.accept_handshake([0; 20], |_| true).await.unwrap();
+        let (id, payload) = (live_id::CLOSE, Vec::new());
+        session
+            .send(&PeerMessage::Unknown { id, payload })
+            .await
+            .unwrap();
+        while session.read_message().await.is_ok() {}
+    });
+    let started = Instant::now();
+    let attempt = connect_upstream(addr, [0; 20]).await;
+    assert!(matches!(attempt, PeerConnectAttempt::Failed(_)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    server.await.unwrap();
 }
 
 #[tokio::test]

@@ -93,11 +93,8 @@ async fn the_peers_a_lone_full_source_named_are_dialled_at_once() {
         );
         assert!(!actor.candidates.eligible(Instant::now()).contains(&named));
 
-        let outcome = actor.on_peer_event(close_event(&[])).await;
-        assert!(matches!(
-            outcome,
-            PeerEventOutcome::End(FollowEnd::PeerLost(1))
-        ));
+        assert!(actor.event_tx.try_send(close_event(&[])).is_ok());
+        assert!(matches!(actor.follow().await, FollowEnd::PeerLost(1)));
         // The dial ends with the pool, so the rebuild must be free to start it again.
         assert_eq!(actor.candidates.eligible(Instant::now()), [named]);
         actor.learned_connects.shutdown().await;
@@ -141,6 +138,65 @@ async fn a_high_priority_request_follows_the_rules_of_a_request() {
             answers.push(answer);
         }
         assert_eq!(answers[0], answers[1]);
+    })
+    .await;
+}
+
+/// A full peer never unchokes us. That must not add the 45 s hold of a peer that stayed silent.
+#[tokio::test]
+async fn a_close_wait_is_the_same_with_another_peer_to_dial() {
+    with_window(2, 0, async |actor, _requests| {
+        for host in [1, 2, 3] {
+            actor.candidates.learn(addr(host), CandidateKind::Pex);
+        }
+        let before = Instant::now();
+        actor.on_peer_event(close_event(&[])).await;
+        let (_, retry_at) = actor.candidates.failure_snapshot(addr(1)).unwrap();
+        let wait = retry_at.duration_since(before);
+        assert!(
+            (Duration::from_secs(4)..Duration::from_secs(5)).contains(&wait),
+            "{wait:?}"
+        );
+    })
+    .await;
+}
+
+/// CLOSE while output is still on its way: the pool ends later, and elsewhere.
+#[tokio::test]
+async fn named_peers_are_released_when_the_pool_outlives_its_last_peer() {
+    // Accepts, but never answers, so the dial stays under way.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(named) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    with_window(1, 0, async |actor, _requests| {
+        actor.candidates.learn(addr(1), CandidateKind::Source);
+        actor.continuity.pending_output.push_back(LiveOutput {
+            bytes: vec![1].into(),
+            discontinuity: false,
+        });
+        let tx = actor.tx.clone();
+        let full = tx.reserve_many(8).await.unwrap();
+        let events = actor.event_tx.clone();
+        let list = PeerMessage::Unknown {
+            id: live_id::PEERS,
+            payload: pex_payload(&[named]),
+        };
+        let listed = PeerEvent::Message {
+            peer_id: 1,
+            addr: addr(1),
+            msg: list,
+        };
+        for event in [listed, close_event(&[])] {
+            assert!(events.send(event).await.is_ok());
+        }
+        let (end, ()) = tokio::join!(actor.follow(), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(full);
+        });
+        assert!(matches!(end, FollowEnd::PeerLost(1)));
+        assert_eq!(actor.candidates.eligible(Instant::now()), [named]);
+        actor.learned_connects.shutdown().await;
     })
     .await;
 }

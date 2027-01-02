@@ -44,15 +44,6 @@ impl PoolActor<'_> {
         .await
             && !self.has_work_without_peers()
         {
-            if reason == PeerLossReason::TurnedAway {
-                // A full peer sends its list a moment before it turns us away, so the dials to
-                // the peers it named have only just started, and they end with this pool. Let
-                // the rebuild dial them at once.
-                let now = Instant::now();
-                for &addr in &self.learned_pending {
-                    self.candidates.release_attempt(addr, now);
-                }
-            }
             return PeerEventOutcome::End(FollowEnd::PeerLost(self.loss_count));
         }
         PeerEventOutcome::Continue {

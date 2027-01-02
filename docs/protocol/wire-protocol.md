@@ -80,7 +80,7 @@ but standard `Have` bursts make it disconnect/reset.
 - `id=14` live high-priority request: same payload as `id=6`, and served the same way (note 79).
 - `id=34` live ping: `[seq u32][n u32]`. `id=35` live pong: the same 8 bytes and `n` bytes of padding.
   Outpace does not answer pings (note 79).
-- `id=38` peer request: measured in note 79, not acted on yet.
+- `id=38` peer request, answered with `id=12`: measured in note 79, not used.
 
 The names used in code are the constants in `acestream_wire::live_id`.
 

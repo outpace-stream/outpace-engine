@@ -175,8 +175,9 @@ Check the stream's `/status` while it stalls:
   It happens once per outage: a peer must deliver media again to be preferred next time.
 - `upstream peer lost (turned_away)` means that peer had no free slot and said so.
   Outpace leaves it at once, tries the peers it suggested, and waits 4 seconds before dialling it
-  again. The wait doubles each time, up to two minutes, or up to 8 seconds while no peer is
-  connected. Nothing is wrong on your side. From the release after v1.9.0.
+  again. The wait doubles each time the peer says so again, up to two minutes, or up to 8 seconds
+  while no peer is connected. It starts over once the peer has delivered media. Nothing is wrong on
+  your side. From the release after v1.9.0.
 - `sole-upstream rediscovery` marks a stall after a public stream has delivered media. The only
   upstream went stale, any earlier discovery pass had finished, and the same peer is the only
   known candidate. Outpace starts one discovery pass during that peer's retry cooldown so a

@@ -54,13 +54,13 @@ impl SeederSession {
     /// advertising the store's current live window (`mi`) — **required** before a real leech
     /// client (including our own `AceProvider`, which waits for this as the peer's first
     /// message) will proceed at all — then advertise held pieces with Acestream's live
-    /// bitfield, then answer each available Acestream chunk-request (id=6
+    /// bitfield, then answer each available Acestream chunk-request (id=6, or id=14,
     /// `[stream u32][piece u32][chunk u16]`) with a `Piece` built from the store. Requests for
     /// a piece that the store lacks are answered with `LOST` (id=10), and so is each advertised
     /// piece when the store evicts it, as the engine does (note 79). Unchoking is
     /// gated by `coordinator` when `Some` — the peer is unchoked/choked as the coordinator's
     /// `max_unchoked` policy flips its watch, so a choked peer's chunk-requests are dropped
-    /// (`Unknown { id: live_id::REQUEST, .. }` requires `unchoked`). When `coordinator` is `None`, falls back to
+    /// (`REQUEST` and `HP_REQUEST` require `unchoked`). When `coordinator` is `None`, falls back to
     /// legacy behavior: unchoke inline on the peer's first `Interested` and never choke again.
     /// `piece_header` is the fallback 8-byte per-piece timestamp header used only when the store
     /// has no header for that piece (note 33). Returns on close.

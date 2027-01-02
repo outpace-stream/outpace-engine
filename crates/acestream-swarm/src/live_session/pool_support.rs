@@ -911,7 +911,9 @@ pub(super) async fn handle_pool_peer_loss_with(
     unavailable: impl Fn(SocketAddrV4) -> bool,
 ) -> bool {
     let lost_producer = peers.get(&peer_id).is_some_and(|peer| peer.produced_output);
-    let choked_zero_output = !lost_producer
+    // A full peer (#963) never unchokes us either, but its CLOSE has a wait of its own.
+    let choked_zero_output = reason != PeerLossReason::TurnedAway
+        && !lost_producer
         && peers.contains_key(&peer_id)
         && !continuity.active_peers.ever_unchoked(peer_id);
     if let Some(lost) = drop_peer_runtime(peer_id, peers, continuity) {

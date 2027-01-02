@@ -125,11 +125,23 @@ engine logs `auto_close: send peers and close`. It never unchokes, ignores INTER
 HAVE, `LOST` and MYINFO, sends one PING at 7 to 9 s, and closes the TCP connection at 10.0 s. PEERS
 leaves out private addresses, so on a private network CLOSE arrives alone.
 
-**What Outpace does.** It reads the peers named before CLOSE, drops the connection at once and uses the
-slot for another peer. This holds for a pooled peer, a peer under probe, a gossip-only connection and an
-accepted connection. The address waits 4, 8, 16, 32, 64 and then 120 s, longer after each CLOSE in a row.
-With no peer left the wait is capped at 8 s, so a full source that is the only known peer is still
-retried often. A CLOSE only affects the peer that sent it.
+**What Outpace does.** It drops the connection at once. The rest depends on the connection:
+
+| CLOSE from | Peers it named before | Wait before the next dial |
+| --- | --- | --- |
+| a peer in the pool, or one being probed to replace another | used | 4, 8, 16, 32, 64, then 120 s |
+| a stale peer read only for its referrals | used | the ordinary backoff it already had |
+| a peer that has not sent its window yet | none read | ordinary failure backoff, from 1 s |
+| an accepted connection | ignored, as always there | none: the peer dialled us |
+
+The long wait grows with each CLOSE in a row and starts again once the peer has delivered output. Failed
+dials do not stretch it, and CLOSE does not stretch the backoff of failed dials. With no peer connected it
+is capped at 8 s, so a full source that is the only known peer is still retried often.
+
+When a full peer was the last one, the dials to the peers it named end with the pool and start again in
+the next one. That restart is immediate at most once every 4 s. After that the addresses stay reserved for
+up to 3 s, so peers that name each other endlessly cannot drive a rebuild loop. Apart from that, CLOSE only
+affects the peer that sent it.
 
 **Measured, one run each.** The slot of a lone full source was freed after 2 to 10 ms instead of 10 s.
 With another consumer named in PEERS, Outpace dialled that consumer 2 ms after CLOSE and was unchoked
@@ -165,7 +177,9 @@ too.
 - An answer costs up to about 126 KB of upload per peer every 10 s, and the sender chooses `n`.
 - Outpace's peer worker does not read while it writes, so on a slow uplink a PONG would delay the media
   that comes from that same peer (read from the code).
-- The only effect we saw is the logged rate. We have no evidence that it changes slots or serving.
+- The only effect we saw is the logged rate. Whether it changes who gets a slot or how peers are ranked was
+  not tested. A hint that it is used: aceclient observed that the channel download rate a client reports
+  (key `p` of its MYINFO) changes every 10 to 20 s, along with the PINGs. We did not check that.
 
 **To settle it.** Run a source with fewer slots than peers, for several minutes or longer, with one peer
 that answers and one that does not. Compare who keeps a slot, who gets choked or a CLOSE, and how many
@@ -178,6 +192,7 @@ needs a cap on `n` and on the rate, and a write that does not block reading.
   source sends HAVE up to P+W-1 and then stops (W=115: exactly 114). MYINFO (id 11) with a moving
   position keeps them coming. A peer that advertises no position gets HAVEs without limit (203 in
   75 s).
-- **Id 38, GET_PEERS** (#965). Payload `[id u32][max u32][u8 x3]`. The engine parses it at once but
-  leaves out local addresses, and with nothing to offer it stays silent. A reply with peers was not
-  observed, since every lab address is local.
+- **Id 38, GET_PEERS** (#965). Payload `[id u32][max u32][u8 x3]`. The engine answers with an ordinary
+  PEERS message (id 12), 0.2 to 9 ms later in the lab. The first version of this note said that no answer
+  was seen because every address was local. The cause was the "use cache" byte: with 1, a source fails
+  internally (`get_sorted_peers_cache() is not supported`) and stays silent; with 0 it answers.
