@@ -166,7 +166,7 @@ impl PoolActor<'_> {
         }
     }
 
-    fn pool_delivery_stalled(&self, now: Instant, cursor: u64) -> bool {
+    pub(super) fn pool_delivery_stalled(&self, now: Instant, cursor: u64) -> bool {
         if self.continuity.playback_hold() {
             return false;
         }
@@ -180,7 +180,10 @@ impl PoolActor<'_> {
         self.windows_exhausted(cursor)
             || (cursor_age >= delivery_timeout
                 && now.duration_since(self.continuity.last_progress) >= delivery_timeout
-                && self.continuity.requested_at.contains_key(&cursor))
+                && (self.continuity.requested_at.contains_key(&cursor)
+                    // Nobody is asked because nobody has it, e.g. after `LOST` from every
+                    // peer that covered it (#962).
+                    || !self.continuity.active_peers.any_unchoked_covers(cursor)))
     }
 
     fn windows_exhausted(&self, cursor: u64) -> bool {

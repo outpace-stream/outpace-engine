@@ -661,6 +661,21 @@ impl Continuity {
             });
     }
 
+    /// Count the requests that peers refused with `LOST` since the last sweep. Returns the
+    /// peers counted and their rows; empty, without allocating, on the normal path.
+    pub(super) fn note_refusals(&mut self, now: EffectiveInstant) -> Vec<(u64, u32)> {
+        if !self.active_peers.has_refusals() {
+            return Vec::new();
+        }
+        let timeout = self.live_recovery.request_timeout();
+        let chunk_at = &self.chunk_at;
+        self.active_peers.note_refusals(now.0, timeout, |peer_id| {
+            chunk_at
+                .iter()
+                .any(|&(_, id, at)| id == peer_id && now.duration_since(at) < timeout)
+        })
+    }
+
     /// A due piece whose holder is still delivering chunks is slow, not silent: asking that peer
     /// again for the whole piece only repeats the transfer (#824). Leave such a piece alone,
     /// unless another peer can take it, which keeps the cross-peer retry. `queue_room` is how

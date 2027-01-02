@@ -1,4 +1,5 @@
 //! Issue #601: a full pool replaces lagging upstreams with fresher ones, with bounded churn.
+use super::super::super::EffectiveInstant;
 use super::refresh::*;
 use super::test_harness::{TestChannels, TestCounters, TestDeps};
 use super::*;
@@ -856,6 +857,31 @@ async fn proof_followed_by_buffered_choke_keeps_the_incumbents() {
 async fn proof_rejects_control_frames_beyond_probe_budgets() {
     assert_failed_proof_keeps_incumbents(&[16 * 1024], false).await;
     assert_failed_proof_keeps_incumbents(&[8 * 1024; 9], false).await;
+}
+
+/// The candidate may have evicted the piece since its handshake (#962).
+#[tokio::test]
+async fn a_proof_answered_with_lost_fails_before_its_deadline() {
+    let mut f = Fixture::new(100, 101, &[(0, 100); 4]);
+    let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    let now = Instant::now();
+    actor.continuity.next_needed_since = actor
+        .continuity
+        .output_clock
+        .now(now - actor.live_recovery.request_timeout());
+    reserve_probe(&mut actor, CANDIDATE);
+    let mut remote =
+        PeerSession::new(refill_window(&mut actor, CANDIDATE, window(104, 120), now).await);
+    remote.send(&PeerMessage::Unchoke).await.unwrap();
+    for piece in [90, 104] {
+        // An eviction below the proof piece says nothing about it.
+        remote.send(&about(live_id::LOST, piece)).await.unwrap();
+        let job = actor.activation.as_mut().unwrap();
+        let wait = Duration::from_millis(100);
+        let done = tokio::time::timeout(wait, job.write.as_mut()).await;
+        assert_eq!(done.is_ok_and(|result| result.is_err()), piece == 104);
+    }
+    shutdown_peer_runtimes(&mut actor.peers).await;
 }
 
 async fn assert_failed_proof_keeps_incumbents(control_sizes: &[usize], choke: bool) {
@@ -1906,4 +1932,141 @@ async fn stalled_pool_probe_replaces_choked_zero_output_victim_at_same_max_but_r
         "ever_unchoked victim must reject replacement at same max_piece"
     );
     shutdown_peer_runtimes(&mut actor.peers).await;
+}
+
+/// A live control message that names one piece.
+fn about(id: u8, piece: u64) -> PeerMessage {
+    PeerMessage::Unknown {
+        id,
+        payload: [[0; 4], (piece as u32).to_be_bytes()].concat(),
+    }
+}
+
+/// Peers 1 to 4 hold the same window and announce a new piece every 500 ms. Peer 2 answers
+/// `LOST` to every request; with `delivers` it also sends one new chunk per second. Returns
+/// its row after 20 seconds.
+async fn refusing_peer(delivers: bool) -> u32 {
+    let mut f = Fixture::new(100, 100, &[(80, 110); 4]);
+    f.unproductive = vec![2];
+    let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    let base = Instant::now();
+    advance_pool_requests(&mut actor.peers, actor.continuity, 2).await;
+    let mut head = 110;
+    for tick in 1..=40u32 {
+        let now = base + Duration::from_millis(500) * tick;
+        head += 1;
+        for id in 1..=4u64 {
+            actor
+                .on_message(id, addr(id as u16), about(live_id::HAVE, head))
+                .await;
+        }
+        for piece in 100..=head {
+            if actor.continuity.active_peers.has_in_flight(2, piece) {
+                actor
+                    .on_message(2, addr(2), about(live_id::LOST, piece))
+                    .await;
+            }
+        }
+        if delivers && tick % 2 == 0 {
+            actor.continuity.active_peers.note_answered(2);
+        }
+        retransmit_stalled_requests(&mut actor.peers, actor.continuity, 2, now).await;
+    }
+    let row = actor.continuity.active_peers.unanswered_timeouts(2);
+    let shown = actor.peers[&2].stats.stats().snapshot(base, false);
+    assert!(delivers || shown.unanswered_timeouts == row);
+    shutdown_peer_runtimes(&mut actor.peers).await;
+    row
+}
+
+/// Its requests are released before they can time out, so the refusals themselves have to
+/// make it replaceable (#962).
+#[tokio::test]
+async fn a_peer_that_refuses_every_request_becomes_unresponsive() {
+    let row = refusing_peer(false).await;
+    assert!(row >= crate::scheduler::UNANSWERED_TIMEOUT_LIMIT, "{row}");
+}
+
+#[tokio::test]
+async fn a_delivered_chunk_forgets_the_refusals() {
+    let row = refusing_peer(true).await;
+    assert!(row < crate::scheduler::UNANSWERED_TIMEOUT_LIMIT, "{row}");
+}
+
+/// Peer 1 covered the cursor and lost it; peer 2 stopped just before the cursor, and being
+/// unchoked it blocks the skip. Nobody is asked for the cursor, which is a stall as well.
+#[tokio::test]
+async fn a_cursor_that_nobody_offers_stalls_the_pool() {
+    let mut f = Fixture::new(105, 100, &[(80, 105), (80, 99)]);
+    let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    advance_pool_requests(&mut actor.peers, actor.continuity, 2).await;
+    let base = actor.continuity.next_needed_since.0;
+    actor
+        .on_message(1, addr(1), about(live_id::LOST, 100))
+        .await;
+    assert!(!actor.continuity.requested_at.contains_key(&100));
+    let timeout = actor.live_recovery.request_timeout();
+    assert!(!actor.pool_delivery_stalled(base + timeout, 100));
+    assert!(actor.pool_delivery_stalled(base + timeout * 2, 100));
+    shutdown_peer_runtimes(&mut actor.peers).await;
+}
+
+/// A lone seeder keeps 15 pieces and the viewer's cursor was just evicted. One piece per
+/// 500 ms. The viewer must find the window again and stay in it, whether the seeder names
+/// the evicted piece (`LOST`) or its new first piece, as Outpace did up to 1.9.0.
+async fn follow_a_short_window(old_seeder: bool, prefetch: Option<u64>) -> u32 {
+    let mut f = Fixture::new(115, 100, &[(100, 115)]);
+    if let Some(prefetch) = prefetch {
+        f.continuity.prefetch = prefetch;
+    }
+    let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    advance_pool_requests(&mut actor.peers, actor.continuity, 2).await;
+    let base = actor.continuity.next_needed_since.0;
+    let (mut first, mut head, mut served) = (100, 115, 0);
+    for tick in 1..=120u32 {
+        let now = base + Duration::from_millis(500) * tick;
+        head += 1;
+        actor
+            .on_message(1, addr(1), about(live_id::HAVE, head))
+            .await;
+        let gone = first;
+        first += 1;
+        let named = if old_seeder { first + 1 } else { gone };
+        actor
+            .on_message(1, addr(1), about(live_id::LOST, named))
+            .await;
+        retransmit_stalled_requests(&mut actor.peers, actor.continuity, 2, now).await;
+        let next = actor.continuity.reasm.next_needed();
+        if (first..=head).contains(&next) {
+            served += 1;
+            actor.continuity.reasm.skip_to(next + 1);
+            actor.continuity.next_needed_since = EffectiveInstant(now);
+        } else if !old_seeder && actor.continuity.active_peers.has_in_flight(1, next) {
+            actor
+                .on_message(1, addr(1), about(live_id::LOST, next))
+                .await;
+        }
+    }
+    shutdown_peer_runtimes(&mut actor.peers).await;
+    served
+}
+
+#[tokio::test]
+async fn a_short_seeder_window_is_followed_through_its_evictions() {
+    for prefetch in [None, Some(200)] {
+        for old_seeder in [true, false] {
+            let served = follow_a_short_window(old_seeder, prefetch).await;
+            // An old seeder never says that it lacks the cursor, so a viewer with a longer
+            // prefetch than that seeder's window waits for the stale timeout each time.
+            let least = if old_seeder && prefetch.is_some() {
+                40
+            } else {
+                100
+            };
+            assert!(
+                served >= least,
+                "{served} of 120, {prefetch:?}, {old_seeder}"
+            );
+        }
+    }
 }

@@ -292,7 +292,7 @@ curl http://127.0.0.1:6878/streams/ace/0123456789abcdef0123456789abcdef01234567/
 | `downloaded`, `uploaded` | Piece-message payload bytes received from the peer, and written to it while seeding. |
 | `connected_ms` | How long the connection has been open. |
 | `delivery_ms` | Exponentially weighted moving average of clean, unhedged piece request-to-completion time in milliseconds, or `null` before this peer has completed one. Available from v1.7.0. |
-| `unanswered_timeouts` | Consecutive request timeouts recorded against this peer without a new chunk; resets to `0` as soon as it delivers a fresh chunk. Available from v1.7.0. |
+| `unanswered_timeouts` | Consecutive request timeouts in which this peer sent no new chunk, whether it stayed silent or (after v1.9.0) answered that it lacks the pieces; resets to `0` as soon as it delivers a fresh chunk. Available from v1.7.0. |
 
 (from v1.9.0) [TVBus](TVBus#what-the-status-shows) channels list their peers too. Some fields mean
 something slightly different there.
