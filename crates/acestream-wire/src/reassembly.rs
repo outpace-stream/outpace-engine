@@ -331,6 +331,11 @@ impl PieceReassembler {
         })
     }
 
+    /// Whether a completed piece is known to come from the broadcaster.
+    pub fn verifies_source(&self) -> bool {
+        self.verify_pubkey.is_some()
+    }
+
     /// Borrow full wire bytes before ordered playback removes their signature trailer.
     pub fn completed_live_piece(&self, index: u64) -> Option<CompletedLivePiece<'_>> {
         let done = self.complete.get(&index)?;
@@ -462,6 +467,13 @@ impl PieceReassembler {
         self.partial.retain(|&idx, _| idx >= piece);
         self.complete.retain(|&idx, _| idx >= piece);
     }
+
+    /// Move the emit cursor back to `piece`, keeping what is buffered. Only for a start that is
+    /// still being chosen: once a piece was taken, moving back would emit it again. No-op if
+    /// `piece` is not behind the cursor.
+    pub fn rewind_to(&mut self, piece: u64) {
+        self.next_emit = self.next_emit.min(piece);
+    }
 }
 
 #[cfg(test)]
@@ -480,6 +492,18 @@ mod tests {
         assert_eq!(bytes.as_ptr(), allocation, "move the authenticated buffer");
         assert_eq!(r.next_needed(), 8);
         assert!(r.complete.contains_key(&8));
+    }
+
+    #[test]
+    fn rewinding_keeps_buffered_pieces_and_accepts_earlier_ones() {
+        let mut r = PieceReassembler::new(2, 7);
+        r.add_block(7, 0, b"cd").unwrap();
+        r.rewind_to(9);
+        assert_eq!(r.next_needed(), 7, "never moves forward");
+        r.rewind_to(6);
+        assert!(r.take_ready_piece().is_none());
+        r.add_block(6, 0, b"ab").unwrap();
+        assert_eq!(r.take_ready(), b"abcd");
     }
 
     #[test]

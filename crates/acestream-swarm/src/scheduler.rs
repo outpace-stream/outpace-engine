@@ -841,6 +841,11 @@ impl ActivePeers {
             .count() as u32
     }
 
+    /// How many peers can be sent requests.
+    pub(crate) fn unchoked_count(&self) -> usize {
+        self.peers.values().filter(|p| p.unchoked).count()
+    }
+
     /// Whether any unchoked peer's advertised window currently covers `piece` (can serve it).
     pub fn any_unchoked_covers(&self, piece: u64) -> bool {
         self.peers

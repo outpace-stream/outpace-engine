@@ -432,7 +432,7 @@ fn advance_with_slots(
     // Only this actor produces commands; workers can only release these slots.
     // Keep snapshot, selection and enqueue free of awaits.
     let mut queue_slots = slots.unwrap_or_else(|| command_slots(peers));
-    let request_head = continuity.request_head();
+    let request_head = continuity.start_request_head(Instant::now());
     let next_needed = continuity.reasm.next_needed();
     // The tracker is empty on the normal path, so scheduling stays the single assign
     // below. A parked #561 piece is reissued only to its owner, once that owner is

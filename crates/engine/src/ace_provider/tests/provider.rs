@@ -665,3 +665,33 @@ fn a_live_store_takes_the_bounds_in_force_when_it_is_created() {
     p.store_policy.set_seed_bytes(4 << 20);
     assert_eq!(factory([7; 20]).max_bytes(), 4 << 20);
 }
+
+#[test]
+fn media_corrects_only_a_derived_start_with_startup_buffering() {
+    let info = StreamInfo {
+        protection: None,
+        infohash: [0; 20],
+        piece_length: 1_000_096,
+        chunk_length: 1_000_096,
+        trackers: vec![],
+        metadata: Default::default(),
+        sig_len: 96,
+        source_pubkey: vec![],
+    };
+    let mut policy = crate::session_policy::SessionPolicy::default();
+    policy.startup_buffer.target_ms = 20_000;
+    policy.startup_buffer.max_bytes = 30_000_000;
+    let target = start_target_for(&policy, &info).unwrap();
+    assert_eq!(target.duration, std::time::Duration::from_secs(20));
+    assert_eq!(target.max_pieces, 30, "the buffer holds no more");
+    policy.startup_buffer.max_bytes = usize::MAX;
+    assert_eq!(
+        start_target_for(&policy, &info).unwrap().max_pieces,
+        policy.live_recovery.max_reasm_pieces_ahead
+    );
+    policy.prefetch_pieces = Some(8);
+    assert_eq!(start_target_for(&policy, &info), None, "exact depth");
+    policy.prefetch_pieces = None;
+    policy.startup_buffer.target_ms = 0;
+    assert_eq!(start_target_for(&policy, &info), None, "no buffering");
+}

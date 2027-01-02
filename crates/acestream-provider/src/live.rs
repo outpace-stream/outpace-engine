@@ -10,7 +10,9 @@ use acestream_swarm::live_session::{
 use acestream_swarm::{
     discover::DiscoveryOptions,
     listen::SeedRegistry,
-    live_session::{DiscoveryRun, LiveOutput, PeerDiscovery, StoreFactory, WarmPeerCache},
+    live_session::{
+        DiscoveryRun, LiveOutput, PeerDiscovery, StartTarget, StoreFactory, WarmPeerCache,
+    },
     peer_policy::PeerPolicy,
     reachability::ReachabilityMonitor,
     types::{StreamInfo, StreamMetadata},
@@ -122,6 +124,8 @@ pub struct LiveOpen<'a> {
     pub store_factory: StoreFactory,
     pub enable_seeding: bool,
     pub prefetch_pieces: u64,
+    /// Lets the media correct `prefetch_pieces` before playback starts.
+    pub start_target: Option<StartTarget>,
     pub skip_repeats: bool,
     pub live_recovery: acestream_swarm::live_session::LiveRecoveryOptions,
 }
@@ -269,7 +273,7 @@ impl LiveOpen<'_> {
             // whichever ends first (normally `follow_live`, when the consumer drops) tears
             // down the other — no separate lifecycle to manage.
             tokio::select! {
-                _ = follow_live(LiveSessionInputs { info, peers, identity, output: tx, counters: LiveCounters { peers: stats_peers, downloaded, uploaded, peers_served }, seed, discovery, reachability, initial_run }) => {},
+                _ = follow_live(LiveSessionInputs { info, peers, identity, output: tx, counters: LiveCounters { peers: stats_peers, downloaded, uploaded, peers_served }, seed, start_target: self.start_target, discovery, reachability, initial_run }) => {},
                 _ = async { if private { std::future::pending::<()>().await; } else { announce_seeder_periodically(announce_info, announce_port).await; } } => {},
             }
         });

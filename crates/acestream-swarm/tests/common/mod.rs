@@ -149,6 +149,7 @@ pub async fn follow_prefix(
             },
             warm_peers: WarmPeerCache::memory(),
         },
+        start_target: None,
         discovery: Arc::new(|_, _| Box::pin(async {})),
         reachability: None,
         initial_run: None,

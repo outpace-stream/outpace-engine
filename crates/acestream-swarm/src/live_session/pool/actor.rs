@@ -240,6 +240,7 @@ impl PoolActor<'_> {
             if ready {
                 self.start_publication();
             }
+            let start_moved = self.continuity.place_start(Instant::now());
             self.start_output();
             let output_ready = std::future::poll_fn(|cx| {
                 std::task::Poll::Ready(poll_output(&mut self.output_reservation, cx))
@@ -280,6 +281,7 @@ impl PoolActor<'_> {
                 self.continuity.startup_deadline = None;
                 self.continuity.output_budget(Instant::now());
                 self.continuity.last_progress = self.continuity.output_clock.now(now);
+                self.continuity.place_start(now);
                 crate::alog!(
                     "[ace] live start: corroboration deadline reached; using best known window without freshness proof"
                 );
@@ -328,6 +330,7 @@ impl PoolActor<'_> {
                 || activation_completed
                 || ready
                 || output_completed
+                || start_moved
                 || released_failed_slot
                 || capacity_released
                 || now.duration_since(last_request_scan)
@@ -365,6 +368,9 @@ impl PoolActor<'_> {
                 wait = wait.min(remaining);
             }
             if let Some(deadline) = self.continuity.startup_deadline {
+                wait = wait.min(deadline.saturating_duration_since(now));
+            }
+            if let Some(deadline) = self.continuity.start_position_deadline() {
                 wait = wait.min(deadline.saturating_duration_since(now));
             }
             if let Some(probe) = &self.refresh.probe {
@@ -782,6 +788,9 @@ pub(in crate::live_session) async fn drain_retained(
     let mut reservation = None;
     let mut publication = None;
     let mut peers = BTreeMap::new();
+    if c.has_delivery_work() {
+        c.settle_start();
+    }
     while c.has_delivery_work() {
         if tx.is_closed() {
             return false;

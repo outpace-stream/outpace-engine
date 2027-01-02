@@ -128,6 +128,7 @@ impl Continuity {
     pub(super) fn output_demand(&self) -> bool {
         !self.pending_output.is_empty()
             || (self.startup_deadline.is_none()
+                && !self.start_position_pending()
                 && !self.publication_hold()
                 && self.reasm.ready_chunks().next().is_some())
     }
@@ -233,6 +234,7 @@ impl Continuity {
                 received_edge: max_piece,
                 startup_deadline: None,
                 startup_prefetch: false,
+                start_position: None,
                 request_floor: Arc::new(AtomicU64::new(start)),
                 prefetch,
                 emitted: 0,

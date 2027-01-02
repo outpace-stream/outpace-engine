@@ -13,6 +13,7 @@ pub mod audio;
 pub mod hls;
 pub mod hls_input;
 pub mod mpegts;
+pub mod pace;
 pub mod repeat;
 
 #[cfg(test)]

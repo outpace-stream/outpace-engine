@@ -781,6 +781,24 @@ fn prefetch_policy_for(policy: &crate::session_policy::SessionPolicy, info: &Str
         .min(policy.live_recovery.max_reasm_pieces_ahead)
 }
 
+/// What a start must reach for the media itself to correct the derived depth. An exact operator
+/// depth stays exact, and without startup buffering there is no amount of media to aim for.
+fn start_target_for(
+    policy: &crate::session_policy::SessionPolicy,
+    info: &StreamInfo,
+) -> Option<acestream_swarm::live_session::StartTarget> {
+    let buffer = &policy.startup_buffer;
+    if policy.prefetch_pieces.is_some() || buffer.target_ms == 0 {
+        return None;
+    }
+    let payload = info.piece_length.saturating_sub(info.sig_len as u64).max(1);
+    Some(acestream_swarm::live_session::StartTarget {
+        duration: buffer.target(),
+        max_pieces: (buffer.max_bytes as u64 / payload)
+            .clamp(1, policy.live_recovery.max_reasm_pieces_ahead.max(1)),
+    })
+}
+
 /// Resolve the live history depth needed to fill the startup reservoir. Descriptor bytes/s use
 /// media payload bytes per piece plus a two-piece scheduling margin. Without a bitrate hint,
 /// enabled startup buffering uses a conservative historical window; disabled buffering keeps

@@ -77,6 +77,7 @@ impl PoolActor<'_> {
                                 }
                             }
                         }
+                        self.continuity.measure_start_piece(piece);
                         self.continuity
                             .publication
                             .entry(piece)
