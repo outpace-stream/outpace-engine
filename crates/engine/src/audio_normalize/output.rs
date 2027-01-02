@@ -131,7 +131,9 @@ impl TsOutput {
         if let Some(pending) = inner.pending.take() {
             pending.permit.send(Frame {
                 generation: self.generation,
-                bytes: Bytes::from(pending.bytes),
+                // The ring can retain thousands of short pipe reads. Release spare
+                // capacity before sharing them. Full batches need no resize.
+                bytes: Bytes::from(pending.bytes.into_boxed_slice()),
             });
             if inner.opening {
                 inner.opening = false;
@@ -187,7 +189,11 @@ impl ProcessOutput for TsOutput {
         if let Some(permit) = reservation {
             self.flush(&mut inner);
             inner.pending = Some(Pending {
-                bytes: Vec::with_capacity(CHUNK_BYTES),
+                bytes: Vec::with_capacity(if inner.opening {
+                    batch.len * 188
+                } else {
+                    CHUNK_BYTES
+                }),
                 permit,
             });
         }
@@ -390,12 +396,15 @@ mod tests {
         );
         let (first, _) = receiver.next().await.unwrap();
         assert_eq!(first.as_ref(), &bytes[..opening_len]);
+        assert_eq!(Vec::from(first).capacity(), opening_len);
         let (last, _) =
             tokio::time::timeout(std::time::Duration::from_millis(100), receiver.next())
                 .await
                 .expect("read boundary flushes partial chunk")
                 .unwrap();
         assert_eq!(last.as_ref(), &bytes[opening_len..]);
+        let retained = Vec::from(last);
+        assert_eq!(retained.capacity(), retained.len());
     }
 
     #[tokio::test]

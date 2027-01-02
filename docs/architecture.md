@@ -161,7 +161,7 @@ the session is playing.
 independent cursors through shared media. Retention aims for the startup target plus
 five seconds of headroom, subject to payload and entry limits. A slow reader cannot
 hold up the pump. If eviction overtakes its cursor, the reader gets a discontinuity
-and resumes at a usable position. Converter recovery invalidates the old generation.
+and resumes at a usable position. Converter recovery discards all unread media from the old generation, even if a viewer still has a full startup cushion. Readers wait for fresh media to avoid mixing generations.
 
 The startup collector transfers its queue to the ring on release. Standalone
 `outpace play` uses the collector in pull mode. With converted audio, exhausting
