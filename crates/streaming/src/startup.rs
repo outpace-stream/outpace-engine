@@ -723,7 +723,14 @@ impl StartupBufferedSource {
         r.elapsed = r.elapsed.max(r.origin.saturating_add(delta));
         entry.end_ms = r.elapsed.as_millis() as u64;
         if let Some(index) = &mut r.index {
-            index.index(&mut entry, from);
+            // The gate repeats fresh tables before marking each resumed PID.
+            // Keep the clock and reader boundary at the last marker.
+            let start = if from != 0 && media::mpegts::has_gate_resume_prefix(&entry.bytes, from) {
+                0
+            } else {
+                from
+            };
+            index.index(&mut entry, start);
         }
         entry
     }
@@ -1011,6 +1018,62 @@ mod tests {
                 dropped: None,
             }
         }
+    }
+
+    #[test]
+    fn resumed_gate_indexes_first_keyframe_with_only_adjacent_tables() {
+        use media::mpegts::{mpeg_crc32, KeyframeGate};
+        fn psi(pid: u8, section: &[u8]) -> [u8; TS_PACKET_LEN] {
+            let mut pkt = [0xff; TS_PACKET_LEN];
+            pkt[..5].copy_from_slice(&[0x47, 0x40, pid, 0x10, 0]);
+            let end = 5 + section.len();
+            pkt[5..end].copy_from_slice(section);
+            pkt[end..end + 4].copy_from_slice(&mpeg_crc32(section).to_be_bytes());
+            pkt
+        }
+        let pat = psi(0, &[0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe0, 32]);
+        let pmt = psi(
+            32,
+            &[
+                2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe0, 33, 0xf0, 0, 0x1b, 0xe0, 33, 0xf0, 0,
+            ],
+        );
+        let mut idr = [0xff; TS_PACKET_LEN];
+        idr[..17].copy_from_slice(&[
+            0x47, 0x40, 33, 0x10, 0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0, 0, 1, 0x65,
+        ]);
+        let mut gate = KeyframeGate::new();
+        assert!(!gate.push(&[pat, pmt, idr].concat()).is_empty());
+        gate.rearm_for_discontinuity();
+        let resumed = Bytes::from(gate.push(&idr));
+        assert_eq!(resumed.len(), 4 * TS_PACKET_LEN);
+        let mut source = StartupBufferedSource::wrap(
+            Box::new(FixtureSource::new(vec![])),
+            StartupBufferConfig::default(),
+            None,
+        );
+        source.reservoir.index = Some(AccessIndex::default());
+        let actual = source.live_entry(resumed.clone(), true, None);
+        assert_eq!(actual.reset, Some(2 * TS_PACKET_LEN));
+        let mut expected = Entry::from(resumed.clone());
+        expected.gap = true;
+        expected.reset = actual.reset;
+        AccessIndex::default().index(&mut expected, 0);
+        assert!(actual == expected, "missing resumed access point");
+
+        // A media packet between the tables and the marker makes those tables stale.
+        let stale = Bytes::from(
+            [
+                &resumed[..2 * TS_PACKET_LEN],
+                &idr,
+                &resumed[2 * TS_PACKET_LEN..],
+            ]
+            .concat(),
+        );
+        let actual = source.live_entry(stale.clone(), false, None);
+        let mut expected = Entry::from(stale);
+        expected.reset = Some(3 * TS_PACKET_LEN);
+        assert!(actual == expected, "reused pre-gap tables");
     }
 
     impl Drop for FixtureSource {

@@ -780,6 +780,36 @@ impl KeyframeGate {
 
 /// Only emitted synthesized SDTs consume the gate's continuity sequence. Cached
 /// PAT/PMT packets retain their upstream headers, and filtering consumes no counter.
+/// Recognize a gate's leading PAT/PMT, optional SDT and adaptation-only markers
+/// before the last discontinuity. Never include earlier media in a new access index.
+pub fn has_gate_resume_prefix(bytes: &[u8], reset: usize) -> bool {
+    let Some((prefix, resumed)) = bytes.split_at_checked(reset) else {
+        return false;
+    };
+    let (packets, tail) = prefix.as_chunks::<TS_PACKET_LEN>();
+    let [pat, pmt, rest @ ..] = packets else {
+        return false;
+    };
+    let Some(marker) = resumed.first_chunk::<TS_PACKET_LEN>() else {
+        return false;
+    };
+    if !tail.is_empty() || !ts_timing(marker).discontinuity || ts_pid(pat) != 0 {
+        return false;
+    }
+    let Some(Some((program, pid))) = parse_pat_first_program(pat) else {
+        return false;
+    };
+    let rest = match rest {
+        [sdt, markers @ ..] if ts_pid(sdt) == SDT_PID => markers,
+        _ => rest,
+    };
+    ts_pid(pmt) == pid
+        && parse_pmt_streams(pmt, Some(program), true).is_some()
+        && rest
+            .iter()
+            .all(|pkt| pkt[3] & 0x30 == 0x20 && ts_timing(pkt).discontinuity)
+}
+
 fn append_gate_tables(
     access: &VideoAccessPointState,
     next_sdt_counter: &mut u8,
