@@ -38,6 +38,8 @@ mod repeat_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod scheduling_bench;
 #[cfg(test)]
+mod simulator;
+#[cfg(test)]
 mod test_harness;
 use publication::PublicationOperation;
 
