@@ -139,7 +139,9 @@ impl PoolActor<'_> {
         let mut made_output = false;
         let mut scan_requests = true;
         let bounds = match &msg {
-            PeerMessage::Unknown { id: 10, .. } => None,
+            PeerMessage::Unknown {
+                id: live_id::LOST, ..
+            } => None,
             PeerMessage::Extended { payload, .. } | PeerMessage::Unknown { payload, .. } => {
                 observe_live_window(self.continuity, peer_id, payload)
             }
@@ -215,17 +217,23 @@ impl PoolActor<'_> {
                 }
             },
             PeerMessage::Interested => self.on_interested(peer_id).await,
-            PeerMessage::Unknown { id: 6, payload } if self.seed.enabled => {
+            PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                payload,
+            } if self.seed.enabled => {
                 self.queue_reciprocal(peer_id, &payload);
             }
-            PeerMessage::Unknown { id: 4, ref payload } if payload.len() == 8 => {
+            PeerMessage::Unknown {
+                id: live_id::HAVE,
+                ref payload,
+            } if payload.len() == 8 => {
                 let piece = u64::from(u32::from_be_bytes([
                     payload[4], payload[5], payload[6], payload[7],
                 ]));
                 made_activity = self.on_runtime_window(peer_id, 0, piece).await;
             }
             PeerMessage::Unknown {
-                id: 10,
+                id: live_id::LOST,
                 ref payload,
             } => {
                 if let Some(min_piece) = read_trailing_edge(payload) {
@@ -233,17 +241,18 @@ impl PoolActor<'_> {
                 }
             }
             PeerMessage::Unknown {
-                id: 12,
+                id: live_id::PEERS,
                 ref payload,
             } => self.on_peer_exchange(addr, payload),
             PeerMessage::Unknown {
-                id: 36,
+                id: live_id::BROADCAST,
                 ref payload,
             } => self.on_source_announce(addr, payload),
             // Peer telemetry we don't act on: id=11 bencode stats, id=13 keepalive, id=34
             // counter. Explicit no-ops so they don't spam the "unhandled msg" log.
             PeerMessage::Unknown {
-                id: 11 | 13 | 34, ..
+                id: live_id::MYINFO | live_id::CLOSE | live_id::PING,
+                ..
             } => {}
             PeerMessage::Extended { ref payload, .. }
             | PeerMessage::Unknown { ref payload, .. } => {

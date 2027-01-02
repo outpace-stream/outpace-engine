@@ -1733,7 +1733,7 @@ mod tests {
     async fn read_message_keeps_frames_that_carry_a_peer_id_in_their_payload() {
         // Peer-exchange style payloads embed `R30------` ids; only the frame start counts.
         let id_like = PeerMessage::Unknown {
-            id: 12,
+            id: acestream_wire::live_id::PEERS,
             payload: b"R30------SYNTHETICIDR30------SYNTHETICID".to_vec(),
         };
         let mut wire = id_like.encode();

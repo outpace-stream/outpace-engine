@@ -13,6 +13,7 @@ use acestream_wire::identity::Identity;
 #[cfg(test)]
 use acestream_wire::live_codec::live_have;
 use acestream_wire::live_codec::{live_bitfield, live_have_frame, live_trailing_edge_frame};
+use acestream_wire::live_id;
 use acestream_wire::message::PeerMessage;
 use protocol::{prepare_reply, ServeProfile};
 use std::collections::HashMap as StdHashMap;
@@ -59,7 +60,7 @@ impl SeederSession {
     /// Unchoking is
     /// gated by `coordinator` when `Some` — the peer is unchoked/choked as the coordinator's
     /// `max_unchoked` policy flips its watch, so a choked peer's chunk-requests are dropped
-    /// (`Unknown { id: 6, .. }` requires `unchoked`). When `coordinator` is `None`, falls back to
+    /// (`Unknown { id: live_id::REQUEST, .. }` requires `unchoked`). When `coordinator` is `None`, falls back to
     /// legacy behavior: unchoke inline on the peer's first `Interested` and never choke again.
     /// `piece_header` is the fallback 8-byte per-piece timestamp header used only when the store
     /// has no header for that piece (note 33). Returns on close.
@@ -320,7 +321,11 @@ impl SeederSession {
                         c.set_interested(id, false);
                     }
                 }
-                request @ (PeerMessage::Unknown { id: 6, .. } | PeerMessage::Request { .. })
+                request @ (PeerMessage::Unknown {
+                    id: live_id::REQUEST,
+                    ..
+                }
+                | PeerMessage::Request { .. })
                     if unchoked =>
                 {
                     if let Some(reply) = prepare_reply(
@@ -344,7 +349,15 @@ impl SeederSession {
                         if let Some(uploaded) = &uploaded {
                             uploaded.fetch_add(reply.media_bytes as u64, Ordering::Relaxed);
                         }
-                        if debug && matches!(request, PeerMessage::Unknown { id: 6, .. }) {
+                        if debug
+                            && matches!(
+                                request,
+                                PeerMessage::Unknown {
+                                    id: live_id::REQUEST,
+                                    ..
+                                }
+                            )
+                        {
                             if let PeerMessage::Piece {
                                 index: stream,
                                 begin: piece,
@@ -499,7 +512,10 @@ fn seed_message_summary(msg: &PeerMessage) -> String {
                 hex_preview(payload)
             )
         }
-        PeerMessage::Unknown { id: 6, payload } if payload.len() >= 10 => {
+        PeerMessage::Unknown {
+            id: live_id::REQUEST,
+            payload,
+        } if payload.len() >= 10 => {
             let stream = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
             let piece = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
             let chunk = u16::from_be_bytes([payload[8], payload[9]]);
@@ -879,7 +895,13 @@ mod tests {
                     .unwrap();
                 let have = loop {
                     let msg = peer.read_message().await.unwrap();
-                    if matches!(msg, PeerMessage::Unknown { id: 4, .. }) {
+                    if matches!(
+                        msg,
+                        PeerMessage::Unknown {
+                            id: live_id::HAVE,
+                            ..
+                        }
+                    ) {
                         break msg;
                     }
                 };
@@ -993,7 +1015,13 @@ mod tests {
                     .unwrap();
                 let have = loop {
                     let msg = peer.read_message().await.unwrap();
-                    if matches!(msg, PeerMessage::Unknown { id: 4, .. }) {
+                    if matches!(
+                        msg,
+                        PeerMessage::Unknown {
+                            id: live_id::HAVE,
+                            ..
+                        }
+                    ) {
                         break msg;
                     }
                 };
@@ -1363,7 +1391,10 @@ mod tests {
     #[test]
     fn debug_summary_keeps_full_short_unknown_payload() {
         let payload = (0u8..20).collect::<Vec<_>>();
-        let summary = seed_message_summary(&PeerMessage::Unknown { id: 11, payload });
+        let summary = seed_message_summary(&PeerMessage::Unknown {
+            id: live_id::MYINFO,
+            payload,
+        });
 
         assert!(
             summary.contains("head=000102030405060708090a0b0c0d0e0f10111213"),
@@ -1870,7 +1901,10 @@ mod tests {
         async fn next_live_have(peer: &mut PeerSession<tokio::io::DuplexStream>) -> u32 {
             loop {
                 match tokio::time::timeout(Duration::from_secs(2), peer.read_message()).await {
-                    Ok(Ok(PeerMessage::Unknown { id: 4, payload })) => {
+                    Ok(Ok(PeerMessage::Unknown {
+                        id: live_id::HAVE,
+                        payload,
+                    })) => {
                         assert_eq!(payload.len(), 8, "id=4 live-HAVE is 8 bytes");
                         assert_eq!(
                             &payload[0..4],

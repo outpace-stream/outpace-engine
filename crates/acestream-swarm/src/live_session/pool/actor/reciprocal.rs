@@ -197,7 +197,7 @@ mod tests {
                 peer_id: 3,
                 addr,
                 msg: PeerMessage::Unknown {
-                    id: 6,
+                    id: live_id::REQUEST,
                     payload: payload(75),
                 },
             })
@@ -545,7 +545,10 @@ impl PoolActor<'_> {
             payload.extend_from_slice(&request.piece.to_be_bytes());
             payload.extend_from_slice(&request.chunk.to_be_bytes());
             let reply = prepare_reply(
-                &PeerMessage::Unknown { id: 6, payload },
+                &PeerMessage::Unknown {
+                    id: live_id::REQUEST,
+                    payload,
+                },
                 Some(&store),
                 ServeProfile::Reciprocal,
             )

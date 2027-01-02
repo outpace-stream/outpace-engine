@@ -123,7 +123,12 @@ async fn diagnostic(close: bool) {
     payload.extend_from_slice(&0u16.to_be_bytes());
     let (_witness, waiting) = crate::store::reciprocal_lock_witness::register(&observed_store);
     let release = observed_store.lock().await;
-    let requested = source.send(&PeerMessage::Unknown { id: 6, payload }).await;
+    let requested = source
+        .send(&PeerMessage::Unknown {
+            id: live_id::REQUEST,
+            payload,
+        })
+        .await;
     // This notification is emitted only after the actual shared reciprocal lock
     // future has been polled Pending by the actor-owned job.
     let paused = tokio::time::timeout(Duration::from_secs(5), waiting.notified())
@@ -332,7 +337,7 @@ async fn two_full_generations_share_cancelled_disk_admission() {
         info.clone(),
     );
     let request = || PeerMessage::Unknown {
-        id: 6,
+        id: live_id::REQUEST,
         payload: [
             0u32.to_be_bytes().as_slice(),
             7u32.to_be_bytes().as_slice(),

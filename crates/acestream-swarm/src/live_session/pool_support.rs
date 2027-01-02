@@ -325,7 +325,10 @@ pub(super) fn stale_gossip_job_with_policy(
             }
             for _ in 0..32 {
                 match upstream.session.read_message().await {
-                    Ok(PeerMessage::Unknown { id: 12, payload }) => {
+                    Ok(PeerMessage::Unknown {
+                        id: live_id::PEERS,
+                        payload,
+                    }) => {
                         for peer in
                             acestream_wire::peer_exchange::parse_peer_exchange_detailed(&payload)
                         {
@@ -338,7 +341,10 @@ pub(super) fn stale_gossip_job_with_policy(
                             }
                         }
                     }
-                    Ok(PeerMessage::Unknown { id: 36, payload }) => {
+                    Ok(PeerMessage::Unknown {
+                        id: live_id::BROADCAST,
+                        payload,
+                    }) => {
                         if let Some(addr) =
                             acestream_wire::peer_exchange::parse_peer_announce(&payload)
                         {

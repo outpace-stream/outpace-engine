@@ -11,6 +11,7 @@ pub mod infohash;
 pub mod live;
 pub mod live_auth;
 pub mod live_codec;
+pub mod live_id;
 pub mod message;
 pub mod metainfo;
 pub mod open_payload;

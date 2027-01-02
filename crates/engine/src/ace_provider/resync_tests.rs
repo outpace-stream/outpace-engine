@@ -1,4 +1,5 @@
 use super::*;
+use acestream_wire::live_id;
 use media::mpegts::{ts_pid, TS_PACKET_LEN};
 const PMT: u16 = 0x100;
 const VIDEO: u16 = 0x101;
@@ -364,7 +365,11 @@ async fn http_recovery_peer(
             Err(acestream_peer::PeerError::Closed) => break,
             Err(error) => panic!("HTTP recovery fixture read failed before shutdown: {error:?}"),
         };
-        if let PeerMessage::Unknown { id: 6, payload } = message {
+        if let PeerMessage::Unknown {
+            id: live_id::REQUEST,
+            payload,
+        } = message
+        {
             if payload.len() < 8 {
                 continue;
             }

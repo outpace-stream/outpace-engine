@@ -120,7 +120,11 @@ async fn diagnostic(close: bool) {
     let requested = tokio::time::timeout(Duration::from_secs(5), async {
         let mut count = 0;
         while count < 2 {
-            if let PeerMessage::Unknown { id: 6, .. } = source.read_message().await.unwrap() {
+            if let PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                ..
+            } = source.read_message().await.unwrap()
+            {
                 count += 1;
             }
         }

@@ -53,7 +53,11 @@ async fn rejected_signed_piece_retries_through_full_peer_pool() {
                 let mut chunks = Vec::new();
                 while chunks.len() < 2 {
                     let msg = session.read_message().await.unwrap();
-                    if let PeerMessage::Unknown { id: 6, payload } = msg {
+                    if let PeerMessage::Unknown {
+                        id: live_id::REQUEST,
+                        payload,
+                    } = msg
+                    {
                         assert_eq!(u32::from_be_bytes(payload[4..8].try_into().unwrap()), 7);
                         chunks.push(u16::from_be_bytes(payload[8..10].try_into().unwrap()));
                     }

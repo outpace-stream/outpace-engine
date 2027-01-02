@@ -40,7 +40,7 @@ async fn inbound_serve_loop_measurement() {
         for _ in 0..count / BATCH {
             for _ in 0..BATCH {
                 peer.send(&PeerMessage::Unknown {
-                    id: 6,
+                    id: live_id::REQUEST,
                     payload: request.clone(),
                 })
                 .await

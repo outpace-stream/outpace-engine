@@ -99,7 +99,7 @@ impl Swarm {
                 loop {
                     tokio::select! {
                         msg = session.read_message() => match msg {
-                            Ok(PeerMessage::Unknown { id: 6, payload }) => {
+                            Ok(PeerMessage::Unknown { id: live_id::REQUEST, payload }) => {
                                 let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                                 let chunk = u16::from_be_bytes(payload[8..10].try_into().unwrap());
                                 if chunk == CHUNKS - 1 {

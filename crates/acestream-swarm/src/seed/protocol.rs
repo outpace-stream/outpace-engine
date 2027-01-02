@@ -4,6 +4,7 @@
 //! reciprocal serving is outside the inbound coordinator budget and can serve before interest.
 use crate::store::PieceStore;
 use acestream_wire::live_codec::build_piece;
+use acestream_wire::live_id;
 use acestream_wire::message::PeerMessage;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -29,7 +30,10 @@ pub(crate) async fn prepare_reply(
 ) -> Option<PreparedReply> {
     let store = store?;
     match request {
-        PeerMessage::Unknown { id: 6, payload } if payload.len() >= 10 => {
+        PeerMessage::Unknown {
+            id: live_id::REQUEST,
+            payload,
+        } if payload.len() >= 10 => {
             let requested_stream = u32::from_be_bytes(payload[0..4].try_into().ok()?);
             let piece = u32::from_be_bytes(payload[4..8].try_into().ok()?);
             let chunk = u16::from_be_bytes(payload[8..10].try_into().ok()?);

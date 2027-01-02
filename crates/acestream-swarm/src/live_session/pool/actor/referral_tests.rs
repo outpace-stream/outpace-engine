@@ -210,21 +210,21 @@ async fn stale_gossip_filters_non_global_referrals_from_public_peer() {
         session.read_message().await.unwrap();
         session
             .send(&PeerMessage::Unknown {
-                id: 12,
+                id: live_id::PEERS,
                 payload: pex,
             })
             .await
             .unwrap();
         session
             .send(&PeerMessage::Unknown {
-                id: 36,
+                id: live_id::BROADCAST,
                 payload: bad_announce,
             })
             .await
             .unwrap();
         session
             .send(&PeerMessage::Unknown {
-                id: 36,
+                id: live_id::BROADCAST,
                 payload: good_announce,
             })
             .await
@@ -276,14 +276,14 @@ async fn stale_gossip_keeps_non_global_referrals_from_local_peer() {
         session.read_message().await.unwrap();
         session
             .send(&PeerMessage::Unknown {
-                id: 12,
+                id: live_id::PEERS,
                 payload: pex,
             })
             .await
             .unwrap();
         session
             .send(&PeerMessage::Unknown {
-                id: 36,
+                id: live_id::BROADCAST,
                 payload: announce,
             })
             .await

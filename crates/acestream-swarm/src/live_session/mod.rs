@@ -1,6 +1,7 @@
 //! Production live follower: [`follow_live`] accepts [`LiveSessionInputs`] and emits
 //! authenticated, contiguous media as [`LiveOutput`], including discontinuity markers.
 mod worker_ownership;
+use acestream_wire::live_id;
 use worker_ownership::{WorkerAdmission, WorkerOwnership, WorkerPermit};
 mod output_clock;
 use output_clock::{EffectiveInstant, FirstOutput, OutputBudget, OutputBudgetClock};

@@ -74,7 +74,7 @@ async fn fast_source_fairness(return_source: bool) {
                             announcement[12..14].copy_from_slice(&source.port().to_be_bytes());
                             if session
                                 .send(&PeerMessage::Unknown {
-                                    id: 36,
+                                    id: live_id::BROADCAST,
                                     payload: announcement,
                                 })
                                 .await
@@ -91,7 +91,7 @@ async fn fast_source_fairness(return_source: bool) {
                         exchange[31..33].copy_from_slice(&all[9].port().to_be_bytes());
                         if session
                             .send(&PeerMessage::Unknown {
-                                id: 12,
+                                id: live_id::PEERS,
                                 payload: exchange,
                             })
                             .await
@@ -127,7 +127,7 @@ async fn fast_source_fairness(return_source: bool) {
                                 }
                             }
                             if let PeerMessage::Unknown {
-                                id: 6,
+                                id: live_id::REQUEST,
                                 payload: request,
                             } = msg
                             {
@@ -451,7 +451,7 @@ async fn failed_round_discovery_control(healthy_delay: Duration, output_bound: D
                 }
                 while let Ok(msg) = peer.read_message().await {
                     if let PeerMessage::Unknown {
-                        id: 6,
+                        id: live_id::REQUEST,
                         payload: request,
                     } = msg
                     {

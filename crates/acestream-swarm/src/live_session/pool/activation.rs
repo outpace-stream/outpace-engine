@@ -111,7 +111,11 @@ fn apply_probe_control(
         PeerMessage::NotInterested => prepared
             .deferred
             .retain(|message| !matches!(message, PeerMessage::Interested)),
-        message @ (PeerMessage::Interested | PeerMessage::Unknown { id: 12 | 36, .. }) => {
+        message @ (PeerMessage::Interested
+        | PeerMessage::Unknown {
+            id: live_id::PEERS | live_id::BROADCAST,
+            ..
+        }) => {
             prepared.deferred.push(message);
         }
         PeerMessage::Extended { payload, .. } | PeerMessage::Unknown { payload, .. }

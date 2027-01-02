@@ -1,5 +1,6 @@
 use super::protocol::{prepare_reply, ServeProfile};
 use crate::store::PieceStore;
+use acestream_wire::live_id;
 use acestream_wire::message::PeerMessage;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -18,7 +19,10 @@ fn id6(stream: u32, piece: u32, chunk: u16) -> PeerMessage {
     let mut payload = Vec::from(stream.to_be_bytes());
     payload.extend_from_slice(&piece.to_be_bytes());
     payload.extend_from_slice(&chunk.to_be_bytes());
-    PeerMessage::Unknown { id: 6, payload }
+    PeerMessage::Unknown {
+        id: live_id::REQUEST,
+        payload,
+    }
 }
 
 #[tokio::test]
@@ -131,11 +135,15 @@ async fn zero_stored_header_uses_inbound_fallback_and_reciprocal_zero() {
 #[tokio::test]
 async fn short_unavailable_and_storeless_id6_requests_are_silent_but_trailing_bytes_are_accepted() {
     let short = PeerMessage::Unknown {
-        id: 6,
+        id: live_id::REQUEST,
         payload: vec![0; 9],
     };
     let mut trailing_payload = id6(0x1234, 7, 0);
-    let PeerMessage::Unknown { id: 6, payload } = &mut trailing_payload else {
+    let PeerMessage::Unknown {
+        id: live_id::REQUEST,
+        payload,
+    } = &mut trailing_payload
+    else {
         unreachable!()
     };
     payload.push(0xaa);

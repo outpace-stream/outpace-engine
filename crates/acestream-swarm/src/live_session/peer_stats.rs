@@ -10,6 +10,7 @@
 //! about once a second ([`PeerTable::drain_changes`]). Writing it copies one small entry or
 //! bumps a counter: no allocation, no extra lock.
 use super::support::read_trailing_edge;
+use acestream_wire::live_id;
 use acestream_wire::message::PeerMessage;
 use std::net::SocketAddrV4;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -94,11 +95,17 @@ impl PeerStats {
         match msg {
             PeerMessage::Piece { block, .. } => self.add_downloaded(block.len()),
             PeerMessage::Have(piece) => self.raise_max_piece(u64::from(*piece)),
-            PeerMessage::Unknown { id: 4, payload } if payload.len() == 8 => {
+            PeerMessage::Unknown {
+                id: live_id::HAVE,
+                payload,
+            } if payload.len() == 8 => {
                 let piece = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
                 self.raise_max_piece(u64::from(piece));
             }
-            PeerMessage::Unknown { id: 10, payload } => {
+            PeerMessage::Unknown {
+                id: live_id::LOST,
+                payload,
+            } => {
                 if let Some(min_piece) = read_trailing_edge(payload) {
                     self.raise_min_piece(min_piece);
                 }
@@ -418,7 +425,7 @@ mod tests {
             .set_origin(PeerDirection::Inbound, PeerSource::Incoming);
         second.stats().observe_received(&PeerMessage::Choke);
         second.stats().observe_received(&PeerMessage::Unknown {
-            id: 4,
+            id: live_id::HAVE,
             payload: [0, 0, 0, 0, 0, 0, 0, 40].to_vec(),
         });
         second.stats().set_window(30, 35);
@@ -467,7 +474,7 @@ mod tests {
         let table = PeerTable::new();
         let entry = table.register(facts(4));
         let trailing = |piece: u32| PeerMessage::Unknown {
-            id: 10,
+            id: live_id::LOST,
             payload: [[0; 4], piece.to_be_bytes()].concat(),
         };
         let bounds = || table.snapshot()[0].window.unwrap();
@@ -477,7 +484,7 @@ mod tests {
         // Never back, and malformed frames are ignored.
         entry.stats().observe_received(&trailing(12));
         entry.stats().observe_received(&PeerMessage::Unknown {
-            id: 10,
+            id: live_id::LOST,
             payload: vec![0, 0, 0, 30],
         });
         assert_eq!(bounds(), (15, 20));

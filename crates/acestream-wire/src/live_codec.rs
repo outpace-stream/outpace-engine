@@ -5,6 +5,7 @@
 //!          [16384 data]`, which our decoder surfaces as
 //!          `PeerMessage::Piece { index=stream, begin=piece, block }`.
 
+use crate::live_id;
 use crate::message::PeerMessage;
 
 /// Build Acestream's 8-byte live piece header from a Unix timestamp. Official source nodes
@@ -18,7 +19,10 @@ pub fn chunk_request(piece: u32, chunk: u16) -> PeerMessage {
     let mut payload = vec![0u8, 0, 0, 0]; // stream index = 0
     payload.extend_from_slice(&piece.to_be_bytes());
     payload.extend_from_slice(&chunk.to_be_bytes());
-    PeerMessage::Unknown { id: 6, payload }
+    PeerMessage::Unknown {
+        id: live_id::REQUEST,
+        payload,
+    }
 }
 
 /// The complete length-prefixed wire frame of [`chunk_request`], built on the stack:
@@ -28,7 +32,7 @@ pub fn chunk_request(piece: u32, chunk: u16) -> PeerMessage {
 pub fn chunk_request_frame(piece: u32, chunk: u16) -> [u8; 15] {
     let mut frame = [0u8; 15];
     frame[..4].copy_from_slice(&11u32.to_be_bytes());
-    frame[4] = 6;
+    frame[4] = live_id::REQUEST;
     // frame[5..9] is the stream index, 0.
     frame[9..13].copy_from_slice(&piece.to_be_bytes());
     frame[13..15].copy_from_slice(&chunk.to_be_bytes());
@@ -41,20 +45,23 @@ pub fn chunk_request_frame(piece: u32, chunk: u16) -> [u8; 15] {
 pub fn live_have(piece: u32) -> PeerMessage {
     let mut payload = vec![0u8, 0, 0, 0]; // stream index = 0
     payload.extend_from_slice(&piece.to_be_bytes());
-    PeerMessage::Unknown { id: 4, payload }
+    PeerMessage::Unknown {
+        id: live_id::HAVE,
+        payload,
+    }
 }
 
 /// The complete length-prefixed wire frame of [`live_have`], built on the stack. Fan-out
 /// paths announce one piece to many peers with this so no peer costs a heap allocation.
 pub fn live_have_frame(piece: u32) -> [u8; 13] {
-    live_edge_frame(4, piece)
+    live_edge_frame(live_id::HAVE, piece)
 }
 
 /// Acestream's trailing-edge eviction frame (id=10). Its payload is
 /// `[stream u32=0][first retained piece + 1 as u32]`.
 pub fn live_trailing_edge_frame(first_piece: u64) -> Option<[u8; 13]> {
     let next = u32::try_from(first_piece).ok()?.checked_add(1)?;
-    Some(live_edge_frame(10, next))
+    Some(live_edge_frame(live_id::LOST, next))
 }
 
 fn live_edge_frame(id: u8, piece: u32) -> [u8; 13] {
@@ -169,7 +176,7 @@ mod tests {
         let m = chunk_request(0x005067f8, 3);
         match m {
             PeerMessage::Unknown { id, payload } => {
-                assert_eq!(id, 6);
+                assert_eq!(id, live_id::REQUEST);
                 assert_eq!(
                     payload,
                     vec![0, 0, 0, 0, 0x00, 0x50, 0x67, 0xf8, 0x00, 0x03]
@@ -184,7 +191,7 @@ mod tests {
         let m = live_have(0x005067f8);
         match m {
             PeerMessage::Unknown { id, payload } => {
-                assert_eq!(id, 4);
+                assert_eq!(id, live_id::HAVE);
                 assert_eq!(payload, vec![0, 0, 0, 0, 0x00, 0x50, 0x67, 0xf8]);
             }
             _ => panic!(),

@@ -30,7 +30,7 @@ async fn serve_reports_trailing_edge_eviction_before_the_next_piece_completes() 
     assert_eq!(
         peer.read_message().await.unwrap(),
         PeerMessage::Unknown {
-            id: 10,
+            id: live_id::LOST,
             payload: vec![0, 0, 0, 0, 0, 0, 0, 130],
         }
     );
@@ -114,7 +114,7 @@ async fn choked_peer_id6_and_bt_request_are_unanswered() {
     id6.extend_from_slice(&7u32.to_be_bytes());
     id6.extend_from_slice(&0u16.to_be_bytes());
     peer.send(&PeerMessage::Unknown {
-        id: 6,
+        id: live_id::REQUEST,
         payload: id6,
     })
     .await
@@ -182,7 +182,7 @@ async fn coordinated_serve_tracks_the_peer_its_client_and_sent_bytes() {
     id6.extend_from_slice(&7u32.to_be_bytes());
     id6.extend_from_slice(&0u16.to_be_bytes());
     peer.send(&PeerMessage::Unknown {
-        id: 6,
+        id: live_id::REQUEST,
         payload: id6,
     })
     .await

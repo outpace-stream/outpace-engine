@@ -99,7 +99,10 @@ fn id6_request() -> PeerMessage {
     let mut payload = 0x1234_5678u32.to_be_bytes().to_vec();
     payload.extend_from_slice(&7u32.to_be_bytes());
     payload.extend_from_slice(&0u16.to_be_bytes());
-    PeerMessage::Unknown { id: 6, payload }
+    PeerMessage::Unknown {
+        id: live_id::REQUEST,
+        payload,
+    }
 }
 
 async fn assert_reciprocal_reply(peer: &mut PeerSession<TcpStream>) {

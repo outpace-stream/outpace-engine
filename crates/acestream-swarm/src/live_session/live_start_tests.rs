@@ -179,7 +179,11 @@ async fn serve_initial_window(
         .unwrap();
     session.send(&PeerMessage::Unchoke).await.unwrap();
     while let Ok(message) = session.read_message().await {
-        if let PeerMessage::Unknown { id: 6, payload } = message {
+        if let PeerMessage::Unknown {
+            id: live_id::REQUEST,
+            payload,
+        } = message
+        {
             if let Some(first_request) = first_request.take() {
                 first_request.send(()).unwrap();
             }
@@ -221,7 +225,11 @@ async fn stale_then_source(max_active: usize, matching_window: bool) {
             .unwrap();
         session.send(&PeerMessage::Unchoke).await.unwrap();
         while let Ok(msg) = session.read_message().await {
-            if let PeerMessage::Unknown { id: 6, payload } = msg {
+            if let PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                payload,
+            } = msg
+            {
                 let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                 observed.lock().unwrap().push(piece);
                 session
@@ -248,11 +256,11 @@ async fn stale_then_source(max_active: usize, matching_window: bool) {
                     let mut payload = vec![0;14];
                     payload[8..12].copy_from_slice(&source_addr.ip().octets());
                     payload[12..14].copy_from_slice(&source_addr.port().to_be_bytes());
-                    if session.send(&PeerMessage::Unknown {id:36,payload}).await.is_err() { break; }
+                    if session.send(&PeerMessage::Unknown {id:live_id::BROADCAST,payload}).await.is_err() { break; }
                     announced=true;
                 }
                 msg=session.read_message() => match msg {
-                    Ok(PeerMessage::Unknown {id:6,payload}) => {
+                    Ok(PeerMessage::Unknown {id:live_id::REQUEST,payload}) => {
                         let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                         observed.lock().unwrap().push(piece);
                         if session.send(&build_piece(0,piece,0,[0;8],&packet_piece(0x55))).await.is_err() {break;}
@@ -474,7 +482,10 @@ async fn single_peer_with_hint_or_head(
             payload[8..12].copy_from_slice(&silent_addr.ip().octets());
             payload[12..14].copy_from_slice(&silent_addr.port().to_be_bytes());
             session
-                .send(&PeerMessage::Unknown { id: 36, payload })
+                .send(&PeerMessage::Unknown {
+                    id: live_id::BROADCAST,
+                    payload,
+                })
                 .await
                 .unwrap();
         }
@@ -482,13 +493,20 @@ async fn single_peer_with_hint_or_head(
             let mut payload = vec![0; 8];
             payload[4..8].copy_from_slice(&10u32.to_be_bytes());
             session
-                .send(&PeerMessage::Unknown { id: 4, payload })
+                .send(&PeerMessage::Unknown {
+                    id: live_id::HAVE,
+                    payload,
+                })
                 .await
                 .unwrap();
         }
         session.send(&PeerMessage::Unchoke).await.unwrap();
         while let Ok(msg) = session.read_message().await {
-            if let PeerMessage::Unknown { id: 6, payload } = msg {
+            if let PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                payload,
+            } = msg
+            {
                 observed.fetch_add(1, Ordering::Relaxed);
                 if let Some(first) = first.take() {
                     let _ = first.send(started.elapsed());
@@ -675,7 +693,11 @@ async fn startup_progress_resumed_output_uses_existing_post_output_stale() {
             .unwrap();
         session.send(&PeerMessage::Unchoke).await.unwrap();
         while let Ok(message) = session.read_message().await {
-            if let PeerMessage::Unknown { id: 6, payload } = message {
+            if let PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                payload,
+            } = message
+            {
                 let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                 session
                     .send(&build_piece(0, piece, 0, [0; 8], &first_piece))
@@ -788,7 +810,7 @@ async fn startup_progress_resumed_output_uses_existing_post_output_stale() {
                     }
                 }
                 message = session.read_message() => match message {
-                    Ok(PeerMessage::Unknown { id: 6, .. }) => {
+                    Ok(PeerMessage::Unknown { id: live_id::REQUEST, .. }) => {
                         second_requests_server.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(_) => {}
@@ -1044,7 +1066,13 @@ async fn failed_candidate_writes_preserve_the_only_provisional_peer() {
         .unwrap()
         .unwrap();
     assert!(
-        matches!(request, PeerMessage::Unknown { id: 6, .. }),
+        matches!(
+            request,
+            PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                ..
+            }
+        ),
         "retained runtime must still serve real wire requests"
     );
     shutdown_peer_runtimes(&mut peers).await;
@@ -1084,7 +1112,10 @@ async fn queued_chunk_requests_stop_when_known_floor_advances() {
     let mut server = PeerSession::new(server);
     assert!(matches!(
         server.read_message().await.unwrap(),
-        PeerMessage::Unknown { id: 6, .. }
+        PeerMessage::Unknown {
+            id: live_id::REQUEST,
+            ..
+        }
     ));
     c.head = 10;
     advance_pool_requests(&mut BTreeMap::new(), &mut c, 1).await;
@@ -1094,7 +1125,11 @@ async fn queued_chunk_requests_stop_when_known_floor_advances() {
             .await
             .unwrap()
             .unwrap();
-        let PeerMessage::Unknown { id: 6, payload } = msg else {
+        let PeerMessage::Unknown {
+            id: live_id::REQUEST,
+            payload,
+        } = msg
+        else {
             panic!("request expected")
         };
         let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
@@ -1173,7 +1208,10 @@ async fn stale_refill_actor_contract(complete: bool) {
             payload[8..12].copy_from_slice(&learned_addr.ip().octets());
             payload[12..14].copy_from_slice(&learned_addr.port().to_be_bytes());
             session
-                .send(&PeerMessage::Unknown { id: 36, payload })
+                .send(&PeerMessage::Unknown {
+                    id: live_id::BROADCAST,
+                    payload,
+                })
                 .await
                 .unwrap();
             for _ in 1..32 {
@@ -1184,7 +1222,11 @@ async fn stale_refill_actor_contract(complete: bool) {
             assert!(
                 !matches!(
                     message,
-                    PeerMessage::Interested | PeerMessage::Unknown { id: 6, .. }
+                    PeerMessage::Interested
+                        | PeerMessage::Unknown {
+                            id: live_id::REQUEST,
+                            ..
+                        }
                 ),
                 "stale transport received media admission"
             );
@@ -1213,13 +1255,20 @@ async fn stale_refill_actor_contract(complete: bool) {
             payload[8..12].copy_from_slice(&queued_addr.ip().octets());
             payload[12..14].copy_from_slice(&queued_addr.port().to_be_bytes());
             session
-                .send(&PeerMessage::Unknown { id: 36, payload })
+                .send(&PeerMessage::Unknown {
+                    id: live_id::BROADCAST,
+                    payload,
+                })
                 .await
                 .unwrap();
         }
         session.send(&PeerMessage::Unchoke).await.unwrap();
         while let Ok(message) = session.read_message().await {
-            if let PeerMessage::Unknown { id: 6, payload } = message {
+            if let PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                payload,
+            } = message
+            {
                 let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                 if session
                     .send(&build_piece(0, piece, 0, [0; 8], &signed))
@@ -1411,7 +1460,7 @@ async fn admitted_upstream_lists_its_statistics_until_dropped() {
         PeerMessage::Interested,
         // Trailing edge, `min_piece + 1`: the peer evicted pieces 7..=11.
         PeerMessage::Unknown {
-            id: 10,
+            id: live_id::LOST,
             payload: [[0; 4], 13_u32.to_be_bytes()].concat(),
         },
     ] {
@@ -1442,7 +1491,11 @@ async fn underfilled_pool_discovery(private: bool) {
         let mut session = PeerSession::new(primary_stream);
         session.send(&PeerMessage::Unchoke).await.unwrap();
         while let Ok(msg) = session.read_message().await {
-            if let PeerMessage::Unknown { id: 6, payload } = msg {
+            if let PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                payload,
+            } = msg
+            {
                 let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                 recorded_primary.lock().unwrap().push(piece);
                 if session
@@ -1487,7 +1540,11 @@ async fn underfilled_pool_discovery(private: bool) {
             return;
         }
         while let Ok(msg) = session.read_message().await {
-            if let PeerMessage::Unknown { id: 6, payload } = msg {
+            if let PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                payload,
+            } = msg
+            {
                 let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                 if session
                     .send(&build_piece(0, piece, 0, [0; 8], &packet_piece(0x77)))

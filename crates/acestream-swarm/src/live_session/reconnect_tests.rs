@@ -151,7 +151,10 @@ async fn stale_gossip_harvests_each_peer_with_one_total_deadline() {
                 session.send(&PeerMessage::Have(u32::MAX)).await.unwrap();
                 session.send(&PeerMessage::Unchoke).await.unwrap();
                 session
-                    .send(&PeerMessage::Unknown { id: 36, payload })
+                    .send(&PeerMessage::Unknown {
+                        id: live_id::BROADCAST,
+                        payload,
+                    })
                     .await
                     .unwrap();
             }
@@ -159,7 +162,11 @@ async fn stale_gossip_harvests_each_peer_with_one_total_deadline() {
                 assert!(
                     !matches!(
                         msg,
-                        PeerMessage::Interested | PeerMessage::Unknown { id: 6, .. }
+                        PeerMessage::Interested
+                            | PeerMessage::Unknown {
+                                id: live_id::REQUEST,
+                                ..
+                            }
                     ),
                     "gossip-only connection must not schedule stale media"
                 );
@@ -350,7 +357,7 @@ async fn learned_source_recovers_after_outage(disconnect: bool, pex: bool, full_
                 session.send(&PeerMessage::Unchoke).await.unwrap();
                 while let Ok(msg) = session.read_message().await {
                     if let PeerMessage::Unknown {
-                        id: 6,
+                        id: live_id::REQUEST,
                         payload: request,
                     } = msg
                     {
@@ -428,16 +435,16 @@ async fn learned_source_recovers_after_outage(disconnect: bool, pex: bool, full_
                             exchange[3..7].copy_from_slice(&17u32.to_be_bytes());
                             exchange[7..11].copy_from_slice(&108u32.to_be_bytes());
                             exchange[27..33].copy_from_slice(&announce[8..14]);
-                            session.send(&PeerMessage::Unknown {id:12,payload:exchange}).await.unwrap();
+                            session.send(&PeerMessage::Unknown {id:live_id::PEERS,payload:exchange}).await.unwrap();
                         } else {
                             sent_gossip.fetch_add(1, Ordering::Relaxed);
-                            session.send(&PeerMessage::Unknown {id:36,payload:announce}).await.unwrap();
+                            session.send(&PeerMessage::Unknown {id:live_id::BROADCAST,payload:announce}).await.unwrap();
                         }
                     }
                     loop {
                         tokio::select! {
                             msg = session.read_message() => match msg {
-                                Ok(PeerMessage::Unknown {id:6,..}) if !first => {requests.fetch_add(1,Ordering::Relaxed);},
+                                Ok(PeerMessage::Unknown {id:live_id::REQUEST,..}) if !first => {requests.fetch_add(1,Ordering::Relaxed);},
                                 Ok(_) => {}, Err(_) => return,
                             },
                             _ = produced.changed(), if disconnect => {
@@ -691,7 +698,11 @@ async fn reconnect_recovers_from_referral_learned_only_on_stale_relay() {
     async fn serve_piece(session: &mut PeerSession<TcpStream>, piece: u32, marker: u8) {
         session.send(&PeerMessage::Unchoke).await.unwrap();
         while let Ok(message) = session.read_message().await {
-            if let PeerMessage::Unknown { id: 6, payload } = message {
+            if let PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                payload,
+            } = message
+            {
                 assert_eq!(u32::from_be_bytes(payload[4..8].try_into().unwrap()), piece);
                 let mut media = [marker; 4 * 188];
                 let (packets, _) = media.as_chunks_mut::<188>();
@@ -735,13 +746,20 @@ async fn reconnect_recovers_from_referral_learned_only_on_stale_relay() {
         payload[8..12].copy_from_slice(&source_addr.ip().octets());
         payload[12..14].copy_from_slice(&source_addr.port().to_be_bytes());
         stale
-            .send(&PeerMessage::Unknown { id: 36, payload })
+            .send(&PeerMessage::Unknown {
+                id: live_id::BROADCAST,
+                payload,
+            })
             .await
             .unwrap();
         while let Ok(message) = stale.read_message().await {
             assert!(!matches!(
                 message,
-                PeerMessage::Interested | PeerMessage::Unknown { id: 6, .. }
+                PeerMessage::Interested
+                    | PeerMessage::Unknown {
+                        id: live_id::REQUEST,
+                        ..
+                    }
             ));
         }
     });
@@ -856,7 +874,10 @@ async fn idle_pool_turn_replenishes_request_credit_without_inbound_peer_frames()
                     .await
                     .map_err(|error| format!("peer socket ended early: {error:?}"))?;
                 match message {
-                    PeerMessage::Unknown { id: 6, payload } if payload.len() == 10 => {
+                    PeerMessage::Unknown {
+                        id: live_id::REQUEST,
+                        payload,
+                    } if payload.len() == 10 => {
                         pieces.push(u32::from_be_bytes(payload[4..8].try_into().unwrap()) as u64);
                     }
                     other => return Err(format!("unexpected outbound message: {other:?}")),
@@ -1280,7 +1301,10 @@ async fn active_source_loss_enters_cooldown_before_another_announcement() {
         payload[8..12].copy_from_slice(&source_addr.ip().octets());
         payload[12..14].copy_from_slice(&source_addr.port().to_be_bytes());
         session
-            .send(&PeerMessage::Unknown { id: 36, payload })
+            .send(&PeerMessage::Unknown {
+                id: live_id::BROADCAST,
+                payload,
+            })
             .await
             .unwrap();
         announce_tx.send(()).unwrap();
@@ -1400,7 +1424,10 @@ async fn stale_zero_admission_cohort_must_not_lock_out_returning_source() {
                             payload[8..12].copy_from_slice(&addr.ip().octets());
                             payload[12..14].copy_from_slice(&addr.port().to_be_bytes());
                             if peer
-                                .send(&PeerMessage::Unknown { id: 36, payload })
+                                .send(&PeerMessage::Unknown {
+                                    id: live_id::BROADCAST,
+                                    payload,
+                                })
                                 .await
                                 .is_err()
                             {
@@ -1415,7 +1442,10 @@ async fn stale_zero_admission_cohort_must_not_lock_out_returning_source() {
                             payload[27..31].copy_from_slice(&addr.ip().octets());
                             payload[31..33].copy_from_slice(&addr.port().to_be_bytes());
                             if peer
-                                .send(&PeerMessage::Unknown { id: 12, payload })
+                                .send(&PeerMessage::Unknown {
+                                    id: live_id::PEERS,
+                                    payload,
+                                })
                                 .await
                                 .is_err()
                             {
@@ -1429,7 +1459,7 @@ async fn stale_zero_admission_cohort_must_not_lock_out_returning_source() {
                     while let Ok(msg) = peer.read_message().await {
                         if ready {
                             if let PeerMessage::Unknown {
-                                id: 6,
+                                id: live_id::REQUEST,
                                 payload: req,
                             } = msg
                             {
@@ -1846,7 +1876,7 @@ async fn retained_producer_window_control(
                         } else {
                             let mut payload = vec![0; 8];
                             payload[4..].copy_from_slice(&max_piece.to_be_bytes());
-                            session.send(&PeerMessage::Unknown { id: 4, payload }).await.unwrap();
+                            session.send(&PeerMessage::Unknown { id: live_id::HAVE, payload }).await.unwrap();
                         }
                         update_count = update_count.saturating_add(1);
                     }
@@ -1855,7 +1885,7 @@ async fn retained_producer_window_control(
                         if healthy && matches!(message, PeerMessage::Interested) {
                             session.send(&PeerMessage::Unchoke).await.unwrap();
                         }
-                        if let PeerMessage::Unknown { id: 6, payload } = message {
+                        if let PeerMessage::Unknown { id: live_id::REQUEST, payload } = message {
                             let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                             seen.lock().unwrap().push(piece);
                             if piece == 9 {
@@ -2874,7 +2904,10 @@ async fn owned_gossip_limits_messages_and_retained_pex() {
             payload[offset + 4..offset + 6].copy_from_slice(&(1000 + i as u16).to_be_bytes());
         }
         session
-            .send(&PeerMessage::Unknown { id: 12, payload })
+            .send(&PeerMessage::Unknown {
+                id: live_id::PEERS,
+                payload,
+            })
             .await
             .unwrap();
         for _ in 1..32 {
@@ -2885,12 +2918,19 @@ async fn owned_gossip_limits_messages_and_retained_pex() {
         payload[8..12].copy_from_slice(&[127, 0, 0, 1]);
         payload[12..14].copy_from_slice(&30000u16.to_be_bytes());
         let _ = session
-            .send(&PeerMessage::Unknown { id: 36, payload })
+            .send(&PeerMessage::Unknown {
+                id: live_id::BROADCAST,
+                payload,
+            })
             .await;
         while let Ok(message) = session.read_message().await {
             assert!(!matches!(
                 message,
-                PeerMessage::Interested | PeerMessage::Unknown { id: 6, .. }
+                PeerMessage::Interested
+                    | PeerMessage::Unknown {
+                        id: live_id::REQUEST,
+                        ..
+                    }
             ));
         }
     });

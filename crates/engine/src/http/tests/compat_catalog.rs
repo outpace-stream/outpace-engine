@@ -361,7 +361,7 @@ async fn serve_media_peer_controlled(
             }
             message = session.read_message() => {
                 let Ok(message) = message else { return; };
-                if let PeerMessage::Unknown { id: 6, payload } = message {
+                if let PeerMessage::Unknown { id: acestream_wire::live_id::REQUEST, payload } = message {
                     if payload.len() < 10 {
                         return;
                     }

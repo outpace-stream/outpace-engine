@@ -8,6 +8,7 @@ use acestream_wire::bencode::Bencode;
 use acestream_wire::extended::{LivePosition, NodeFields, OutgoingExtendedHandshake};
 use acestream_wire::handshake::Handshake;
 use acestream_wire::identity::{verify_handshake, Identity};
+use acestream_wire::live_id;
 use acestream_wire::message::PeerMessage;
 use std::sync::{
     atomic::{AtomicU32, AtomicU64},
@@ -90,7 +91,10 @@ pub async fn follow_prefix(
                 break;
             };
             match message {
-                PeerMessage::Unknown { id: 6, payload } => {
+                PeerMessage::Unknown {
+                    id: live_id::REQUEST,
+                    payload,
+                } => {
                     let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                     let chunk = u16::from_be_bytes(payload[8..10].try_into().unwrap());
                     let offset = chunk as usize * peer_info.chunk_length as usize;

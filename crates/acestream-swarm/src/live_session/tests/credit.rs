@@ -86,7 +86,11 @@ async fn durable_provider_cache_control(mode: CacheProducer) {
                 let _ = session.send(&PeerMessage::Unchoke).await;
                 let mut rejected_sent = false;
                 while let Ok(message) = session.read_message().await {
-                    if let PeerMessage::Unknown { id: 6, payload } = message {
+                    if let PeerMessage::Unknown {
+                        id: live_id::REQUEST,
+                        payload,
+                    } = message
+                    {
                         let piece = if mode == CacheProducer::Stale {
                             7
                         } else {
@@ -142,14 +146,18 @@ async fn durable_provider_cache_control(mode: CacheProducer) {
         announce[12..14].copy_from_slice(&source_addr.port().to_be_bytes());
         session
             .send(&PeerMessage::Unknown {
-                id: 36,
+                id: live_id::BROADCAST,
                 payload: announce,
             })
             .await
             .unwrap();
         while let Ok(message) = session.read_message().await {
             if mode == CacheProducer::Mixed {
-                if let PeerMessage::Unknown { id: 6, payload } = message {
+                if let PeerMessage::Unknown {
+                    id: live_id::REQUEST,
+                    payload,
+                } = message
+                {
                     let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                     if session
                         .send(&build_piece(
@@ -374,7 +382,13 @@ async fn signed_resume_session(
         .unwrap();
     session.send(&PeerMessage::Unchoke).await.unwrap();
     while let Ok(message) = session.read_message().await {
-        if matches!(message, PeerMessage::Unknown { id: 6, .. }) {
+        if matches!(
+            message,
+            PeerMessage::Unknown {
+                id: live_id::REQUEST,
+                ..
+            }
+        ) {
             break;
         }
     }

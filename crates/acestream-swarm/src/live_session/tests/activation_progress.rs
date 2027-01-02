@@ -189,7 +189,7 @@ async fn diagnostic(pressure: bool, close: bool, media: bool) {
         request.extend_from_slice(&0u16.to_be_bytes());
         healthy
             .send(&PeerMessage::Unknown {
-                id: 6,
+                id: live_id::REQUEST,
                 payload: request,
             })
             .await

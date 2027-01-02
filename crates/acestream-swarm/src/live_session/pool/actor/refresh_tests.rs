@@ -810,7 +810,13 @@ async fn exhausted_pool_probes_past_cursor_but_keeps_peers_until_delivery() {
         for (chunk, data) in chunks {
             loop {
                 let message = remote.read_message().await.unwrap();
-                if matches!(message, PeerMessage::Unknown { id: 6, .. }) {
+                if matches!(
+                    message,
+                    PeerMessage::Unknown {
+                        id: live_id::REQUEST,
+                        ..
+                    }
+                ) {
                     assert_eq!(message, chunk_request(104, chunk));
                     break;
                 }
@@ -875,7 +881,7 @@ async fn assert_failed_proof_keeps_incumbents(control_sizes: &[usize], choke: bo
         for &size in control_sizes {
             controls.extend(
                 PeerMessage::Unknown {
-                    id: 36,
+                    id: live_id::BROADCAST,
                     payload: vec![0; size],
                 }
                 .encode(),
@@ -1289,7 +1295,10 @@ async fn assert_actor_probe(queued: bool) {
         let mut reciprocal = false;
         while !(requested && reciprocal) {
             match peer.read_message().await.unwrap() {
-                PeerMessage::Unknown { id: 6, .. } => requested = true,
+                PeerMessage::Unknown {
+                    id: live_id::REQUEST,
+                    ..
+                } => requested = true,
                 PeerMessage::Unchoke => reciprocal = true,
                 _ => (),
             }
@@ -1448,7 +1457,7 @@ async fn trailing_edge_updates_steer_cursor_requests_and_allow_an_evicted_gap_sk
         requests
     });
     let trailing_edge = |next: u32| PeerMessage::Unknown {
-        id: 10,
+        id: live_id::LOST,
         payload: [[0; 4], next.to_be_bytes()].concat(),
     };
 
@@ -1464,7 +1473,7 @@ async fn trailing_edge_updates_steer_cursor_requests_and_allow_an_evicted_gap_sk
             2,
             addr(2),
             PeerMessage::Unknown {
-                id: 10,
+                id: live_id::LOST,
                 payload: 102_u32.to_be_bytes().to_vec(),
             },
         )
@@ -1649,7 +1658,13 @@ async fn silent_covering_pool_recovers_before_teardown() {
         for (chunk, data) in (0u16..).zip(payload.chunks_exact(payload.len() / 2)) {
             loop {
                 let message = peer.read_message().await.unwrap();
-                if matches!(message, PeerMessage::Unknown { id: 6, .. }) {
+                if matches!(
+                    message,
+                    PeerMessage::Unknown {
+                        id: live_id::REQUEST,
+                        ..
+                    }
+                ) {
                     assert_eq!(message, chunk_request(98, chunk));
                     break;
                 }
@@ -1829,7 +1844,13 @@ async fn stalled_pool_probe_replaces_choked_zero_output_victim_at_same_max_but_r
         for (chunk, data) in [(0u16, b"ab"), (1u16, b"cd")] {
             loop {
                 let message = remote.read_message().await.unwrap();
-                if matches!(message, PeerMessage::Unknown { id: 6, .. }) {
+                if matches!(
+                    message,
+                    PeerMessage::Unknown {
+                        id: live_id::REQUEST,
+                        ..
+                    }
+                ) {
                     assert_eq!(message, chunk_request(80, chunk));
                     break;
                 }

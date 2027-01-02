@@ -123,7 +123,12 @@ async fn diagnostic(close: bool) {
     let mut payload = 123u32.to_be_bytes().to_vec();
     payload.extend_from_slice(&7u32.to_be_bytes());
     payload.extend_from_slice(&0u16.to_be_bytes());
-    let requested = source.send(&PeerMessage::Unknown { id: 6, payload }).await;
+    let requested = source
+        .send(&PeerMessage::Unknown {
+            id: live_id::REQUEST,
+            payload,
+        })
+        .await;
     let paused = tokio::time::timeout(Duration::from_secs(5), reached.notified())
         .await
         .is_ok();

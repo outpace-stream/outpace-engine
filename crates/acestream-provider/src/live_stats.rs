@@ -675,7 +675,7 @@ mod tests {
         // The peer's window moves past the range still being requested: the share drops.
         // A trailing-edge frame (id=10) carries `min_piece + 1`.
         peer.observe_received(&acestream_wire::message::PeerMessage::Unknown {
-            id: 10,
+            id: acestream_wire::live_id::LOST,
             payload: [[0; 4], 19_u32.to_be_bytes()].concat(),
         });
         let row = &metrics.peers()[0];
