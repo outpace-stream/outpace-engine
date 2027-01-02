@@ -239,7 +239,7 @@ outpace config schema --format markdown
 ## `--version` and `--help`
 
 ```bash
-outpace --version      # e.g. "outpace 1.8.0"
+outpace --version      # e.g. "outpace 1.9.0"
 outpace --help
 outpace play --help
 ```
@@ -255,12 +255,12 @@ the image name. `config show` there reports the image's own binds and data direc
 `image`:
 
 ```bash
-docker run --rm ghcr.io/outpace-stream/outpace-engine:1.8.0 --version
-docker run --rm -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.8.0 \
+docker run --rm ghcr.io/outpace-stream/outpace-engine:1.9.0 --version
+docker run --rm -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.9.0 \
   play acestream://0123456789abcdef0123456789abcdef01234567 > live.ts
 docker run -d -p 127.0.0.1:6878:6878 -p 127.0.0.1:1935:1935 -p 8621:8621/tcp \
-  -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.8.0 broadcast my-channel
-docker run --rm -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.8.0 config show
+  -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.9.0 broadcast my-channel
+docker run --rm -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.9.0 config show
 ```
 
 ## Related pages
