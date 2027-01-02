@@ -13,6 +13,8 @@
 # the assertions in crates/acestream-wire/tests/vectors.rs stay meaningful.
 50e93529d3eb46a50506b14464185a15292d6e47  synthetic transport-01 infohash
 34df422b80a4bd94ac1e51be9ede60364ec7a7dd  synthetic transport-01 transport_file_hash
+af35a2109fd2c0ade6f08d3c361680f67e25d291  synthetic-live-512k and synthetic-live-tns infohash, from engine 3.2.11 (#970)
+b81312074331db5e38546fb00e2a920123ebce14  synthetic-live-all-optional infohash, from engine 3.2.11 (#970)
 3fe25f036fa7d30550a2c0e566a6c1005ac86906  synthetic transport-01 SHA1(pubkey)
 685edf209ccfdf88977c0d317e1407baca486067  synthetic transport-02 infohash
 ed2c05b3b022e9cc7b7c1ca46d20f10839dc4108  synthetic transport-02 transport_file_hash
