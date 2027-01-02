@@ -422,7 +422,18 @@ props! {
         flags: NONE,
         default: Fixed(Value::Uint(256)),
         get: |c| Value::Uint(c.session_buffer as u64),
-        doc: "Depth of each session's fan-out channel.",
+        doc: "Legacy depth. Limits the session ring to 32 entries per message.",
+    }
+    STREAM_SESSION_RING_BYTES {
+        path: "stream.session_ring_bytes",
+        env: "OUTPACE_SESSION_RING_BYTES",
+        ty: Type::Uint,
+        unit: "bytes",
+        apply: Live(New("sessions")),
+        flags: NONE,
+        default: Fixed(Value::Uint(streaming::session::DEFAULT_RING_BYTES as u64)),
+        get: |c| Value::Uint(c.session_ring_bytes as u64),
+        doc: "Maximum retained TS payload per session, at least 188 bytes.",
     }
     STREAM_PREFETCH_PIECES {
         path: "stream.prefetch_pieces",

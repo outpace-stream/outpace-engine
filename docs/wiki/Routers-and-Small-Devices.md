@@ -19,8 +19,9 @@ architectures a release has.
 
 ## Memory settings
 
-The defaults suit a server. The large buffers are per stream (and the session buffer per
-viewer), so on a small device cap them and allow one stream at a time:
+On a TV box, leave room for the player, video decoder and operating system. Start with one
+source. Viewers of the same session share its media, but each connection still needs socket
+buffers and can keep data in flight.
 
 | Variable | Default | Small device |
 | --- | --- | --- |
@@ -35,6 +36,39 @@ viewer), so on a small device cap them and allow one stream at a time:
   constantly and wears flash out. Use USB storage, or keep the memory cache with a small seed
   store.
 - See [Configuration](Configuration) for every setting.
+
+### Choosing a playback budget
+
+These are manual starting points. Choose by available memory during playback. A TV running
+the player and engine together may have less headroom than a router with the same RAM.
+
+| Setting | Constrained TV or router | Larger TV box or single-board computer |
+| --- | ---: | ---: |
+| `OUTPACE_MAX_SESSIONS` | `1` | `1` |
+| `OUTPACE_SEED_STORE_BYTES` | `33554432` (32 MiB) | `67108864` (64 MiB) |
+| `OUTPACE_PREBUFFER_BYTES` | `8388608` (8 MiB) | `16777216` (16 MiB) |
+| `OUTPACE_SESSION_RING_BYTES` | `8388608` (8 MiB) | `16777216` (16 MiB) |
+| `OUTPACE_HLS_WINDOW_SEGMENTS` | `6` | `8` |
+
+At 8 Mbit/s, 8 MiB holds about 8.4 seconds of media. At 16 Mbit/s it holds about
+4.2 seconds. Startup reserves about one eighth of that capacity for incoming data.
+Short converter writes can hit the entry limit first. With `OUTPACE_SESSION_BUFFER=64`,
+2,048 writes of 1,504 bytes hold only about 3.1 seconds at 8 Mbit/s. If retained
+bytes stay below the cap, check the entry limit before increasing the byte budget.
+If a burst fills the ring before the player drains the initial media, playback can
+skip ahead even during startup. A smaller startup buffer can mean waiting for more live media before the
+first HLS playlist appears. Keep the startup segment count at or below the window size.
+
+HLS also keeps completed segments and builds the next one. At 8 Mbit/s with five-second
+segments, six completed segments average about 30 MB and eight about 40 MB per packager.
+A shorter window gives a slow player less time to fetch each segment. With only four
+segments, uneven durations can also leave too little history for the `EXT-X-START`
+hint. Six gives more room for variation. If your player
+supports direct TS, try that first to avoid this cost.
+
+These figures describe media payloads. Check peak process memory during startup, after
+a reconnect and with the highest bitrate you expect to play. Leave headroom for variable
+bitrates, conversion and other applications before allowing a second source.
 
 ## OpenWrt
 

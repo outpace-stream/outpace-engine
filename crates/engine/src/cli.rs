@@ -932,12 +932,27 @@ async fn run_play(args: PlayArgs) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let mut source = provider.open(&target.provider_id).await.map_err(|e| {
+    let source = provider.open(&target.provider_id).await.map_err(|e| {
         eprintln!("outpace play: {e}");
         std::io::Error::other(e.to_string())
     })?;
+    let mut source = buffered_cli_source(source, &config);
     write_live(&mut *source).await?;
     Ok(())
+}
+
+fn buffered_cli_source(
+    source: Box<dyn crate::provider::TsSource>,
+    config: &crate::config::Config,
+) -> Box<dyn crate::provider::TsSource> {
+    let resolved = source.resolved_at().unwrap_or_else(std::time::Instant::now);
+    let bitrate = source.metadata().bitrate;
+    crate::startup_buffer::StartupBufferedSource::for_live(
+        source,
+        config.startup_buffer,
+        bitrate,
+        resolved,
+    )
 }
 
 async fn write_live(source: &mut dyn crate::provider::TsSource) -> std::io::Result<()> {
@@ -970,10 +985,11 @@ async fn play_tvbus(
         crate::session_policy::SessionPolicy::from_config(&config, None).fixed(),
     );
     eprintln!("outpace play: {id}");
-    let mut source = provider.open(id).await.map_err(|e| {
+    let source = provider.open(id).await.map_err(|e| {
         eprintln!("outpace play: {e}");
         std::io::Error::other(e.to_string())
     })?;
+    let mut source = buffered_cli_source(source, &config);
     let written = tokio::select! {
         written = write_live(&mut *source) => Some(written),
         () = crate::runtime::interrupted() => None,

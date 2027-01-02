@@ -7,6 +7,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+media = { path = "../media" }
+serde = { version = "1", features = ["derive"] }
 stream-core = { path = "../stream-core" }
 logging = { path = "../logging" }
 async-trait = "0.1"

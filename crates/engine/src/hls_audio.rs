@@ -401,7 +401,12 @@ pub(crate) fn spawn_worker(
     prepared: Option<PreparedNormalizer>,
     tracker: &CleanupTracker,
 ) -> WorkerControl {
-    let rx = session.raw_receiver();
+    let rx = if prepared.is_some() {
+        session.converter_receiver()
+    } else {
+        session.raw_receiver()
+    };
+    media.start_replay(!rx.replay_complete());
     let source_state = session.playback_state();
     let deadline = Instant::now() + Duration::from_millis(config.startup_timeout_ms);
     tracker.spawn(move |cancel| async move {
@@ -411,7 +416,7 @@ pub(crate) fn spawn_worker(
                 let mut worker = EnabledWorker {
                     media: media.clone(),
                     prepared,
-                    source: PacketSource::new(rx),
+                    source: PacketSource::replaying(rx, &media),
                     recovery: RecoveryWindow::new(),
                     config,
                     deadline,
@@ -442,7 +447,7 @@ enum SourceItem {
     Closed,
 }
 enum PacketReader {
-    Broadcast(broadcast::Receiver<StreamEvent>),
+    Ring(crate::session::Events),
     Direct {
         source: Option<Box<dyn crate::provider::TsSource>>,
         stats: Option<Arc<std::sync::Mutex<crate::provider::SourceStats>>>,
@@ -472,6 +477,7 @@ impl SourceChunk {
 
 struct PacketSource {
     rx: PacketReader,
+    replay: Option<std::sync::Weak<HlsPackager>>,
     chunk: Option<SourceChunk>,
     offset: usize,
     partial: [u8; 188],
@@ -485,12 +491,18 @@ struct PacketSourceProbe {
     retained_bytes: std::sync::atomic::AtomicUsize,
 }
 impl PacketSource {
-    fn new(rx: broadcast::Receiver<StreamEvent>) -> Self {
-        Self::from_reader(PacketReader::Broadcast(rx))
+    fn new(rx: impl Into<crate::session::Events>) -> Self {
+        Self::from_reader(PacketReader::Ring(rx.into()))
+    }
+    fn replaying(rx: streaming::session::Receiver, media: &Arc<HlsPackager>) -> Self {
+        let mut source = Self::new(rx);
+        source.replay = Some(Arc::downgrade(media));
+        source
     }
     fn from_reader(rx: PacketReader) -> Self {
         Self {
             rx,
+            replay: None,
             chunk: None,
             offset: 0,
             partial: [0; 188],
@@ -544,7 +556,17 @@ impl PacketSource {
                 }
             } else {
                 let (event, gap) = match &mut self.rx {
-                    PacketReader::Broadcast(rx) => (rx.recv().await, false),
+                    PacketReader::Ring(rx) => {
+                        // Only acknowledge the previous chunk after the classifier and
+                        // converter have taken its packets, never on dequeue alone.
+                        if self.replay.is_some() && rx.replay_complete() {
+                            if let Some(media) = self.replay.take().and_then(|weak| weak.upgrade())
+                            {
+                                media.finish_replay();
+                            }
+                        }
+                        (rx.recv().await, false)
+                    }
                     PacketReader::Direct { source, stats } => {
                         let source = source
                             .as_mut()
@@ -600,6 +622,18 @@ impl PacketSource {
             }
         }
     }
+}
+
+// Output can become ready while a read, budget acquisition or send is blocked.
+// A stale startup timer must leave the in-flight operation intact.
+async fn startup_timeout(media: &impl WorkerTarget, deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline).await;
+        if media.status() != HlsStatus::Ready {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 trait WorkerTarget: Send + Sync {
@@ -914,7 +948,7 @@ impl<M: WorkerTarget> EnabledWorker<M> {
                     let mut flushed = false;
                     tokio::select! { biased;
                         _ = process::cancelled(cancel) => return Ok(Turn::Stop),
-                        _ = async { match deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => return Err(HlsFailure::Deadline),
+                        _ = startup_timeout(&self.media, deadline) => return Err(HlsFailure::Deadline),
                         item = std::future::poll_fn(|cx| {
                             let result = std::future::Future::poll(reading.as_mut(), cx);
                             if result.is_pending() {
@@ -1022,13 +1056,13 @@ impl<M: WorkerTarget> EnabledWorker<M> {
         let mut budget_cancel = cancel.clone();
         let input = tokio::select! { biased;
             _ = process::cancelled(cancel) => return Ok(Some(Turn::Stop)),
-            _ = async { match deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => return Err(HlsFailure::Deadline),
+            _ = startup_timeout(&self.media, deadline) => return Err(HlsFailure::Deadline),
             input = self.budget.acquire_copy(batch, &mut budget_cancel) => input?,
         };
         batch.clear();
         tokio::select! { biased;
             _ = process::cancelled(cancel) => return Ok(Some(Turn::Stop)),
-            _ = async { match deadline { Some(d) => tokio::time::sleep_until(d).await, None => std::future::pending().await } } => return Err(HlsFailure::Deadline),
+            _ = startup_timeout(&self.media, deadline) => return Err(HlsFailure::Deadline),
             sent = sender.send(input) => sent.map_err(|_| HlsFailure::Pipe)?,
         }
         Ok(None)
@@ -1742,6 +1776,69 @@ mod task4_tests {
             .invalidate(Instant::now(), RecoveryReason::Lag)
             .unwrap();
         assert!(!recovery.marker_is_paired());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_deadline_does_not_abort_blocked_producer_or_sender() {
+        let _serial = process::test_support::process_test_lock().await;
+        for sending in [false, true] {
+            let (mut worker, _session, _counters) =
+                worker_fixture(process::test_support::ChildMode::BlockStdin);
+            let empty = StreamSession::start(Box::new(OneChunkSource(None)), 8);
+            worker.source = PacketSource::new(empty.raw_receiver());
+            let deadline = Instant::now() + Duration::from_millis(100);
+            worker.deadline = deadline;
+            let media = worker.media.clone();
+            media.start_replay(true);
+            let generation = worker.recovery.generation;
+            media.begin_generation(generation, deadline, false);
+            media.feed_generation(generation, &fixtures::ready_output_fixture(12));
+            assert_eq!(media.status(), HlsStatus::Starting);
+            let (_stop, mut cancel) = watch::channel(false);
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut batch = vec![1; 188];
+            let blocked = async {
+                if sending {
+                    tx.send(
+                        worker
+                            .budget
+                            .acquire_copy(&batch, &mut cancel)
+                            .await
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    worker
+                        .flush_sender_batch(&mut batch, &tx, Some(deadline), &mut cancel)
+                        .await
+                        .map(|_| ())
+                } else {
+                    let (_, layout) = process::test_smoke_input();
+                    worker
+                        .produce(
+                            &mut LiveAudioSelection::default(),
+                            &layout,
+                            &mut None,
+                            None,
+                            &mut cancel,
+                        )
+                        .await
+                        .map(|_| ())
+                }
+            };
+            tokio::pin!(blocked);
+            assert!(
+                tokio::time::timeout_at(deadline + Duration::from_millis(10), &mut blocked)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(media.status(), HlsStatus::Ready);
+            if sending {
+                drop(rx.recv().await.unwrap());
+                blocked.await.unwrap();
+                assert!(rx.try_recv().is_ok());
+            }
+        }
     }
 
     #[tokio::test]

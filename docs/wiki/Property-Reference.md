@@ -56,7 +56,8 @@ Columns:
 | `identity.acestream.asn` | `OUTPACE_ACESTREAM_IDENTITY_ASN` | `string` | looked up | restart | restart |  | Autonomous system number claimed by the identity. |
 | `identity.acestream.country` | `OUTPACE_ACESTREAM_IDENTITY_COUNTRY` | `string` | looked up | restart | restart |  | Country code claimed by the identity. |
 | `identity.acestream.user_agent` | `OUTPACE_ACESTREAM_IDENTITY_USER_AGENT` | `string` | the engine's user agent | restart | restart | secret | HTTP user agent claimed by the identity. |
-| `stream.session_buffer` | `OUTPACE_SESSION_BUFFER` | `uint (messages)` | `256` | now (new sessions) | live (new sessions) |  | Depth of each session's fan-out channel. |
+| `stream.session_buffer` | `OUTPACE_SESSION_BUFFER` | `uint (messages)` | `256` | now (new sessions) | live (new sessions) |  | Legacy depth. Limits the session ring to 32 entries per message. |
+| `stream.session_ring_bytes` | `OUTPACE_SESSION_RING_BYTES` | `uint (bytes)` | `25165824` | now (new sessions) | live (new sessions) |  | Maximum retained TS payload per session, at least 188 bytes. |
 | `stream.prefetch_pieces` | `OUTPACE_PREFETCH_PIECES` | `uint (pieces)` | `(unset)` | now (new sessions) | live (new sessions) |  | Pieces behind the live edge to start at; unset derives it. |
 | `stream.skip_repeats` | `OUTPACE_SKIP_REPEATS` | `bool` | `true` | now (new sessions) | live (new sessions) |  | Leave out live video that the emitter sends a second time. |
 | `stream.prebuffer.duration_ms` | `OUTPACE_PREBUFFER_MS` | `uint (ms)` | `20000` | now (new sessions) | live (new sessions) |  | Media duration buffered before playback starts; 0 disables. |

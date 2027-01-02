@@ -47,6 +47,7 @@ use crate::config::{CacheType, LiveRecoveryConfig, StartupBufferConfig};
 use crate::provider::{ProviderError, StreamProvider, TsSource, VodContent};
 #[cfg(test)]
 use crate::provider::{SourceStats, VodByteSource};
+#[cfg(test)]
 use crate::startup_buffer::StartupBufferedSource;
 #[cfg(test)]
 use acestream_peer::session::PeerSession;
@@ -991,13 +992,8 @@ impl StreamProvider for AceProvider {
             let broadcast = registry
                 .get_by_infohash(&info.infohash)
                 .ok_or(ProviderError::NotFound)?;
-            let bitrate = info.metadata.bitrate;
-            let mut source = StartupBufferedSource::for_live(
-                Box::new(live::BroadcastSource::new(broadcast, info.metadata)),
-                self.session_policy().startup_buffer,
-                bitrate,
-                resolved_at,
-            );
+            let mut source = Box::new(live::BroadcastSource::new(broadcast, info.metadata));
+            source.resolved_at = resolved_at;
             source.set_resolution(resolution);
             return Ok(source);
         }

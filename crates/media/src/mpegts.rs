@@ -258,6 +258,11 @@ impl TsResync {
                 } else {
                     selected.push(i..i + TS_PACKET_LEN);
                 }
+                if out.is_empty() {
+                    // Reserve only once sync is confirmed. One packet stays
+                    // behind as lookahead for the next call.
+                    out.reserve_exact((n - i - TS_PACKET_LEN) / TS_PACKET_LEN * TS_PACKET_LEN);
+                }
                 out.extend_from_slice(&self.buf[i..i + TS_PACKET_LEN]);
                 self.locked = true;
                 self.acquired_sync = true;
@@ -296,6 +301,7 @@ impl TsResync {
             self.buf.drain(0..excess);
             consumed += excess;
         }
+        out.shrink_to_fit();
         TsResyncOutput {
             selected,
             consumed,
@@ -473,10 +479,20 @@ impl VideoAccessPointState {
         pids
     }
 
+    /// Follow the same opening rule as the direct TS gate, including audio-only programs.
+    pub fn observe_start(&mut self, packet: &[u8; TS_PACKET_LEN]) -> bool {
+        self.observe(packet) || self.starts_audio_pes(packet)
+    }
+
     fn starts_audio_pes(&self, packet: &[u8]) -> bool {
         self.audio_pat_valid
             && self.audio_only_pid == Some(ts_pid(packet))
             && audio_pes_start(packet)
+    }
+
+    /// The latest program tables, before any per-viewer SDT is synthesized.
+    pub fn program_tables(&self) -> Option<(&[u8], &[u8])> {
+        Some((self.cached_pat.as_deref()?, self.cached_pmt.as_deref()?))
     }
 
     pub fn table_prefix(&self) -> Option<Vec<u8>> {
@@ -658,7 +674,13 @@ impl KeyframeGate {
 
     pub fn push_report(&mut self, data: &[u8]) -> KeyframeGateOutput {
         self.buf.extend_from_slice(data);
-        let mut out = Vec::new();
+        // Passthrough is the common path. Geometric growth from one packet
+        // needlessly pins spare capacity for every piece in session history.
+        let mut out = if self.locked {
+            Vec::with_capacity(self.buf.len() / TS_PACKET_LEN * TS_PACKET_LEN)
+        } else {
+            Vec::new()
+        };
         let mut forwarded: Vec<std::ops::Range<usize>> = Vec::new();
         let mut withheld_bytes = 0;
         let mut resumed = None;
@@ -744,6 +766,9 @@ impl KeyframeGate {
             i += TS_PACKET_LEN;
         }
         self.buf.drain(0..i);
+        // A gate opening part way through a piece, or an injected table,
+        // changes the output length. Keep only the actual published bytes.
+        out.shrink_to_fit();
         KeyframeGateOutput {
             forwarded,
             bytes: out,
@@ -751,6 +776,36 @@ impl KeyframeGate {
             resumed,
         }
     }
+}
+
+/// Recognize a gate's leading PAT/PMT, optional SDT and adaptation-only markers
+/// before the last discontinuity. Never include earlier media in a new access index.
+pub fn has_gate_resume_prefix(bytes: &[u8], reset: usize) -> bool {
+    let Some((prefix, resumed)) = bytes.split_at_checked(reset) else {
+        return false;
+    };
+    let (packets, tail) = prefix.as_chunks::<TS_PACKET_LEN>();
+    let [pat, pmt, rest @ ..] = packets else {
+        return false;
+    };
+    let Some(marker) = resumed.first_chunk::<TS_PACKET_LEN>() else {
+        return false;
+    };
+    if !tail.is_empty() || !ts_timing(marker).discontinuity || ts_pid(pat) != 0 {
+        return false;
+    }
+    let Some(Some((program, pid))) = parse_pat_first_program(pat) else {
+        return false;
+    };
+    let rest = match rest {
+        [sdt, markers @ ..] if ts_pid(sdt) == SDT_PID => markers,
+        _ => rest,
+    };
+    ts_pid(pmt) == pid
+        && parse_pmt_streams(pmt, Some(program), true).is_some()
+        && rest
+            .iter()
+            .all(|pkt| pkt[3] & 0x30 == 0x20 && ts_timing(pkt).discontinuity)
 }
 
 /// Only emitted synthesized SDTs consume the gate's continuity sequence. Cached

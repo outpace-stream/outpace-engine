@@ -221,6 +221,7 @@ fn wired_properties_are_live_and_applied() {
         (&super::super::CAST_ENABLED, "1"),
         (&super::super::DIAGNOSTICS_METRICS_ENABLED, "1"),
         (&super::super::STREAM_SESSION_BUFFER, "512"),
+        (&super::super::STREAM_SESSION_RING_BYTES, "4194304"),
         (&super::super::STREAM_PREFETCH_PIECES, "17"),
         (&super::super::STREAM_SKIP_REPEATS, "0"),
         (&super::super::STREAM_PREBUFFER_DURATION_MS, "10000"),
@@ -1580,6 +1581,7 @@ async fn session_properties_publish_a_new_session_policy() {
         fx.app(),
         json!({"set": {
             "stream.session_buffer": 64,
+            "stream.session_ring_bytes": 4194304,
             "stream.prefetch_pieces": 9,
             "stream.skip_repeats": false,
             "stream.prebuffer.duration_ms": 0,
@@ -1591,11 +1593,12 @@ async fn session_properties_publish_a_new_session_policy() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["applied"].as_array().unwrap().len(), 8, "{body}");
+    assert_eq!(body["applied"].as_array().unwrap().len(), 9, "{body}");
     assert!(body["pending"].as_array().unwrap().is_empty(), "{body}");
     let policy = fx.session.borrow().clone();
     assert!(!Arc::ptr_eq(&before, &policy));
     assert_eq!(policy.session_buffer, 64);
+    assert_eq!(policy.session_ring_bytes, 4194304);
     assert_eq!(policy.prefetch_pieces, Some(9));
     assert!(before.skip_repeats && !policy.skip_repeats);
     assert_eq!(policy.startup_buffer.target_ms, 0);
@@ -1637,8 +1640,25 @@ async fn an_invalid_session_change_publishes_nothing() {
     assert!(Arc::ptr_eq(&before, &fx.session.borrow()));
 }
 
-/// A session allocates its whole fan-out channel when it starts, so a depth it cannot allocate
-/// is refused instead of failing every later start.
+#[tokio::test]
+async fn session_ring_requires_room_for_one_packet() {
+    let fx = fixture(&[]);
+    let (status, body) = patch(fx.app(), json!({"set": {"stream.session_ring_bytes": 187}})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"]["errors"][0]["path"],
+        "stream.session_ring_bytes"
+    );
+    assert_eq!(
+        fx.session.borrow().session_ring_bytes,
+        streaming::session::DEFAULT_RING_BYTES
+    );
+    let (status, body) = patch(fx.app(), json!({"set": {"stream.session_ring_bytes": 188}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fx.session.borrow().session_ring_bytes, 188);
+}
+
+/// Preserve the legacy session depth range when using it to limit ring entries.
 #[tokio::test]
 async fn an_oversized_session_buffer_is_refused() {
     let fx = fixture(&[]);

@@ -398,7 +398,7 @@ An active stream status response has stable field names and numeric counters:
     "startup": {"phase": "released", "reservoir_ms": 0, "target_ms": 20000},
     "reassembler": {"buffer_pieces": 0, "buffer_pieces_ms": 0, "buffer_complete": true},
     "hls": null,
-    "ts_ring": null
+    "ts_ring": {"retained_ms": 8000, "retained_bytes": 8000000, "max_viewer_lag_ms": 250}
   },
   "normalization": null,
   "uploaded": 1048576,
@@ -747,8 +747,9 @@ retirement records without a session report `cushion: null`.
   `retained_ms` sums completed segments in the live playlist window. A
   packager with an empty window reports zero. The sum excludes the segment
   in progress and any separate timeshift history.
-- `ts_ring` is reserved for shared TS retention and subscriber lag and
-  currently returns `null`.
+- `ts_ring` reports retained payload (`retained_bytes`), its duration (`retained_ms`)
+  and the largest unread retained duration for direct TS and casting readers
+  (`max_viewer_lag_ms`). HLS packagers are excluded from this lag measurement.
 
 These durations describe separate stages and can overlap. They cannot be added
 to obtain a player's playback cushion.
@@ -832,16 +833,16 @@ live edge. Compatibility `/ace/stat` omits `cushion`, `lag`, and `livepos.head`.
 ## Live startup buffering
 
 Direct MPEG-TS playback now defaults to a server-resident startup reservoir with a 20-second
-target (`OUTPACE_PREBUFFER_MS=20000`), a 128 MiB payload ceiling
+target (`OUTPACE_PREBUFFER_MS=20000`), a 128 MiB startup release threshold
 (`OUTPACE_PREBUFFER_BYTES=134217728`), and a 5-second collection deadline
 (`OUTPACE_PREBUFFER_TIMEOUT_MS=5000`). The target is media-clock duration when usable timing is
 present, with the advertised bitrate as a fallback. This intentionally adds startup latency in
 exchange for resilience to transient swarm jitter. The server releases early when the byte limit
 or deadline is reached, so a short advertised live window degrades to the media collected so far
-rather than waiting indefinitely. The byte ceiling covers queued payload; allocation metadata,
-the seed store, HLS segments, and other daemon state are additional memory overhead.
+rather than waiting indefinitely. The default 24 MiB session ring reserves about 3 MiB for incoming media, so startup typically releases by 21 MiB or earlier. This limit covers retained payload only. Other costs include allocation metadata,
+the seed store, HLS segments, and other daemon state.
 
-Set `OUTPACE_PREBUFFER_MS=0` to disable the reservoir and retain the earlier immediate-release
+Set `OUTPACE_PREBUFFER_MS=0` to join at the live edge with immediate-release
 behavior. The byte budget must still hold at least one 188-byte MPEG-TS packet. A nonzero target
 requires a nonzero timeout.
 

@@ -225,6 +225,10 @@ pub trait TsSource: Send {
     fn metadata(&self) -> StreamMetadata {
         StreamMetadata::default()
     }
+    /// Monotonic time at which the live descriptor was resolved, for startup tracing.
+    fn resolved_at(&self) -> Option<std::time::Instant> {
+        None
+    }
     /// Record where this source's descriptor came from. Sources that report it override
     /// this and [`Self::resolution`]; owning decorators forward both.
     fn set_resolution(&mut self, _resolution: ResolutionProvenance) {}

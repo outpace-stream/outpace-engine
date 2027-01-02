@@ -246,7 +246,7 @@ pub(super) async fn status_of(
                         "buffer_complete": position.buffer_complete,
                     })),
                     "hls": hls.map(|(_, retained_ms)| json!({ "retained_ms": retained_ms })),
-                    "ts_ring": null,
+                    "ts_ring": session.ring_stats(),
                 },
                 "recovery": stats.recovery,
                 "normalization": normalization_status_json(session.playback_state()),
@@ -757,6 +757,33 @@ fn normalization_body_error(reason: crate::audio_normalize::Failure) -> std::io:
     std::io::Error::other(format!("audio normalization failed: {}", reason.code()))
 }
 
+/// Converter readiness can precede playback by the collection interval. Wait for
+/// both under the original request deadline and recheck failure after the gate opens.
+async fn wait_normalized_media(
+    state: &crate::audio_normalize::PlaybackStateHandle,
+    sub: &crate::session::Subscription,
+    deadline: tokio::time::Instant,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), crate::audio_normalize::PlaybackWaitError> {
+    use crate::audio_normalize::{PlaybackPhase, PlaybackWaitError};
+    let mut changes = state.clone();
+    loop {
+        match changes.snapshot().phase {
+            PlaybackPhase::Failed(reason) => return Err(PlaybackWaitError::Failed(reason)),
+            PlaybackPhase::Stopped => return Err(PlaybackWaitError::Stopped),
+            _ => {}
+        }
+        tokio::select! {
+            biased;
+            _=cancel.wait_for(|v|*v)=>return Err(PlaybackWaitError::Cancelled),
+            _=tokio::time::sleep_until(deadline)=>return Err(PlaybackWaitError::Deadline),
+            _=sub.rx.wait_release()=>break,
+            result=changes.changed()=>if result.is_err(){break;},
+        }
+    }
+    state.wait_ready(deadline, cancel).await.map(|_| ())
+}
+
 pub(super) async fn stream_session_response(
     (session, sub): (Arc<StreamSession>, crate::session::Subscription),
     startup_timeout: std::time::Duration,
@@ -764,9 +791,13 @@ pub(super) async fn stream_session_response(
     let state = session.playback_state();
     if let Some(state) = &state {
         let mut cancel = session.cancellation_receiver();
-        if let Err(reason) = state
-            .wait_ready(tokio::time::Instant::now() + startup_timeout, &mut cancel)
-            .await
+        if let Err(reason) = wait_normalized_media(
+            state,
+            &sub,
+            tokio::time::Instant::now() + startup_timeout,
+            &mut cancel,
+        )
+        .await
         {
             return normalization_error(reason);
         }
@@ -829,7 +860,7 @@ pub(super) async fn ace_stream_session_response(
     if let Some(state) = &state {
         let deadline = (tokio::time::Instant::now() + startup_timeout)
             .min(tokio::time::Instant::from_std(expires_at));
-        if let Err(reason) = state.wait_ready(deadline, &mut cancel).await {
+        if let Err(reason) = wait_normalized_media(state, &sub, deadline, &mut cancel).await {
             return ace_normalization_error(reason);
         }
     }
@@ -1102,27 +1133,32 @@ mod normalization_tests {
 
     #[tokio::test]
     async fn retired_subscription_backlog_is_not_returned_after_recovery() {
-        let (_input, session) = controlled();
+        struct Generations(u64);
+        #[async_trait]
+        impl TsSource for Generations {
+            async fn next(&mut self) -> Option<Bytes> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Some(Bytes::from_static(b"retired")),
+                    2 => Some(Bytes::from_static(b"current")),
+                    _ => None,
+                }
+            }
+            fn chunk_generation(&self) -> Option<u64> {
+                Some(self.0)
+            }
+            fn stats(&self) -> SourceStats {
+                SourceStats::default()
+            }
+        }
+        let session = StreamSession::start(Box::new(Generations(0)), 4);
         let mut sub = session.subscribe();
-        let (sender, receiver) = tokio::sync::broadcast::channel(4);
-        sub.rx = receiver;
         let (publisher, handle) = PlaybackPublisher::new();
         publisher.begin_generation(1);
         publisher.mark_ready(1);
-        sender
-            .send(StreamEvent::NormalizedData {
-                bytes: Bytes::from_static(b"retired"),
-                generation: 1,
-            })
-            .unwrap();
+        tokio::task::yield_now().await;
         publisher.begin_generation(2);
         publisher.mark_ready(2);
-        sender
-            .send(StreamEvent::NormalizedData {
-                bytes: Bytes::from_static(b"current"),
-                generation: 2,
-            })
-            .unwrap();
         let result = next_media_event(&mut sub, &mut Some(handle)).await;
         session.stop().await;
         assert!(matches!(

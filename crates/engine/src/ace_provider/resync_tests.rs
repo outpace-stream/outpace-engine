@@ -115,6 +115,8 @@ async fn buffered_provider(config: StartupBufferConfig) -> Box<dyn TsSource> {
     }
     drop(tx);
     let source = Box::new(AceSource {
+        resolution: None,
+        resolved_at: std::time::Instant::now(),
         metrics: None,
         sampler: None,
         worker: None,
@@ -565,7 +567,7 @@ fn http_video_packet_comparison_normalizes_only_continuity_and_valid_discontinui
 }
 
 async fn extend_raw_until_packet_count(
-    raw: &mut tokio::sync::broadcast::Receiver<crate::session::StreamEvent>,
+    raw: &mut streaming::session::Receiver,
     collected: &mut Vec<u8>,
     expected: &[u8],
     target_count: usize,

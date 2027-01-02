@@ -12,6 +12,8 @@ use tokio::sync::watch;
 pub(in crate::ace_provider) struct BroadcastSource {
     broadcast: Broadcast,
     metadata: StreamMetadata,
+    resolution: Option<stream_core::ResolutionProvenance>,
+    pub(in crate::ace_provider) resolved_at: std::time::Instant,
     published: watch::Receiver<BroadcastPublication>,
     stopped: watch::Receiver<bool>,
     next_piece: Option<u64>,
@@ -26,6 +28,8 @@ impl BroadcastSource {
             stopped: broadcast.cursor.cancel.clone(),
             broadcast,
             metadata,
+            resolution: None,
+            resolved_at: std::time::Instant::now(),
             next_piece: None,
             resync: TsResync::new(),
             discontinuity: false,
@@ -124,6 +128,15 @@ impl TsSource for BroadcastSource {
         }
     }
 
+    fn resolved_at(&self) -> Option<std::time::Instant> {
+        Some(self.resolved_at)
+    }
+    fn set_resolution(&mut self, resolution: stream_core::ResolutionProvenance) {
+        self.resolution = Some(resolution);
+    }
+    fn resolution(&self) -> Option<stream_core::ResolutionProvenance> {
+        self.resolution
+    }
     fn metadata(&self) -> StreamMetadata {
         self.metadata.clone()
     }

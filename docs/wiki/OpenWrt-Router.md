@@ -73,7 +73,7 @@ uci commit outpace
 | `OUTPACE_MAX_SESSIONS` | `1` | One stream at a time. |
 | `OUTPACE_SEED_STORE_BYTES` | `33554432` (32 MiB) | Caps the seeding pool. |
 | `OUTPACE_PREBUFFER_BYTES` | `16777216` (16 MiB) | Caps the startup buffer. |
-| `OUTPACE_SESSION_BUFFER` | `64` | Smaller per-viewer queue. |
+| `OUTPACE_SESSION_BUFFER` | `64` | Limits ring metadata. Set the payload cap separately. |
 | `OUTPACE_CACHE_TYPE` | `memory` | Keeps cache writes off the internal flash. |
 
 With 512 MiB of RAM, the TUF-AX6000 can afford more: raise `max_sessions` to `2` to serve two
@@ -125,7 +125,7 @@ Players that only speak the AceStream API work too; that API is on by default. S
   ```sh
   OUTPACE_BIND=192.168.1.1:6878 OUTPACE_DATA_DIR=/etc/outpace OUTPACE_MAX_SESSIONS=1 \
   OUTPACE_SEED_STORE_BYTES=33554432 OUTPACE_PREBUFFER_BYTES=16777216 \
-  OUTPACE_SESSION_BUFFER=64 /usr/bin/outpace serve
+  OUTPACE_SESSION_RING_BYTES=8388608 OUTPACE_SESSION_BUFFER=64 /usr/bin/outpace serve
   ```
 
   You then need your own boot and restart scripts, as the reporter wrote.

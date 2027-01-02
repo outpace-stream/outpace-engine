@@ -18,6 +18,8 @@ async fn queued_live_outputs_keep_each_discontinuity_with_its_chunk() {
     }
     drop(tx);
     let mut source = AceSource {
+        resolution: None,
+        resolved_at: std::time::Instant::now(),
         metrics: None,
         sampler: None,
         worker: None,
@@ -65,6 +67,8 @@ async fn owned_shutdown_case(cancel_waiter: bool) {
         }
     });
     let mut source = AceSource {
+        resolution: None,
+        resolved_at: std::time::Instant::now(),
         metrics: None,
         sampler: None,
         worker: Some(worker),
@@ -373,6 +377,8 @@ async fn failed_follower_cannot_confirm_source_cleanup_or_release_capacity() {
                 panic!("synthetic follower failure");
             });
             Ok(Box::new(AceSource {
+                resolution: None,
+                resolved_at: std::time::Instant::now(),
                 metrics: None,
                 sampler: None,
                 worker: Some(worker),

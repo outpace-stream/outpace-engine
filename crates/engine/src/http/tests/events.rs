@@ -410,7 +410,7 @@ async fn snapshot_and_stream_messages_carry_the_stream_list_status_and_peers() {
     assert_eq!(status["outputs"], json!(["cast"]));
     assert_eq!(
         status["cushion"],
-        json!({"startup": null, "reassembler": null, "hls": null, "ts_ring": null})
+        json!({"startup": null, "reassembler": null, "hls": null, "ts_ring": {"retained_bytes":0,"retained_ms":0,"max_viewer_lag_ms":0}})
     );
     assert_eq!(stream.data["peers"][0]["address"], "192.0.2.9:8621");
     manager.shutdown().await;
@@ -460,7 +460,7 @@ async fn status_distinguishes_startup_and_drained_live_cushion() {
                 "startup": {"phase": phase_name, "reservoir_ms": reservoir_ms, "target_ms": 1000},
                 "reassembler": {"buffer_pieces": 0, "buffer_pieces_ms": 0, "buffer_complete": true},
                 "hls": null,
-                "ts_ring": null,
+                "ts_ring": {"retained_bytes":0,"retained_ms":0,"max_viewer_lag_ms":0},
             })
         );
         assert_eq!(status["lag"]["head_ms"], 1501);

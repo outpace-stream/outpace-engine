@@ -39,7 +39,7 @@ Viewers of one channel share one download. [Status, peer counts and stopping](Pl
 work as they do for Ace Stream. From v1.9.0, so do the peer list, piece window and live position:
 see [What the status shows](#what-the-status-shows).
 [Casting](Casting) accepts `{"network":"tvbus","id":"<id>"}`.
-The [startup buffer](Configuration#playback-and-startup-buffering) settings apply too.
+TVBus uses the same [session ring](Configuration#playback-and-startup-buffering) as AceStream. A late viewer can reuse retained media. A small byte limit can shorten that history even when the network has more blocks available.
 From v1.9.0, a channel whose peers keep less media than the buffer asks for starts as soon as all of
 it has arrived. Before, it waited for the whole `OUTPACE_PREBUFFER_TIMEOUT_MS`.
 

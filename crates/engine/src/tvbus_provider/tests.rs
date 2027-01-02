@@ -101,18 +101,28 @@ async fn starts_once_everything_the_peers_have_has_arrived() {
     // The peers keep about 53 s, and a start stays out of the oldest quarter, so 40 s is the most
     // there is. Waiting for the other 60 s would only collect media as fast as it plays.
     let fake = channel(vec![Script::default(); 2], packets);
-    let mut source = provider_with_target(fake, 100_000).open(ID).await.unwrap();
+    let provider = provider_with_target(fake, 100_000);
+    let policy = provider.session_policy.clone();
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::new(provider));
+    let manager = StreamManager::with_session_policy(registry, policy, 1);
+    let (_session, mut sub) = manager.get_or_subscribe("tvbus", ID).await.unwrap();
+    let next = |event| match event {
+        crate::session::StreamEvent::Data(data) => first_id(&data),
+        _ => panic!("expected contiguous media"),
+    };
     let opened = tokio::time::Instant::now();
-    let first = first_id(&source.next().await.unwrap());
+    let first = next(sub.rx.recv().await.unwrap());
     assert_eq!(first, FIRST + 26);
     let waited = opened.elapsed();
     assert!(waited < Duration::from_secs(3), "{waited:?}");
     // All of that was collected, so that none of it is left to wait for.
     let released = tokio::time::Instant::now();
     for id in first + 1..FIRST + 104 {
-        assert_eq!(first_id(&source.next().await.unwrap()), id);
+        assert_eq!(next(sub.rx.recv().await.unwrap()), id);
     }
     assert_eq!(released.elapsed(), Duration::ZERO);
+    manager.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]

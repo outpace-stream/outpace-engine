@@ -69,7 +69,7 @@ fn apply(
         value.discard_prefix(offset, &mut chunk);
     }
     value.queued_bytes += chunk.len();
-    value.queue.push_back(chunk);
+    value.queue.push_back(chunk.into());
     retained
 }
 

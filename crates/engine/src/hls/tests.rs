@@ -2887,3 +2887,253 @@ fn sdt_and_payload_discontinuities_clear_dedup_token() {
         "payload-bearing discontinuity dropped by audio filter must clear dedup token"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn replay_timeout_never_bypasses_segment_count_or_converter_generation() {
+    let p = clean_pkg(64);
+    p.start_replay(true);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(!p.is_ready());
+    feed_one_clean_segment(&p);
+    assert!(!p.is_ready());
+    // A generation change invalidates normal readiness while replay is outstanding.
+    p.begin_generation(
+        GenerationId(1),
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        false,
+    );
+    tokio::time::advance(Duration::from_millis(501)).await;
+    assert!(!p.is_ready());
+    feed_one_clean_segment(&p);
+    assert!(p.is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_readiness_is_rechecked_without_another_segment_or_new_media() {
+    let p = clean_pkg(64);
+    p.start_replay(true);
+    feed_one_clean_segment(&p);
+    assert!(!p.is_ready());
+    p.finish_replay();
+    assert!(p.is_ready());
+
+    let slow = clean_pkg(64);
+    slow.start_replay(true);
+    feed_one_clean_segment(&slow);
+    let start = tokio::time::Instant::now();
+    assert!(slow.wait_ready(Duration::from_secs(5)).await);
+    assert_eq!(start.elapsed(), Duration::from_millis(500));
+
+    let short = clean_pkg(64);
+    short.start_replay(true);
+    short.finish_replay();
+    assert!(!short.is_ready());
+    feed_one_clean_segment(&short);
+    assert!(short.is_ready());
+}
+
+struct RingFeed(tokio::sync::mpsc::Receiver<Bytes>);
+#[async_trait::async_trait]
+impl stream_core::TsSource for RingFeed {
+    async fn next(&mut self) -> Option<Bytes> {
+        self.0.recv().await
+    }
+    fn stats(&self) -> stream_core::SourceStats {
+        Default::default()
+    }
+}
+
+fn ring_session(
+    target_ms: u64,
+    cap: usize,
+) -> (
+    tokio::sync::mpsc::Sender<Bytes>,
+    Arc<StreamSession>,
+    streaming::worker::CleanupTracker,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(128);
+    let cleanup = streaming::worker::CleanupTracker::default();
+    let session = StreamSession::start_ring(
+        Box::new(RingFeed(rx)),
+        streaming::session::RingConfig {
+            startup: crate::config::StartupBufferConfig {
+                target_ms,
+                ..Default::default()
+            },
+            depth: 64,
+            max_bytes: cap,
+        },
+        &cleanup,
+        Some(Instant::now()),
+    );
+    (tx, session, cleanup)
+}
+
+#[tokio::test]
+async fn late_ts_replays_the_indexed_access_point_with_evicted_tables() {
+    // Random-access flags are deliberately absent. Exercise IDR, non-IDR I-only
+    // access with an SPS, and the AAC-only gate using a complete single-program PMT.
+    for (codec, elementary) in [
+        (0x1b, &[0, 0, 1, 0x65, 0x88][..]),
+        (
+            0x1b,
+            &[0, 0, 1, 9, 0x10, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x41, 0x88][..],
+        ),
+        (0x24, &[0, 0, 1, 0x26, 1][..]),
+        (0x02, &[0, 0, 1, 0, 0, 8, 0x55, 0x66][..]),
+        (0x0f, &[0xff, 0xf1][..]),
+    ] {
+        let (tx, session, _cleanup) = ring_session(1_000, 4 * TS_PACKET);
+        let mut table = pmt(PMT_PID, VIDEO_PID);
+        table[17] = codec;
+        let tables = [valid_crc(pat(PMT_PID)), valid_crc(table)].concat();
+        let mut key = pcr_packet(VIDEO_PID, 90_000, false, false, 0);
+        let stream_id = if codec == 0x0f { 0xc0 } else { 0xe0 };
+        key[12..21].copy_from_slice(&[0, 0, 1, stream_id, 0, 100, 0x80, 0, 0]);
+        key[21..21 + elementary.len()].copy_from_slice(elementary);
+        tx.send(Bytes::from(tables.clone())).await.unwrap();
+        tx.send(Bytes::from(pcr_packet(VIDEO_PID, 0, false, false, 0)))
+            .await
+            .unwrap();
+        tx.send(Bytes::from([packets(1), key.clone()].concat()))
+            .await
+            .unwrap();
+        let mut cold = session.subscribe();
+        // The crossing read releases three packets and is then published live.
+        for _ in 0..3 {
+            cold.rx.recv().await.unwrap();
+        }
+        let mut late = session.subscribe();
+        let mut gate = media::mpegts::KeyframeGate::new();
+        for expected in [tables, key] {
+            let StreamEvent::Data(bytes) = late.rx.try_recv().unwrap() else {
+                panic!()
+            };
+            assert_eq!(bytes.as_ref(), expected.as_slice(), "codec {codec}");
+            let output = gate.push(&bytes);
+            if bytes.len() == TS_PACKET {
+                assert!(!output.is_empty());
+            } else {
+                assert!(output.is_empty());
+            }
+        }
+        assert!(session.stop().await);
+    }
+}
+
+#[tokio::test]
+async fn cold_and_late_hls_use_the_same_unpaced_history() {
+    for late in [false, true] {
+        let (tx, session, _cleanup) = ring_session(4800, 64 * TS_PACKET);
+        let mut cold = session.subscribe();
+        let mut rx = (!late).then(|| session.raw_receiver());
+        tx.send(Bytes::from(
+            [pat(PMT_PID), pmt(PMT_PID, VIDEO_PID)].concat(),
+        ))
+        .await
+        .unwrap();
+        for n in 0..=4 {
+            tx.send(Bytes::from(video_access_packet(VIDEO_PID, n * 108000)))
+                .await
+                .unwrap();
+        }
+        cold.rx.recv().await.unwrap();
+        let rx = rx.take().unwrap_or_else(|| session.raw_receiver());
+        let p = clean_pkg(64);
+        p.start_replay(!rx.replay_complete());
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(p.clone().run_native(rx, cancelled, None));
+        assert!(p.wait_ready(Duration::from_secs(2)).await);
+        assert_eq!(p.state.lock().unwrap().segments.len(), 4);
+        cancel.send_replace(true);
+        worker.await.unwrap();
+        assert!(session.stop().await);
+    }
+}
+
+#[tokio::test]
+#[ignore = "bounded release-mode measurement of a late first playlist, with no new arrivals"]
+async fn hls_ring_replay_measurement() {
+    let media = crate::test_media::stream(625);
+    let (tx, session, _cleanup) = ring_session(20_000, 24 << 20);
+    let mut cold = session.subscribe();
+    for chunk in media.chunks(188 * 1250) {
+        tx.send(Bytes::copy_from_slice(chunk)).await.unwrap();
+    }
+    let mut read = 0;
+    while read < media.len() {
+        let StreamEvent::Data(bytes) = cold.rx.recv().await.unwrap() else {
+            panic!()
+        };
+        read += bytes.len();
+    }
+    let stats = session.ring_stats();
+    for _ in 0..5 {
+        let p = HlsPackager::new(HlsConfig::default(), None);
+        let start = Instant::now();
+        let rx = session.raw_receiver();
+        p.start_replay(!rx.replay_complete());
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(p.clone().run_native(rx, cancelled, None));
+        assert!(p.wait_ready(Duration::from_secs(3)).await);
+        let elapsed = start.elapsed();
+        let last_end_ms = p
+            .state
+            .lock()
+            .unwrap()
+            .segments
+            .back()
+            .and_then(|s| {
+                s.bytes
+                    .as_chunks::<TS_PACKET>()
+                    .0
+                    .iter()
+                    .rev()
+                    .find_map(|packet| media::mpegts::ts_timing(packet).pcr)
+            })
+            // The synthetic stream emits a PCR every 40 ms.
+            .map(|pcr| pcr / 90 + 40)
+            .unwrap();
+        println!(
+            "late_hls elapsed_us={} retained_ms={} retained_bytes={} last_end_ms={last_end_ms}",
+            elapsed.as_micros(),
+            stats.retained_ms,
+            stats.retained_bytes
+        );
+        cancel.send_replace(true);
+        worker.await.unwrap();
+    }
+    assert!(session.stop().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn converter_deadline_ends_optional_replay_wait() {
+    let p = clean_pkg(64);
+    p.start_replay(true);
+    p.begin_generation(
+        GenerationId(1),
+        tokio::time::Instant::now() + Duration::from_millis(100),
+        false,
+    );
+    feed_one_clean_segment(&p);
+    assert_eq!(p.status(), HlsStatus::Starting);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert_eq!(p.status(), HlsStatus::Ready);
+    p.finish_replay();
+    assert_eq!(p.status(), HlsStatus::Ready);
+}
+
+#[tokio::test(start_paused = true)]
+async fn converter_deadline_still_fails_without_current_segments() {
+    let p = clean_pkg(64);
+    p.start_replay(true);
+    feed_one_clean_segment(&p);
+    p.begin_generation(
+        GenerationId(1),
+        tokio::time::Instant::now() + Duration::from_millis(100),
+        true,
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    p.finish_replay();
+    assert_eq!(p.status(), HlsStatus::Failed(HlsFailure::Deadline));
+}

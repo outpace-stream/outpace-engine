@@ -234,6 +234,11 @@ impl ManagerOptions {
     fn policy(self) -> (crate::session_policy::SessionPolicyRx, usize) {
         let policy = crate::session_policy::SessionPolicy {
             session_buffer: self.buffer,
+            // The embedding constructors have never requested a startup delay.
+            startup_buffer: crate::config::StartupBufferConfig {
+                target_ms: 0,
+                ..Default::default()
+            },
             hls: self.hls,
             hls_history: self.history,
             hls_normalizer: self.normalizer,
@@ -640,6 +645,7 @@ impl StreamManager {
         source: Box<dyn TsSource>,
         policy: &crate::session_policy::SessionPolicy,
     ) -> Arc<StreamSession> {
+        let resolved_at = source.resolved_at();
         let source = match &policy.live_normalizer {
             Some(prepared) => crate::hls_audio::live_source::spawn(
                 source,
@@ -649,7 +655,16 @@ impl StreamManager {
             ),
             None => source,
         };
-        StreamSession::start_with_cleanup(source, policy.session_buffer, &self.cleanup)
+        StreamSession::start_ring(
+            source,
+            streaming::session::RingConfig {
+                startup: policy.startup_buffer,
+                max_bytes: policy.session_ring_bytes,
+                depth: policy.session_buffer,
+            },
+            &self.cleanup,
+            resolved_at,
+        )
     }
 
     /// The default packager of `session` under `policy`. A session whose shared TS audio is

@@ -150,13 +150,60 @@ A completed piece goes to the piece store before it is sent to the viewer. Stori
 
 ### 4. Buffer once
 
-The provider crate returns an unbuffered source. The engine wraps it in the one startup buffer ([startup_buffer.rs](../crates/engine/src/startup_buffer.rs)), which holds media back until there is enough to start smoothly. Providers must not add a second one. If audio conversion is enabled for TS output, the converter wraps the buffered source.
+Providers return unbuffered media. Optional TS audio conversion runs before the shared
+ring. The session holds back delivery until the startup target, byte threshold, deadline,
+exhausted history or end of stream releases it. Writing to the ring alone does not mean
+the session is playing.
 
 ### 5. Fan out
 
-`Session` ([session.rs](../crates/streaming/src/session.rs)) runs one pump task that reads the source and publishes to a broadcast channel, 256 chunks deep by default. Chunks are reference-counted, so publishing to another viewer does not copy them.
+[`Session`](../crates/streaming/src/session.rs) runs one source pump. Readers advance
+independent cursors through shared media. Retention aims for the startup target plus
+five seconds of headroom, subject to payload and entry limits. A slow reader cannot
+hold up the pump. If eviction overtakes its cursor, the reader gets a discontinuity
+and resumes at a usable position. Converter recovery discards all unread media from the old generation, even if a viewer still has a full startup cushion. Readers wait for fresh media to avoid mixing generations.
 
-**A slow viewer never slows the others.** If it falls more than the channel's depth behind, it loses the oldest chunks. The TS response then waits for a keyframe before resuming, and the HLS packager handles its own lag separately.
+Cold starts and new native HLS packagers use up to seven eighths of the byte budget
+(rounded down to a whole TS packet, minimum one) and three quarters of the entry
+limit. Initial native HLS replay looks back up to the target plus four seconds. After
+lag, the packager rebases on its next read using half the byte and entry budgets
+and at most the target duration. HLS converters use this smaller budget on their
+first read too, since the child process may take time to drain its pipe. This leaves space for arrivals during recovery.
+
+The reserve absorbs a bounded burst. A reader cannot pin startup data beyond the
+hard limits. In the [paced-reader test](../crates/streaming/tests/pump.rs), an 8 MiB
+ring receives ten nearly 1 MB chunks before the second read. The reader consumes
+chunk one, gets one lag notification and resumes at chunk five, leaving room for
+incoming media. The next ten reads keep pace. This uses simulated time and synthetic
+chunks. A decoder may need to skip further to reach a keyframe.
+
+The startup collector transfers its queue to the ring on release. Standalone
+`outpace play` uses the collector in pull mode. With converted audio, exhausting
+provider history only means the converter received its input. The collector ignores
+that signal and uses the other release conditions. A session held only for support
+trims to the newest chunk on publication. Idle grace keeps history for reconnects.
+
+Direct TS selection aims to leave a quarter of the byte budget free for incoming
+media while a reader catches up. A direct TS join needs program tables and a usable random access point. HLS can use
+older retained history to build its first playlist. The replay boundary is fixed at
+subscription or startup release, whichever comes later. Incoming media cannot move
+that boundary. A replay timeout leaves the normal segment readiness check in force.
+
+#### Accounting for live memory
+
+Budget separately for provider storage, shared session media, and each HLS packager.
+A viewer cursor is cheap, but a response can keep an allocation alive after eviction.
+A slice of a reference-counted buffer can retain its entire backing allocation. Counting
+payload bytes alone therefore cannot establish a process memory bound. For HLS include
+the segment under construction, completed segments and responses still in flight.
+
+For a sizing estimate, multiply the observed transport bitrate in bits per second by
+the retained seconds and divide by eight. Use actual segment durations for HLS. Count
+distinct sessions and packagers, including language variants, separately. Compare the
+estimate with peak and steady resident memory using [memsoak](../tools/memsoak/README.md).
+Measure a single reader, several readers of one session, a paused reader and independent
+sessions. Record the device, allocator, storage mode, output and byte limits alongside
+the results. Test reconnects while the session remains alive separately from session churn.
 
 ### 6. Serve it
 
@@ -199,7 +246,7 @@ Signing keys and piece numbers are saved, so a restarted broadcast keeps its ide
 
 ## TVBus
 
-`TvbusProvider` ([tvbus_provider.rs](../crates/engine/src/tvbus_provider.rs)) is off by default. It implements the same trait as AceStream, so everything from the startup buffer onward is shared. Use it as the example when adding a network.
+`TvbusProvider` ([tvbus_provider.rs](../crates/engine/src/tvbus_provider.rs)) is off by default. It implements the same trait as AceStream, so everything from session buffering onward is shared. Use it as the example when adding a network.
 
 ## Resolver relay
 
@@ -231,7 +278,7 @@ These are easy to break by accident:
 2. Implement `StreamProvider`. Only `network` and `open` are required; [minimal.rs](../crates/stream-core/tests/minimal.rs) is the smallest working example.
 3. Return a `TsSource` that reports discontinuities and finishes its work in `shutdown`.
 4. Route all outbound connections through `net`, so the proxy and address rules apply.
-5. Register the provider in [runtime/providers.rs](../crates/engine/src/runtime/providers.rs) and wrap live sources in the startup buffer.
+5. Register the provider in [runtime/providers.rs](../crates/engine/src/runtime/providers.rs) and return unbuffered live sources to the session.
 6. Add the crate to `role()` in [check_dependencies.py](../tools/ci/check_dependencies.py).
 
 ## Adding a search source

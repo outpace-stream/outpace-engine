@@ -6,7 +6,6 @@
 use crate::config::Config;
 use crate::session_policy::SessionPolicy;
 use crate::start_failure::ProviderStartFailure;
-use crate::startup_buffer::StartupBufferedSource;
 use crate::store_policy::StorePolicy;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -381,6 +380,7 @@ impl StreamProvider for TvbusProvider {
             }),
         });
         let mut source = TvbusSource {
+            registered,
             stream,
             stats,
             ready: VecDeque::new(),
@@ -406,12 +406,7 @@ impl StreamProvider for TvbusProvider {
             "[tvbus] first media after {} ms",
             registered.elapsed().as_millis()
         );
-        Ok(StartupBufferedSource::for_live(
-            Box::new(source),
-            startup,
-            None,
-            registered,
-        ))
+        Ok(Box::new(source))
     }
 
     fn canonical_id<'a>(&self, id: &'a str) -> Cow<'a, str> {
@@ -537,19 +532,26 @@ impl Realigner {
         let mut start = 0;
         for boundary in output.boundaries {
             if boundary.output_offset > start {
-                let chunk = media.slice(start..boundary.output_offset);
+                let chunk = Bytes::copy_from_slice(&media[start..boundary.output_offset]);
                 ready.push_back((chunk, std::mem::take(&mut self.lost)));
                 start = boundary.output_offset;
             }
             self.lost = true;
         }
         if start < media.len() {
-            ready.push_back((media.slice(start..), std::mem::take(&mut self.lost)));
+            // After a gap a tiny retained suffix must not pin the entire block.
+            let chunk = if start == 0 {
+                media
+            } else {
+                Bytes::copy_from_slice(&media[start..])
+            };
+            ready.push_back((chunk, std::mem::take(&mut self.lost)));
         }
     }
 }
 
 struct TvbusSource {
+    registered: Instant,
     stream: MediaStream,
     stats: Arc<Stats>,
     ready: VecDeque<Chunk>,
@@ -572,6 +574,9 @@ impl TvbusSource {
 
 #[async_trait]
 impl TsSource for TvbusSource {
+    fn resolved_at(&self) -> Option<Instant> {
+        Some(self.registered)
+    }
     async fn next(&mut self) -> Option<Bytes> {
         if let Err(error) = self.fill().await {
             if error != StreamError::Closed {

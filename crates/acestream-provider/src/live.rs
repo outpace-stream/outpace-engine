@@ -47,6 +47,8 @@ pub struct AceSource {
     pub uploaded: Arc<AtomicU64>,
     pub peers_served: Arc<AtomicU32>,
     pub metadata: StreamMetadata,
+    pub resolution: Option<stream_core::ResolutionProvenance>,
+    pub resolved_at: Instant,
 }
 
 impl Drop for AceSource {
@@ -104,6 +106,15 @@ impl TsSource for AceSource {
         self.metrics
             .as_ref()
             .map(|metrics| metrics.clone() as StatsHandle)
+    }
+    fn resolved_at(&self) -> Option<Instant> {
+        Some(self.resolved_at)
+    }
+    fn set_resolution(&mut self, resolution: stream_core::ResolutionProvenance) {
+        self.resolution = Some(resolution);
+    }
+    fn resolution(&self) -> Option<stream_core::ResolutionProvenance> {
+        self.resolution
     }
     fn metadata(&self) -> StreamMetadata {
         self.metadata.clone()
@@ -284,6 +295,8 @@ impl LiveOpen<'_> {
             uploaded: stats_uploaded,
             peers_served: stats_peers_served,
             metadata,
+            resolution: None,
+            resolved_at,
         };
         Ok(source)
     }
