@@ -68,7 +68,7 @@ cleanly and pin the advancement signal:
 | id | size | payload | meaning |
 |----|------|---------|---------|
 | **4** | 8 B | `[u32 stream=0][u32 piece]` | **Live HAVE — the advancing head.** Captured `…51cb63`=5360483 vs window max 5360481; subsequent ones were max+1 each. **One per new piece. THE advancement signal.** Note it's an *8-byte* HAVE — standard BT HAVE is 4 bytes, so our decoder routed it to `Unknown{id:4}` and `from_myinfo_payload` (bencode-only) couldn't see it. |
-| 10 | 8 B | `[u32 stream=0][u32 piece]` | Trailing edge: `…51cade`=5360350 = `min_piece+1`. The advancing eviction pointer (oldest still-available piece). |
+| 10 | 8 B | `[u32 stream=0][u32 piece]` | `LOST`: the sender does not have this piece. Captured `…51cade`=5360350. **Corrected by [note 79](79-live-lost-and-control-messages.md):** this note first read it as a trailing edge equal to `min_piece+1`, but the value is the evicted piece itself. |
 | 11 | 182 B | bencode `d1:ai1e1:bi…e1:ci…e…` | Per-source stats dict (single-char keys). Not the window. |
 | 12 | 5416 B | binary, leading `05 0032 …` | Large; ≈ `have_bitfield_with_timestamps` (full-window bitfield bootstrap). Not needed once id=4 increments drive us. |
 | 34 | 8 B | `[u32=1][u32]` | Varying non-piece values (rate/timer). Undetermined; harmless. |
@@ -100,7 +100,8 @@ Advance the request frontier on **every** signal we can recognize, and recognize
 
 After the live capture above, the **primary** advancement handler is the binary HAVE:
 `PeerMessage::Unknown { id: 4, payload } if payload.len() == 8` reads the head piece from
-`payload[4..8]` and advances. `id=10` (trailing edge) is matched and ignored.
+`payload[4..8]` and advances. `id=10` was matched and ignored at the time (see
+[note 79](79-live-lost-and-control-messages.md) for what it means and how it is handled now).
 
 This is **non-regressing by construction**: it only ever requests pieces a peer has
 advertised as existing (so it can't stall the in-order `PieceReassembler` on a not-yet-

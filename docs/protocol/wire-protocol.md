@@ -66,12 +66,19 @@ but standard `Have` bursts make it disconnect/reset.
 - `id=7` live chunk piece: `[stream u32][piece u32][8B piece header][chunk u16][data]`.
   The 8-byte header is per-piece: official source nodes encode it as a big-endian IEEE-754
   `f64` Unix timestamp, constant across all chunks of that piece (note 33).
+- `id=8` live cancel: same payload as `id=6`.
+- `id=10` live lost: `[stream u32][piece u32]`, "I do not have this piece". Sent for each evicted
+  piece and as the answer to a request for a piece the sender lacks (note 79).
 - `id=11` compact bencoded stats/status dict with one-letter keys. Captures contain
   piece-window-looking values (`i` near min, `j/r/s` near max, `g` sometimes max+1), but
   note 35 shows those values can stay static and are not yet a proven live-edge driver.
 - `id=12` large binary per-peer availability/state payload. It contains repeated peer ids
   (`R30------...`) and piece-range-looking values; it is not yet decoded enough to drive
   requests safely. Capture details are in note 35.
+- `id=13` close, `id=14` high-priority request, `id=34`/`id=35` ping and pong, `id=38` peer
+  request: measured in note 79, not acted on yet.
+
+The names used in code are the constants in `acestream_wire::live_id`.
 
 ### 3.3 Extended handshake (BEP-10, id 20, sub-id 0)
 First post-handshake message is a bencoded extended handshake. Observed keys
