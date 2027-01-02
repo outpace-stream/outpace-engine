@@ -214,7 +214,12 @@ impl Continuity {
                 interrupted_gate: None,
                 transport_recovery: None,
                 discontinuity_pending: false,
-                scheduler: Scheduler::new(live_recovery.max_piece_advance as usize),
+                scheduler: Scheduler::new(live_recovery.max_piece_advance as usize)
+                    .with_peer_backlog(
+                        info.chunks_per_piece(),
+                        info.chunk_length,
+                        live_recovery.peer_backlog(),
+                    ),
                 active_peers: ActivePeers::new(),
                 received_chunks: BTreeMap::new(),
                 piece_producers: BTreeMap::new(),
@@ -663,25 +668,42 @@ impl Continuity {
 
     /// A due piece whose holder is still delivering chunks is slow, not silent: asking that peer
     /// again for the whole piece only repeats the transfer (#824). Leave such a piece alone,
-    /// unless another peer can take it, which keeps the cross-peer retry. `queue_room` is how
+    /// unless another peer can take it, which keeps the cross-peer retry. Leave a piece also
+    /// when its holder is still busy with what it was asked for before, even if playback has
+    /// passed that, and when its holder has sent nothing at all since it was asked. In the
+    /// last case the next needed piece is asked of it again, to find out whether it serves
+    /// us. Once it does, whatever it skipped is asked again. `queue_room` is how
     /// many more requests a peer can be sent. The scheduler places the due pieces lowest
     /// first, and each placement uses one slot of its peer, so the pieces are taken in that
     /// order, each given the peer the scheduler would choose for its distance from the
     /// cursor, and a peer's room is spent across the whole batch: a piece no other peer has
     /// room for stays with its holder, and the scheduler's last-resort request to the holder
-    /// does not come.
+    /// does not come. Returns the pieces left with a holder that sends nothing of use.
     pub(super) fn leave_arriving_pieces(
-        &self,
+        &mut self,
         due: &mut Vec<u64>,
         now: EffectiveInstant,
         queue_room: impl Fn(u64) -> usize,
-    ) {
-        if self.chunk_at.is_empty() || !due.iter().any(|&piece| self.piece_is_arriving(piece, now))
-        {
-            return;
+    ) -> Vec<u64> {
+        let mut waiting = Vec::new();
+        if due.is_empty() {
+            return waiting;
+        }
+        for &(piece, id, _) in &self.chunk_at {
+            self.active_peers.settle_before(id, piece);
+        }
+        let next_needed = self.reasm.next_needed();
+        let timeout = self.live_recovery.request_timeout();
+        let stays = |piece: u64| {
+            self.piece_is_arriving(piece, now)
+                || self
+                    .active_peers
+                    .still_queued(piece, next_needed, now.0, timeout)
+        };
+        if !due.iter().any(|&piece| stays(piece)) {
+            return waiting;
         }
         let head = self.request_head();
-        let next_needed = self.reasm.next_needed();
         due.sort_unstable();
         let mut reserved = BTreeMap::new();
         // A parked solo piece is placed with its owner before any retry, so its slot is spoken
@@ -737,8 +759,15 @@ impl Continuity {
             if !pending_retry && self.active_peers.in_flight_peers(piece) == 0 {
                 return true;
             }
-            reserve(piece) || !self.piece_is_arriving(piece, now)
+            if reserve(piece) || !stays(piece) {
+                return true;
+            }
+            if !self.piece_is_arriving(piece, now) {
+                waiting.push(piece);
+            }
+            false
         });
+        waiting
     }
 
     /// Pieces still outstanding past the configured request timeout — candidates to re-request.

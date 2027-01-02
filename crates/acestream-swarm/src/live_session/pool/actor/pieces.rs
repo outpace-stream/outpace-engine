@@ -15,6 +15,11 @@ impl PoolActor<'_> {
 
         if let Some(lc) = LiveChunk::borrow_from_message(m) {
             let received_at = self.continuity.output_clock.now(Instant::now());
+            self.continuity.active_peers.note_received(
+                peer_id,
+                &self.continuity.scheduler,
+                received_at.0,
+            );
             self.continuity.skip_far_behind_live(received_at);
             let piece = lc.piece as u64;
             if self
@@ -124,6 +129,8 @@ impl PoolActor<'_> {
                 // and a held piece must never be downloaded again.
                 self.continuity.received_chunks.remove(&piece);
                 self.continuity.complete_scheduled(piece, true);
+                self.continuity.active_peers.settle_through(peer_id, piece);
+                // The other holders still send this piece: a `Cancel` to them belongs here.
                 self.continuity.active_peers.complete_everywhere(piece);
                 self.continuity.requested_at.remove(&piece);
             }

@@ -257,6 +257,19 @@ pub(super) enum PeerCommand {
     Stop,
 }
 
+impl PeerCommand {
+    /// How many chunks this command asks for.
+    pub(super) fn request_chunks(&self) -> u16 {
+        match self {
+            Self::RequestPiece {
+                chunks_per_piece, ..
+            } => *chunks_per_piece,
+            Self::RequestChunks { chunks, .. } => chunks.len() as u16,
+            Self::Send(_) | Self::LiveHave(_) | Self::Stop => 0,
+        }
+    }
+}
+
 /// Classification of the `PeerError` that ended a peer session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PeerLossCause {

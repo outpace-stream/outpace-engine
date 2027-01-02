@@ -108,7 +108,8 @@ fn continuity_uses_configured_live_recovery_bounds() {
     let info = StreamInfo {
         protection: None,
         infohash: [0x01; 20],
-        piece_length: 1_048_576,
+        // Small enough that the peer's own limit (#824) leaves room for more than seven.
+        piece_length: 262_144,
         chunk_length: 16_384,
         trackers: vec![],
         metadata: StreamMetadata::default(),
