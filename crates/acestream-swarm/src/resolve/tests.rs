@@ -151,7 +151,6 @@ fn independent_live_selector_hash(descriptor: &acestream_wire::bencode::Bencode)
         b"access".as_slice(),
         b"sharing".as_slice(),
         b"private".as_slice(),
-        b"tns".as_slice(),
         b"license".as_slice(),
     ]
     .iter()
@@ -196,7 +195,7 @@ fn wrapped_vod_resolution_keeps_legacy_hash_with_provider_selectors() {
 }
 
 #[test]
-fn live_stream_info_matches_raw_and_wrapped_fifteen_field_identity() {
+fn live_stream_info_matches_raw_and_wrapped_fourteen_field_identity() {
     let (transport, descriptor) = synthetic_live_transport_with_provider_selectors();
     let decoded = acestream_wire::transport::decode_transport(&transport).unwrap();
     assert!(

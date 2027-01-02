@@ -3,6 +3,8 @@
 Use one Outpace library for [Jellyfin](Jellyfin), [Dispatcharr](Dispatcharr), [Kodi](Kodi)
 and other IPTV clients. Adding or browsing a list starts no playback sessions.
 
+Available from v1.9.0.
+
 ## Quick start
 
 Set `OUTPACE_ENABLE_LISTS=1` (property `lists.enabled`) and restart Outpace.

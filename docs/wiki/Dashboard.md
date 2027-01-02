@@ -7,9 +7,16 @@ container image, `ghcr.io/outpace-stream/outpace-dash`. It is not built into the
 engine stays headless, and the dashboard talks to it over the engine's native HTTP API, like
 the [Android app](Android-App) does.
 
-**Status:** early. The first release is v0.1.0. Dashboard versions are independent of engine
+![Outpace Dashboard on its Overview page, with traffic totals, the active stream and its details, while the project's test broadcast plays in a pop-out player](images/dashboard/overview.jpg)
+
+*The Overview page while the project's own [test broadcast](Test-Retransmission) plays in the pop-out
+player, with dashboard v0.2.0. The content id shown is a placeholder.*
+
+**Status:** early (0.x). The latest release is v0.2.0. Dashboard versions are independent of engine
 versions; see the [dashboard releases](https://github.com/outpace-stream/outpace-dash/releases).
-Use it with engine v1.6.0 or newer: earlier engines lack the [event feed](Event-Feed) and other
+Use it with engine v1.9.0 if you can: [channel lists](Channel-Lists), choosing [search
+sources](Stream-Search#search-sources) and the peers and pieces of TVBus channels need it. It works
+with engine v1.6.0 or newer: earlier engines lack the [event feed](Event-Feed) and other
 routes it relies on, so parts of it are missing or updated less often.
 
 > **It has no authentication yet.** Read [Exposure](#exposure) before you open it to a network.
@@ -84,7 +91,7 @@ Add it as a second service in the same Compose project as the engine's
 # compose.override.yml, next to the shipped compose.yml
 services:
   dash:
-    image: ghcr.io/outpace-stream/outpace-dash:0.1.0
+    image: ghcr.io/outpace-stream/outpace-dash:0.2.0
     restart: unless-stopped
     environment:
       OUTPACE_DASH_ENGINE: http://outpace:6878

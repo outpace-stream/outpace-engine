@@ -1,5 +1,9 @@
 # Optional live-BT hash fields (#253)
 
+> Correction (#970): `tns` is in the engine's selector list but never counts, so the live
+> selector has fourteen keys, not fifteen. See
+> [note 29](../../protocol/notes/29-infohash-formula-cracked.md).
+
 ## Status and evidence
 
 Implementation, tests, documentation, independent review and genuine offline synthetic validation are complete. CI and merge remain pending; no deployment or historical playback cause is claimed.

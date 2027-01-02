@@ -1,8 +1,10 @@
 # TVBus
 
 From v1.8.0, Outpace can play public [TVBus](https://github.com/outpace-stream/outpace-engine/issues/877)
-channels, a second peer-to-peer network next to Ace Stream. Support is **experimental and off by
-default**.
+channels, a second peer-to-peer network next to Ace Stream. It is **off by default**, because
+playing a channel contacts that network's brokers and peers: see
+[Network and privacy](#network-and-privacy). It was marked experimental in v1.8.0 and is fully
+supported from v1.9.0.
 
 Only public, unencrypted channels are supported. Accounts, access codes and partner channels are
 not.
