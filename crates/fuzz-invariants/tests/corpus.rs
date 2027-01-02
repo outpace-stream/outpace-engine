@@ -46,6 +46,10 @@ fn positive_controls_reach_accepted_paths() {
     use acestream_wire::message::PeerMessage;
     use media::audio::LiveAudioSelection;
     use media::mpegts::TS_PACKET_LEN;
+    assert!(media::mpegts::has_gate_resume_prefix(
+        include_bytes!("../corpus/media_resync/gate-resume"),
+        2 * TS_PACKET_LEN,
+    ));
     let metadata = include_bytes!("../corpus/metadata/single-piece");
     assert!(acestream_wire::metainfo::decode_metainfo(metadata).is_ok());
     assert!(Bencode::parse(metadata).is_ok());

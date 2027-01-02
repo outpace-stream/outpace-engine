@@ -301,6 +301,17 @@ pub fn media_resync(data: &[u8]) {
     if data.len() > MAX_INPUT {
         return;
     }
+    // A resumed gate can only reuse whole adjacent tables before a marker.
+    // Probe a bounded prefix even for long sequences of discontinuities.
+    for offset in 2..=6 {
+        let reset = offset * TS_PACKET_LEN;
+        if mpegts::has_gate_resume_prefix(data, reset) {
+            let marker = data[reset..].first_chunk::<TS_PACKET_LEN>().unwrap();
+            assert!(mpegts::ts_timing(marker).discontinuity);
+            assert!(!mpegts::has_gate_resume_prefix(data, reset - 1));
+            assert!(!mpegts::has_gate_resume_prefix(&data[..reset], reset));
+        }
+    }
     let whole = resync(data, MAX_INPUT);
     // Packet cuts, a one-byte prefix and arbitrary short chunks model read boundaries.
     let chunk_size = 1 + usize::from(data.first().copied().unwrap_or(0));
