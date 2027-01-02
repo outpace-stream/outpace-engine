@@ -13,10 +13,10 @@ The explicit profiles preserve the existing wire differences:
 | Reciprocal | Live id=6 only | Zero | Preserve zero |
 
 Live requests accept at least ten payload bytes, including trailing bytes.
-A live request for a piece that the store does not hold in full, and whose chunk is missing, is
+A live request for a piece that the store has evicted, or that is older than one it evicted, is
 answered with `LOST` (id=10, [note 79](notes/79-live-lost-and-control-messages.md)) and counts
-no uploaded bytes. Reciprocal serving sends it only to a peer that it has unchoked. A chunk
-number that a complete piece does not have stays unanswered. Standard BT requests retain the store's
+no uploaded bytes. Reciprocal serving sends it only to a peer that it has unchoked. A piece that
+may still arrive, and a chunk number that a complete piece does not have, stay unanswered. Standard BT requests retain the store's
 block-range validation and stored bytes, including signature bytes.
 
 Inbound media replies remain gated by the connection's unchoked state. The listener

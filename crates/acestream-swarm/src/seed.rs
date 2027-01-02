@@ -934,9 +934,8 @@ mod tests {
                     Some(&store),
                     profile,
                 )
-                .await
-                .unwrap();
-                assert_eq!(absent.message, acestream_wire::live_codec::live_lost(7));
+                .await;
+                assert!(absent.is_none(), "7 is still to come");
                 let reply = prepare_reply(
                     &acestream_wire::live_codec::chunk_request(8, 1),
                     Some(&store),
@@ -1055,9 +1054,8 @@ mod tests {
                     Some(&store),
                     profile,
                 )
-                .await
-                .unwrap();
-                assert_eq!(absent.message, acestream_wire::live_codec::live_lost(7));
+                .await;
+                assert!(absent.is_none(), "7 is still to come");
                 let reply = prepare_reply(
                     &acestream_wire::live_codec::chunk_request(8, 1),
                     Some(&store),
