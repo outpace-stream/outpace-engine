@@ -1284,6 +1284,7 @@ fn a_peer_chunk_does_not_protect_another_peers_pieces() {
     assert_eq!(due, second);
 
     // With a peer that can take them, the protected pieces are due too: the cross-peer retry.
+    let at = at + Duration::from_millis(100);
     let mut due = c.timed_out_requests(at);
     c.leave_arriving_pieces(&mut due, at, |_| 64);
     due.sort();

@@ -425,25 +425,33 @@ async fn a_repeated_chunk_of_an_unfinished_piece_does_not_count_as_delivery() {
 async fn pieces_left_with_their_holder_are_not_checked_again_on_every_turn() {
     with_peers(1, LAST_PIECE, async |actor, requests| {
         assert_eq!(take_requests(&mut requests[0]), vec![0, 1, 2]);
-        let old = ago(actor.continuity, Duration::from_secs(10));
-        actor.continuity.requested_at.insert(1, old);
         let now = Instant::now();
+        let timeout = actor.continuity.live_recovery.request_timeout();
+        for (piece, due_in) in [(0, 500), (1, 0), (2, 30)] {
+            let asked = now + Duration::from_millis(due_in) - timeout;
+            let asked = actor.continuity.output_clock.now(asked);
+            actor.continuity.requested_at.insert(piece, asked);
+        }
         for turn in 0..3 {
             let when = now + Duration::from_millis(turn);
             retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, when).await;
             assert!(take_requests(&mut requests[0]).is_empty());
         }
-        let mut due = |after| {
-            let at = actor.continuity.output_clock.now(now + after);
-            actor.continuity.timed_out_requests(at)
+        let mut checked = |after| {
+            let at = actor
+                .continuity
+                .output_clock
+                .now(now + Duration::from_millis(after));
+            let mut due = actor.continuity.timed_out_requests(at);
+            due.sort_unstable();
+            let pieces = due.clone();
+            actor.continuity.leave_arriving_pieces(&mut due, at, |_| 0);
+            pieces
         };
-        assert!(due(Duration::from_millis(50)).is_empty());
-        assert_eq!(due(Duration::from_millis(100)), [1]);
-        actor.continuity.requested_at.insert(2, old);
-        let at = actor.continuity.output_clock.now(now);
-        let mut due = actor.continuity.timed_out_requests(at);
-        due.sort_unstable();
-        assert_eq!(due, [1, 2]);
+        assert!(checked(29).is_empty());
+        assert_eq!(checked(30), [1, 2], "piece 2 became due");
+        assert!(checked(129).is_empty());
+        assert_eq!(checked(130), [1, 2]);
     })
     .await;
 }
@@ -473,6 +481,9 @@ async fn left_pieces_sweep_measurement() {
             for run in &mut runs {
                 let start = std::time::Instant::now();
                 for turn in 0..TURNS {
+                    if turn % 100 == 0 {
+                        actor.continuity.due_check_at = None;
+                    }
                     let now = base + Duration::from_millis(u64::from(turn % 1_000));
                     retransmit_stalled_requests(
                         &mut actor.peers,

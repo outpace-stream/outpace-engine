@@ -231,8 +231,7 @@ impl Continuity {
                 contribution_observer: None,
                 requested_at: HashMap::new(),
                 chunk_at: std::collections::VecDeque::with_capacity(CHUNK_CLOCKS),
-                left_due: Vec::new(),
-                left_at: None,
+                due_check_at: None,
                 solo_high_water: BTreeMap::new(),
                 hedged_cursor: None,
                 cursor_hedges: 0,
@@ -287,7 +286,7 @@ impl Continuity {
         self.scheduler.clear_in_flight();
         self.active_peers = ActivePeers::new();
         self.chunk_at.clear();
-        self.left_at = None;
+        self.due_check_at = None;
         self.solo_high_water.clear();
         self.received_chunks.clear();
         // Peer ids restart with each pool, so no solo owner survives; its partial goes too.
@@ -695,8 +694,7 @@ impl Continuity {
         if due.is_empty() {
             return waiting;
         }
-        self.left_at = None;
-        self.left_due.clear();
+        self.due_check_at = None;
         for &(piece, id, _) in &self.chunk_at {
             self.active_peers.settle_before(id, piece);
         }
@@ -749,7 +747,7 @@ impl Continuity {
             }
             backup.is_some()
         };
-        let mut left = Vec::new();
+        let mut left = false;
         due.retain(|&piece| {
             // Merge the two sorted streams without allocating a second batch. An
             // older retry has no timer, but still gets first choice of backup slots.
@@ -771,15 +769,20 @@ impl Continuity {
             if reserve(piece) || !stays(piece) {
                 return true;
             }
-            left.push(piece);
+            left = true;
             if !self.piece_is_arriving(piece, now) {
                 waiting.push(piece);
             }
             false
         });
         drop(pending);
-        self.left_due = left;
-        self.left_at = Some(now);
+        if left {
+            let next_due = self.requested_at.values().map(|&at| at + timeout);
+            self.due_check_at = next_due
+                .filter(|&at| at > now)
+                .chain([now + LEFT_RECHECK])
+                .min();
+        }
         waiting
     }
 
@@ -789,24 +792,18 @@ impl Continuity {
         let next = self.reasm.next_needed();
         self.requested_at.retain(|&p, _| p >= next);
         let timeout = self.live_recovery.request_timeout();
-        let mut due = self
+        // A piece left with its holder stays due, so without this every chunk from another peer
+        // would check all of them again.
+        if self.due_check_at.is_some_and(|at| now < at) {
+            return Vec::new();
+        }
+        let due: Vec<u64> = self
             .requested_at
             .iter()
             .filter(|(_, &at)| now.duration_since(at) >= timeout)
             .map(|(&p, _)| p)
-            .filter(|&p| self.solo.is_empty() || !self.solo.owned(p));
-        // A piece left with its holder stays due, so without this every chunk from another peer
-        // would check all of them again.
-        if self
-            .left_at
-            .is_some_and(|at| now.duration_since(at) < LEFT_RECHECK)
-            && due
-                .clone()
-                .all(|piece| self.left_due.binary_search(&piece).is_ok())
-        {
-            return Vec::new();
-        }
-        let due: Vec<u64> = due.by_ref().collect();
+            .filter(|&p| self.solo.is_empty() || !self.solo.owned(p))
+            .collect();
         // This runs on every turn of the pool, but only a due piece reads the chunk times, and
         // each read checks the age itself. Pruning the list only when a piece is due keeps it
         // off the hot path.

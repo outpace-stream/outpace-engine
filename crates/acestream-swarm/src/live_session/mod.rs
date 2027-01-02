@@ -844,10 +844,9 @@ pub(super) struct Continuity {
     /// sweep. An entry outlives the cursor passing its piece: the pieces queued behind it are
     /// still on their way.
     chunk_at: std::collections::VecDeque<(u64, u64, EffectiveInstant)>,
-    /// The due pieces the last check left with their holders, sorted, and when that was (see
-    /// [`Continuity::leave_arriving_pieces`]).
-    left_due: Vec<u64>,
-    left_at: Option<EffectiveInstant>,
+    /// No piece can become due, and those left with their holders are not checked again, until
+    /// this time (see [`Continuity::leave_arriving_pieces`]).
+    due_check_at: Option<EffectiveInstant>,
     /// For each solo piece restarted after its owner went silent or left, the most distinct
     /// chunks any owner had delivered before its bytes were discarded. The next owner sends
     /// that prefix again; until it goes past this mark its chunks are not new progress for
