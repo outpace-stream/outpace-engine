@@ -22,9 +22,13 @@ It's a single self-contained, headless binary (or container image) for Linux, ma
 Windows and FreeBSD, with an [Android app](Android-App) for phones and TV boxes. Performance
 and efficiency are core goals: Outpace aims to start quickly, play smoothly and stay light on
 CPU and memory, and the project treats performance regressions as bugs. It never downloads or
-runs the proprietary Ace Stream engine. Ace Stream is the main network it supports;
-[TVBus](TVBus) support is experimental and off by default. Outpace is an independent project,
+runs the proprietary Ace Stream engine. Ace Stream is the main network it supports, and it also
+plays public [TVBus](TVBus) channels once you turn that on. Outpace is an independent project,
 not affiliated with or endorsed by Ace Stream.
+
+The web [Dashboard](Dashboard) plays streams in the browser and manages your engines:
+
+![Outpace Dashboard on its Overview page, with traffic totals, the active stream and its details, while the project's test broadcast plays in a pop-out player](images/dashboard/overview.jpg)
 
 New here? Start with the [FAQ](FAQ) or [Getting Started](Getting-Started).
 
@@ -45,13 +49,14 @@ content streamed, broadcast, or shared using Outpace.
 - **Plays public AceStream content.** Give it a content id, a transport-file URL, an infohash or
   a magnet link and it streams the result to VLC, mpv, ffmpeg, Jellyfin, Dispatcharr and similar
   tools.
+- **Plays public [TVBus](TVBus) channels**, from v1.8.0. Off until you set `OUTPACE_ENABLE_TVBUS=1`.
 - **Casts to TVs.** It can find DLNA/UPnP renderers on your network and tell one to play a
   live stream, with no app on the TV.
 - **Serves HLS.** It packages live streams into HLS itself, with optional audio normalisation
   for players that only handle AAC.
 - **Takes part in the swarm.** By default it uploads to other peers and accepts inbound peer
   connections, as the original engine does. You can turn this off for a download-only node.
-- **[Channel lists and M3U export](Channel-Lists).** Import your own lists and serve a combined playlist to IPTV clients.
+- **[Channel lists and M3U export](Channel-Lists)**, from v1.9.0. Import your own lists and serve a combined playlist to IPTV clients.
 - **Broadcasts.** You can publish your own MPEG-TS feed into a new signed swarm over HTTP, RTMP,
   an HTTP pull source or (in builds that include it) encrypted SRT.
 - **Replaces the engine for most clients.** An optional compatibility layer serves the common
@@ -108,7 +113,7 @@ content streamed, broadcast, or shared using Outpace.
 
 ## Release availability
 
-This wiki describes the current stable release, **v1.8.0**. Outpace 1.0.0 was the first
+This wiki describes the current stable release, **v1.9.0**. Outpace 1.0.0 was the first
 stable release. Optional SRT ingest requires a feature build. See the
 [Configuration](Configuration) reference for setting availability and
 [Releases and Versions](Releases-and-Versions) for changes in each release.

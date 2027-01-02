@@ -16,8 +16,8 @@
 
 <p align="center">
   <b>A modern, open-source alternative to the Ace Stream engine, written from scratch in Rust.</b><br>
-  Watch, broadcast and seed live streams on Ace Stream peer-to-peer networks with one headless
-  binary, without any proprietary engine binaries.
+  Watch, broadcast and seed live streams on Ace Stream, and play public TVBus channels, with one
+  headless binary and no proprietary engine binaries.
 </p>
 
 <p align="center">
@@ -47,9 +47,14 @@ Dispatcharr, or an app built for the official AceStream engine.
 
 It runs as a self-hosted server (`outpace serve`) or as a one-shot command (`outpace play`), on
 Linux, macOS, Windows or in Docker. Ace Stream is the main peer-to-peer network it supports.
-The engine is built around pluggable provider networks, and experimental
-[TVBus](https://github.com/outpace-stream/outpace-engine/wiki/TVBus) support (from v1.8.0) is off by
-default.
+It also plays public [TVBus](https://github.com/outpace-stream/outpace-engine/wiki/TVBus) channels
+(from v1.8.0) once you turn that on with `OUTPACE_ENABLE_TVBUS=1`.
+
+Prefer a browser? The [Outpace Dashboard](#web-dashboard) plays streams and manages your engines:
+
+<p align="center">
+  <a href="https://github.com/outpace-stream/outpace-dash"><img alt="Outpace Dashboard on its Overview page, with traffic totals, the active stream and its details, while the project's test broadcast plays in a pop-out player" src="docs/wiki/images/dashboard/overview.jpg" width="800"></a>
+</p>
 
 Outpace is an independent project. It isn't affiliated with or endorsed by Ace Stream, and it
 uses Ace Stream names only to describe protocol compatibility.
@@ -90,10 +95,8 @@ content streamed, broadcast, or shared using Outpace.
   macOS Intel and Apple silicon, Windows x64 and ARM64, FreeBSD and Android, plus a container
   image for amd64, arm64 and arm/v7. On phones and TV boxes, the
   [Android app](https://github.com/outpace-stream/outpace-android) runs the engine for you.
-- **A web dashboard, if you want one.** The separate
-  [Outpace Dashboard](https://github.com/outpace-stream/outpace-dash) container shows streams, peers
-  and traffic, plays in the browser, and manages one or more engines. See
-  [Dashboard](https://github.com/outpace-stream/outpace-engine/wiki/Dashboard).
+- **A web dashboard, if you want one.** Watch in the browser, see every stream and peer live, and
+  manage one or more engines from a computer or phone. See [Web dashboard](#web-dashboard).
 
 What it isn't:
 
@@ -116,9 +119,9 @@ Download the archive for your platform from the
 Linux x86_64:
 
 ```bash
-curl -LO https://github.com/outpace-stream/outpace-engine/releases/download/v1.8.0/outpace-1.8.0-x86_64-unknown-linux-musl.tar.gz
-tar -xzf outpace-1.8.0-x86_64-unknown-linux-musl.tar.gz
-sudo install -m 0755 outpace-1.8.0-x86_64-unknown-linux-musl/outpace /usr/local/bin/outpace
+curl -LO https://github.com/outpace-stream/outpace-engine/releases/download/v1.9.0/outpace-1.9.0-x86_64-unknown-linux-musl.tar.gz
+tar -xzf outpace-1.9.0-x86_64-unknown-linux-musl.tar.gz
+sudo install -m 0755 outpace-1.9.0-x86_64-unknown-linux-musl/outpace /usr/local/bin/outpace
 ```
 
 On Windows, unzip the archive and use `outpace.exe`. The
@@ -155,16 +158,46 @@ A cold start takes 20–60 seconds while Outpace finds peers and buffers.
 
 ```bash
 docker run -d --name outpace -p 127.0.0.1:6878:6878 -p 8621:8621/tcp \
-  -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.8.0
+  -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.9.0
 ```
 
 For a production setup, use the repository's [`compose.yml`](compose.yml) and
 [`.env.example`](.env.example); see [Deployment](https://github.com/outpace-stream/outpace-engine/wiki/Deployment).
 
+### Web dashboard
+
+[Outpace Dashboard](https://github.com/outpace-stream/outpace-dash) is a separate small container. It
+plays streams in the browser, shows their peers, pieces, charts and logs as they change, runs
+broadcasts, casts to TVs and edits the engine's settings. One dashboard can cover several engines.
+
+With the engine's `compose.yml`, add it as a second service in a `compose.override.yml`:
+
+```yaml
+services:
+  dash:
+    image: ghcr.io/outpace-stream/outpace-dash:0.2.0
+    restart: unless-stopped
+    environment:
+      OUTPACE_DASH_ENGINE: http://outpace:6878
+    volumes:
+      - dash-data:/data
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      - outpace
+
+volumes:
+  dash-data:
+```
+
+Run `docker compose up -d` and open <http://127.0.0.1:8080>. The dashboard has no authentication yet,
+so keep it on loopback or a trusted network. See
+[Dashboard](https://github.com/outpace-stream/outpace-engine/wiki/Dashboard).
+
 ### Connect your apps
 
 - **Jellyfin, Dispatcharr and other IPTV tools:** put the stream URL above in your M3U playlist.
-  Or enable [channel lists](docs/wiki/Channel-Lists.md) and subscribe to `/playlist.m3u`.
+  Or enable [channel lists](docs/wiki/Channel-Lists.md) (from v1.9.0) and subscribe to `/playlist.m3u`.
 - **Apps built for the Ace Stream engine:** point them at Outpace as they are. The supported
   `/ace/getstream?id=…`, `/ace/manifest.m3u8` and `/server/api` routes are on by default; set
   `OUTPACE_ACE_COMPAT=0` to turn them off.
@@ -181,6 +214,8 @@ The HTTP API has no authentication, so keep it on `127.0.0.1` or behind a proxy.
 | Live playback | Resolves content ids, finds peers through trackers and the DHT, verifies signed pieces and serves continuous MPEG-TS. Viewers of one stream share a single download. |
 | HLS | Built-in live HLS packaging, so no FFmpeg is needed. Optional audio conversion to AAC for players that need it. |
 | Ace Stream-compatible API | Subset, on by default (`OUTPACE_ACE_COMPAT=0` turns it off): `/ace/getstream`, `/ace/manifest.m3u8`, `/server/api`. See the [contract](docs/protocol/compat-matrix.md). |
+| TVBus | Plays public, unencrypted [TVBus](https://github.com/outpace-stream/outpace-engine/wiki/TVBus) channels as MPEG-TS or HLS, over TCP and UDP peers. Turn it on with `OUTPACE_ENABLE_TVBUS=1`. |
+| Channel lists | Imports your own M3U, W3U, CSV or text lists and serves them as one M3U playlist (from v1.9.0). Turn it on with `OUTPACE_ENABLE_LISTS=1`. |
 | VOD | Single-file VOD with per-piece verification and byte-range seeking. |
 | Peer participation | Uploads and accepts inbound peers by default, like the official engine. Download-only mode is one setting away. |
 | Broadcasting | Publish your own signed swarm from HTTP, RTMP or an HTTP pull source, or from encrypted SRT in builds that include it. |
@@ -198,6 +233,7 @@ The HTTP API has no authentication, so keep it on `127.0.0.1` or behind a proxy.
 | Look up a setting or command | [Configuration](https://github.com/outpace-stream/outpace-engine/wiki/Configuration) · [Environment variables](https://github.com/outpace-stream/outpace-engine/wiki/Environment-Variables) · [Command line](https://github.com/outpace-stream/outpace-engine/wiki/Command-Line) |
 | Replace an existing AceStream engine | [Migrating](https://github.com/outpace-stream/outpace-engine/wiki/Migrating-from-AceStream-Engine) |
 | Publish your own stream | [Broadcasting](https://github.com/outpace-stream/outpace-engine/wiki/Broadcasting) |
+| Watch and manage engines from a browser | [Dashboard](https://github.com/outpace-stream/outpace-engine/wiki/Dashboard) |
 | Fix a problem | [Troubleshooting](https://github.com/outpace-stream/outpace-engine/wiki/Troubleshooting) |
 | See it running on a TV, a router, a single-board computer or a home server | [Success stories](https://github.com/outpace-stream/outpace-engine/wiki/Success-Stories) |
 

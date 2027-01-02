@@ -973,7 +973,7 @@ async fn play_tvbus(
     use crate::provider::StreamProvider;
 
     if !config.enable_tvbus {
-        let error = "TVBus is experimental and off; set OUTPACE_ENABLE_TVBUS=1 to play it";
+        let error = "TVBus is off; set OUTPACE_ENABLE_TVBUS=1 to play it";
         return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, error).into());
     }
     // As for Ace Stream, `play` accepts no connections.

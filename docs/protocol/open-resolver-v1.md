@@ -574,7 +574,7 @@ The tracker list and other metadata outside the infohash selector are hints
 
 - `sha256`: SHA-256 of the payload bytes.
 - `btih`: **live payloads only**. It is the swarm infohash derived from the decoded
-  descriptor by the live fifteen-key selector in
+  descriptor by the live fourteen-key selector in
   [transport file § Infohash derivation](transport-file.md#infohash-derivation--validated-corrected-2026-07-01).
   A VOD payload has no `btih` derivation in this protocol ([§2.4](#24-content-hash-namespaces)).
 

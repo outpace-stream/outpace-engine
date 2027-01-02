@@ -13,8 +13,8 @@ generated specifically for the #164 acceptance test. Its fields are:
 | `pubkey` | Generated 768-bit RSA SubjectPublicKeyInfo DER |
 | `trackers` | `udp://tracker.invalid:80` |
 
-The fixture contains no content id or recorded infohash. Tests derive its
-infohash at runtime. OpenSSL generated the public key; its private key was
+The fixture contains no content id. Most tests derive its infohash at runtime;
+the optional-field test below pins it. OpenSSL generated the public key; its private key was
 discarded. The sorted bencode dictionary was encrypted with the protocol's
 AES-128-CBC key/IV and PKCS#7 padding, then prefixed with the transport magic
 and version. No live descriptor, stream metadata, or source key was used.
@@ -24,3 +24,17 @@ exercises the catalog-cache-to-infohash path. A separate generated-key test,
 `warm_infohash_continuity_authenticates_pieces_before_emitting`, verifies that
 the resolved descriptor configures RSA rejection, successful retry, and signature
 tail removal in the actual download continuity constructor.
+
+## Optional field vectors (#970)
+
+Both files hold the same descriptor with invented values for more keys, wrapped the same way.
+
+| File | Keys added |
+| --- | --- |
+| `synthetic-live-tns.bin` | `tns` = 1 |
+| `synthetic-live-all-optional.bin` | `tns`, `cmeter`, `premium`, `commerce`, `access`, `sharing`, `private` = 1; `provider_key` = `synthetic-provider-key`; `provider_sid` = `synthetic-provider-sid`; `license` = `synthetic-license` |
+
+The infohashes in `crates/acestream-wire/tests/vectors.rs` are what the
+`Transport.so` of engine 3.2.11 returned for these files, offline. `tns` and
+`cmeter` do not change the result. The method is in
+`docs/protocol/notes/29-infohash-formula-cracked.md`.

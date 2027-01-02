@@ -45,6 +45,9 @@ pub fn infohash_of_transport(bytes: &[u8]) -> [u8; 20] {
 ///
 /// The base six fields remain required. Optional fields follow in the original
 /// BT selector's order and retain their raw values, including zero or empty values.
+///
+/// The engine's selector also names `tns`, but its constructor never stores a
+/// descriptor key under that name, so a `tns` key does not change the infohash.
 pub fn infohash_of_descriptor(descriptor: &Bencode) -> Result<[u8; 20]> {
     hash_descriptor(descriptor, true)
 }
@@ -84,7 +87,6 @@ fn hash_descriptor(descriptor: &Bencode, include_optional: bool) -> Result<[u8; 
             b"access".as_slice(),
             b"sharing".as_slice(),
             b"private".as_slice(),
-            b"tns".as_slice(),
             b"license".as_slice(),
         ] {
             if let Some(value) = descriptor.get(key) {
@@ -113,7 +115,7 @@ mod tests {
 
     // Recovered from the original BT constructor's ordered selector. This test-side
     // list is deliberately independent of infohash_of_descriptor's implementation.
-    const ORIGINAL_BT_SELECTOR: [&[u8]; 15] = [
+    const ORIGINAL_BT_SELECTOR: [&[u8]; 14] = [
         b"name",
         b"authmethod",
         b"pubkey",
@@ -127,7 +129,6 @@ mod tests {
         b"access",
         b"sharing",
         b"private",
-        b"tns",
         b"license",
     ];
 
@@ -295,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn all_fifteen_present_selector_fields_are_hashed_in_exact_order() {
+    fn all_fourteen_present_selector_fields_are_hashed_in_exact_order() {
         let mut descriptor = synthetic_positive_descriptor();
         for (index, key) in ORIGINAL_BT_SELECTOR[6..].iter().enumerate() {
             insert_ascii_field(
@@ -386,6 +387,8 @@ mod tests {
             b"quality",
             Bencode::Bytes(b"synthetic-unlisted-quality".to_vec()),
         );
+        insert_field(&mut descriptor, b"tns", Bencode::Int(1));
+        insert_field(&mut descriptor, b"cmeter", Bencode::Int(1));
         insert_field(
             &mut descriptor,
             b"categories",

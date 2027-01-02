@@ -314,7 +314,7 @@ Other environment variables parsed by the daemon include:
   `GET /cast/targets` asks for it and is cached for 60 seconds (`?refresh=1` searches again);
   there is no background discovery. `play` needs an `OUTPACE_BIND` the renderer can reach: a
   loopback bind fails with `409` `loopback_bind`. See the [cast routes](native-api.md#casting).
-- `OUTPACE_ENABLE_TVBUS` - adds the experimental `tvbus` provider, which plays public TVBus
+- `OUTPACE_ENABLE_TVBUS` - adds the `tvbus` provider, which plays public TVBus
   channels at `/streams/tvbus/<id>`, default off; strict boolean. It connects to peers
   over TCP and UDP. Uploading and accepting connections follow the seeding, inbound and seed
   store settings; each channel uses random ports on the address of `OUTPACE_PEER_LISTEN`,

@@ -18,7 +18,7 @@ over HTTP while the daemon runs; some apply at once, the listener settings with 
 [Property Reference](Property-Reference). Booleans accept exactly `1`, `true`, `0` or `false`.
 Variables marked "exact `1`" turn on only for the string `1`. **Avail.** says where a variable
 is available: **all** means every release (v1.0.0 and later); **1.1.0**, **1.2.0**, **1.3.0**,
-**1.4.0**, **1.5.0**, **1.6.0** and **1.8.0** mean that release and later (also in `edge` and builds from
+**1.4.0**, **1.5.0**, **1.6.0**, **1.8.0** and **1.9.0** mean that release and later (also in `edge` and builds from
 `main`); **edge** means current `main` and the `edge` image, not yet in a numbered release;
 **srt build** requires the optional `srt` feature.
 See [Releases and Versions](Releases-and-Versions) for publication status.
@@ -65,8 +65,8 @@ is set. Unset variables keep their defaults.
 | [`OUTPACE_ENABLE_INBOUND`](Configuration#seeding-and-inbound-peers) | `peer.inbound.enabled` | `true` | all | Accept inbound peers and announce to trackers and the DHT. |
 | [`OUTPACE_ENABLE_PORT_MAPPING`](Configuration#nat-and-port-mapping) | `peer.port_mapping.enabled` | `false` | all | Ask the router to open the peer port with UPnP or NAT-PMP. |
 | [`OUTPACE_ENABLE_SEEDING`](Configuration#seeding-and-inbound-peers) | `peer.seeding.enabled` | `true` | all | Upload to the peers you download from. |
-| [`OUTPACE_ENABLE_LISTS`](Configuration#channel-lists) | `lists.enabled` | `false` | main | Enable [channel lists and M3U export](Channel-Lists). |
-| [`OUTPACE_ENABLE_TVBUS`](Configuration#tvbus) | `tvbus.enabled` | `false` | 1.8.0 | Play public [TVBus](TVBus) channels. Experimental. |
+| [`OUTPACE_ENABLE_LISTS`](Configuration#channel-lists) | `lists.enabled` | `false` | 1.9.0 | Enable [channel lists and M3U export](Channel-Lists). |
+| [`OUTPACE_ENABLE_TVBUS`](Configuration#tvbus) | `tvbus.enabled` | `false` | 1.8.0 | Play public [TVBus](TVBus) channels. |
 | [`OUTPACE_EXPERIMENTAL_ACE_COMPAT`](Configuration#acestream-compatibility-api) | `compat.enabled` | unset | all | Deprecated name for `OUTPACE_ACE_COMPAT`. |
 | [`OUTPACE_FFMPEG_PATH`](Configuration#audio-normalisation) | `stream.audio.ffmpeg_path` | `ffmpeg` | all | FFmpeg executable, used only for audio normalisation. |
 | [`OUTPACE_HISTORY_BYTES`](Configuration#timeshift) | `stream.hls.history.max_bytes` | 128 MiB | all | Timeshift memory per source. |

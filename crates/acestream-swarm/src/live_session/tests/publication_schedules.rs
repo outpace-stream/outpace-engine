@@ -351,7 +351,7 @@ async fn startup_prefetch_with_pending_publication_never_plays_stale_window() {
     };
     let (mut continuity, _) = Continuity::fresh(&info, 7, 8, 1, policy);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
-    continuity.startup_deadline = Some(deadline.into_std());
+    continuity.startup_deadline = Some(deadline);
     continuity.startup_prefetch = true;
     let (events, mut observed) = mpsc::unbounded_channel();
     continuity.contribution_observer = Some(events);
