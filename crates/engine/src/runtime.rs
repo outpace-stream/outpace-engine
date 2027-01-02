@@ -395,8 +395,8 @@ async fn serve_http_inner(
     // Like the relay, HLS-as-TS always applies the public-destination policy.
     let hls_as_ts = crate::hls_as_ts::HlsAsTs::new(FetchPolicy::default());
     hls_as_ts.set_accepting(config.hls_as_ts);
-    // Search conflicts with private peer mode, which only a restart changes.
-    let search = if config.peer_policy.is_private() {
+    // AceStream search conflicts with private peer mode, which only a restart changes.
+    let acestream_search = if config.peer_policy.is_private() {
         None
     } else {
         Some(Arc::new(
@@ -406,6 +406,7 @@ async fn serve_http_inner(
             .map_err(|_| "invalid AceStream search service configuration")?,
         ))
     };
+    let search = crate::http::Search::new(acestream_search, &config);
     let ace_sessions = Arc::new(
         crate::http::AceSessionStore::default().with_direct_ts_startup_timeout(
             std::time::Duration::from_millis(config.ace_ts_startup_timeout_ms),
@@ -422,6 +423,7 @@ async fn serve_http_inner(
             origin_hls: Some(origin_hls.clone()),
             hls_as_ts: Some(hls_as_ts.clone()),
             ace_sessions: Some(ace_sessions.clone()),
+            search: Some(search.sources.clone()),
             session: Some(session_policy_tx),
             seeds: Some(seed_registry.clone()),
             store: Some(broadcasts.store.clone()),
@@ -439,7 +441,7 @@ async fn serve_http_inner(
         resolve_content_ids_in_getstream: true,
         ace_sessions,
         experimental_ace_compat: config.experimental_ace_compat,
-        search,
+        search: Some(search),
         origin_hls: Some(origin_hls),
         hls_as_ts: Some(hls_as_ts),
         broadcasts: Some(broadcasts.clone()),

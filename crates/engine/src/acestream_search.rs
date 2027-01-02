@@ -8,6 +8,8 @@ use std::collections::HashSet;
 
 pub const MAX_RESPONSE_BYTES: usize = 1_048_576;
 const MAX_PAGE_SIZE: usize = 200;
+/// The last zero-based page a search may ask for.
+const MAX_PAGE: u32 = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SearchQuery {
@@ -51,7 +53,7 @@ impl SearchQuery {
                 }
                 "page" => {
                     result.page = value.parse().map_err(|_| SearchError::InvalidQuery)?;
-                    if result.page > 10_000 {
+                    if result.page > MAX_PAGE {
                         return Err(SearchError::InvalidQuery);
                     }
                 }
@@ -194,7 +196,8 @@ impl SearchSettings {
 }
 mod native;
 mod service;
+mod source;
 pub use service::SearchService;
 
 #[cfg(test)]
-pub(crate) use service::tests::offline_service;
+pub(crate) use service::tests::{offline_replies, offline_service};

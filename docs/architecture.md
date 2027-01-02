@@ -57,7 +57,7 @@ These know nothing about any network. CI rejects a shared crate that reaches `ac
 
 | Crate | Purpose | Does I/O |
 | --- | --- | --- |
-| `stream-core` | The contracts: `StreamProvider`, `TsSource`, `VodContent`, plus metadata, statistics and errors | No |
+| `stream-core` | The contracts: `StreamProvider`, `TsSource`, `VodContent`, `SearchSource`, plus metadata, statistics and errors | No |
 | `streaming` | `Session` (one source, many subscribers), admission permits and owned worker cleanup | Spawns tasks |
 | `media` | MPEG-TS alignment, PCR timing, keyframe detection, HLS segmentation and playlist helpers | No |
 | `net` | Guarded HTTP fetching, the outbound proxy, DNS, the User-Agent and port mapping | Yes |
@@ -94,6 +94,7 @@ These know nothing about any network. CI rejects a shared crate that reaches `ac
 | An outbound connection rule | `net` |
 | A route, setting or output format | `engine` |
 | A new network | Its own crate, plus a provider registered in `engine` |
+| A new place to search for streams | A `SearchSource`, registered in `engine` |
 
 ## Playing a live stream
 
@@ -232,3 +233,13 @@ These are easy to break by accident:
 4. Route all outbound connections through `net`, so the proxy and address rules apply.
 5. Register the provider in [runtime/providers.rs](../crates/engine/src/runtime/providers.rs) and wrap live sources in the startup buffer.
 6. Add the crate to `role()` in [check_dependencies.py](../tools/ci/check_dependencies.py).
+
+## Adding a search source
+
+A search source finds streams by name. It is separate from a network: one source may return streams of several networks, and each result carries its own `(network, id)` pair.
+
+1. Implement `SearchSource` from [stream-core](../crates/stream-core/src/search.rs). Keep the cache, rate limit and deadline inside the source, so that it cannot hold back the others.
+2. Add its off-by-default property, and its entry in `SETTINGS` in [search.rs](../crates/engine/src/search.rs), which also decides whether it may run in private peer mode.
+3. Register it in `Search::new` in [http/search.rs](../crates/engine/src/http/search.rs).
+
+`SearchSources` asks the selected sources together, checks what they return, and merges the pages. [acestream_search/source.rs](../crates/engine/src/acestream_search/source.rs) is the example to follow.

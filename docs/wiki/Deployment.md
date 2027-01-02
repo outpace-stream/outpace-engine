@@ -380,7 +380,12 @@ A proxy is the usual way to add TLS and authentication. Things to get right:
 - **The compatibility API** builds absolute `http://<Host>/...` URLs from the request's `Host`
   header. It ignores `X-Forwarded-Proto` and `X-Forwarded-Prefix`, and it never returns
   `https://`. Clients that follow returned URLs through a TLS-only proxy will fail unless the
-  proxy also serves plain HTTP on that host, or rewrites the response bodies.
+  proxy also serves plain HTTP on that host, or rewrites the response bodies. (from v1.9.0) A
+  client can instead add `base_url=https://tv.example.com` to `/ace/getstream`,
+  `/ace/manifest.m3u8` and the commands it sends to `command_url`, and the returned URLs start
+  with it. It may include the proxy's path prefix. An invalid value gets `400` with the error
+  `invalid_base_url`. Redirects ignore it and stay on `<Host>`. The
+  [M3U export](Channel-Lists#links-for-another-address) takes it too.
 
 An nginx example with basic authentication. It forwards `Host`, so run Outpace with
 `OUTPACE_ALLOWED_HOSTS=outpace.example.com`:

@@ -78,6 +78,12 @@ A minor release with one new setting, off by default, and smaller startup buffer
   has arrived (#949).
 - [Channel lists](Channel-Lists): import M3U, W3U, CSV or text lists, and serve them as one M3U
   playlist, with `OUTPACE_ENABLE_LISTS=1` (#925).
+- [`base_url`](Channel-Lists#links-for-another-address) chooses the address at the start of generated
+  playlist, compatibility and casting links, and `GET /engine` lists the addresses the API listens on
+  in `http_addresses` (#953).
+- [Search sources](Stream-Search#search-sources): `GET /search/streams` searches several sources at
+  once and `GET /search/sources` lists them. AceStream is the only one so far, and `GET /search` is
+  unchanged (#956).
 - When several peers that were just delivering drop together, Ace Stream playback
   [reconnects to them first](Troubleshooting) (#927).
 

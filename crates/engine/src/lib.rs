@@ -100,13 +100,14 @@ mod providers {
     pub mod provider;
     pub(crate) mod relay;
     pub(crate) mod resolvers;
+    pub(crate) mod search;
     pub mod testprovider;
     pub(crate) mod transport_url;
     pub(crate) mod tvbus_provider;
 }
 pub(crate) use providers::{
     acestream_search, descriptor_bundles, hex_id, key_names, local_descriptors, magnet, relay,
-    resolvers, transport_url, tvbus_provider,
+    resolvers, search, transport_url, tvbus_provider,
 };
 pub use providers::{provider, testprovider};
 

@@ -58,12 +58,55 @@ async fn reports_version_sessions_and_default_features() {
     assert_eq!(features["compat"], true);
     assert_eq!(features["hls_as_ts"], false);
     assert_eq!(features["search"], false);
+    assert_eq!(features["search_sources"], json!([]));
     assert_eq!(features["cast"], false);
     assert_eq!(features["managed_hls"], false);
     assert_eq!(features["srt"], false);
     assert_eq!(features["broadcasts"], true);
     assert_eq!(features["audio_normalization"]["enabled"], false);
     assert_eq!(body["config"]["peers"]["mode"], "public");
+}
+
+#[tokio::test]
+async fn http_addresses_are_listed_only_for_a_reachable_bind() {
+    let mut config = Config::default();
+    assert!(config.bind.ip().is_loopback());
+    let (_, _, body) = get_engine(&config).await;
+    assert_eq!(body["http_addresses"], json!([]));
+
+    config.bind = "0.0.0.0:7000".parse().unwrap();
+    let (_, _, body) = get_engine(&config).await;
+    for entry in body["http_addresses"].as_array().unwrap() {
+        assert_eq!(entry["port"], 7000);
+        assert!(entry["interface"].is_string() && entry["prefix_length"].is_u64());
+        let address: std::net::IpAddr = entry["address"].as_str().unwrap().parse().unwrap();
+        assert!(!address.is_loopback());
+    }
+}
+
+#[tokio::test]
+async fn http_addresses_follow_the_bound_listener() {
+    let config = Config::default();
+    let summary = EngineSummary::from_config(&config, vec!["ace".to_owned()]);
+    let network = summary.network();
+    let manager = StreamManager::new(ProviderRegistry::new());
+    let app = mount(Router::new(), summary, manager);
+    // Two listeners in a row, as after a reload that moved it: the cached list must follow.
+    for port in [7001, 7002] {
+        let bound = Bound {
+            address: SocketAddr::from(([0, 0, 0, 0], port)),
+            ipv6_only: false,
+        };
+        network.update(|network| network.set_http(bound));
+        let request = Request::get("/engine").body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let expected = http_addresses_json(bound);
+        assert_eq!(body["http_addresses"], expected);
+    }
 }
 
 #[tokio::test]
@@ -84,6 +127,7 @@ async fn features_follow_what_is_mounted() {
     assert_eq!(features["managed_hls"], true);
     assert_eq!(features["hls_as_ts"], true);
     assert_eq!(features["search"], true);
+    assert_eq!(features["search_sources"], json!(["acestream"]));
     assert_eq!(features["srt"], true);
     assert_eq!(features["audio_normalization"]["enabled"], true);
     assert_eq!(features["audio_normalization"]["live"], true);
@@ -99,6 +143,7 @@ async fn features_follow_what_is_mounted() {
     assert_eq!(body["features"]["compat"], false);
     assert_eq!(body["features"]["hls_as_ts"], false);
     assert_eq!(body["features"]["search"], false);
+    assert_eq!(body["features"]["search_sources"], json!([]));
     assert_eq!(body["features"]["inbound"], false);
     assert_eq!(body["config"]["peers"]["mode"], "private");
     assert_eq!(body["config"]["peers"]["allowed_peer_count"], 1);

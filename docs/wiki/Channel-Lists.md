@@ -24,7 +24,8 @@ curl "$base/playlist.m3u"
 Set the IPTV client's M3U source to `http://outpace:6878/playlist.m3u`, replacing
 `outpace:6878` with an address the client can reach. Outpace uses the request's Host
 and HTTP scheme for absolute MPEG-TS URLs. A TLS-only reverse proxy needs to rewrite those
-URLs. Preserve the client-facing Host. Each player fetches any listed logos independently.
+URLs, or the client can choose them with `base_url` (see
+[Links for another address](#links-for-another-address)). Preserve the client-facing Host. Each player fetches any listed logos independently.
 
 ## Formats
 
@@ -57,6 +58,28 @@ No arbitrary IPTV URL is proxied. Use only sources you trust.
 
 Both channel and playlist routes accept `?group=…` for exact group selection and
 `?q=…` for a case- and accent-insensitive name search. Filtering happens before deduplication.
+
+### Links for another address
+
+(from v1.9.0) Add `base_url` when the links must use a different address than the one you request the
+playlist from: for a player on another network (a VPN, Tailscale or a NAT address), behind
+HTTPS, or through a proxy with a path prefix.
+
+```bash
+curl "$base/playlist.m3u?base_url=http://192.168.100.25:6878"
+curl "$base/playlist.m3u?base_url=https://tv.example.com/outpace"
+```
+
+Every link then starts with that URL, for example
+`https://tv.example.com/outpace/streams/ace/0123456789abcdef0123456789abcdef01234567`.
+
+- It must be an `http` or `https` URL with a host, and may have a port and a path. Credentials,
+  a query and a fragment are refused with `422` and `invalid_base_url`. Percent-encode it if it
+  has special characters.
+- It only changes the links. Outpace never connects to it, and it doesn't make the address
+  reachable: that still depends on `OUTPACE_BIND` and your network.
+- The [compatibility API](Deployment#behind-a-reverse-proxy) and [casting](Casting) take
+  it too.
 
 ## Refresh and storage
 

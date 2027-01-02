@@ -153,7 +153,7 @@ network. It always answers `200`.
   "networks": ["ace"],
   "sessions": {"active_sessions": 1, "viewers": 2, "occupied_sessions": 1, "max_sessions": null},
   "features": {
-    "compat": true, "hls_as_ts": false, "search": false, "cast": false, "metrics": false,
+    "compat": true, "hls_as_ts": false, "search": false, "search_sources": [], "cast": false, "metrics": false,
     "managed_hls": false, "timeshift": false,
     "audio_normalization": {"enabled": false, "hls": false, "live": false},
     "broadcasts": true, "srt": false, "support_sources": false, "seeding": true, "inbound": true,
@@ -182,6 +182,9 @@ network. It always answers `200`.
     "broadcast_profile_count": 0,
     "private_descriptors_set": false
   },
+  "http_addresses": [
+    {"interface": "eth0", "address": "192.168.1.19", "prefix_length": 24, "port": 6878}
+  ],
   "network": {
     "mode": "public",
     "inbound": {"enabled": true, "bound": "0.0.0.0:8621", "accepting": true, "advertised": true,
@@ -204,7 +207,8 @@ network. It always answers `200`.
 }
 ```
 
-The counters above are examples; the config values are the defaults.
+The counters and addresses above are examples; the config values are the defaults. With the
+default loopback listener `http_addresses` is empty.
 
 | Field | Meaning |
 | --- | --- |
@@ -214,11 +218,12 @@ The counters above are examples; the config values are the defaults.
 | `memory` | Allocator counters in bytes, as in `/debug/memstats`: `allocated`, `active`, `resident`, `retained` and `mapped` on `jemalloc`; only `allocator` on `mimalloc` and `system`. A counter that could not be read is `null`. |
 | `networks` | Provider networks, as in `/networks`. |
 | `sessions` | `active_sessions` (running streams), `viewers` (their subscribers), `occupied_sessions` and `max_sessions` (`null` is unlimited), as in `/streams`. |
-| `features` | `true` when a feature is on and its routes or listeners are running. A dashboard can hide the section of any feature that is `false`. `hls_as_ts` needs compat on; `search`, `inbound`, `adopt_inbound`, `port_mapping` and `broadcast_catalog_register` are `false` in [private peer mode](Private-Peer-Mode). `port_mapping` is also `false` with the `none` backend. `broadcast_key_names` is `true` when key names are enabled globally or by any broadcast profile, and `false` in private peer mode. `timeshift` means HLS history is recorded; the compat timeshift routes additionally need compat on. |
+| `features` | `true` when a feature is on and its routes or listeners are running. A dashboard can hide the section of any feature that is `false`. `hls_as_ts` needs compat on; `search`, `inbound`, `adopt_inbound`, `port_mapping` and `broadcast_catalog_register` are `false` in [private peer mode](Private-Peer-Mode). `port_mapping` is also `false` with the `none` backend. `broadcast_key_names` is `true` when key names are enabled globally or by any broadcast profile, and `false` in private peer mode. `timeshift` means HLS history is recorded; the compat timeshift routes additionally need compat on. `search_sources` (from v1.9.0) lists the ids of the [search sources](Stream-Search#search-sources) that are on, while `search` is only about the AceStream one. |
 | `config.listen` | HTTP, RTMP, SRT, peer and resolver relay addresses. SRT and the resolver relay are `null` when not configured; `peer` is `null` when inbound serving is off (`OUTPACE_ENABLE_INBOUND=0` or private peer mode). |
 | `config.http`, `config.peers`, `config.cache`, `config.hls` | Host check, peer limits, port mapping, seed store and HLS limits. See [Configuration](Configuration) and [Environment Variables](Environment-Variables). |
 | `config.proxy`, `config.srt`, `config.resolvers` | The proxy mode, SRT limits and resolver counts. |
 | `*_set`, `*_count` | Whether a secret or a list is configured, never its contents. |
+| `http_addresses` | (from v1.9.0) Addresses of this machine's network adapters the HTTP API listens on, with the adapter name and prefix length, so a client can pick the one on its own network. Loopback and link-local addresses are left out, so it is empty for a loopback `OUTPACE_BIND`. In a container these are the container's addresses. At most 64, re-read every 10 seconds. |
 | `network.mode` | `public`, or `private` in [private peer mode](Private-Peer-Mode), where inbound serving, port mapping and the DHT all report disabled. |
 | `network.inbound` | `{"enabled": false}` when inbound serving is off. Otherwise the `bound` listener address, whether its accept loop is `accepting`, whether the port is `advertised` (`false` while an [outbound proxy](Outbound-Proxy) carries traffic), `accepted_total` inbound connections since startup, `reachable` (at least one peer has dialled in; a reload that moves the listener or turns inbound back on starts this over), the public IP peers report seeing us at (`observed_ip`) and `cross_check` against the mapped external IP: `match`, `mismatch` (likely double NAT or CGNAT) or `skipped`. |
 | `network.port_mapping` | `{"enabled": false, "state": "disabled"}` unless UPnP or NAT-PMP mapping runs. Otherwise the configured `backend`, the `state`, the `protocol` in use, `external_ip`, `external_port`, `lease_seconds`, `last_refresh_unix`, `expires_unix` and `last_error`. See [NAT and Port Mapping](NAT-and-Port-Mapping#checking-the-mapping-from-the-api). |

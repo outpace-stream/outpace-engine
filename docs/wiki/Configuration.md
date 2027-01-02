@@ -625,7 +625,7 @@ OUTPACE_CATALOG_HOSTS=catalog.example.net:80,192.0.2.10,[2001:db8::10]:8081
 
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
-| `OUTPACE_COMPAT_ACESTREAM_SERVICES`<br>`compat.search.enabled` | `false` | boolean | all | Enables `/search` and external index requests. Independent of `OUTPACE_ACE_COMPAT`; rejected in private peer mode. |
+| `OUTPACE_COMPAT_ACESTREAM_SERVICES`<br>`compat.search.enabled` | `false` | boolean | all | Enables `/search`, the AceStream [search source](Stream-Search#search-sources) and external index requests. Independent of `OUTPACE_ACE_COMPAT`; rejected in private peer mode. |
 
 No operator API key is required. Search uses external plain HTTP services, exposing queries
 and the server IP to the service and network observers. See [Stream Search](Stream-Search)

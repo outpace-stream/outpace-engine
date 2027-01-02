@@ -33,7 +33,38 @@ quotas remain controlled by the provider. Outpace does not log queries, result b
 upstream diagnostics. Existing signed-catalog content-ID resolution and defaults remain
 unchanged, and known-input playback does not depend on search availability.
 
-## Request and response
+## Search sources
+
+From v1.9.0, Outpace can search more than one place at once and tells you where each result came
+from. Each place is a **source**. AceStream is the only source so far, and the setting above turns
+it on. Choosing sources in the [dashboard](Dashboard) and the [Android app](Android-App) is planned
+and not released yet; until then, use the API below.
+
+```bash
+# What can be searched here
+curl http://127.0.0.1:6878/search/sources
+
+# Search the sources that are on, or name some with sources=acestream
+curl --get --data-urlencode 'query=synthetic-demo' http://127.0.0.1:6878/search/streams
+```
+
+Every result has its `source`, and a `network` and `id` to play at `/streams/<network>/<id>`. The
+`sources` list in the answer says which sources were asked and whether one failed; the results of
+the others are still there. For more results, send the same `query` and `sources` again with `next`
+as `cursor`.
+
+With no source on, `/search/streams` returns `404` unless you name one in `sources`. A named source
+that is off is listed with the error `search_source_disabled`, and `/search/sources` shows which
+setting turns it on. In [private peer mode](Private-Peer-Mode) the AceStream source is not
+available: `/search/sources` does not list it.
+
+The [native API reference](https://github.com/outpace-stream/outpace-engine/blob/main/docs/native-api.md#search-sources)
+lists every parameter, field and error code.
+
+## The AceStream-only route
+
+`GET /search` came first and has its own format. It keeps working and shares its cache and limits
+with the AceStream source.
 
 `GET /search` requires only the services setting, not `OUTPACE_ACE_COMPAT`. With services off,
 the route returns `404`. Parameters are decoded as form fields:
@@ -63,6 +94,9 @@ fields are stripped.
 Metadata is discovery data, not proof of a public, verified or playable descriptor.
 
 ## Bounds and failures
+
+These limits belong to the AceStream source, whichever route asks it. The status codes below are
+those of `GET /search`.
 
 - Each search has a ten-second total deadline, with up to three fixed-host attempts and
   a three-second budget per host. Wire bytes across all attempts share a 1 MiB limit;

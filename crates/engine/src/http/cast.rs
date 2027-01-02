@@ -137,7 +137,8 @@ async fn list_targets(cast: &CastService, query: Option<&str>) -> Response {
     }
 }
 
-/// `POST /cast/targets/{target}/play` with `{"network":"ace","id":"..."}`.
+/// `POST /cast/targets/{target}/play` with `{"network":"ace","id":"..."}` and optionally
+/// `base_url`, where the renderer fetches the stream from.
 /// `body` is `None` unless the request is `application/json`: requiring it makes a browser
 /// preflight any cross-origin attempt.
 async fn play(
@@ -182,6 +183,19 @@ async fn play(
         Ok(id) => id.into_owned(),
         Err(reason) => return bad_request("invalid_id", reason),
     };
+    // Absent or null keeps the automatic address, which routes to the renderer.
+    let base_url = match &request["base_url"] {
+        serde_json::Value::Null => None,
+        value => match value.as_str().map(base_url::parse) {
+            Some(Ok(base)) => Some(base),
+            _ => {
+                return bad_request(
+                    base_url::INVALID_BASE_URL,
+                    "base_url must be an http or https URL with a host and no credentials, query or fragment",
+                )
+            }
+        },
+    };
     if let Err(error) = cast.check_target(target) {
         return error_response(&error);
     }
@@ -199,7 +213,7 @@ async fn play(
     // up mid-sequence can't leave a registered cast that nothing plays. The warm viewer is
     // released when the sequence ends.
     let result = cast
-        .play_detached(target, network, &id, "Outpace live stream", warm)
+        .play_detached(target, network, &id, "Outpace live stream", warm, base_url)
         .await;
     match result {
         Ok(started) => Json(json!({
