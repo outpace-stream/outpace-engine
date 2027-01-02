@@ -9,8 +9,8 @@ The explicit profiles preserve the existing wire differences:
 
 | Profile | Requests | Reply stream | Zero stored piece header |
 | --- | --- | --- | --- |
-| Inbound | Live id=6 and standard BT Request | Echo live request stream | Use session fallback header |
-| Reciprocal | Live id=6 only | Zero | Preserve zero |
+| Inbound | Live id=6 and id=14, and standard BT Request | Echo live request stream | Use session fallback header |
+| Reciprocal | Live id=6 and id=14 | Zero | Preserve zero |
 
 Live requests accept at least ten payload bytes, including trailing bytes.
 A live request for a piece that the store has evicted, or that is older than one it evicted, is

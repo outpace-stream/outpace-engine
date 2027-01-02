@@ -464,9 +464,12 @@ async fn a_coordinator_closed_while_a_reply_is_prepared_sends_no_reply() {
 #[tokio::test]
 async fn a_high_priority_request_is_served_and_choked_like_a_request() {
     for slots in [0, 4] {
-        let store = Arc::new(Mutex::new(PieceStore::new(8, 4, 1024)));
-        store.lock().await.put_chunk(7, 0, b"data");
-        store.lock().await.put_chunk(7, 1, b"more");
+        // Room for two pieces, so 5 is evicted.
+        let store = Arc::new(Mutex::new(PieceStore::new(8, 4, 16)));
+        for piece in [5, 6, 7] {
+            store.lock().await.put_chunk(piece, 0, b"data");
+            store.lock().await.put_chunk(piece, 1, b"more");
+        }
         let coordinator = ServeCoordinator::new(slots);
         let (client, serve) = ServeDuplex {
             coordinator: Some(coordinator.clone()),
@@ -495,8 +498,15 @@ async fn a_high_priority_request_is_served_and_choked_like_a_request() {
             id: live_id::HP_REQUEST,
             payload: vec![0; 9],
         };
-        // Too short, a chunk the piece does not have, a piece we lack, and one we hold.
-        for message in [short, request(7, 9), request(8, 0), request(7, 1)] {
+        // Too short, a chunk the piece does not have, a piece still to come, an evicted one,
+        // and one we hold.
+        for message in [
+            short,
+            request(7, 9),
+            request(8, 0),
+            request(5, 0),
+            request(7, 1),
+        ] {
             peer.send(&message).await.unwrap();
         }
         let wait = std::time::Duration::from_millis(if slots == 0 { 80 } else { 2000 });
@@ -506,7 +516,7 @@ async fn a_high_priority_request_is_served_and_choked_like_a_request() {
         } else {
             assert_eq!(
                 first.unwrap().unwrap(),
-                acestream_wire::live_codec::live_lost(8)
+                acestream_wire::live_codec::live_lost(5)
             );
             let PeerMessage::Piece { begin, block, .. } = peer.read_message().await.unwrap() else {
                 panic!("the held chunk is served");

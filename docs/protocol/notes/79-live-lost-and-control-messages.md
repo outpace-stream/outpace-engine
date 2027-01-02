@@ -162,8 +162,9 @@ Same payload as a request (id 6).
 **Measured.** The engine answers it the same way: PIECE for a piece it holds, `LOST` for one it lacks,
 nothing while the peer is choked.
 
-**What Outpace does.** Serves it exactly like a request, under the same choke, size and limit checks. It
-gets no priority, and Outpace never sends it.
+**What Outpace does.** Serves it exactly like a request, under the same choke, size and limit checks. So
+`LOST` is sent only for an evicted piece or an older one, and a piece that may still arrive gets no
+answer. It gets no priority, and Outpace never sends it.
 
 **Not observed.** The engine sending it. aceclient says it does when another source is over 5 s late.
 Two peers that stayed silent for 25 s after being asked for pieces saw none.
