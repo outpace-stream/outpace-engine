@@ -2013,13 +2013,16 @@ async fn a_cursor_that_nobody_offers_stalls_the_pool() {
 
 /// A lone seeder keeps 15 pieces and the viewer's cursor was just evicted. One piece per
 /// 500 ms. The viewer must find the window again and stay in it, whether the seeder names
-/// the evicted piece (`LOST`) or its new first piece, as Outpace did up to 1.9.0.
+/// the evicted piece (`LOST`) or its new first piece, as Outpace did up to 1.9.0. Returns how
+/// many pieces the viewer asked for, received and played.
 async fn follow_a_short_window(old_seeder: bool, prefetch: Option<u64>) -> u32 {
     let mut f = Fixture::new(115, 100, &[(100, 115)]);
     if let Some(prefetch) = prefetch {
         f.continuity.prefetch = prefetch;
     }
     let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    let (commands, mut requests) = mpsc::channel(64);
+    actor.peers.get_mut(&1).unwrap().commands = commands;
     advance_pool_requests(&mut actor.peers, actor.continuity, 2).await;
     let base = actor.continuity.next_needed_since.0;
     let (mut first, mut head, mut served) = (100, 115, 0);
@@ -2036,15 +2039,39 @@ async fn follow_a_short_window(old_seeder: bool, prefetch: Option<u64>) -> u32 {
             .on_message(1, addr(1), about(live_id::LOST, named))
             .await;
         retransmit_stalled_requests(&mut actor.peers, actor.continuity, 2, now).await;
+        while let Ok(command) = requests.try_recv() {
+            let (piece, chunks) = match command {
+                PeerCommand::RequestPiece { piece, .. } => (piece, vec![0, 1]),
+                PeerCommand::RequestChunks { piece, chunks } => (piece, chunks),
+                _ => continue,
+            };
+            if (first..=head).contains(&piece) {
+                for chunk in chunks {
+                    let data = b"ab";
+                    let message = acestream_wire::live_codec::build_piece(
+                        0,
+                        piece as u32,
+                        chunk,
+                        [0; 8],
+                        data,
+                    );
+                    actor.on_message(1, addr(1), message).await;
+                }
+                // Stored at once. Until then it would hold playback and new requests.
+                actor.continuity.publication.clear();
+            } else if !old_seeder {
+                // The fixed seeder answers a request for an evicted piece.
+                actor
+                    .on_message(1, addr(1), about(live_id::LOST, piece))
+                    .await;
+            }
+        }
+        // Playback takes one whole piece per tick.
         let next = actor.continuity.reasm.next_needed();
-        if (first..=head).contains(&next) {
+        if actor.continuity.reasm.ready_piece(next).is_some() {
             served += 1;
             actor.continuity.reasm.skip_to(next + 1);
             actor.continuity.next_needed_since = EffectiveInstant(now);
-        } else if !old_seeder && actor.continuity.active_peers.has_in_flight(1, next) {
-            actor
-                .on_message(1, addr(1), about(live_id::LOST, next))
-                .await;
         }
     }
     shutdown_peer_runtimes(&mut actor.peers).await;
@@ -2054,7 +2081,7 @@ async fn follow_a_short_window(old_seeder: bool, prefetch: Option<u64>) -> u32 {
 #[tokio::test]
 async fn a_short_seeder_window_is_followed_through_its_evictions() {
     for prefetch in [None, Some(200)] {
-        for old_seeder in [true, false] {
+        for old_seeder in [false, true] {
             let served = follow_a_short_window(old_seeder, prefetch).await;
             // An old seeder never says that it lacks the cursor, so a viewer with a longer
             // prefetch than that seeder's window waits for the stale timeout each time.
