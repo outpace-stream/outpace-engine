@@ -129,7 +129,7 @@ struct ActivePeer {
     sample: Option<(Instant, u32)>,
     /// Chunks asked of this peer, and how many of them it is done with. It serves its requests
     /// in order, so the difference is what it still has to send. That includes pieces another
-    /// peer completed first: a `Cancel` for one would take it off again.
+    /// peer completed first, which a `Cancel` may not stop.
     asked: u32,
     settled: u32,
     /// The limit on chunks outstanding at this peer, once its speed is known, and the same in
