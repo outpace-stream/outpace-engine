@@ -201,7 +201,9 @@ pub(crate) mod inbound;
 
 mod reconnect;
 mod solo;
+mod start_position;
 use reconnect::{referral_allowed, CandidateKind, SessionCandidates};
+pub use start_position::StartTarget;
 pub(crate) mod warm_peers;
 pub use warm_peers::WarmPeerCache;
 pub(super) struct ConnectedUpstream {
@@ -388,6 +390,8 @@ pub struct LiveSessionInputs {
     pub output: mpsc::Sender<LiveOutput>,
     pub counters: LiveCounters,
     pub seed: LiveSeedOptions,
+    /// Lets a cold start correct `prefetch_pieces` from the media; `None` keeps it exact.
+    pub start_target: Option<StartTarget>,
     pub discovery: PeerDiscovery,
     pub reachability: Option<MonitorReceiver>,
     pub initial_run: Option<DiscoveryRun>,
@@ -425,6 +429,7 @@ pub(super) async fn follow_live_session(
             peers_served,
         },
         seed,
+        start_target: None,
         discovery,
         reachability,
         initial_run: None,
@@ -470,6 +475,7 @@ async fn follow_live_session_inner(
         output: tx,
         counters,
         seed,
+        start_target,
         discovery,
         reachability,
         initial_run: _,
@@ -666,6 +672,7 @@ async fn follow_live_session_inner(
                 uploaded: &uploaded,
                 peers_served: &peers_served,
                 seed: &seed,
+                start_target,
                 store: &store,
                 continuity: &mut continuity,
                 initial_connects,
@@ -861,6 +868,8 @@ pub(super) struct Continuity {
     /// first byte is published, re-apply the live floor even to pieces whose cache
     /// publication was pending, so an uncorroborated stale window never plays (#170).
     startup_prefetch: bool,
+    /// Measures where playback should start; output waits while it is set (#959).
+    start_position: Option<Box<start_position::StartPlacement>>,
     /// Workers discard queued stale chunk writes after new live-head evidence.
     pub(super) request_floor: Arc<AtomicU64>,
     /// Pieces behind the live edge to leave as a cushion when re-syncing forward to live.

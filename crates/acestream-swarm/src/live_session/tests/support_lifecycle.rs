@@ -142,6 +142,7 @@ async fn signed_support_lifecycle(private: bool) {
             peers_served: Arc::new(AtomicU32::new(0)),
         },
         seed,
+        start_target: None,
         discovery: completed_discovery(move |_| {
             calls.fetch_add(1, Ordering::Relaxed);
             async move { vec![source_addr] }

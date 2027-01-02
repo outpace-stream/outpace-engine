@@ -251,9 +251,27 @@ peers stall. The defaults favour smooth playback over a fast start.
 | `OUTPACE_PREBUFFER_MS`<br>`stream.prebuffer.duration_ms` | `20000` (v1.8.0 and earlier: `30000`) | ms, `0` disables | all | Target amount of media to queue on the server before a live stream is released to viewers (direct TS and HLS alike). Measured on the media clock when possible, otherwise from the advertised bitrate. Lower it (for example `10000`) to play closer to live, or raise it to ride out longer gaps; `0` sends media immediately. Keep it above `OUTPACE_HLS_STARTUP_SEGMENTS` × `OUTPACE_HLS_SEGMENT_DURATION_MS`, or HLS starts more slowly: it collects the missing segments in real time. That can still happen with a large enough target, because `OUTPACE_PREBUFFER_TIMEOUT_MS` or `OUTPACE_PREBUFFER_BYTES` may release the queue before the target is reached. If slow peers cause it, raise the timeout too. When the peers hold less live history than the target, playback starts as soon as everything up to the live edge has arrived, with that shorter lead. |
 | `OUTPACE_PREBUFFER_BYTES`<br>`stream.prebuffer.max_bytes` | `134217728` (128 MiB) | bytes, at least `188` | all | Hard cap on the startup queue. Reaching it releases playback early. |
 | `OUTPACE_PREBUFFER_TIMEOUT_MS`<br>`stream.prebuffer.timeout_ms` | `5000` (v1.8.0 and earlier: `15000`) | ms, at least `1` when prebuffering is on | all | Longest wait, counted from the **first media byte**, before releasing whatever is queued. A short live window degrades to a shorter buffer, not a failure. It is absolute: source gaps don't restart it. |
-| `OUTPACE_PREFETCH_PIECES`<br>`stream.prefetch_pieces` | unset (automatic) | pieces | all | How far behind the live edge to start. When unset it is derived from the prebuffer target and the advertised bitrate, or 32 pieces if the bitrate is unknown. Leave unset unless you are debugging. |
+| `OUTPACE_PREFETCH_PIECES`<br>`stream.prefetch_pieces` | unset (automatic) | pieces | all | How far behind the live edge to start. When unset it is derived from the prebuffer target and the advertised bitrate, or 32 pieces if the bitrate is unknown. From v1.10.0 Outpace then [checks that bitrate against the first media](#when-the-advertised-bitrate-is-wrong) and moves the start if it was wrong. Setting a number turns that check off. Leave unset unless you are debugging. |
 | `OUTPACE_SKIP_REPEATS`<br>`stream.skip_repeats` | `true` | boolean | 1.6.0 | Leave out live video that the broadcaster sends a second time, which some do after their own source stalls. Only exact copies of video from the last 60 seconds are left out, also when they come with new timestamps. The copy no longer refills the player's buffer, so if the new video is late, the player pauses instead of showing the same scene again. `0` passes repeats on. See [The same scene plays twice](Troubleshooting#the-same-scene-plays-twice). |
 | `OUTPACE_SESSION_BUFFER`<br>`stream.session_buffer` | `256` | messages, at least `1` and (from v1.6.0) at most `1048576` | all | Per-viewer fan-out queue depth. Lower it (for example `64`) on small devices. A viewer that falls this far behind skips ahead and sees a discontinuity. |
+
+### When the advertised bitrate is wrong
+
+Some broadcasters advertise a bitrate that is far from the real one. A start based on it holds too
+little media, or plays much further behind live than it needs to. From v1.10.0, Outpace measures the
+media clock of the first pieces of an AceStream live stream and corrects the start before it sends
+any media:
+
+- Too little media: the start moves back until `OUTPACE_PREBUFFER_MS` of media is ahead of it, as far
+  as the peers still hold it. Playback then begins a little later, because more has to arrive.
+- Too much media: the start moves closer to live.
+
+Only pieces with a valid signature from the broadcaster count. Output waits at most 0.5 seconds for
+the measurement, and 2 more seconds for earlier pieces after the start moves back. The start stays
+where the advertised bitrate put it when the stream has no usable clock, when too little arrives in
+that time, which is likely on a connection hardly faster than the stream, when
+`OUTPACE_PREFETCH_PIECES` is set, or when `OUTPACE_PREBUFFER_MS` is `0`. Once playback has started,
+Outpace does not move it again for this reason.
 
 ### Live recovery (advanced)
 

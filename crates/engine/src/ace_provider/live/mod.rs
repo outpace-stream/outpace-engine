@@ -41,6 +41,7 @@ impl AceProvider {
             store_factory: self.store_factory(&info),
             enable_seeding: self.enable_seeding,
             prefetch_pieces: super::prefetch_policy_for(&policy, &info),
+            start_target: super::start_target_for(&policy, &info),
             skip_repeats: policy.skip_repeats,
             live_recovery: policy.live_recovery.into(),
         }

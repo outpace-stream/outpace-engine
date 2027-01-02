@@ -202,6 +202,7 @@ pub(super) struct FollowPoolFixture<'a> {
     chunks_per_piece: u16,
     tx: &'a mpsc::Sender<LiveOutput>,
     seed: &'a SeedConfig,
+    start_target: Option<StartTarget>,
     store: &'a Arc<tokio::sync::Mutex<PieceStore>>,
     identity: Option<&'a Identity>,
     downloaded: Option<&'a Arc<AtomicU64>>,
@@ -231,6 +232,7 @@ impl<'a> FollowPoolFixture<'a> {
             chunks_per_piece,
             tx,
             seed,
+            start_target: None,
             store,
             identity: None,
             downloaded: None,
@@ -245,6 +247,11 @@ impl<'a> FollowPoolFixture<'a> {
             reachability: None,
             underfilled_discovery_output: None,
         }
+    }
+
+    pub(super) fn start_target(mut self, target: StartTarget) -> Self {
+        self.start_target = Some(target);
+        self
     }
 
     pub(super) fn identity(mut self, identity: &'a Identity) -> Self {
@@ -328,6 +335,7 @@ impl<'a> FollowPoolFixture<'a> {
                 uploaded: self.uploaded.unwrap_or(&uploaded),
                 peers_served: self.peers_served.unwrap_or(&peers_served),
                 seed: self.seed,
+                start_target: self.start_target,
                 store: self.store,
                 continuity: self.continuity.unwrap_or(&mut continuity),
                 initial_connects: None,
@@ -357,6 +365,7 @@ pub(super) struct PoolContext<'a> {
     pub(super) uploaded: &'a Arc<AtomicU64>,
     pub(super) peers_served: &'a Arc<AtomicU32>,
     pub(super) seed: &'a SeedConfig,
+    pub(super) start_target: Option<StartTarget>,
     pub(super) store: &'a Arc<tokio::sync::Mutex<PieceStore>>,
     pub(super) continuity: &'a mut Option<Continuity>,
     pub(super) initial_connects: Option<InitialConnects>,
@@ -404,6 +413,7 @@ pub(super) async fn follow_peer_pool_with_discovery(
         uploaded,
         peers_served,
         seed,
+        start_target,
         store,
         continuity,
         mut initial_connects,
@@ -449,6 +459,9 @@ pub(super) async fn follow_peer_pool_with_discovery(
                 seed.live_recovery,
             );
             let mut c = c;
+            if let Some(target) = start_target {
+                c.measure_start_position(target, info);
+            }
             if seed.skip_repeats {
                 c.skip_repeats();
             }
