@@ -206,11 +206,11 @@ fn every_scenario_plays() {
     }
 }
 
-/// `SIM_SEEDS` (10) runs of every scenario, as a table: mean, and the range in brackets.
+/// `SIM_SEEDS` (20) runs of every scenario, as a table: mean, and the range in brackets.
 #[test]
 #[ignore = "scheduler baseline sweep; run explicitly in release mode"]
 fn simulated_scheduler_baseline() {
-    let seeds: u64 = std::env::var("SIM_SEEDS").map_or(10, |seeds| seeds.parse().unwrap());
+    let seeds: u64 = std::env::var("SIM_SEEDS").map_or(20, |seeds| seeds.parse().unwrap());
     let started = std::time::Instant::now();
     let runs: Vec<(u64, usize)> = (1..=seeds)
         .flat_map(|seed| (0..scenarios(seed).len()).map(move |index| (seed, index)))

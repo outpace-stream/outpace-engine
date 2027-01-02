@@ -341,8 +341,6 @@ async fn read_asks(
     while let Ok(message) = session.read_message().await {
         let (id, payload) = match message {
             PeerMessage::Unknown { id, payload } => (id, payload),
-            // BitTorrent's Cancel, for the day the live path sends one (#824): the same
-            // stream, piece and chunk fields as a live request.
             _ => continue,
         };
         let Ok(fields) = <[u8; 10]>::try_from(payload.as_slice()) else {
@@ -352,6 +350,7 @@ async fn read_asks(
         let chunk = u16::from_be_bytes(fields[8..].try_into().expect("two"));
         let ask = match id {
             6 => Ask::Request { piece, chunk },
+            // The live path sends no Cancel yet (#824). Assumed to carry a request's fields.
             8 => Ask::Cancel { piece, chunk },
             _ => continue,
         };
