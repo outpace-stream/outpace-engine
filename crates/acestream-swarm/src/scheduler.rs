@@ -11,7 +11,8 @@ use acestream_wire::extended::LivePosition;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 const NEAR_CURSOR_PIECES: u64 = 3;
 const UNKNOWN_DELIVERY_MS: u16 = 400;

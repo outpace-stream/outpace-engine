@@ -456,9 +456,8 @@ async fn departing_former_owner_leaves_the_solo_piece_with_its_new_owner() {
 }
 
 /// One slow owner, and a second peer that can answer the cursor. The pool's own
-/// half-timeout wake issues the backup. Deadlines use `std::time::Instant`, so this
-/// runs on the wall clock: a paused Tokio timer would fire while that instant still
-/// showed the request as younger than 750 ms.
+/// half-timeout wake issues the backup. The peers are real sockets, which a paused clock
+/// would run ahead of, so this runs on the wall clock.
 #[tokio::test]
 #[ignore = "wall-clock pool measurement of the cursor hedge; run explicitly in release mode"]
 async fn live_cursor_hedge_measurement() {

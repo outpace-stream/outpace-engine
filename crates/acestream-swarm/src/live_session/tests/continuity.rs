@@ -168,7 +168,7 @@ fn a_live_stream_asks_an_unmeasured_peer_for_its_first_allowance() {
 
 #[test]
 fn stale_upstream_budget_expires_after_no_forward_progress() {
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     let timeout = default_live_recovery().stale_upstream_timeout();
     assert_eq!(
         stale_upstream_budget(now, now + Duration::from_secs(3), timeout),

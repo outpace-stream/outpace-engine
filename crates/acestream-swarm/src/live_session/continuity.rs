@@ -665,7 +665,7 @@ impl Continuity {
         let timeout = self.live_recovery.request_timeout();
         let chunk_at = &self.chunk_at;
         self.active_peers
-            .note_timeout(due, now.0, timeout, |peer_id| {
+            .note_timeout(due, now.0.into_std(), timeout, |peer_id| {
                 chunk_at
                     .iter()
                     .any(|&(_, id, at)| id == peer_id && now.duration_since(at) < timeout)
@@ -1015,7 +1015,7 @@ impl Continuity {
             None => (report.bytes, report.boundaries, spans),
             Some(repeats) => {
                 self.repeat_credit.add_spans(report.bytes.len(), spans);
-                let output = repeats.push(report, Instant::now());
+                let output = repeats.push(report, Instant::now().into_std());
                 for repeat in &output.skipped {
                     if let Some(suppressed) = self.repeat_log.admit(Instant::now()) {
                         crate::alog!(
