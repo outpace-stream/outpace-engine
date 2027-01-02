@@ -6,6 +6,8 @@ mod admission;
 #[cfg(test)]
 mod choke_tests;
 #[cfg(test)]
+mod close_tests;
+#[cfg(test)]
 mod delivery_tests;
 #[cfg(test)]
 mod drain_tests;

@@ -10,6 +10,9 @@ pub(in crate::live_session) struct Prepared {
     pub permit: WorkerPermit,
     /// Reciprocal/discovery messages and any proof piece to apply on admission.
     pub deferred: Vec<PeerMessage>,
+    /// The peer said CLOSE during a probe (#963). It is never admitted; `deferred` has its
+    /// list of other peers.
+    pub turned_away: bool,
 }
 pub(super) struct Start {
     pub cursor: u64,
@@ -40,13 +43,21 @@ pub(super) fn await_probe(
         let Ok(result) = tokio::time::timeout_at(deadline.into(), async {
             let mut prepared = write.as_mut().await?;
             let mut control_remaining = PROBE_CONTROL_BYTES;
-            drain_probe_control(&mut prepared, true, &mut control_remaining).await?;
-            if let Some(delivery) = delivery {
-                delivery
-                    .receive(&mut prepared, &mut control_remaining)
-                    .await?;
-                drain_probe_control(&mut prepared, false, &mut control_remaining).await?;
+            let observed = async {
+                drain_probe_control(&mut prepared, true, &mut control_remaining).await?;
+                if let Some(delivery) = delivery {
+                    delivery
+                        .receive(&mut prepared, &mut control_remaining)
+                        .await?;
+                    drain_probe_control(&mut prepared, false, &mut control_remaining).await?;
+                }
+                Ok(())
             }
+            .await;
+            if prepared.turned_away {
+                return Ok(prepared);
+            }
+            observed?;
             if !prepared.upstream.unchoked || Instant::now() >= deadline {
                 return Err(prepared.upstream.addr);
             }
@@ -117,6 +128,12 @@ fn apply_probe_control(
             ..
         }) => {
             prepared.deferred.push(message);
+        }
+        PeerMessage::Unknown {
+            id: live_id::CLOSE, ..
+        } => {
+            prepared.turned_away = true;
+            return Err(upstream.addr);
         }
         PeerMessage::Extended { payload, .. } | PeerMessage::Unknown { payload, .. }
             if !update_probe_window(&mut upstream.window, &payload) =>
@@ -352,6 +369,7 @@ pub(super) fn prepare_with_policy(
             upstream,
             permit,
             deferred: Vec::new(),
+            turned_away: false,
         })
     })
 }
@@ -549,6 +567,7 @@ mod probe_interest_tests {
             },
             permit,
             deferred: Vec::new(),
+            turned_away: false,
         };
         for frame in frames.iter().chain([&PeerMessage::Unchoke]) {
             server.send(frame).await.unwrap();

@@ -353,6 +353,10 @@ pub(super) fn stale_gossip_job_with_policy(
                             }
                         }
                     }
+                    // Full: its list came first, and nothing follows but the hang-up (#963).
+                    Ok(PeerMessage::Unknown {
+                        id: live_id::CLOSE, ..
+                    }) => return,
                     Ok(_) => {}
                     Err(_) => return,
                 }
@@ -918,7 +922,12 @@ pub(super) async fn handle_pool_peer_loss_with(
                 candidates.cool_down_choked(lost, now + reconnect::CHOKED_DROP_COOLDOWN);
             }
         }
-        record_pool_losses(candidates, loss_count, [lost]);
+        if reason == PeerLossReason::TurnedAway {
+            candidates.turned_away(lost, Instant::now());
+            *loss_count = loss_count.saturating_add(1);
+        } else {
+            record_pool_losses(candidates, loss_count, [lost]);
+        }
         let newly_lost = advance_pool_requests(peers, continuity, chunks_per_piece).await;
         record_pool_losses(candidates, loss_count, newly_lost);
         peer_count.store(peers.len() as u32, Ordering::Relaxed);

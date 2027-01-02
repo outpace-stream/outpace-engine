@@ -11,6 +11,11 @@ const MAX_SOURCES: usize = 8;
 /// How long an admitted upstream that dropped without ever unchoking us or
 /// producing output stays behind other candidates before retry.
 pub(super) const CHOKED_DROP_COOLDOWN: Duration = Duration::from_secs(45);
+/// First wait after a peer said CLOSE (#963). It doubles with each failure in a row, up to
+/// [`MAX_CLOSE_BACKOFF`], for an announced source too: dialling a full one often is no use.
+/// Without a pool [`POOLLESS_BACKOFF`] is the limit, as for other failures.
+const CLOSE_BACKOFF: Duration = Duration::from_secs(4);
+const MAX_CLOSE_BACKOFF: Duration = Duration::from_secs(120);
 /// How long a peer proven to send bytes failing the source signature (#561) stays out
 /// of reconnect and refill selection.
 pub(super) const REJECTED_PEER_COOLDOWN: Duration = Duration::from_secs(120);
@@ -62,6 +67,9 @@ struct Candidate {
     /// End of the ordinary failure backoff set by [`SessionCandidates::failed`], kept apart
     /// from the holds so releasing a choked hold cannot cut it short.
     backoff_until: Option<Instant>,
+    /// End of the wait set by [`SessionCandidates::turned_away`]. Kept apart from
+    /// `backoff_until`, which output delivered after the peer left still resets.
+    closed_until: Option<Instant>,
     /// How the address was first learned. Reported only (#700): later upgrades of `kind`
     /// and the source-announce limit never change it, and it never ranks the peer.
     origin: super::PeerSource,
@@ -111,6 +119,7 @@ impl Candidate {
 
     fn retry_after(&mut self, at: Instant) {
         let at = self.rejected_until.map_or(at, |until| at.max(until));
+        let at = self.closed_until.map_or(at, |until| at.max(until));
         self.retry_at = self.held_until.map_or(at, |until| at.max(until));
     }
 
@@ -234,6 +243,7 @@ impl SessionCandidates {
             choked_hold: false,
             edge_until: None,
             backoff_until: None,
+            closed_until: None,
             origin,
             pex_window,
             produced_at: None,
@@ -419,8 +429,14 @@ impl SessionCandidates {
     pub(super) fn shorten_backoffs(&mut self, now: Instant) {
         let latest = now + POOLLESS_BACKOFF;
         for c in &mut self.entries {
-            if c.backoff_until.is_some_and(|until| until > latest) {
-                c.backoff_until = Some(latest);
+            let mut shortened = false;
+            for until in [&mut c.backoff_until, &mut c.closed_until] {
+                if until.is_some_and(|until| until > latest) {
+                    *until = Some(latest);
+                    shortened = true;
+                }
+            }
+            if shortened {
                 c.retry_after(latest);
             }
         }
@@ -527,6 +543,28 @@ impl SessionCandidates {
                 now + Duration::from_secs((1u64 << c.failures.saturating_sub(1).min(6)).min(cap));
             c.backoff_until = Some(until);
             c.retry_after(until);
+        }
+    }
+
+    /// The peer said CLOSE (#963): it has no slot for us now. Counts as a failure, with a
+    /// longer wait, and is no departure that could earn a preferred redial.
+    pub(super) fn turned_away(&mut self, addr: SocketAddrV4, now: Instant) {
+        if let Some(c) = self.get_mut(addr) {
+            c.failures = c.failures.saturating_add(1);
+            let wait = CLOSE_BACKOFF
+                .saturating_mul(1 << c.failures.saturating_sub(1).min(5))
+                .min(MAX_CLOSE_BACKOFF);
+            c.closed_until = Some(now + wait);
+            c.redial = Redial::None;
+            c.retry_after(now);
+        }
+    }
+
+    /// A dial under [`Self::attempting`] was dropped before it ended, which says nothing
+    /// about the peer: give up the reservation.
+    pub(super) fn release_attempt(&mut self, addr: SocketAddrV4, now: Instant) {
+        if let Some(c) = self.get_mut(addr) {
+            c.retry_after(c.backoff_until.map_or(now, |until| until.max(now)));
         }
     }
 
@@ -1071,6 +1109,53 @@ mod tests {
             assert!(referral_allowed(sender, "10.0.0.9:8621".parse().unwrap()));
             assert!(referral_allowed(sender, "8.8.8.8:8621".parse().unwrap()));
         }
+    }
+
+    #[test]
+    fn a_full_peer_waits_longer_each_time_and_less_without_a_pool() {
+        let mut candidates = SessionCandidates::default();
+        // An announced source gets no shorter wait for this: it said it is full.
+        candidates.learn(addr(1), CandidateKind::Source);
+        let mut now = Instant::now() + Duration::from_secs(1);
+        for wait in [4, 8, 16, 32, 64, 120, 120] {
+            candidates.turned_away(addr(1), now);
+            // Neither output delivered late nor gossip brings it back sooner.
+            candidates.learn(addr(1), CandidateKind::Source);
+            candidates.refresh_stale_transport(addr(1), now);
+            assert_eq!(candidates.retry_delay(now), Duration::from_secs(wait));
+            now += Duration::from_secs(wait);
+            assert_eq!(candidates.eligible(now), [addr(1)]);
+        }
+        candidates.turned_away(addr(1), now);
+        candidates.shorten_backoffs(now);
+        assert_eq!(candidates.retry_delay(now), POOLLESS_BACKOFF);
+
+        candidates.productive(addr(1));
+        assert!(
+            candidates.eligible(now).is_empty(),
+            "the wait outlives the reset"
+        );
+        now += POOLLESS_BACKOFF;
+        candidates.turned_away(addr(1), now);
+        assert_eq!(candidates.retry_delay(now), CLOSE_BACKOFF);
+    }
+
+    #[test]
+    fn releasing_a_dropped_dial_keeps_every_other_wait() {
+        let now = Instant::now() + Duration::from_secs(1);
+        let dropped = now + Duration::from_secs(3);
+        let mut candidates = SessionCandidates::default();
+        for port in 1..=4 {
+            candidates.learn(addr(port), CandidateKind::Pex);
+            candidates.attempting(addr(port), dropped);
+        }
+        candidates.failed(addr(2), now);
+        candidates.turned_away(addr(3), now);
+        candidates.rejected(addr(4), now);
+        for port in 1..=4 {
+            candidates.release_attempt(addr(port), now);
+        }
+        assert_eq!(candidates.eligible(now), [addr(1)]);
     }
 
     #[test]

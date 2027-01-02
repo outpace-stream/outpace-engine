@@ -32,7 +32,7 @@ pub(crate) async fn prepare_reply(
     let store = store?;
     match request {
         PeerMessage::Unknown {
-            id: live_id::REQUEST,
+            id: live_id::REQUEST | live_id::HP_REQUEST,
             payload,
         } if payload.len() >= 10 => {
             let requested_stream = u32::from_be_bytes(payload[0..4].try_into().ok()?);

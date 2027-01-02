@@ -123,6 +123,9 @@ pub(super) async fn read_peer_window(
                 let (window, yourip, client) = parse_peer_window(&payload)?;
                 return Some((window, yourip, unchoked, client));
             }
+            PeerMessage::Unknown {
+                id: live_id::CLOSE, ..
+            } => return None,
             _ => {}
         }
     }

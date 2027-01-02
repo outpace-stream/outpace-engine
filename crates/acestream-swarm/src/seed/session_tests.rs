@@ -417,3 +417,81 @@ async fn a_coordinator_closed_while_a_reply_is_prepared_sends_no_reply() {
     assert!(coordinator.is_finished());
     assert_eq!(coordinator.uploaded_total(), 0);
 }
+
+#[tokio::test]
+async fn a_high_priority_request_is_served_and_choked_like_a_request() {
+    for slots in [0, 4] {
+        let store = Arc::new(Mutex::new(PieceStore::new(8, 4, 1024)));
+        store.lock().await.put_chunk(7, 0, b"data");
+        store.lock().await.put_chunk(7, 1, b"more");
+        let coordinator = ServeCoordinator::new(slots);
+        let (client, serve) = ServeDuplex {
+            coordinator: Some(coordinator.clone()),
+            ..ServeDuplex::live(store)
+        }
+        .open();
+        let task = tokio::spawn(serve);
+        let mut peer = if slots == 0 {
+            let mut peer = PeerSession::new(client);
+            let _ = peer.read_message().await.unwrap();
+            peer
+        } else {
+            unchoked_peer(client).await
+        };
+        let request = |piece: u32, chunk: u16| {
+            let payload = [
+                &[0; 4][..],
+                &piece.to_be_bytes()[..],
+                &chunk.to_be_bytes()[..],
+            ]
+            .concat();
+            let id = live_id::HP_REQUEST;
+            PeerMessage::Unknown { id, payload }
+        };
+        let short = PeerMessage::Unknown {
+            id: live_id::HP_REQUEST,
+            payload: vec![0; 9],
+        };
+        // Too short, a chunk the piece does not have, a piece we lack, and one we hold.
+        for message in [short, request(7, 9), request(8, 0), request(7, 1)] {
+            peer.send(&message).await.unwrap();
+        }
+        let wait = std::time::Duration::from_millis(if slots == 0 { 80 } else { 2000 });
+        let first = tokio::time::timeout(wait, peer.read_message()).await;
+        if slots == 0 {
+            assert!(first.is_err(), "a choked peer gets no answer");
+        } else {
+            assert_eq!(
+                first.unwrap().unwrap(),
+                acestream_wire::live_codec::live_lost(8)
+            );
+            let PeerMessage::Piece { begin, block, .. } = peer.read_message().await.unwrap() else {
+                panic!("the held chunk is served");
+            };
+            assert_eq!((begin, &block[10..]), (7, &b"more"[..]));
+            assert_eq!(coordinator.uploaded_total(), 4);
+        }
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_peer_that_says_close_frees_its_slot() {
+    let coordinator = ServeCoordinator::new(4);
+    let store = Arc::new(Mutex::new(PieceStore::new(8, 4, 1024)));
+    let (client, serve) = ServeDuplex {
+        coordinator: Some(coordinator.clone()),
+        ..ServeDuplex::live(store)
+    }
+    .open();
+    let task = tokio::spawn(serve);
+    let mut peer = unchoked_peer(client).await;
+    assert_eq!(coordinator.served_count(), 1);
+    let (id, payload) = (live_id::CLOSE, Vec::new());
+    peer.send(&PeerMessage::Unknown { id, payload })
+        .await
+        .unwrap();
+    assert!(peer.read_message().await.is_err(), "we hang up first");
+    assert!(task.await.unwrap().is_ok());
+    assert_eq!(coordinator.served_count(), 0);
+}

@@ -2990,6 +2990,147 @@ async fn owned_gossip_drop_before_poll_closes_socket() {
     );
 }
 
+/// A source with its only slot taken, as the engine behaves (note 79): handshake, the peers
+/// it knows, CLOSE, and a connection that it would keep open for 10 s.
+async fn turn_away(listener: &tokio::net::TcpListener, named: Option<SocketAddrV4>) -> Duration {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut session = PeerSession::new(stream);
+    session.accept_handshake([0; 20], |_| true).await.unwrap();
+    session
+        .send_extended_handshake(&OutgoingExtendedHandshake {
+            ace_metadata_version: 1,
+            ut_metadata_id: 2,
+            mi: Some(live_pos(0, 8)),
+            node: NodeFields::default(),
+            peer_ip: None,
+            metadata_size: None,
+        })
+        .await
+        .unwrap();
+    if let Some(named) = named {
+        let mut payload = vec![0; 16 + 108];
+        payload[1..3].copy_from_slice(&1_u16.to_be_bytes());
+        payload[7..11].copy_from_slice(&108_u32.to_be_bytes());
+        payload[27..31].copy_from_slice(&named.ip().octets());
+        payload[31..33].copy_from_slice(&named.port().to_be_bytes());
+        let id = live_id::PEERS;
+        session
+            .send(&PeerMessage::Unknown { id, payload })
+            .await
+            .unwrap();
+    }
+    let (id, payload) = (live_id::CLOSE, Vec::new());
+    session
+        .send(&PeerMessage::Unknown { id, payload })
+        .await
+        .unwrap();
+    let closed = Instant::now();
+    while session.read_message().await.is_ok() {}
+    closed.elapsed()
+}
+
+#[tokio::test]
+async fn a_full_source_is_left_at_once_for_its_peers_and_retried_while_alone() {
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let [source_addr, other_addr] = [&source, &other].map(|l| match l.local_addr().unwrap() {
+        std::net::SocketAddr::V4(addr) => addr,
+        _ => unreachable!(),
+    });
+    let info = StreamInfo {
+        protection: None,
+        infohash: [0; 20],
+        piece_length: 4,
+        chunk_length: 2,
+        trackers: vec![],
+        metadata: Default::default(),
+        sig_len: 0,
+        source_pubkey: vec![],
+    };
+    let seed = SeedConfig {
+        peer_policy: Default::default(),
+        metrics: None,
+        registry: SeedRegistry::new(),
+        store_factory: test_store_factory(4096, None),
+        enabled: false,
+        prefetch_pieces: 0,
+        skip_repeats: true,
+        live_recovery: default_live_recovery(),
+        warm_peers: WarmPeerCache::memory(),
+    };
+    let (tx, output) = mpsc::channel(1);
+    let follower = tokio::spawn(follow_live_session(
+        info,
+        vec![source_addr],
+        Arc::new(Identity::generate()),
+        tx,
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+        seed,
+        completed_discovery(|_| async { vec![] }),
+        None,
+    ));
+    let budget = Duration::from_secs(20);
+    let linger = tokio::time::timeout(budget, turn_away(&source, Some(other_addr)))
+        .await
+        .unwrap();
+    assert!(linger < Duration::from_secs(1), "left after {linger:?}");
+    let left = Instant::now();
+    // The peer it named answers the same way, so nothing else is left to dial.
+    tokio::time::timeout(budget, turn_away(&other, None))
+        .await
+        .unwrap();
+    assert!(
+        left.elapsed() < Duration::from_secs(2),
+        "the named peer does not wait out the dropped dial's reservation"
+    );
+    for _ in 0..2 {
+        tokio::time::timeout(budget, turn_away(&source, None))
+            .await
+            .expect("a lone source is dialled again");
+        let waited = left.elapsed();
+        assert!(waited >= Duration::from_secs(3), "{waited:?}");
+    }
+    // 4 s, then 8 s, the longest wait without a pool.
+    let waited = left.elapsed();
+    assert!(
+        (Duration::from_secs(11)..Duration::from_secs(16)).contains(&waited),
+        "{waited:?}"
+    );
+    drop(output);
+    tokio::time::timeout(Duration::from_secs(3), follower)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn owned_gossip_ends_at_close_and_keeps_the_list() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let named = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 23456);
+    let server = tokio::spawn(async move { turn_away(&listener, Some(named)).await });
+    let PeerConnectAttempt::Connected(upstream, _) = connect_upstream(addr, [0; 20]).await else {
+        panic!("connects")
+    };
+    let learned = tokio::time::timeout(
+        Duration::from_secs(5),
+        pool_support::stale_gossip_job(
+            upstream,
+            &Identity::generate(),
+            tokio::time::Instant::now() + Duration::from_secs(60),
+        ),
+    )
+    .await
+    .expect("CLOSE ends the job before its deadline");
+    assert_eq!(learned.into_learned(), [(named, CandidateKind::Pex)]);
+    assert!(server.await.unwrap() < Duration::from_secs(1));
+}
+
 #[tokio::test]
 async fn owned_gossip_chatter_does_not_renew_absolute_deadline() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

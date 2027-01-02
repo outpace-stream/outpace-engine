@@ -313,8 +313,12 @@ impl SeederSession {
                         c.set_interested(id, false);
                     }
                 }
+                // The peer is hanging up (#963): free its slot now.
+                PeerMessage::Unknown {
+                    id: live_id::CLOSE, ..
+                } => return Ok(()),
                 request @ (PeerMessage::Unknown {
-                    id: live_id::REQUEST,
+                    id: live_id::REQUEST | live_id::HP_REQUEST,
                     ..
                 }
                 | PeerMessage::Request { .. })
@@ -345,7 +349,7 @@ impl SeederSession {
                             && matches!(
                                 request,
                                 PeerMessage::Unknown {
-                                    id: live_id::REQUEST,
+                                    id: live_id::REQUEST | live_id::HP_REQUEST,
                                     ..
                                 }
                             )
@@ -523,7 +527,7 @@ fn seed_message_summary(msg: &PeerMessage) -> String {
             )
         }
         PeerMessage::Unknown {
-            id: live_id::REQUEST,
+            id: live_id::REQUEST | live_id::HP_REQUEST,
             payload,
         } if payload.len() >= 10 => {
             let stream = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);

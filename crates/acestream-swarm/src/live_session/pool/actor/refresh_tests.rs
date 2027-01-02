@@ -949,6 +949,32 @@ async fn probe_checks_buffered_and_split_chokes_before_replacing_an_upstream() {
 }
 
 #[tokio::test]
+async fn a_probed_peer_that_says_close_leaves_its_list_and_backs_off() {
+    let mut f = Fixture::new(100, 80, &LAGGING_POOL);
+    let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    reserve_probe(&mut actor, CANDIDATE);
+    let mut remote = PeerSession::new(refill(&mut actor, CANDIDATE, 98).await);
+    let list = super::referral_tests::pex_payload(&[LAGGARD]);
+    for message in [
+        PeerMessage::Unknown {
+            id: live_id::PEERS,
+            payload: list,
+        },
+        super::close_tests::close(&[]),
+    ] {
+        remote.send(&message).await.unwrap();
+    }
+    // The socket stays open, as the engine's does for 10 s.
+    let started = Instant::now();
+    finish(&mut actor).await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(actor.peers.len(), 4, "the incumbents stay");
+    assert_eq!(actor.refresh.evictions, 0);
+    assert_eq!(actor.candidates.eligible(Instant::now()), [LAGGARD]);
+    pool_support::shutdown_peer_pool(&mut actor.peers, actor.continuity).await;
+}
+
+#[tokio::test]
 async fn probe_rechecks_the_current_cursor_cover_victim_and_effective_stale_budget() {
     for changed in [
         "cursor",

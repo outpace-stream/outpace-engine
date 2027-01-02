@@ -37,7 +37,7 @@ fn announce_payload(addr: SocketAddrV4) -> Vec<u8> {
     payload
 }
 
-fn pex_payload(addrs: &[SocketAddrV4]) -> Vec<u8> {
+pub(super) fn pex_payload(addrs: &[SocketAddrV4]) -> Vec<u8> {
     let record_size = 108usize;
     let mut payload = vec![0u8; 16 + addrs.len() * record_size];
     payload[1..3].copy_from_slice(&(addrs.len() as u16).to_be_bytes());
