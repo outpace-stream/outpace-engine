@@ -58,6 +58,10 @@ When playback starts with one usable peer, Outpace can prefetch from it while ho
 output for up to one second. Connections already in progress can finish during that
 time and confirm the live position or supply a fresher starting window.
 
+From v1.10.0, a start that the advertised bitrate put in the wrong place
+[is corrected](Configuration#when-the-advertised-bitrate-is-wrong) from the first media, before
+anything is sent to the player.
+
 Direct MPEG-TS, including [`/ace/getstream`](#acestream-compatible-api), starts with program
 tables and a video access point for H.264, HEVC, and MPEG-2 video. When the program tables identify
 an audio-only program, playback can start at the next audio packet that begins a PES. This also

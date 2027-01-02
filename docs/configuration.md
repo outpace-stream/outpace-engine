@@ -158,7 +158,9 @@ Other environment variables parsed by the daemon include:
   VOD start; an unknown free space allows the start. Memory mode skips the check.
 - `OUTPACE_PREFETCH_PIECES` - optional exact number of pieces behind the live edge to start at.
   When unset, Outpace derives the depth from the startup target and advertised bitrate, falling
-  back to `32` pieces when the bitrate is unavailable.
+  back to `32` pieces when the bitrate is unavailable. It then measures the bitrate from the first
+  signed pieces and, before any output, moves the start if the advertised one was wrong. An explicit
+  value, or `OUTPACE_PREBUFFER_MS=0`, turns that correction off.
 - `OUTPACE_SKIP_REPEATS` - leave out live video that the emitter sends a second time, default `1`.
   Only exact copies of the last 60 seconds are left out. `0` passes them on to the player.
 - `OUTPACE_SESSION_BUFFER` - per-client fan-out channel depth, default `256`;

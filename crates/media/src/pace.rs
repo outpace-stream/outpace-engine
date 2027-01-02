@@ -280,4 +280,29 @@ mod tests {
         let still: Vec<u8> = (0..9).flat_map(|_| packet(PID, Some(5), false)).collect();
         assert_eq!(rate(&still), None);
     }
+
+    /// Cost of measuring one piece of a live start. Run with `cargo test --release --locked
+    /// -p media pace_measurement -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "bounded synthetic measurement; run in release with --ignored --nocapture"]
+    fn pace_measurement() {
+        use std::hint::black_box;
+        // A PCR about every 30 packets, as at 4 Mbit/s with 11 ms between them.
+        let media = stream(0, 94, 29);
+        let piece = &media[..512 << 10];
+        let mut per_piece: Vec<_> = (0..7)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                for _ in 0..2_000 {
+                    black_box(BlockPace::measure(black_box(piece), Some(PID)));
+                }
+                start.elapsed().as_nanos() as f64 / 2_000.0 / 1_000.0
+            })
+            .collect();
+        per_piece.sort_by(f64::total_cmp);
+        eprintln!(
+            "pace_measurement: us per 512 KiB piece min={:.1} median={:.1} max={:.1}",
+            per_piece[0], per_piece[3], per_piece[6]
+        );
+    }
 }

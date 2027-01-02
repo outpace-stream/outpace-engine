@@ -96,6 +96,15 @@ for media. `collect_ms` is wall time spent collecting after the first TS reached
 the reservoir. `duration_ms` still reports the amount of media retained when the
 reservoir released. A source that ends before delivering TS has no first TS line.
 
+From v1.10.0, one more line per AceStream live start compares the advertised bitrate with the one
+measured from the first media, and says whether the start moved:
+
+```text
+[ace] live start position: advertised=Some(125000) B/s measured=Some(478000) B/s over 5280 ms; start 224 -> 212 (21 pieces behind head, 1 move(s))
+```
+
+See [When the advertised bitrate is wrong](Configuration#when-the-advertised-bitrate-is-wrong).
+
 The `reason` on the `[prebuffer]` line tells you why playback started:
 
 | Reason | Meaning |

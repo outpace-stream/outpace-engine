@@ -841,6 +841,11 @@ or deadline is reached, so a short advertised live window degrades to the media 
 rather than waiting indefinitely. The byte ceiling covers queued payload; allocation metadata,
 the seed store, HLS segments, and other daemon state are additional memory overhead.
 
+The starting piece of an AceStream live stream is first derived from the target and the advertised
+bitrate. Before any output, the media clock of the first signed pieces corrects it (#959), for up to
+500 ms, plus up to 2 s for the first earlier piece when the start moves back. An explicit
+`OUTPACE_PREFETCH_PIECES` is never corrected.
+
 Set `OUTPACE_PREBUFFER_MS=0` to disable the reservoir and retain the earlier immediate-release
 behavior. The byte budget must still hold at least one 188-byte MPEG-TS packet. A nonzero target
 requires a nonzero timeout.
