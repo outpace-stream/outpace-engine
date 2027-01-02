@@ -120,8 +120,10 @@ This is on by default. Check that [`OUTPACE_SKIP_REPEATS`](Configuration#playbac
 isn't set to `0`. Only copies of the same encoded video from the last 60 seconds are left out, also
 when the broadcaster restarts its clock and sends them with new timestamps. After v1.9.0, a copy
 is also recognised when the broadcaster's software packed the same video into MPEG-TS packets
-again, except for very short copies and often for video of about 300 kbit/s or less. The sound can then
-skip or repeat for a fraction of a second where the copy ends.
+again. Such a copy is still shown if it is shorter than about 8 frames, if it goes back to the first
+10 seconds after the broadcaster restarted its clock, or if the stream was damaged where the copy
+starts, and often if the video has about 300 kbit/s or less. The sound can skip or repeat for a
+fraction of a second where the copy ends.
 
 A channel that plays files and restarts its clock with each one can look the same as such a
 broadcaster. If it shows the same clip twice within 60 seconds, for example an ident before and

@@ -16,29 +16,32 @@
 //! exactly once lately, what is remembered moves to the new clock and the copy is followed as
 //! above. The first program clock reference after it is marked as a discontinuity.
 //!
-//! A copy may also be packetized again (#967), so what identifies a frame is its video, not
-//! how that is split into packets or continued in PES packets without a timestamp of their
-//! own. Without the same packets, one frame is not proof enough: an encoder that starts again
-//! with a blank or still picture sends the same frames too. So several in a row must be the
-//! ones that were sent in a row, with the same time between them, and hold enough media
-//! without padding, of which no frame counts for much. The first must have been sent once
-//! lately, and not right after its clock started. The copy is then followed by its frames,
-//! and the one that was cut by the bytes sent of it. Where the stream goes on within a packet,
-//! the bytes before that place become stuffing, and the continuity counters of the video go on
-//! from there.
+//! A copy may also be packetized again (#967), so what identifies a frame is its video, not how
+//! that is split into packets or continued in PES packets without a timestamp of their own.
+//! Without the same packets, one frame is not proof enough: an encoder that starts again with a
+//! blank or still picture sends the same frames too. So several in a row must be the ones that
+//! were sent in a row, with the same time between them, and hold enough media without padding, of
+//! which no frame counts for much. The first must have been sent once lately, and not in the
+//! first ten seconds after its clock started, because an encoder may open with the same slate
+//! every time. The copy is then followed by its frames, and the one that was cut by the bytes
+//! sent of it. Where the stream goes on within a packet, the bytes before that place become
+//! stuffing, and the continuity counters of the video go on from there.
 //!
 //! What cannot be told from a copy is a source that plays files and starts the clock with each
 //! one: an ident shown again after an advert can be left out, whatever its packets. So can a
 //! still picture that takes many bytes in every frame. With other packets, both are kept if the
-//! clock showed where they started before.
+//! filter saw the clock start and the second showing begins with something from the ten seconds
+//! after that.
 //!
 //! Not found are copies that are encoded again, whose elementary stream was changed (parameter
 //! sets or delimiters added or removed), that group several frames with different times in one
 //! PES packet differently, or whose time steps were rounded differently. With other packets,
-//! neither are copies of fewer than eight frames, from where a clock started, or often of video
-//! at about 300 kbit/s or less. Audio is not compared by its content: around the end of a copy
-//! that was packetized again, as much of it may repeat or be missing as the two differ in how
-//! they interleave it with the video, and its continuity counters jump.
+//! neither are copies of fewer than eight frames, copies that begin in the ten seconds after a
+//! clock start that was seen, copies of which the original was damaged within the frames that
+//! would prove them (about the first eight), and often video at about 300 kbit/s or less. Audio
+//! is not compared by its content: around the end of a copy that was packetized again, as much of
+//! it may repeat or be missing as the two differ in how they interleave it with the video, and
+//! its continuity counters jump.
 //!
 //! Nothing is held back while the clock advances. One frame is held while a copy is being
 //! checked, or up to twelve if its packets differ, and the packets around a loss until the next
@@ -85,6 +88,9 @@ const PROOF: usize = 16 << 10;
 const PROOF_FRAME: usize = 2 << 10;
 /// Most frames held for it, half a second of most streams.
 const PROOF_FRAMES: usize = 12;
+/// An encoder that starts again can send the same pictures as at its last start for as long as
+/// an opening slate or ident lasts, usually a few seconds. No proof begins in that time.
+const LEAD_IN: i64 = 10 * 90_000;
 /// Media that repeats after this many bytes is padding: filler is one byte over and over, and
 /// other padding has a period of three.
 const PADDING_PERIOD: usize = 24;
@@ -854,7 +860,7 @@ impl RepeatFilter {
                 };
                 if let Some(sent) = other.filter(|_| looping) {
                     self.move_clock(dts, sent);
-                } else if let Some(sent) = other.filter(|&sent| self.follows_on(sent)) {
+                } else if let Some(sent) = other.filter(|&sent| self.past_lead_in(sent)) {
                     // Other packets: the next frames have to match as well.
                     let before = self.behind.as_ref().map_or(0, |b| b.proof);
                     self.candidate = Some(Candidate {
@@ -899,11 +905,21 @@ impl RepeatFilter {
         proof >= self.least_proof()
     }
 
-    /// Whether the frame at index `sent` went on from the one before it. Where a clock started,
-    /// an encoder did too, and it may start with the same pictures every time.
-    fn follows_on(&self, sent: usize) -> bool {
-        let before = sent.checked_sub(1).map(|before| self.frames[before].dts);
-        before.is_none_or(|dts| (0..=MAX_STEP).contains(&clock_delta(dts, self.frames[sent].dts)))
+    /// Whether the frame at index `sent` came at least [`LEAD_IN`] after its clock started, or
+    /// that start was not seen.
+    fn past_lead_in(&self, sent: usize) -> bool {
+        let dts = self.frames[sent].dts;
+        let mut next = dts;
+        for before in self.frames.range(..sent).rev().map(|frame| frame.dts) {
+            if !(0..=MAX_STEP).contains(&clock_delta(before, next)) {
+                return false;
+            }
+            if clock_delta(before, dts) >= LEAD_IN {
+                return true;
+            }
+            next = before;
+        }
+        true
     }
 
     /// Add the frame after the [`Candidate`] to it, if it is a copy of the next one sent and
@@ -1041,7 +1057,10 @@ impl RepeatFilter {
     }
 
     fn remember(&mut self, frame: Frame) {
-        if self.frames.len() == MAX_FRAMES {
+        if self.frames.back().is_some_and(|last| last.dts == frame.dts) {
+            // The frame that was cut, now with the rest of it from the copy.
+            self.frames.pop_back();
+        } else if self.frames.len() == MAX_FRAMES {
             self.frames.pop_front();
         }
         self.frames.push_back(frame);

@@ -502,6 +502,73 @@ fn an_encoder_that_starts_with_the_same_large_frames_is_kept() {
 }
 
 #[test]
+fn an_encoder_that_starts_again_and_is_entered_late_is_kept() {
+    // The same opening both times, as large as a programme, but seen from other frames on.
+    let run = |codec, seed, mux, clock, from| {
+        let mut muxer = Muxer::new(mux);
+        for n in from..300 {
+            let media = moving(codec, if n < 100 { 9 } else { seed }, n);
+            muxer.frame(n, clock + n * FRAME, &media);
+        }
+        muxer.out
+    };
+    for codec in CODECS {
+        let before = stream(codec, 3, A, 0..50, 2 * RESTARTED);
+        for first in [0, 1, 5, 40] {
+            for second in [0, 1, 2, 6, 24, 60] {
+                for clock in [0, RESTARTED] {
+                    let [a, b] = [run(codec, 1, A, 0, first), run(codec, 2, B, clock, second)];
+                    let label = format!("{codec:?} from {first}, then {second}, clock {clock}");
+                    assert_untouched(&[&before[..], &a, &b].concat(), &label);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_copy_is_found_once_its_clock_has_run_for_a_while() {
+    for codec in CODECS {
+        for (start, found) in [(240, false), (260, true)] {
+            let raw = [
+                stream(codec, 3, A, 0..50, RESTARTED),
+                stream(codec, 1, A, 0..300, 0),
+                stream(codec, 1, B, start..400, 0),
+            ]
+            .concat();
+            assert_eq!(!run(&raw).skipped.is_empty(), found, "{codec:?} {start}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_that_starts_just_before_an_earlier_join_is_left_out() {
+    for codec in CODECS {
+        let whole = stream(codec, 1, A, 0..200, 0);
+        for cut_off in [0, 9 * PKT, 9 * PKT + 77] {
+            for start in [47, 52, 58, 59, 60] {
+                let first = stream(codec, 1, A, 0..60, 0);
+                let raw = [
+                    &first[..first.len() - cut_off],
+                    &stream(codec, 1, B, 30..100, RESTARTED),
+                    &stream(codec, 1, Mux { stuffing: 33, ..B }, start..200, 0),
+                ]
+                .concat();
+                let got = run(&raw);
+                let label = format!("{codec:?} cut {cut_off} start {start}");
+                assert_eq!(got.skipped.len(), 2, "{label}");
+                assert_eq!(got.gaps, [], "{label}");
+                assert_media(
+                    &elementary(&got.bytes, VIDEO),
+                    &elementary(&whole, VIDEO),
+                    &label,
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn one_frame_with_the_same_packets_does_not_make_others_a_copy() {
     // Frame 0 has the same packets, frame 2 has not. The same rule as for other first frames
     // without a clock drops the first two, and then the proof is missing.
