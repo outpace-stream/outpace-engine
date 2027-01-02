@@ -163,11 +163,12 @@ five seconds of headroom, subject to payload and entry limits. A slow reader can
 hold up the pump. If eviction overtakes its cursor, the reader gets a discontinuity
 and resumes at a usable position. Converter recovery discards all unread media from the old generation, even if a viewer still has a full startup cushion. Readers wait for fresh media to avoid mixing generations.
 
-Cold starts and new HLS packagers use up to seven eighths of the byte budget
+Cold starts and new native HLS packagers use up to seven eighths of the byte budget
 (rounded down to a whole TS packet, minimum one) and three quarters of the entry
-limit. Initial HLS replay looks back up to the target plus four seconds. After
+limit. Initial native HLS replay looks back up to the target plus four seconds. After
 lag, the packager rebases on its next read using half the byte and entry budgets
-and at most the target duration. This leaves space for arrivals during recovery.
+and at most the target duration. HLS converters use this smaller budget on their
+first read too, since the child process may take time to drain its pipe. This leaves space for arrivals during recovery.
 
 The reserve absorbs a bounded burst. A reader cannot pin startup data beyond the
 hard limits. In the [paced-reader test](../crates/streaming/tests/pump.rs), an 8 MiB

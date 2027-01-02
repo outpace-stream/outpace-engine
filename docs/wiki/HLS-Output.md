@@ -79,7 +79,9 @@ are ready, the packager waits up to 500 ms more for replay to finish. This timeo
 cannot waive the minimum segment count.
 
 The byte cap takes priority over startup speed. At 8 Mbit/s an 8 MiB ring holds about
-8.4 seconds. Replay uses up to about 7.3 seconds to leave headroom for incoming media.
+8.4 seconds. Native replay uses up to about 7.3 seconds to leave headroom for incoming media.
+An HLS audio converter joining a running session uses at most half the byte and
+entry budgets to allow for process startup, about 4.2 seconds in this example.
 Three five-second segments may take another eight seconds or more to
 collect live. Setting `OUTPACE_PREBUFFER_MS=0` skips the initial wait and starts at
 the live edge. HLS still needs complete segments.
