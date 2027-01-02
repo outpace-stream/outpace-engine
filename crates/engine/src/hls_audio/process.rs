@@ -293,6 +293,9 @@ async fn run_output_command<O: ProcessOutput>(
             let changed = progress.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            // Sample before state() so a deadline crossed during that call
+            // gets another readiness check on the next timer wake.
+            let now = Instant::now();
             let status = output.state();
             let ready = status == HlsStatus::Ready;
             if let HlsStatus::Failed(e) = status {
@@ -308,7 +311,7 @@ async fn run_output_command<O: ProcessOutput>(
             } else {
                 Some(deadline)
             };
-            if next.is_some_and(|d| Instant::now() >= d) {
+            if next.is_some_and(|d| now >= d) {
                 result = Err(if ready {
                     HlsFailure::OutputStall
                 } else {

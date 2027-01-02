@@ -3107,7 +3107,7 @@ async fn hls_ring_replay_measurement() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn replay_timeout_cannot_override_a_converter_deadline() {
+async fn converter_deadline_ends_optional_replay_wait() {
     let p = clean_pkg(64);
     p.start_replay(true);
     p.begin_generation(
@@ -3116,6 +3116,23 @@ async fn replay_timeout_cannot_override_a_converter_deadline() {
         false,
     );
     feed_one_clean_segment(&p);
+    assert_eq!(p.status(), HlsStatus::Starting);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert_eq!(p.status(), HlsStatus::Ready);
+    p.finish_replay();
+    assert_eq!(p.status(), HlsStatus::Ready);
+}
+
+#[tokio::test(start_paused = true)]
+async fn converter_deadline_still_fails_without_current_segments() {
+    let p = clean_pkg(64);
+    p.start_replay(true);
+    feed_one_clean_segment(&p);
+    p.begin_generation(
+        GenerationId(1),
+        tokio::time::Instant::now() + Duration::from_millis(100),
+        true,
+    );
     tokio::time::advance(Duration::from_secs(1)).await;
     p.finish_replay();
     assert_eq!(p.status(), HlsStatus::Failed(HlsFailure::Deadline));

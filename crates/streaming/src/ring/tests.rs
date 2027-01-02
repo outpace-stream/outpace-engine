@@ -258,20 +258,22 @@ fn entry_limited_lag_recovery_and_slow_packager_restart_have_headroom() {
         max_bytes: 8 << 20,
         depth: 1,
     });
-    let reader = |hls| Receiver::subscribe(&Arc::downgrade(&ring), hls);
-    let mut ts = reader(false);
-    let mut hls = reader(true);
+    let reader = |kind| Receiver::subscribe(&Arc::downgrade(&ring), kind);
+    let mut ts = reader(ReaderKind::Viewer);
+    let mut hls = reader(ReaderKind::NativeHls);
     ring.release(VecDeque::new(), 0);
     for n in 1..=40 {
         ring.append(payload(n).into());
     }
-    let mut late = reader(true);
+    let mut late = reader(ReaderKind::NativeHls);
+    let mut converter = reader(ReaderKind::Converter);
     assert_eq!(ts.try_recv(), Err(TryRecvError::Lagged(16)));
     assert_eq!(hls.try_recv(), Err(TryRecvError::Lagged(24)));
     ring.append(payload(41).into());
     for r in [&mut late, &mut ts] {
         assert_eq!(r.try_recv(), Ok(StreamEvent::Data(payload(17))));
     }
+    assert_eq!(converter.try_recv(), Ok(StreamEvent::Data(payload(25))));
     // A converter may take longer than the entire retained interval to restart.
     for n in 42..=100 {
         ring.append(payload(n).into());
@@ -290,4 +292,20 @@ async fn time_limited_late_packager_has_room_for_more_media() {
     send(&tx, 26).await;
     data(&mut hls, 2).await;
     assert!(session.stop().await);
+}
+
+#[tokio::test]
+async fn delayed_converter_keeps_time_and_byte_headroom() {
+    for (cap, first) in [(100, 6), (8, 22)] {
+        let (tx, session, _tracker) = start(20_000, cap * 188);
+        for n in 1..=25 {
+            send(&tx, n).await;
+        }
+        let mut converter = session.converter_receiver();
+        for n in 26..=29 {
+            send(&tx, n).await;
+        }
+        data(&mut converter, first).await;
+        assert!(session.stop().await);
+    }
 }

@@ -1,7 +1,7 @@
 //! One shared download per stream, fanned out to many subscribers via a bounded history.
 //! Exactly one [`TsSource`] is pulled regardless of how many clients are attached.
 
-use crate::ring::Ring;
+use crate::ring::{ReaderKind, Ring};
 pub use crate::ring::{Receiver, RingConfig, RingStats, DEFAULT_RING_BYTES};
 use crate::startup::{StartupBufferConfig, StartupBufferedSource};
 use bytes::Bytes;
@@ -599,7 +599,7 @@ impl<C> Session<C> {
     /// [`Self::subscribe`] recorded as `output` from the start, so no client snapshot ever
     /// shows it as a TS viewer.
     pub fn subscribe_as(&self, output: Output) -> Subscription {
-        let rx = Receiver::subscribe(&self.ring, false);
+        let rx = Receiver::subscribe(&self.ring, ReaderKind::Viewer);
         let since = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -687,10 +687,15 @@ impl<C> Session<C> {
         self.ring.upgrade().is_none_or(|r| r.closed())
     }
 
+    /// Leave room for incoming media while the HLS converter starts and fills its pipe.
+    pub fn converter_receiver(&self) -> Receiver {
+        Receiver::subscribe(&self.ring, ReaderKind::Converter)
+    }
+
     /// Internal HLS packagers replay the oldest usable retained access point without
     /// registering an HTTP viewer or extending the idle grace period.
     pub fn raw_receiver(&self) -> Receiver {
-        Receiver::subscribe(&self.ring, true)
+        Receiver::subscribe(&self.ring, ReaderKind::NativeHls)
     }
 
     pub fn ring_stats(&self) -> RingStats {

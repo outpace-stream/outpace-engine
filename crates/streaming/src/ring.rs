@@ -141,7 +141,7 @@ impl Window {
             self.oldest_ms = removed.end_ms;
         }
     }
-    fn start(&self, config: RingConfig, hls: bool, lagged: bool) -> Cursor {
+    fn start(&self, config: RingConfig, kind: ReaderKind, lagged: bool) -> Cursor {
         if (self.closed || config.startup.target_ms == 0) && !lagged {
             return Cursor::at(self.next);
         }
@@ -151,24 +151,23 @@ impl Window {
         // A reader at the eviction edge immediately falls off again. Reserve
         // space in every dimension, including on low-rate streams whose chunks
         // fill the entry budget before either of the other limits.
-        let (byte_limit, entry_limit, target) = if hls && lagged {
-            (
-                config.max_bytes / 2,
-                config.entries() / 2,
-                config.startup.target_ms,
-            )
-        } else if hls {
-            (
+        let (byte_limit, entry_limit, target) = match kind {
+            ReaderKind::NativeHls if !lagged => (
                 config.startup_bytes(),
                 config.startup_entries(),
                 config.startup.target_ms.saturating_add(4_000),
-            )
-        } else {
-            (
+            ),
+            // A converter may stop draining as soon as the child's pipe fills.
+            ReaderKind::Converter | ReaderKind::NativeHls => (
+                config.max_bytes / 2,
+                config.entries() / 2,
+                config.startup.target_ms,
+            ),
+            ReaderKind::Viewer => (
                 config.max_bytes - config.max_bytes.div_ceil(4),
                 config.startup_entries(),
                 config.startup.target_ms,
-            )
+            ),
         };
         let mut bytes = 0;
         let mut start = self.next;
@@ -352,12 +351,19 @@ impl Cursor {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReaderKind {
+    Viewer,
+    NativeHls,
+    Converter,
+}
+
 pub struct Receiver {
     ring: Option<Arc<Ring>>,
     cursor: Cursor,
     progress: Arc<AtomicU64>,
     boundary: Option<u64>,
-    hls: bool,
+    kind: ReaderKind,
     resume_hls: bool,
 }
 
@@ -370,12 +376,12 @@ impl Drop for Receiver {
 }
 
 impl Receiver {
-    pub(crate) fn subscribe(weak: &Weak<Ring>, hls: bool) -> Self {
+    pub(crate) fn subscribe(weak: &Weak<Ring>, kind: ReaderKind) -> Self {
         let ring = weak.upgrade();
         let (cursor, boundary) = if let Some(ring) = &ring {
             ring.readers.fetch_add(1, Ordering::Relaxed);
             let w = ring.window.lock().unwrap();
-            (w.start(ring.config, hls, false), w.release.map(|_| w.next))
+            (w.start(ring.config, kind, false), w.release.map(|_| w.next))
         } else {
             (Cursor::at(0), Some(0))
         };
@@ -384,7 +390,7 @@ impl Receiver {
             ring,
             cursor,
             boundary,
-            hls,
+            kind,
             resume_hls: false,
         }
     }
@@ -407,16 +413,16 @@ impl Receiver {
         // entire history lasts. Rebase at its first subsequent read so one
         // continuous outage costs one recovery, even on a tiny ring.
         if std::mem::take(&mut self.resume_hls) {
-            self.cursor = w.start(ring.config, true, true);
+            self.cursor = w.start(ring.config, self.kind, true);
             self.cursor.gap_seen = true;
             self.progress.store(self.cursor.pos, Ordering::Relaxed);
         }
         if self.cursor.pos < w.first() {
             let from = self.cursor.pos;
-            self.cursor = w.start(ring.config, self.hls, true);
+            self.cursor = w.start(ring.config, self.kind, true);
             self.cursor.gap_seen = true;
             self.progress.store(self.cursor.pos, Ordering::Relaxed);
-            self.resume_hls = self.hls;
+            self.resume_hls = self.kind != ReaderKind::Viewer;
             return Err(TryRecvError::Lagged(self.cursor.pos - from));
         }
         let Some(entry) = w.entries.get((self.cursor.pos - w.first()) as usize) else {

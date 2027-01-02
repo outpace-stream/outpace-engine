@@ -453,23 +453,29 @@ impl HlsPackager {
     }
 
     fn expire(&self, st: &mut HlsState) {
-        if (st.strict || st.source_generation)
-            && matches!(st.status, HlsStatus::Starting | HlsStatus::Recovering)
-            && st
-                .deadline
-                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-        {
-            st.status = HlsStatus::Failed(HlsFailure::Deadline);
-            self.ready.notify_waiters();
+        let startup_deadline = st.deadline.filter(|_| {
+            (st.strict || st.source_generation)
+                && matches!(st.status, HlsStatus::Starting | HlsStatus::Recovering)
+        });
+        if startup_deadline.is_none() && st.replay_deadline.is_none() {
+            return;
         }
+        let now = tokio::time::Instant::now();
+        let startup_expired = startup_deadline.is_some_and(|deadline| now >= deadline);
+        // Replay is optional once this generation has enough segments. Recheck
+        // the count before failing startup, even if both timers elapsed together.
         if st
             .replay_deadline
-            .is_some_and(|d| tokio::time::Instant::now() >= d)
+            .is_some_and(|d| now >= d || startup_expired)
         {
             st.replay_pending = false;
             st.replay_deadline = None;
-            crate::alog!("[hls] startup ring replay timed out after 500 ms");
+            crate::alog!("[hls] startup ring replay wait expired");
             self.publish_if_ready(st);
+        }
+        if startup_expired && matches!(st.status, HlsStatus::Starting | HlsStatus::Recovering) {
+            st.status = HlsStatus::Failed(HlsFailure::Deadline);
+            self.ready.notify_waiters();
         }
     }
 
