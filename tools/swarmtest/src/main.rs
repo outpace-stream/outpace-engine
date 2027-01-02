@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use swarmtest::config::{self, Config, Scenario};
-use swarmtest::{engine, httpd, report, scenario, tracker};
+use swarmtest::{engine, httpd, probe, report, scenario, tracker};
 
 #[derive(Parser)]
 #[command(
@@ -29,6 +29,8 @@ struct Cli {
 enum Command {
     /// Run one or more interop scenarios.
     Run(RunArgs),
+    /// Connect to one live node as a scripted peer and print the messages.
+    Probe(probe::ProbeArgs),
     /// Download the engine tarball and print its SHA-256 (to pin ENGINE_SHA256).
     #[command(hide = true)]
     VerifyEngineHash(VerifyEngineHashArgs),
@@ -101,6 +103,13 @@ async fn main() -> ExitCode {
     match cli.command {
         Command::Run(args) => match run(args).await {
             Ok(code) => ExitCode::from(code),
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Probe(args) => match probe::run(args).await {
+            Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e:#}");
                 ExitCode::FAILURE
