@@ -2,7 +2,7 @@
 //! every message with its time. Used to establish what the official engine does with a message
 //! (see note 79).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -51,6 +51,10 @@ pub struct ProbeArgs {
     /// Answer every chunk request with this message id and the requested piece.
     #[arg(long)]
     answer_requests: Option<u8>,
+    /// With `--answer-requests`, announce each refused piece with a HAVE this many
+    /// milliseconds after its first refusal, and serve nothing.
+    #[arg(long, requires = "answer_requests")]
+    then_have_ms: Option<u64>,
     /// Print only the first of a run of identical message kinds.
     #[arg(long)]
     brief: bool,
@@ -296,6 +300,8 @@ pub async fn run(args: ProbeArgs) -> Result<()> {
     let mut grow = tokio::time::interval(Duration::from_millis(args.grow_ms.unwrap_or(3_600_000)));
     grow.tick().await;
     let end = started + Duration::from_secs(args.seconds);
+    let mut refused = BTreeSet::new();
+    let mut offers: VecDeque<(Instant, u32)> = VecDeque::new();
     let mut out: Vec<PeerMessage> = Vec::new();
     if let Some((min, max)) = claim {
         out.push(live_bitfield(min, max - min + 1));
@@ -332,6 +338,12 @@ pub async fn run(args: ProbeArgs) -> Result<()> {
                     }
                     Action::Raw(id, payload) => PeerMessage::Unknown { id, payload },
                 }));
+                continue;
+            },
+            _ = tokio::time::sleep_until(offers.front().map_or(end, |offer| offer.0)) => {
+                if let Some((_, piece)) = offers.pop_front() {
+                    out.push(piece_message(live_id::HAVE, piece, None));
+                }
                 continue;
             },
             _ = grow.tick() => {
@@ -379,6 +391,9 @@ pub async fn run(args: ProbeArgs) -> Result<()> {
                         args.answer_requests
                             .map(|answer| piece_message(answer, piece, None)),
                     );
+                    if let Some(delay) = args.then_have_ms.filter(|_| refused.insert(piece)) {
+                        offers.push_back((Instant::now() + Duration::from_millis(delay), piece));
+                    }
                 }
                 (live_id::PING, Some(padding)) => {
                     if let Some(short) = args.pong_short {

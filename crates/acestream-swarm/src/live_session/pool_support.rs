@@ -800,6 +800,11 @@ pub(super) async fn retransmit_stalled_requests(
         );
         changed = true;
     }
+    for (id, row) in continuity.note_refusals(now) {
+        if let Some(peer) = peers.get(&id) {
+            peer.stats.stats().set_unanswered_timeouts(row);
+        }
+    }
     hedge_cursor_request(peers, continuity, chunks_per_piece, now);
     // Expiring parked owners must not reserve a backup slot in this sweep.
     let silent = continuity.release_silent_solo(now);

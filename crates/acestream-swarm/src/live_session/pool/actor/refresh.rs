@@ -85,7 +85,8 @@ pub(super) struct UpstreamView {
     pub(super) ever_unchoked: bool,
     /// The peer has contributed to our contiguous output.
     pub(super) produced_output: bool,
-    /// Request timeouts in a row without a new chunk from this peer.
+    /// Request timeouts in a row in which this peer sent no new chunk, whether it stayed
+    /// silent or refused what we asked for.
     pub(super) unanswered_timeouts: u32,
 }
 

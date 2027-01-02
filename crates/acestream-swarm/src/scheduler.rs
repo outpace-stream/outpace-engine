@@ -18,6 +18,8 @@ use lost::{Holes, LostPieces};
 
 const NEAR_CURSOR_PIECES: u64 = 3;
 const UNKNOWN_DELIVERY_MS: u16 = 400;
+/// The slowest delivery time that is told apart.
+const MAX_DELIVERY_MS: u16 = 2_000;
 
 /// A peer as the scheduler sees it this tick.
 #[derive(Debug, Clone, Copy)]
@@ -125,6 +127,9 @@ pub struct ActivePeers {
     /// Holes in the peers' windows: pieces a peer said it lacks (#962). A peer has an entry
     /// only while it has such a piece, so this is usually empty and then costs one check.
     lost: BTreeMap<u64, LostPieces>,
+    /// Peers that refused a request since the last [`note_refusals`](Self::note_refusals).
+    /// Usually empty.
+    refused: BTreeSet<u64>,
 }
 
 /// One host's trusted-head vote: its highest advertised edge and the connection holding it.
@@ -163,6 +168,7 @@ impl ActivePeers {
         );
         self.unanswered.remove(&id);
         self.lost.remove(&id);
+        self.refused.remove(&id);
         if replaced.is_some() && self.holds_top_edge(id) {
             // A re-registered id may have moved host; recompute rather than patch.
             self.rebuild_top_edges();
@@ -186,7 +192,7 @@ impl ActivePeers {
         }
         if let Some(peer) = self.peers.get_mut(&id) {
             if peer.in_flight.contains(&piece) {
-                let sample = elapsed.as_millis().clamp(25, 2_000) as u16;
+                let sample = elapsed.as_millis().clamp(25, MAX_DELIVERY_MS.into()) as u16;
                 peer.delivery_ms = if peer.delivery_ms == 0 {
                     sample
                 } else {
@@ -262,7 +268,7 @@ impl ActivePeers {
 
     pub fn update_window(&mut self, id: u64, min_piece: u64, max_piece: u64) {
         if let Some(peer) = self.peers.get_mut(&id) {
-            if !self.lost.is_empty() && min_piece > peer.min_piece {
+            if min_piece > peer.min_piece && !self.lost.is_empty() {
                 prune_lost(&mut self.lost, id, min_piece);
             }
             peer.min_piece = min_piece;
@@ -286,6 +292,7 @@ impl ActivePeers {
             return None;
         }
         let before = peer.min_piece;
+        let asked = piece >= cursor && peer.in_flight.contains(&piece);
         prune_lost(&mut self.lost, id, cursor);
         if piece < cursor {
             peer.min_piece = piece + 1;
@@ -297,6 +304,12 @@ impl ActivePeers {
             while peer.min_piece <= peer.max_piece && lost.lacks(peer.min_piece) {
                 peer.min_piece += 1;
             }
+        }
+        // A peer that still has later pieces may evict its oldest one before it gets to our
+        // request. Anything else that we asked for and it lacks is a refusal.
+        let evicted = piece == before && peer.min_piece <= peer.max_piece;
+        if asked && !evicted {
+            self.refused.insert(id);
         }
         (peer.min_piece != before).then_some(peer.min_piece)
     }
@@ -486,11 +499,7 @@ impl ActivePeers {
             let views = self.peers.iter().map(|(&id, peer)| peer.view(id, ()));
             scheduler.assign_inner::<true, _>(next_needed, head, views, queue_slots)
         } else {
-            let views = self
-                .peers
-                .iter()
-                .map(|(&id, peer)| peer.view(id, self.lost.get(&id)));
-            scheduler.assign_inner::<true, _>(next_needed, head, views, queue_slots)
+            self.assign_around_holes(scheduler, next_needed, head, queue_slots)
         };
         let mut out = Vec::with_capacity(assigned.len());
         for (peer_id, piece) in assigned {
@@ -502,6 +511,23 @@ impl ActivePeers {
             }
         }
         out
+    }
+
+    /// Kept out of line so that it does not cost the normal path its inlining.
+    #[cold]
+    #[inline(never)]
+    fn assign_around_holes(
+        &self,
+        scheduler: &mut Scheduler,
+        next_needed: u64,
+        head: u64,
+        queue_slots: Option<&BTreeMap<u64, usize>>,
+    ) -> Vec<(u64, u64)> {
+        let views = self
+            .peers
+            .iter()
+            .map(|(&id, peer)| peer.view(id, self.lost.get(&id)));
+        scheduler.assign_inner::<true, _>(next_needed, head, views, queue_slots)
     }
 
     /// Give each reissued piece to the best covering peer that has not gone silent on it,
@@ -794,6 +820,7 @@ impl ActivePeers {
         };
         self.unanswered.remove(&id);
         self.lost.remove(&id);
+        self.refused.remove(&id);
         if self.holds_top_edge(id) {
             self.rebuild_top_edges();
         }
@@ -846,8 +873,8 @@ impl ActivePeers {
 
     /// The requests for `due` timed out at `now`. Count it against each peer that holds one of
     /// them, once however many it holds and at most once per `timeout`, unless `delivering`
-    /// says that the peer is still sending. Decides only which peer to replace first: request
-    /// placement does not read it.
+    /// says that the peer is still sending. Decides which peer to replace first. Request
+    /// placement does not read it, except through [`note_refusals`](Self::note_refusals).
     pub(crate) fn note_timeout(
         &mut self,
         due: &[u64],
@@ -863,29 +890,51 @@ impl ActivePeers {
                 self.unanswered.remove(&id);
                 continue;
             }
-            match self.unanswered.entry(id) {
-                Entry::Vacant(entry) => {
-                    entry.insert((1, now));
-                }
-                Entry::Occupied(mut entry) => {
-                    let (count, last) = entry.get_mut();
-                    if now.saturating_duration_since(*last) >= timeout {
-                        *count = count.saturating_add(1);
-                        *last = now;
-                    }
-                }
-            }
+            count_unanswered(&mut self.unanswered, id, now, timeout);
         }
+    }
+
+    /// Count the refusals since the last call as [`note_timeout`](Self::note_timeout) counts
+    /// timeouts, in the same row: a peer that answers `LOST` to what we ask for serves us no
+    /// more than a silent one, but its requests are released before they can time out (#962).
+    /// Once the row makes the peer unresponsive, it also counts as the slowest one, or having
+    /// nothing in flight would make it the first choice for every urgent piece.
+    pub(crate) fn note_refusals(
+        &mut self,
+        now: std::time::Instant,
+        timeout: std::time::Duration,
+        delivering: impl Fn(u64) -> bool,
+    ) -> Vec<(u64, u32)> {
+        let mut counted = Vec::new();
+        for id in std::mem::take(&mut self.refused) {
+            let Some(peer) = self.peers.get_mut(&id).filter(|_| !delivering(id)) else {
+                continue;
+            };
+            let count = count_unanswered(&mut self.unanswered, id, now, timeout);
+            if count >= UNANSWERED_TIMEOUT_LIMIT {
+                peer.delivery_ms = MAX_DELIVERY_MS;
+            }
+            counted.push((id, count));
+        }
+        counted
+    }
+
+    #[inline]
+    pub(crate) fn has_refusals(&self) -> bool {
+        !self.refused.is_empty()
     }
 
     /// Peer `id` sent bytes that we did not have, so it does serve us.
     pub(crate) fn note_answered(&mut self, id: u64) {
+        if !self.refused.is_empty() {
+            self.refused.remove(&id);
+        }
         if !self.unanswered.is_empty() {
             self.unanswered.remove(&id);
         }
     }
 
-    /// Request timeouts in a row that peer `id` left unanswered.
+    /// Request timeouts in a row in which peer `id` left a request unanswered or refused it.
     pub(crate) fn unanswered_timeouts(&self, id: u64) -> u32 {
         self.unanswered.get(&id).map_or(0, |&(count, _)| count)
     }
@@ -966,6 +1015,26 @@ impl ActivePeers {
             }
         }
         lowest
+    }
+}
+
+/// Add one to the row of peer `id`, at most once per `timeout`. Returns the row.
+fn count_unanswered(
+    unanswered: &mut BTreeMap<u64, (u32, std::time::Instant)>,
+    id: u64,
+    now: std::time::Instant,
+    timeout: std::time::Duration,
+) -> u32 {
+    match unanswered.entry(id) {
+        Entry::Vacant(entry) => entry.insert((1, now)).0,
+        Entry::Occupied(mut entry) => {
+            let (count, last) = entry.get_mut();
+            if now.saturating_duration_since(*last) >= timeout {
+                *count = count.saturating_add(1);
+                *last = now;
+            }
+            *count
+        }
     }
 }
 
@@ -1784,6 +1853,118 @@ mod tests {
             ap.any_unchoked_covers(2_001),
             "the rest of the window stays usable"
         );
+    }
+
+    /// Random losses, offers and cursor moves against a plain set of what the peer lacks: no
+    /// lost piece is asked for, and the coverage queries agree with each other.
+    #[test]
+    fn random_losses_and_offers_keep_the_window_consistent() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..500 {
+            let mut peers = unchoked_peers(&[(0, 90)]);
+            let mut scheduler = Scheduler::new(8);
+            let (mut cursor, mut max) = (0u64, 90u64);
+            let mut asked = BTreeMap::<u64, u32>::new();
+            let mut lost = BTreeSet::new();
+            for _ in 0..400 {
+                match random(10) {
+                    0..=3 => {
+                        let low = cursor.saturating_sub(3);
+                        let piece = low + random(max + 5 - low);
+                        peers.note_lost(1, piece, cursor);
+                        if piece <= max {
+                            lost.insert(piece);
+                        }
+                        if peers.cancel_assignment(1, piece) {
+                            scheduler.on_drop(piece);
+                        }
+                    }
+                    4..=5 => {
+                        let piece = cursor + random(max + 3 - cursor);
+                        peers.note_have(1, piece);
+                        lost.remove(&piece);
+                        if piece > max {
+                            max = piece;
+                            peers.update_window(1, peers.peers[&1].min_piece, max);
+                        }
+                    }
+                    6 if cursor < max => {
+                        cursor += 1;
+                        peers.prune_below(cursor);
+                    }
+                    6 => {}
+                    _ => {
+                        for got in peers.assign(&mut scheduler, cursor, max) {
+                            assert!(!lost.contains(&got.piece), "asked for a lost piece");
+                            let times = asked.entry(got.piece).or_default();
+                            *times += 1;
+                            assert!(*times <= 2, "piece {} keeps being asked for", got.piece);
+                        }
+                    }
+                }
+                if let Some(next) = peers.lowest_offered_from(cursor) {
+                    assert!(peers.any_unchoked_covers(next));
+                    assert!((cursor..next).all(|piece| !peers.any_unchoked_covers(piece)));
+                }
+            }
+        }
+    }
+
+    /// An eviction notice is not a refusal, and neither is a piece that we did not ask for.
+    /// A peer with a later piece that refuses one counts once per timeout, until it delivers.
+    #[test]
+    fn only_refused_requests_count_as_unanswered() {
+        let timeout = std::time::Duration::from_secs(1);
+        let start = std::time::Instant::now();
+        let mut peers = unchoked_peers(&[(10, 30)]);
+        let mut scheduler = Scheduler::new(8);
+        for piece in [10, 15, 16, 17] {
+            assert!(peers.claim(1, piece, &mut scheduler));
+        }
+        peers.note_lost(1, 20, 10);
+        assert!(!peers.has_refusals(), "not asked for");
+        peers.note_lost(1, 10, 10);
+        assert!(!peers.has_refusals(), "evicted");
+        for (piece, at, row) in [(15, 0, 1), (16, 0, 1), (17, 1, 2)] {
+            peers.note_lost(1, piece, 11);
+            let now = start + timeout * at;
+            assert_eq!(peers.note_refusals(now, timeout, |_| false), [(1, row)]);
+            assert!(!peers.has_refusals());
+        }
+        assert!(peers.claim(1, 18, &mut scheduler));
+        peers.note_lost(1, 18, 11);
+        let later = start + timeout * 5;
+        assert!(peers.note_refusals(later, timeout, |_| true).is_empty());
+        peers.note_answered(1);
+        assert_eq!(peers.unanswered_timeouts(1), 0);
+    }
+
+    /// Refused requests leave a peer idle, which alone would make it the first choice.
+    #[test]
+    fn a_refusing_peer_is_not_preferred_for_being_idle() {
+        let timeout = std::time::Duration::from_secs(1);
+        let start = std::time::Instant::now();
+        let mut peers = unchoked_peers(&[(10, 40), (10, 40)]);
+        let mut scheduler = Scheduler::new(8);
+        for piece in [30, 31] {
+            assert!(peers.claim(2, piece, &mut scheduler));
+        }
+        for round in 0..UNANSWERED_TIMEOUT_LIMIT {
+            let piece = 20 + u64::from(round);
+            assert!(peers.claim(1, piece, &mut scheduler));
+            peers.note_lost(1, piece, 10);
+            peers.cancel_assignment(1, piece);
+            scheduler.on_drop(piece);
+            peers.note_refusals(start + timeout * round, timeout, |_| false);
+        }
+        let first = peers.assign(&mut scheduler, 10, 10);
+        assert_eq!((first[0].peer_id, first[0].piece), (2, 10));
     }
 
     #[test]

@@ -205,7 +205,7 @@ impl ProbeDelivery {
                 .read_message()
                 .await
                 .map_err(|_| addr)?;
-            if matches!(message, PeerMessage::Choke) {
+            if matches!(message, PeerMessage::Choke) || is_lost(&message, piece) {
                 return Err(addr);
             }
             if let Some(chunk) = LiveChunk::borrow_from_message(&message) {
@@ -246,6 +246,12 @@ impl ProbeDelivery {
         }
         Err(addr)
     }
+}
+
+/// The candidate said that it does not have the piece it has to prove (#962).
+fn is_lost(message: &PeerMessage, piece: u64) -> bool {
+    matches!(message, PeerMessage::Unknown { id: live_id::LOST, payload }
+        if crate::live_session::support::read_live_piece(payload) == Some(piece))
 }
 
 /// Complete myinfo updates replace the offered bounds. A partial update can only
