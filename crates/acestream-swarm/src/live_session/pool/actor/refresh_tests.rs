@@ -1973,7 +1973,10 @@ async fn refusing_peer(delivers: bool) -> u32 {
         retransmit_stalled_requests(&mut actor.peers, actor.continuity, 2, now).await;
     }
     let row = actor.continuity.active_peers.unanswered_timeouts(2);
-    let shown = actor.peers[&2].stats.stats().snapshot(base, false);
+    let shown = actor.peers[&2]
+        .stats
+        .stats()
+        .snapshot(base.into_std(), false);
     assert!(delivers || shown.unanswered_timeouts == row);
     shutdown_peer_runtimes(&mut actor.peers).await;
     row

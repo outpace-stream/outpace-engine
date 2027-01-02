@@ -669,11 +669,12 @@ impl Continuity {
         }
         let timeout = self.live_recovery.request_timeout();
         let chunk_at = &self.chunk_at;
-        self.active_peers.note_refusals(now.0, timeout, |peer_id| {
-            chunk_at
-                .iter()
-                .any(|&(_, id, at)| id == peer_id && now.duration_since(at) < timeout)
-        })
+        self.active_peers
+            .note_refusals(now.0.into_std(), timeout, |peer_id| {
+                chunk_at
+                    .iter()
+                    .any(|&(_, id, at)| id == peer_id && now.duration_since(at) < timeout)
+            })
     }
 
     /// A due piece whose holder is still delivering chunks is slow, not silent: asking that peer

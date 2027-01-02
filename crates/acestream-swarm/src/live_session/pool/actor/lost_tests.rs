@@ -161,7 +161,7 @@ async fn evictions_move_the_window_and_unasked_pieces_do_not_disturb_requests() 
             actor.peers[&1]
                 .stats
                 .stats()
-                .snapshot(Instant::now(), false)
+                .snapshot(std::time::Instant::now(), false)
                 .window,
             Some((1, 5)),
             "the status shows the same window"
