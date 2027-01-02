@@ -69,10 +69,12 @@ use std::net::{IpAddr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+// The standard clock in a release build; `tokio::time::pause` also stops it in tests.
+use tokio::time::Instant;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum time to read referrals from a stale socket.

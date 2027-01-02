@@ -37,7 +37,7 @@ pub(super) fn await_probe(
     delivery: Option<ProbeDelivery>,
 ) -> WriteJob {
     Box::pin(async move {
-        let Ok(result) = tokio::time::timeout_at(deadline.into(), async {
+        let Ok(result) = tokio::time::timeout_at(deadline, async {
             let mut prepared = write.as_mut().await?;
             let mut control_remaining = PROBE_CONTROL_BYTES;
             drain_probe_control(&mut prepared, true, &mut control_remaining).await?;
