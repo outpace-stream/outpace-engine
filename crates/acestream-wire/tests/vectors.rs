@@ -22,6 +22,26 @@ fn infohash_matches_engine_ground_truth() {
     );
 }
 
+/// The digests are what engine 3.2.11 itself returned for these files (#970).
+#[test]
+fn optional_field_infohash_matches_engine_ground_truth() {
+    let plain = infohash_of_transport(&vec_bytes("transport/synthetic-live-512k.bin"));
+    let with_tns = infohash_of_transport(&vec_bytes("transport/synthetic-live-tns.bin"));
+    assert_eq!(
+        hex::encode(with_tns),
+        "af35a2109fd2c0ade6f08d3c361680f67e25d291"
+    );
+    assert_eq!(with_tns, plain, "the engine ignores a `tns` key");
+
+    // Control: every other optional field counts, while `tns` and `cmeter` do not.
+    assert_eq!(
+        hex::encode(infohash_of_transport(&vec_bytes(
+            "transport/synthetic-live-all-optional.bin"
+        ))),
+        "b81312074331db5e38546fb00e2a920123ebce14"
+    );
+}
+
 #[test]
 fn transport_file_hash_matches_cached_transport_names() {
     assert_eq!(
