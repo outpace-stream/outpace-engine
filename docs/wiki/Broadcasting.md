@@ -295,6 +295,14 @@ explicitly (other than `register`) must match what was stored, or the broadcast 
 `OUTPACE_SEED_STORE_BYTES` must hold at least one full piece. With the default 128 MiB that is
 never a problem; with tiny budgets, startup fails with `broadcast_store_too_small`.
 
+A store that holds less than what viewers buffer also causes trouble between versions. Outpace
+1.9.0 and older misreads the message that says which pieces were dropped. So if a broadcaster with
+a small store runs a version newer than 1.9.0, viewers on 1.9.0 or older can stall when they play
+near the oldest end of that store. The other way around, a newer viewer of such a 1.9.0 broadcaster
+can pause for up to 12 seconds
+([`OUTPACE_STALE_UPSTREAM_TIMEOUT_MS`](Configuration#live-recovery-advanced)). Update both
+sides, or give the broadcaster a larger store.
+
 `OUTPACE_TRACKERS` (comma-separated tracker URLs) replaces the default tracker for **new**
 broadcasts. Outpace announces itself only to `udp://` trackers. To announce to a tracker on a
 private address (a Tailscale `100.64.x.x` one counts as private), also set

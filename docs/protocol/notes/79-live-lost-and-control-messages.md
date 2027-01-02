@@ -40,6 +40,19 @@ at once, never asks that peer for that piece again (two peers that answered ever
 20 s, no repeated request), keeps the connection, and goes on with other pieces. `LOST` for a piece
 nobody asked for does no harm.
 
+**Measured, HAVE after it.** A later HAVE(P) lifts `LOST(P)`. Four consumers, each with the probe as
+its only provider, got `LOST` for everything they requested for 40 s:
+
+| After `LOST(P)` the probe sent | Pieces refused | Requested again |
+| --- | --- | --- |
+| nothing more | 28 | 0 |
+| HAVE(P) 300 ms later | 28 | 28 |
+| HAVE(P) 2 s later | 28 | 28 |
+
+Most requests came within 2 ms of the HAVE, and no piece was requested a third time without another
+HAVE. The fourth run, with a growing head as well, agrees. Whether a second HAVE after a second
+`LOST` works too was not measured.
+
 **Not measured.** Whether the consumer immediately asks another peer for the same piece: in the lab
 both peers refused, each for different chunks.
 
@@ -56,19 +69,46 @@ that reading fits the measurements above.
 - **Bound.** At most 64 such pieces are remembered per peer. A peer with more is not asked for
   anything up to the oldest of them. A later HAVE for the piece allows one more request for it; after
   a second `LOST` its HAVEs for that piece are ignored, so alternating the two messages cannot make
-  a request loop.
+  a request loop. The bound also hits an honest peer that is still filling
+  its window: after more than 64 refused pieces it is not used up to the oldest one we remember,
+  even if it gets those pieces and sends HAVE for them.
+- **Ranking.** A refused request counts like an unanswered one: at most once per request timeout,
+  until the peer delivers a new chunk. After three in a row it is the first to be replaced and the
+  last to be asked for urgent pieces. Two things do not count: `LOST` for a piece we did not ask for,
+  and `LOST` for the peer's oldest piece while it still has later ones, which is an eviction.
+- **Recovery.** If no unchoked peer offers the next piece, a full pool looks for a replacement after
+  two request timeouts, as it does when that piece is requested and does not arrive. A replacement
+  that answers its test request with `LOST` fails at once.
 - **Sending.** An accepted connection gets one `LOST` for each piece we advertised on it and then
   evicted.
 - **Serving.** A request from an unchoked peer for a piece we do not hold gets `LOST`, on accepted
   connections and on the ones we download from. A wrong chunk number in a piece we do hold stays
-  unanswered, because `LOST` would disown the whole piece.
+  unanswered, because `LOST` would disown the whole piece. Our handshake to a peer we download from
+  names a window whose pieces we do not hold yet, so those get `LOST` too. That is safe: we announce
+  each one with HAVE when it is stored, and HAVE lifts the `LOST`.
 
 **Measured.** An official consumer played an Outpace broadcast for 75 s with a 4 MiB store: 202
 pieces evicted and announced, no gap in the output, no disconnect.
 
+## Mixed Outpace versions
+
 Outpace up to 1.9.0 sends the first piece it still holds plus one, and reads `LOST(P)` as
-`min_piece = P - 1`. Against such a seeder the minimum that we track stays behind until the cursor
-passes it. That only matters at the oldest end of the window.
+`min_piece = P - 1`. A 1.9.0 viewer and a newer seeder, or the reverse, therefore disagree about the
+oldest end of the window. This matters when the seeder's window is shorter than the viewer's
+prefetch, so that the next piece to play is often among the ones just evicted:
+
+- **1.9.0 viewer, newer seeder.** The viewer believes that the piece just evicted is still there. It
+  keeps asking for it and skips to pieces that are gone, so playback can stall again and again.
+  Official seeders do the same to it already (read from code).
+- **Newer viewer, 1.9.0 seeder.** The seeder never names the pieces it evicted and ignores requests
+  for them. The viewer can wait up to the stale upstream timeout (12 s by default) each time. In the
+  model test `a_short_seeder_window_is_followed_through_its_evictions`, with a window of 15 pieces and
+  a prefetch of 200, playback advances in 56 of 120 steps, against over 100 with a seeder that sends
+  `LOST`.
+
+There is no version detection. A general fix for the second case would be to give up the oldest
+piece of a lone peer that stays silent on it for a few request timeouts, and move on to its next one.
+That does not depend on the version. It is not implemented.
 
 ## Other control messages
 
