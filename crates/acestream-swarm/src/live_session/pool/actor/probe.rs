@@ -382,10 +382,28 @@ impl PoolActor<'_> {
             upstream,
             permit,
             deferred,
+            turned_away,
         }) = result
         else {
             return;
         };
+        if turned_away {
+            self.candidates.turned_away(job.addr, now);
+            for message in &deferred {
+                match message {
+                    PeerMessage::Unknown {
+                        id: live_id::PEERS,
+                        payload,
+                    } => self.on_peer_exchange(job.addr, payload),
+                    PeerMessage::Unknown {
+                        id: live_id::BROADCAST,
+                        payload,
+                    } => self.on_source_announce(job.addr, payload),
+                    _ => {}
+                }
+            }
+            return;
+        }
         let Some(probe) = &self.refresh.probe else {
             return;
         };

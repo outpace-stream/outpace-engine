@@ -6,6 +6,8 @@ mod admission;
 #[cfg(test)]
 mod choke_tests;
 #[cfg(test)]
+mod close_tests;
+#[cfg(test)]
 mod delivery_tests;
 #[cfg(test)]
 mod drain_tests;
@@ -153,7 +155,7 @@ pub(super) struct PoolActor<'a> {
 
 impl PoolActor<'_> {
     pub(super) async fn run(mut self) -> FollowEnd {
-        let result = catch_owned_panic(self.run_inner()).await;
+        let result = catch_owned_panic(self.follow()).await;
         // Keep the probe's pacing through a rebuild; its socket and permit belong here.
         self.end_probe(Instant::now(), refresh::ProbeOutcome::Abandoned);
         self.continuity.refresh_backoff = self.refresh.backoff();
@@ -169,6 +171,17 @@ impl PoolActor<'_> {
             Ok(end) => end,
             Err(panic) => std::panic::resume_unwind(panic),
         }
+    }
+
+    async fn follow(&mut self) -> FollowEnd {
+        let end = self.run_inner().await;
+        if matches!(end, FollowEnd::PeerLost(_)) {
+            // Dials still under way end with this pool, such as those to the peers that a full
+            // one named a moment before it turned us away (#963).
+            self.candidates
+                .release_dropped_dials(&self.learned_pending, Instant::now());
+        }
+        end
     }
 
     async fn run_inner(&mut self) -> FollowEnd {

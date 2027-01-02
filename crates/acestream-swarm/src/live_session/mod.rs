@@ -306,6 +306,8 @@ pub(super) enum PeerLossReason {
     WorkerClosed,
     /// The pool disconnected a peer itself after a failed source-signature fetch.
     SignatureRejected,
+    /// The peer said CLOSE: it is about to hang up, usually because it is full (#963).
+    TurnedAway,
 }
 
 impl PeerLossReason {
@@ -325,6 +327,7 @@ impl std::fmt::Display for PeerLossReason {
             Self::Write(cause) => write!(f, "write/{cause}"),
             Self::WorkerClosed => f.write_str("worker_closed"),
             Self::SignatureRejected => f.write_str("signature_rejected"),
+            Self::TurnedAway => f.write_str("turned_away"),
         }
     }
 }

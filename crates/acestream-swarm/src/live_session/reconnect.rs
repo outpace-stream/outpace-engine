@@ -12,6 +12,15 @@ const MAX_SOURCES: usize = 8;
 /// How long an admitted upstream that dropped without ever unchoking us or
 /// producing output stays behind other candidates before retry.
 pub(super) const CHOKED_DROP_COOLDOWN: Duration = Duration::from_secs(45);
+/// First wait after a peer said CLOSE (#963). It doubles with each CLOSE in a row, up to
+/// [`MAX_CLOSE_BACKOFF`], for an announced source too: dialling a full one often is no use.
+/// Without a pool [`POOLLESS_BACKOFF`] is the limit, as for other failures.
+const CLOSE_BACKOFF: Duration = Duration::from_secs(4);
+const MAX_CLOSE_BACKOFF: Duration = Duration::from_secs(120);
+/// Dials that ended with their pool may start again at once only this often, so peers that
+/// name an endless supply of others cannot drive a rebuild loop. A lone full source is not
+/// dialled more often than this either, so its list is always used at once.
+const DROPPED_DIAL_RELEASE_INTERVAL: Duration = CLOSE_BACKOFF;
 /// How long a peer proven to send bytes failing the source signature (#561) stays out
 /// of reconnect and refill selection.
 pub(super) const REJECTED_PEER_COOLDOWN: Duration = Duration::from_secs(120);
@@ -44,6 +53,8 @@ struct Candidate {
     addr: SocketAddrV4,
     kind: CandidateKind,
     failures: u32,
+    /// Times in a row that the peer said CLOSE. Not failures: it was there and answered.
+    closes: u32,
     admissions: u64,
     explorations: u64,
     last_probe: Option<Instant>,
@@ -63,6 +74,9 @@ struct Candidate {
     /// End of the ordinary failure backoff set by [`SessionCandidates::failed`], kept apart
     /// from the holds so releasing a choked hold cannot cut it short.
     backoff_until: Option<Instant>,
+    /// End of the wait set by [`SessionCandidates::turned_away`]. Kept apart from
+    /// `backoff_until`, which output delivered after the peer left still resets.
+    closed_until: Option<Instant>,
     /// How the address was first learned. Reported only (#700): later upgrades of `kind`
     /// and the source-announce limit never change it, and it never ranks the peer.
     origin: super::PeerSource,
@@ -110,8 +124,14 @@ impl Candidate {
         matches!(self.redial, Redial::PreferredUntil(until) if until > now)
     }
 
+    /// How often in a row it was no use dialling this peer, for whatever reason.
+    fn setbacks(&self) -> u32 {
+        self.failures.saturating_add(self.closes)
+    }
+
     fn retry_after(&mut self, at: Instant) {
         let at = self.rejected_until.map_or(at, |until| at.max(until));
+        let at = self.closed_until.map_or(at, |until| at.max(until));
         self.retry_at = self.held_until.map_or(at, |until| at.max(until));
     }
 
@@ -131,6 +151,8 @@ pub(super) struct SessionCandidates {
     /// Source-signature rejections (#561), so eviction and re-learning cannot drop them.
     rejections: Vec<(SocketAddrV4, Instant)>,
     policy: crate::peer_policy::PeerPolicy,
+    /// Last time [`Self::release_dropped_dials`] gave up reservations.
+    dials_released_at: Option<Instant>,
 }
 
 impl SessionCandidates {
@@ -140,6 +162,7 @@ impl SessionCandidates {
             index: HashMap::new(),
             rejections: Vec::new(),
             policy,
+            dials_released_at: None,
         }
     }
 
@@ -226,6 +249,7 @@ impl SessionCandidates {
             addr,
             kind,
             failures: 0,
+            closes: 0,
             admissions: 0,
             explorations: 0,
             last_probe: None,
@@ -235,6 +259,7 @@ impl SessionCandidates {
             choked_hold: false,
             edge_until: None,
             backoff_until: None,
+            closed_until: None,
             origin,
             pex_window,
             produced_at: None,
@@ -245,7 +270,7 @@ impl SessionCandidates {
     }
 
     /// Who loses a slot at [`MAX_CANDIDATES`]. Lower priority wins; otherwise the failed
-    /// same-kind entry with the most failures, then the latest retry. A new address that
+    /// same-kind entry with the most failures and CLOSEs, then the latest retry. A new address that
     /// is itself under a source-signature rejection does not take a same-kind slot.
     fn eviction_index(
         &self,
@@ -270,9 +295,9 @@ impl SessionCandidates {
             .iter()
             .enumerate()
             .filter(|(_, candidate)| {
-                candidate.kind == kind && candidate.failures > 0 && !candidate.protected(now)
+                candidate.kind == kind && candidate.setbacks() > 0 && !candidate.protected(now)
             })
-            .max_by_key(|(_, candidate)| (candidate.failures, candidate.retry_at))
+            .max_by_key(|(_, candidate)| (candidate.setbacks(), candidate.retry_at))
             .map(|(index, _)| index)
     }
 
@@ -420,8 +445,14 @@ impl SessionCandidates {
     pub(super) fn shorten_backoffs(&mut self, now: Instant) {
         let latest = now + POOLLESS_BACKOFF;
         for c in &mut self.entries {
-            if c.backoff_until.is_some_and(|until| until > latest) {
-                c.backoff_until = Some(latest);
+            let mut shortened = false;
+            for until in [&mut c.backoff_until, &mut c.closed_until] {
+                if until.is_some_and(|until| until > latest) {
+                    *until = Some(latest);
+                    shortened = true;
+                }
+            }
+            if shortened {
                 c.retry_after(latest);
             }
         }
@@ -531,6 +562,37 @@ impl SessionCandidates {
         }
     }
 
+    /// The peer said CLOSE (#963): it has no slot for us now. Counted apart from failures, so
+    /// that neither stretches the other's wait, and is no departure that could earn a
+    /// preferred redial.
+    pub(super) fn turned_away(&mut self, addr: SocketAddrV4, now: Instant) {
+        if let Some(c) = self.get_mut(addr) {
+            c.closes = c.closes.saturating_add(1);
+            let wait = CLOSE_BACKOFF
+                .saturating_mul(1 << c.closes.saturating_sub(1).min(5))
+                .min(MAX_CLOSE_BACKOFF);
+            c.closed_until = Some(now + wait);
+            c.redial = Redial::None;
+            c.retry_after(now);
+        }
+    }
+
+    /// Dials under [`Self::attempting`] were dropped before they ended, which says nothing
+    /// about those peers: give up the reservations, at most once per
+    /// [`DROPPED_DIAL_RELEASE_INTERVAL`]. Otherwise they run out by themselves.
+    pub(super) fn release_dropped_dials(&mut self, dials: &HashSet<SocketAddrV4>, now: Instant) {
+        let recent = |at| now.saturating_duration_since(at) < DROPPED_DIAL_RELEASE_INTERVAL;
+        if dials.is_empty() || self.dials_released_at.is_some_and(recent) {
+            return;
+        }
+        self.dials_released_at = Some(now);
+        for &addr in dials {
+            if let Some(c) = self.get_mut(addr) {
+                c.retry_after(c.backoff_until.map_or(now, |until| until.max(now)));
+            }
+        }
+    }
+
     /// The peer was proven to send bytes failing the source signature: keep it out of
     /// selection for [`REJECTED_PEER_COOLDOWN`], whatever later bookkeeping happens.
     pub(super) fn rejected(&mut self, addr: SocketAddrV4, now: Instant) {
@@ -559,6 +621,7 @@ impl SessionCandidates {
         }
         if let Some(c) = self.get_mut(addr) {
             c.failures = 0;
+            c.closes = 0;
             c.backoff_until = None;
             let now = Instant::now();
             c.produced_at = Some(now);
@@ -1072,6 +1135,99 @@ mod tests {
             assert!(referral_allowed(sender, "10.0.0.9:8621".parse().unwrap()));
             assert!(referral_allowed(sender, "8.8.8.8:8621".parse().unwrap()));
         }
+    }
+
+    #[test]
+    fn a_full_peer_waits_longer_each_time_and_less_without_a_pool() {
+        let mut candidates = SessionCandidates::default();
+        // An announced source gets no shorter wait for this: it said it is full.
+        candidates.learn(addr(1), CandidateKind::Source);
+        let mut now = Instant::now() + Duration::from_secs(1);
+        for wait in [4, 8, 16, 32, 64, 120, 120] {
+            candidates.turned_away(addr(1), now);
+            // Neither output delivered late nor gossip brings it back sooner.
+            candidates.learn(addr(1), CandidateKind::Source);
+            candidates.refresh_stale_transport(addr(1), now);
+            assert_eq!(candidates.retry_delay(now), Duration::from_secs(wait));
+            now += Duration::from_secs(wait);
+            assert_eq!(candidates.eligible(now), [addr(1)]);
+        }
+        candidates.turned_away(addr(1), now);
+        candidates.shorten_backoffs(now);
+        assert_eq!(candidates.retry_delay(now), POOLLESS_BACKOFF);
+
+        candidates.productive(addr(1));
+        assert!(
+            candidates.eligible(now).is_empty(),
+            "the wait outlives the reset"
+        );
+        now += POOLLESS_BACKOFF;
+        candidates.turned_away(addr(1), now);
+        assert_eq!(candidates.retry_delay(now), CLOSE_BACKOFF);
+    }
+
+    /// Being full and being unreachable are counted apart, so neither stretches the other's wait.
+    #[test]
+    fn a_full_peer_wait_counts_only_closes_in_a_row() {
+        for kind in [CandidateKind::Source, CandidateKind::Pex] {
+            let mut candidates = SessionCandidates::default();
+            candidates.learn(addr(1), kind);
+            let mut now = Instant::now() + Duration::from_secs(1);
+            for _ in 0..6 {
+                candidates.failed(addr(1), now);
+                now += Duration::from_secs(64);
+            }
+            candidates.turned_away(addr(1), now);
+            assert_eq!(candidates.retry_delay(now), CLOSE_BACKOFF);
+
+            candidates.productive(addr(1));
+            for _ in 0..6 {
+                now += MAX_CLOSE_BACKOFF;
+                candidates.turned_away(addr(1), now);
+            }
+            now += MAX_CLOSE_BACKOFF;
+            candidates.failed(addr(1), now);
+            assert_eq!(candidates.retry_delay(now), Duration::from_secs(1));
+        }
+    }
+
+    /// A full table still lets go of peers that only ever say they are full.
+    #[test]
+    fn a_full_peer_can_be_evicted() {
+        let mut candidates = SessionCandidates::default();
+        for port in 1..=MAX_CANDIDATES as u16 {
+            candidates.learn(addr(port), CandidateKind::Pex);
+        }
+        let arrival = addr(MAX_CANDIDATES as u16 + 1);
+        assert!(!candidates.learn(arrival, CandidateKind::Pex));
+        candidates.turned_away(addr(7), Instant::now());
+        assert!(candidates.learn(arrival, CandidateKind::Pex));
+        assert!(!candidates.all().contains(&addr(7)));
+    }
+
+    #[test]
+    fn releasing_a_dropped_dial_keeps_every_other_wait() {
+        let now = Instant::now() + Duration::from_secs(1);
+        let dropped = now + Duration::from_secs(3);
+        let mut candidates = SessionCandidates::default();
+        for port in 1..=4 {
+            candidates.learn(addr(port), CandidateKind::Pex);
+            candidates.attempting(addr(port), dropped);
+        }
+        candidates.failed(addr(2), now);
+        candidates.turned_away(addr(3), now);
+        candidates.rejected(addr(4), now);
+        let dials = (1..=4).map(addr).collect();
+        candidates.release_dropped_dials(&dials, now);
+        assert_eq!(candidates.eligible(now), [addr(1)]);
+
+        candidates.attempting(addr(1), dropped);
+        candidates.release_dropped_dials(&dials, dropped);
+        let again = now + DROPPED_DIAL_RELEASE_INTERVAL;
+        candidates.attempting(addr(1), again + Duration::from_secs(3));
+        assert!(!candidates.eligible(again).contains(&addr(1)));
+        candidates.release_dropped_dials(&dials, again);
+        assert!(candidates.eligible(again).contains(&addr(1)));
     }
 
     #[test]

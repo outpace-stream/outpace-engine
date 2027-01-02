@@ -884,6 +884,33 @@ async fn a_proof_answered_with_lost_fails_before_its_deadline() {
     shutdown_peer_runtimes(&mut actor.peers).await;
 }
 
+/// A candidate that unchoked us may still give up the slot while it has to prove a piece (#963).
+#[tokio::test]
+async fn a_proof_answered_with_close_ends_at_once_and_backs_off() {
+    let mut f = Fixture::new(100, 101, &[(0, 100); 4]);
+    let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    let now = Instant::now();
+    actor.continuity.next_needed_since = actor
+        .continuity
+        .output_clock
+        .now(now - actor.live_recovery.request_timeout());
+    reserve_probe(&mut actor, CANDIDATE);
+    let mut remote =
+        PeerSession::new(refill_window(&mut actor, CANDIDATE, window(104, 120), now).await);
+    remote.send(&PeerMessage::Unchoke).await.unwrap();
+    let job = actor.activation.as_mut().unwrap();
+    let wait = Duration::from_millis(100);
+    let early = tokio::time::timeout(wait, job.write.as_mut()).await;
+    assert!(early.is_err(), "the proof is under way");
+    remote.send(&super::close_tests::close(&[])).await.unwrap();
+    let started = Instant::now();
+    finish(&mut actor).await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(actor.peers.len(), 4, "the incumbents stay");
+    assert!(actor.candidates.eligible(Instant::now()).is_empty());
+    shutdown_peer_runtimes(&mut actor.peers).await;
+}
+
 async fn assert_failed_proof_keeps_incumbents(control_sizes: &[usize], choke: bool) {
     let mut f = Fixture::new(100, 101, &[(0, 100); 4]);
     let mut actor = f.actor(MIN_UPSTREAM_TENURE);
@@ -971,6 +998,37 @@ async fn probe_checks_buffered_and_split_chokes_before_replacing_an_upstream() {
     assert_eq!(actor.refresh.evictions, 1);
     assert_eq!(actor.continuity.request_head(), 100);
     assert_eq!(actor.continuity.last_progress, progress);
+    pool_support::shutdown_peer_pool(&mut actor.peers, actor.continuity).await;
+}
+
+#[tokio::test]
+async fn a_probed_peer_that_says_close_leaves_its_list_and_backs_off() {
+    let mut f = Fixture::new(100, 80, &LAGGING_POOL);
+    let mut actor = f.actor(MIN_UPSTREAM_TENURE);
+    reserve_probe(&mut actor, CANDIDATE);
+    let mut remote = PeerSession::new(refill(&mut actor, CANDIDATE, 98).await);
+    let list = super::referral_tests::pex_payload(&[LAGGARD]);
+    let source = SocketAddrV4::new([10, 0, 0, 99].into(), 8621);
+    for message in [
+        PeerMessage::Unknown {
+            id: live_id::PEERS,
+            payload: list,
+        },
+        PeerMessage::Unknown {
+            id: live_id::BROADCAST,
+            payload: super::referral_tests::announce_payload(source),
+        },
+        super::close_tests::close(&[]),
+    ] {
+        remote.send(&message).await.unwrap();
+    }
+    // The socket stays open, as the engine's does for 10 s.
+    let started = Instant::now();
+    finish(&mut actor).await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(actor.peers.len(), 4, "the incumbents stay");
+    assert_eq!(actor.refresh.evictions, 0);
+    assert_eq!(actor.candidates.eligible(Instant::now()), [source, LAGGARD]);
     pool_support::shutdown_peer_pool(&mut actor.peers, actor.continuity).await;
 }
 

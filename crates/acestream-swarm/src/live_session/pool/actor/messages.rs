@@ -9,32 +9,46 @@ impl PoolActor<'_> {
             PeerEvent::Lost {
                 peer_id, reason, ..
             } => {
-                let held = self.activation.as_ref().map(|job| job.addr);
-                let deferred = &self.learned_pending;
-                if handle_pool_peer_loss_with(
-                    peer_id,
-                    reason,
-                    &mut self.peers,
-                    self.continuity,
-                    self.chunks_per_piece,
-                    self.candidates,
-                    &mut self.loss_count,
-                    self.peer_count,
-                    |addr| held == Some(addr) || deferred.contains(&addr),
-                )
-                .await
-                    && !self.has_work_without_peers()
-                {
-                    return PeerEventOutcome::End(FollowEnd::PeerLost(self.loss_count));
-                }
-                return PeerEventOutcome::Continue {
-                    scan_requests: true,
-                };
+                return self.on_peer_loss(peer_id, reason).await;
             }
+            // No slot for us there, and the connection would only linger about 10 s (#963).
+            // Whatever a hostile peer means by it, it loses only this connection.
+            PeerEvent::Message {
+                peer_id,
+                msg:
+                    PeerMessage::Unknown {
+                        id: live_id::CLOSE, ..
+                    },
+                ..
+            } => return self.on_peer_loss(peer_id, PeerLossReason::TurnedAway).await,
             PeerEvent::Message { peer_id, addr, msg } => (peer_id, addr, msg),
         };
 
         self.on_message(peer_id, addr, msg).await
+    }
+
+    async fn on_peer_loss(&mut self, peer_id: u64, reason: PeerLossReason) -> PeerEventOutcome {
+        let held = self.activation.as_ref().map(|job| job.addr);
+        let deferred = &self.learned_pending;
+        if handle_pool_peer_loss_with(
+            peer_id,
+            reason,
+            &mut self.peers,
+            self.continuity,
+            self.chunks_per_piece,
+            self.candidates,
+            &mut self.loss_count,
+            self.peer_count,
+            |addr| held == Some(addr) || deferred.contains(&addr),
+        )
+        .await
+            && !self.has_work_without_peers()
+        {
+            return PeerEventOutcome::End(FollowEnd::PeerLost(self.loss_count));
+        }
+        PeerEventOutcome::Continue {
+            scan_requests: true,
+        }
     }
 
     pub(super) async fn on_interested(&mut self, peer_id: u64) {
@@ -269,7 +283,7 @@ impl PoolActor<'_> {
             },
             PeerMessage::Interested => self.on_interested(peer_id).await,
             PeerMessage::Unknown {
-                id: live_id::REQUEST,
+                id: live_id::REQUEST | live_id::HP_REQUEST,
                 payload,
             } if self.seed.enabled => {
                 self.queue_reciprocal(peer_id, &payload);
@@ -301,10 +315,10 @@ impl PoolActor<'_> {
                 id: live_id::BROADCAST,
                 ref payload,
             } => self.on_source_announce(addr, payload),
-            // Peer telemetry we don't act on: id=11 bencode stats, id=13 keepalive, id=34
-            // counter. Explicit no-ops so they don't spam the "unhandled msg" log.
+            // Explicit no-ops so they don't spam the "unhandled msg" log: status we don't act
+            // on, and a bandwidth probe that we deliberately leave unanswered (note 79).
             PeerMessage::Unknown {
-                id: live_id::MYINFO | live_id::CLOSE | live_id::PING,
+                id: live_id::MYINFO | live_id::PING,
                 ..
             } => {}
             PeerMessage::Extended { ref payload, .. }

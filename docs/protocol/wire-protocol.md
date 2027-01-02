@@ -75,8 +75,12 @@ but standard `Have` bursts make it disconnect/reset.
 - `id=12` large binary per-peer availability/state payload. It contains repeated peer ids
   (`R30------...`) and piece-range-looking values; it is not yet decoded enough to drive
   requests safely. Capture details are in note 35.
-- `id=13` close, `id=14` high-priority request, `id=34`/`id=35` ping and pong, `id=38` peer
-  request: measured in note 79, not acted on yet.
+- `id=13` live close, empty: "no slot here". Comes after the sender's peer list (`id=12`); leave at once
+  (note 79).
+- `id=14` live high-priority request: same payload as `id=6`, and served the same way (note 79).
+- `id=34` live ping: `[seq u32][n u32]`. `id=35` live pong: the same 8 bytes and `n` bytes of padding.
+  Outpace does not answer pings (note 79).
+- `id=38` peer request, answered with `id=12`: measured in note 79, not used.
 
 The names used in code are the constants in `acestream_wire::live_id`.
 
