@@ -84,7 +84,8 @@ older `main`.
 | 8 Mbit/s with dips to 2.5, 256 KiB pieces | 2649 / 2940 | 84 / 88 | 61 / 97 |
 | 6.4 Mbit/s with dips to 3.5, 1 MiB pieces | 846 / 961 | 76 / 88 | 85 / 127 |
 
-These are the means of 3 to 7 lab runs and of 20 seeds here.
+These are the means of 3 to 7 lab runs and of 20 seeds here. Both are of `main` before each peer got
+its own request limit (#824), which lowers the "here" figures for re-requests by 44 to 86%.
 
 Waste is duplicate plus late data.
 

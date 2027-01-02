@@ -239,14 +239,46 @@ async fn a_sole_peer_that_goes_silent_is_asked_again_after_the_request_timeout()
     .await;
 }
 
+/// A lone peer that has sent nothing still has every request: only the next needed piece is
+/// asked again, and the pieces left with the peer still count as unanswered.
 #[tokio::test]
-async fn without_any_chunk_the_pieces_are_asked_again_as_before() {
+async fn without_any_chunk_only_the_next_needed_piece_is_asked_again() {
     with_peers(1, LAST_PIECE, async |actor, requests| {
         assert_eq!(take_requests(&mut requests[0]), vec![0, 1, 2]);
+        for timeouts in 1..=3 {
+            age_requests(actor.continuity, Duration::from_secs(10));
+            let when = Instant::now() + Duration::from_secs(2 * timeouts);
+            retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, when).await;
+            assert_eq!(take_requests(&mut requests[0]), vec![0]);
+            let unanswered = actor.continuity.active_peers.unanswered_timeouts(1);
+            assert_eq!(u64::from(unanswered), timeouts);
+        }
+    })
+    .await;
+}
+
+/// A silent peer holds only pieces above the cursor, which another peer is still sending.
+/// Nobody can take them, so they stay, and the silent peer is still counted as unresponsive.
+#[tokio::test]
+async fn pieces_left_with_a_silent_peer_count_against_it() {
+    with_queues(2, LAST_PIECE, 1, async |actor, requests| {
+        // One command slot each: peer 1 takes piece 0 and peer 2 piece 1.
+        assert_eq!(requests[0].len() + requests[1].len(), 2);
+        let busy = if actor.continuity.active_peers.has_in_flight(1, 0) {
+            1
+        } else {
+            2
+        };
+        let silent = 3 - busy;
         age_requests(actor.continuity, Duration::from_secs(10));
-        let when = Instant::now();
+        actor
+            .on_message(busy, addr(busy as u8), chunk_message(0, 0))
+            .await;
+        let when = Instant::now() + Duration::from_secs(1);
         retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, when).await;
-        assert_eq!(take_requests(&mut requests[0]), vec![0, 1, 2]);
+        assert!(actor.continuity.active_peers.has_in_flight(silent, 1));
+        assert_eq!(actor.continuity.active_peers.unanswered_timeouts(silent), 1);
+        assert_eq!(actor.continuity.active_peers.unanswered_timeouts(busy), 0);
     })
     .await;
 }
@@ -387,6 +419,117 @@ async fn a_repeated_chunk_of_an_unfinished_piece_does_not_count_as_delivery() {
     .await;
 }
 
+/// Pieces left with a silent peer stay due. They are not checked again on every chunk, only
+/// after a while or when another piece becomes due.
+#[tokio::test]
+async fn pieces_left_with_their_holder_are_not_checked_again_on_every_turn() {
+    with_peers(1, LAST_PIECE, async |actor, requests| {
+        assert_eq!(take_requests(&mut requests[0]), vec![0, 1, 2]);
+        let now = Instant::now();
+        let timeout = actor.continuity.live_recovery.request_timeout();
+        for (piece, due_in) in [(0, 500), (1, 0), (2, 30)] {
+            let asked = now + Duration::from_millis(due_in) - timeout;
+            let asked = actor.continuity.output_clock.now(asked);
+            actor.continuity.requested_at.insert(piece, asked);
+        }
+        for turn in 0..3 {
+            let when = now + Duration::from_millis(turn);
+            retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, when).await;
+            assert!(take_requests(&mut requests[0]).is_empty());
+        }
+        let mut checked = |after| {
+            let at = actor
+                .continuity
+                .output_clock
+                .now(now + Duration::from_millis(after));
+            let mut due = actor.continuity.timed_out_requests(at);
+            due.sort_unstable();
+            let pieces = due.clone();
+            actor.continuity.leave_arriving_pieces(&mut due, at, |_| 0);
+            pieces
+        };
+        assert!(checked(29).is_empty());
+        assert_eq!(checked(30), [1, 2], "piece 2 became due");
+        assert!(checked(129).is_empty());
+        assert_eq!(checked(130), [1, 2]);
+    })
+    .await;
+}
+
+/// The cost of a pool turn while one peer is silent and holds pieces nobody else has room
+/// for. Run with `cargo test --release --locked -p acestream-swarm
+/// left_pieces_sweep_measurement -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "bounded synthetic measurement; run in release with --ignored --nocapture"]
+async fn left_pieces_sweep_measurement() {
+    const TURNS: u32 = 200_000;
+    for held in [4usize, 12, 48] {
+        with_queues(2, 2 * held as u64 - 1, held, async |actor, requests| {
+            take_requests(&mut requests[0]);
+            let old = ago(actor.continuity, Duration::from_secs(10));
+            for (&piece, at) in actor.continuity.requested_at.iter_mut() {
+                if piece < held as u64 {
+                    *at = old;
+                }
+            }
+            actor
+                .on_message(2, addr(2), chunk_message(held as u32, 0))
+                .await;
+            // One second of chunks a millisecond apart, over and over.
+            let base = Instant::now();
+            let mut runs = [0.0; 7];
+            for run in &mut runs {
+                let start = std::time::Instant::now();
+                for turn in 0..TURNS {
+                    if turn % 100 == 0 {
+                        actor.continuity.due_check_at = None;
+                    }
+                    let now = base + Duration::from_millis(u64::from(turn % 1_000));
+                    retransmit_stalled_requests(
+                        &mut actor.peers,
+                        actor.continuity,
+                        CHUNKS,
+                        std::hint::black_box(now),
+                    )
+                    .await;
+                }
+                *run = start.elapsed().as_nanos() as f64 / f64::from(TURNS);
+            }
+            runs.sort_by(f64::total_cmp);
+            eprintln!(
+                "left_pieces_sweep_measurement: held={held} turns={TURNS} ns/turn min={:.0} median={:.0} max={:.0}",
+                runs[0], runs[3], runs[6]
+            );
+        })
+        .await;
+    }
+}
+
+/// Playback passed piece 0 while the peer was sending it. Its chunks are of no use, but they
+/// show that the peer has not come to piece 1 yet, so piece 1 is not asked of it again.
+#[tokio::test]
+async fn a_peer_busy_with_a_passed_piece_is_not_asked_again_for_the_next_needed_one() {
+    with_peers(1, LAST_PIECE, async |actor, requests| {
+        assert_eq!(take_requests(&mut requests[0]), vec![0, 1, 2]);
+        actor.continuity.head = actor.continuity.prefetch + 1;
+        let skipped = actor
+            .continuity
+            .skip_far_behind_live(actor.continuity.output_clock.now(Instant::now()));
+        assert_eq!(skipped, Some(1));
+        age_requests(actor.continuity, Duration::from_secs(10));
+        actor.on_message(1, addr(1), chunk_message(0, 0)).await;
+        let retry = async |actor: &mut PoolActor<'_>, when| {
+            retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, when).await;
+        };
+        retry(actor, Instant::now() + Duration::from_secs(1)).await;
+        assert!(take_requests(&mut requests[0]).is_empty());
+        // It stops: then the next needed piece is asked again.
+        retry(actor, Instant::now() + Duration::from_secs(3)).await;
+        assert_eq!(take_requests(&mut requests[0]), vec![1, 2]);
+    })
+    .await;
+}
+
 /// A peer holds pieces 0, 1 and 2 and keeps sending piece 1. Piece 2 is queued behind it and
 /// is on its way; piece 0 is not: the peer may never send it.
 #[tokio::test]
@@ -404,12 +547,12 @@ async fn a_chunk_protects_its_piece_and_those_queued_above_it_but_not_those_belo
             "only the piece below the one being sent is asked again"
         );
 
-        // More of piece 1 does not change that for piece 0, and piece 2 stays protected.
+        // The new request for piece 0 waits behind the rest: a third one would not help.
         age_requests(actor.continuity, Duration::from_secs(10));
         actor.on_message(1, addr(1), chunk_message(1, 1)).await;
         let when = Instant::now() + Duration::from_secs(1);
         retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, when).await;
-        assert_eq!(take_requests(&mut requests[0]), vec![0]);
+        assert!(take_requests(&mut requests[0]).is_empty());
 
         // A chunk of piece 0 itself protects all three again.
         age_requests(actor.continuity, Duration::from_secs(10));

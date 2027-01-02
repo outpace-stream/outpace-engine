@@ -6,6 +6,9 @@ const CHUNK_CLOCKS: usize = 64;
 /// The fewest of the newest chunk times a chunk looks through for its own entry; a pool with
 /// more admitted peers searches one per peer, up to the whole list.
 const CHUNK_CLOCK_SEARCH: usize = 8;
+/// How long the due pieces left with their holders are not looked at again, unless another
+/// piece becomes due: short next to the request timeout, long next to the time between chunks.
+const LEFT_RECHECK: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy)]
 pub(crate) struct ResumeCursor {
@@ -214,7 +217,12 @@ impl Continuity {
                 interrupted_gate: None,
                 transport_recovery: None,
                 discontinuity_pending: false,
-                scheduler: Scheduler::new(live_recovery.max_piece_advance as usize),
+                scheduler: Scheduler::new(live_recovery.max_piece_advance as usize)
+                    .with_peer_backlog(
+                        info.chunks_per_piece(),
+                        info.chunk_length,
+                        live_recovery.peer_backlog(),
+                    ),
                 active_peers: ActivePeers::new(),
                 received_chunks: BTreeMap::new(),
                 piece_producers: BTreeMap::new(),
@@ -223,6 +231,7 @@ impl Continuity {
                 contribution_observer: None,
                 requested_at: HashMap::new(),
                 chunk_at: std::collections::VecDeque::with_capacity(CHUNK_CLOCKS),
+                due_check_at: None,
                 solo_high_water: BTreeMap::new(),
                 hedged_cursor: None,
                 cursor_hedges: 0,
@@ -277,6 +286,7 @@ impl Continuity {
         self.scheduler.clear_in_flight();
         self.active_peers = ActivePeers::new();
         self.chunk_at.clear();
+        self.due_check_at = None;
         self.solo_high_water.clear();
         self.received_chunks.clear();
         // Peer ids restart with each pool, so no solo owner survives; its partial goes too.
@@ -663,25 +673,43 @@ impl Continuity {
 
     /// A due piece whose holder is still delivering chunks is slow, not silent: asking that peer
     /// again for the whole piece only repeats the transfer (#824). Leave such a piece alone,
-    /// unless another peer can take it, which keeps the cross-peer retry. `queue_room` is how
+    /// unless another peer can take it, which keeps the cross-peer retry. Leave a piece also
+    /// when its holder is still busy with what it was asked for before, even if playback has
+    /// passed that, and when its holder has sent nothing at all since it was asked. In the
+    /// last case the next needed piece is asked of it again, to find out whether it serves
+    /// us. Once it does, whatever it skipped is asked again. `queue_room` is how
     /// many more requests a peer can be sent. The scheduler places the due pieces lowest
     /// first, and each placement uses one slot of its peer, so the pieces are taken in that
     /// order, each given the peer the scheduler would choose for its distance from the
     /// cursor, and a peer's room is spent across the whole batch: a piece no other peer has
     /// room for stays with its holder, and the scheduler's last-resort request to the holder
-    /// does not come.
+    /// does not come. Returns the pieces left with a holder that sends nothing of use.
     pub(super) fn leave_arriving_pieces(
-        &self,
+        &mut self,
         due: &mut Vec<u64>,
         now: EffectiveInstant,
         queue_room: impl Fn(u64) -> usize,
-    ) {
-        if self.chunk_at.is_empty() || !due.iter().any(|&piece| self.piece_is_arriving(piece, now))
-        {
-            return;
+    ) -> Vec<u64> {
+        let mut waiting = Vec::new();
+        if due.is_empty() {
+            return waiting;
+        }
+        self.due_check_at = None;
+        for &(piece, id, _) in &self.chunk_at {
+            self.active_peers.settle_before(id, piece);
+        }
+        let next_needed = self.reasm.next_needed();
+        let timeout = self.live_recovery.request_timeout();
+        let stays = |piece: u64| {
+            self.piece_is_arriving(piece, now)
+                || self
+                    .active_peers
+                    .still_queued(piece, next_needed, now.0.into_std(), timeout)
+        };
+        if !due.iter().any(|&piece| stays(piece)) {
+            return waiting;
         }
         let head = self.request_head();
-        let next_needed = self.reasm.next_needed();
         due.sort_unstable();
         let mut reserved = BTreeMap::new();
         // A parked solo piece is placed with its owner before any retry, so its slot is spoken
@@ -719,6 +747,7 @@ impl Continuity {
             }
             backup.is_some()
         };
+        let mut left = false;
         due.retain(|&piece| {
             // Merge the two sorted streams without allocating a second batch. An
             // older retry has no timer, but still gets first choice of backup slots.
@@ -737,8 +766,24 @@ impl Continuity {
             if !pending_retry && self.active_peers.in_flight_peers(piece) == 0 {
                 return true;
             }
-            reserve(piece) || !self.piece_is_arriving(piece, now)
+            if reserve(piece) || !stays(piece) {
+                return true;
+            }
+            left = true;
+            if !self.piece_is_arriving(piece, now) {
+                waiting.push(piece);
+            }
+            false
         });
+        drop(pending);
+        if left {
+            let next_due = self.requested_at.values().map(|&at| at + timeout);
+            self.due_check_at = next_due
+                .filter(|&at| at > now)
+                .chain([now + LEFT_RECHECK])
+                .min();
+        }
+        waiting
     }
 
     /// Pieces still outstanding past the configured request timeout — candidates to re-request.
@@ -747,6 +792,11 @@ impl Continuity {
         let next = self.reasm.next_needed();
         self.requested_at.retain(|&p, _| p >= next);
         let timeout = self.live_recovery.request_timeout();
+        // A piece left with its holder stays due, so without this every chunk from another peer
+        // would check all of them again.
+        if self.due_check_at.is_some_and(|at| now < at) {
+            return Vec::new();
+        }
         let due: Vec<u64> = self
             .requested_at
             .iter()

@@ -37,6 +37,14 @@ impl LiveRecoveryOptions {
             .max(self.request_timeout())
     }
 
+    /// How much work one peer may be given, in time at its measured speed (#824): two thirds
+    /// of the request timeout, 1 s by default. That is well over a long round trip, so a
+    /// distant peer's link stays full, and leaves the last piece in the queue room to arrive
+    /// before it counts as late.
+    pub(crate) fn peer_backlog(&self) -> Duration {
+        self.request_timeout() * 2 / 3
+    }
+
     pub fn stale_upstream_timeout(&self) -> Duration {
         Duration::from_millis(self.stale_upstream_timeout_ms)
     }

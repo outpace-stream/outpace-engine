@@ -193,7 +193,9 @@ Other environment variables parsed by the daemon include:
   head per 10 s (backing off to 320 s), and holds the freed slot up to 15 s for a fresher peer (#601).
 - `OUTPACE_MAX_PARALLEL_CONNECT` - peer connect race batch size, default `12`; max `1024`.
 - `OUTPACE_MAX_PIECE_ADVANCE` - max pieces scheduled in one forward step, default `256`;
-  max `16384`.
+  max `16384`. Each peer also has its own limit: what it delivers in two thirds of
+  `OUTPACE_REQUEST_TIMEOUT_MS` at its measured speed, and at least two pieces. The next needed
+  piece may go past it.
 - `OUTPACE_MAX_REASM_PIECES_AHEAD` - max pieces accepted ahead of the emit cursor, default `512`;
   must be at least `OUTPACE_MAX_PIECE_ADVANCE`, max `65536`.
 - `OUTPACE_HLS_SEGMENT_PACKETS` - hard MPEG-TS packet ceiling per HLS segment and packet-count

@@ -108,7 +108,8 @@ fn continuity_uses_configured_live_recovery_bounds() {
     let info = StreamInfo {
         protection: None,
         infohash: [0x01; 20],
-        piece_length: 1_048_576,
+        // Small enough that the peer's own limit (#824) leaves room for more than seven.
+        piece_length: 131_072,
         chunk_length: 16_384,
         trackers: vec![],
         metadata: StreamMetadata::default(),
@@ -144,6 +145,25 @@ fn continuity_uses_configured_live_recovery_bounds() {
     );
 
     assert_eq!(pieces.len(), 7);
+}
+
+/// A live stream limits what one peer is asked for, by the sizes of its own pieces and chunks.
+#[test]
+fn a_live_stream_asks_an_unmeasured_peer_for_its_first_allowance() {
+    let mut info = info();
+    (info.piece_length, info.chunk_length) = (262_144, 16_384);
+    let (mut c, _) = Continuity::fresh(&info, 0, 100, 100, LiveRecoveryConfig::default());
+    let window = WireLivePosition {
+        min_piece: 0,
+        max_piece: 100,
+        position: -1,
+        distance_from_source: 1,
+    };
+    c.register_active_peer(1, "127.0.0.1:1".parse().unwrap(), window);
+    c.set_peer_unchoked(1, true);
+    let next = c.reasm.next_needed();
+    let pieces = schedule_piece_assignments(&mut c.scheduler, &mut c.active_peers, next, c.head);
+    assert_eq!(pieces.len(), 4);
 }
 
 #[test]
@@ -1264,6 +1284,7 @@ fn a_peer_chunk_does_not_protect_another_peers_pieces() {
     assert_eq!(due, second);
 
     // With a peer that can take them, the protected pieces are due too: the cross-peer retry.
+    let at = at + Duration::from_millis(100);
     let mut due = c.timed_out_requests(at);
     c.leave_arriving_pieces(&mut due, at, |_| 64);
     due.sort();

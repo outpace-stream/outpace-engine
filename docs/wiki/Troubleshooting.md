@@ -233,6 +233,9 @@ Check the stream's `/status` while it stalls:
   minutes. A first failure penalises nobody, because the piece's blocks may have come from
   several peers.
 
+From v1.10.0, `re-requesting 1 piece(s)` every 1.5 seconds with the same `from` number means
+that no peer with room has the next piece and the one that was asked stays silent.
+
 Matching log lines:
 
 ```text

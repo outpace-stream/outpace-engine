@@ -428,12 +428,24 @@ fn advance_with_slots(
     }
     // Requests proceed during the initial corroboration interval (#521): only output
     // waits for the decision. A newer window later raises the floor and drops these.
-    continuity.skip_far_behind_live(continuity.output_clock.now(Instant::now()));
+    let now = continuity.output_clock.now(Instant::now());
+    continuity.skip_far_behind_live(now);
+    let request_head = continuity.request_head();
+    let next_needed = continuity.reasm.next_needed();
+    if continuity.solo.is_empty()
+        && !continuity
+            .scheduler
+            .has_unrequested(next_needed, request_head)
+    {
+        return Vec::new();
+    }
+    let quiet = continuity.live_recovery.peer_backlog();
+    continuity
+        .active_peers
+        .settle_quiet(now.0.into_std(), quiet);
     // Only this actor produces commands; workers can only release these slots.
     // Keep snapshot, selection and enqueue free of awaits.
     let mut queue_slots = slots.unwrap_or_else(|| command_slots(peers));
-    let request_head = continuity.request_head();
-    let next_needed = continuity.reasm.next_needed();
     // The tracker is empty on the normal path, so scheduling stays the single assign
     // below. A parked #561 piece is reissued only to its owner, once that owner is
     // unchoked (#764).
@@ -493,6 +505,7 @@ fn advance_with_slots(
             continuity.requested_at.remove(&assignment.piece);
             continue;
         };
+        let asked = command.request_chunks();
         let resumes = matches!(command, PeerCommand::RequestChunks { .. });
         let admitted = if failed.contains(&assignment.peer_id) {
             None
@@ -521,6 +534,9 @@ fn advance_with_slots(
                 .requested_at
                 .entry(assignment.piece)
                 .or_insert(now);
+            continuity
+                .active_peers
+                .note_requested(assignment.peer_id, assignment.piece, asked);
             // A solo piece (#561) belongs to the peer that was just asked for all of it.
             if !continuity.solo.is_empty()
                 && continuity
@@ -732,6 +748,7 @@ fn hedge_cursor_request(
             chunks_per_piece,
         },
     };
+    let asked = command.request_chunks();
     let Some(id) = continuity.active_peers.hedge_backup_peer(
         piece,
         &continuity.scheduler,
@@ -754,6 +771,7 @@ fn hedge_cursor_request(
             continuity.cursor_hedges = 1;
         }
         continuity.cursor_hedge_at = Some(now);
+        continuity.active_peers.note_requested(id, piece, asked);
     } else {
         continuity.active_peers.cancel_assignment(id, piece);
     }
@@ -806,13 +824,25 @@ pub(super) async fn retransmit_stalled_requests(
     // A worker can drain its queue between prediction and placement. Use one
     // snapshot for both, taken lazily so idle sweeps allocate nothing.
     let slots = std::cell::OnceCell::new();
-    continuity.leave_arriving_pieces(&mut timed_out, now, |id| {
+    // Pieces left with a peer that sends nothing of use count against it as well, although
+    // nobody is asked.
+    let waiting = continuity.leave_arriving_pieces(&mut timed_out, now, |id| {
         slots
             .get_or_init(|| command_slots(peers))
             .get(&id)
             .copied()
             .unwrap_or(0)
     });
+    if !timed_out.is_empty() || !waiting.is_empty() {
+        for pieces in [&timed_out, &waiting] {
+            continuity.note_request_timeout(pieces, now);
+        }
+        for (&id, peer) in peers.iter() {
+            peer.stats
+                .stats()
+                .set_unanswered_timeouts(continuity.active_peers.unanswered_timeouts(id));
+        }
+    }
     if !timed_out.is_empty() {
         let request_timeout = continuity.live_recovery.request_timeout();
         crate::alog!(
@@ -821,12 +851,6 @@ pub(super) async fn retransmit_stalled_requests(
             request_timeout,
             continuity.reasm.next_needed()
         );
-        continuity.note_request_timeout(&timed_out, now);
-        for (&id, peer) in peers.iter() {
-            peer.stats
-                .stats()
-                .set_unanswered_timeouts(continuity.active_peers.unanswered_timeouts(id));
-        }
         for &piece in &timed_out {
             continuity
                 .active_peers
