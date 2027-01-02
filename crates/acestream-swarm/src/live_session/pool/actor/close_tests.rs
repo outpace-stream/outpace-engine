@@ -11,6 +11,15 @@ pub(super) fn close(payload: &[u8]) -> PeerMessage {
     }
 }
 
+/// CLOSE as the worker of peer 1 reports it.
+fn close_event(payload: &[u8]) -> PeerEvent {
+    PeerEvent::Message {
+        peer_id: 1,
+        addr: addr(1),
+        msg: close(payload),
+    }
+}
+
 #[tokio::test]
 async fn a_close_frees_the_slot_and_moves_the_requests_at_once() {
     with_window(2, 1, async |actor, requests| {
@@ -25,7 +34,7 @@ async fn a_close_frees_the_slot_and_moves_the_requests_at_once() {
         assert_eq!(take_requests(&mut requests[0]), [0, 1]);
         assert!(take_requests(&mut requests[1]).is_empty());
 
-        let outcome = actor.on_message(1, addr(1), close(&[])).await;
+        let outcome = actor.on_peer_event(close_event(&[])).await;
         assert!(matches!(outcome, PeerEventOutcome::Continue { .. }));
         assert!(!actor.peers.contains_key(&1), "the slot is free");
         assert_eq!(take_requests(&mut requests[1]), [0, 1]);
@@ -38,12 +47,7 @@ async fn a_close_frees_the_slot_and_moves_the_requests_at_once() {
         );
 
         // What its worker had still queued is for a peer that is gone.
-        let late = PeerEvent::Message {
-            peer_id: 1,
-            addr: addr(1),
-            msg: close(&[]),
-        };
-        assert!(!late.is_current(&actor.peers));
+        assert!(!close_event(&[]).is_current(&actor.peers));
     })
     .await;
 }
@@ -56,8 +60,12 @@ async fn a_hostile_close_costs_only_its_own_connection() {
             actor.on_message(2, addr(2), PeerMessage::Unchoke).await;
             assert_eq!(take_requests(&mut requests[1]), [0, 1]);
             for _ in 0..100 {
-                let message = close(&payload);
-                let outcome = actor.on_message(1, addr(1), message).await;
+                // As the run loop does, drop events of a peer that is gone.
+                let event = close_event(&payload);
+                if !event.is_current(&actor.peers) {
+                    continue;
+                }
+                let outcome = actor.on_peer_event(event).await;
                 assert!(matches!(outcome, PeerEventOutcome::Continue { .. }));
             }
             assert_eq!(actor.peers.keys().collect::<Vec<_>>(), [&2]);
@@ -85,7 +93,7 @@ async fn the_peers_a_lone_full_source_named_are_dialled_at_once() {
         );
         assert!(!actor.candidates.eligible(Instant::now()).contains(&named));
 
-        let outcome = actor.on_message(1, addr(1), close(&[])).await;
+        let outcome = actor.on_peer_event(close_event(&[])).await;
         assert!(matches!(
             outcome,
             PeerEventOutcome::End(FollowEnd::PeerLost(1))
