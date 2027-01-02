@@ -102,6 +102,9 @@ outpace serve
 - Android may still stop background apps. Disable battery optimisation for Termux if streams
   stop when the screen is off.
 
+App and add-on authors who cannot run a program can load the engine as a
+[shared library](Shared-Library) instead.
+
 The [Android app](Android-App) is developed separately, with its own signed APK releases.
 [Android TV](Android-TV) walks through sideloading it onto a television.
 

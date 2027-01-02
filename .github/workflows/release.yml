@@ -352,6 +352,45 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # After the binary is uploaded, so a library failure cannot cost the release its binary.
+      - name: Build shared library
+        run: cargo build --locked --profile dist -p engine-ffi --target "$TARGET"
+
+      - name: Load the library, start, stop and restart it
+        shell: bash
+        run: |
+          set -euo pipefail
+          runner_var="CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$TARGET")_RUNNER"
+          cc_var="CC_$(tr - _ <<<"$TARGET")"
+          work=$(mktemp -d)
+          "${!cc_var}" -Wall -Wextra -Werror -o "$work/smoke" tools/ci/smoke_library.c
+          mkdir "$work/data"
+          # shellcheck disable=SC2086 # The runner is intentionally word-split.
+          ${!runner_var:-} "$work/smoke" "$PWD/target/$TARGET/dist/liboutpace_engine.so" "$work/data"
+
+      - name: Package shared library
+        shell: bash
+        env:
+          VERSION: ${{ needs.release-metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          name="liboutpace-engine-${VERSION}-${TARGET}"
+          mkdir -p "dist-lib/${name}"
+          cp "target/${TARGET}/dist/liboutpace_engine.so" \
+            crates/engine-ffi/include/outpace_engine.h LICENSE "dist-lib/${name}/"
+          tar -C dist-lib -czf "dist-lib/${name}.tar.gz" "${name}"
+          (cd dist-lib && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
+
+      - name: Upload packaged library
+        uses: actions/upload-artifact@v7
+        with:
+          name: best-effort-android-library-${{ matrix.target }}
+          path: |
+            dist-lib/*.tar.gz
+            dist-lib/*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 1
+
   upload-best-effort-android:
     # Write-scoped, but runs no build steps or toolchain actions: it only attaches the
     # archives built above. Each target is best-effort, so it uploads whichever were built.

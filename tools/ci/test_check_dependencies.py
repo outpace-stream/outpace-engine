@@ -20,6 +20,7 @@ class DependencyTests(unittest.TestCase):
             "acestream-wire",
             "tvbus",
             "engine",
+            "engine-ffi",
             "fuzz-invariants",
         ):
             self.package(name)
@@ -57,7 +58,7 @@ class DependencyTests(unittest.TestCase):
         self.assertEqual(list(violations(self.data)), [])
 
     def test_consumers_can_use_networks(self):
-        for consumer in ("engine", "fuzz-invariants", "example"):
+        for consumer in ("engine", "engine-ffi", "fuzz-invariants", "example"):
             self.edge(consumer, "acestream-wire")
         self.assertEqual(list(violations(self.data)), [])
 

@@ -13,7 +13,8 @@ mod providers;
 use configuration::inbound_admission_from_config;
 pub(crate) use configuration::{
     bool_from_env, checked_config, inbound_policy_from_config, install_process_policy,
-    publish_process_policy, strict_env, validate_live_fields, validate_unit_fields,
+    publish_process_policy, reset_process_policy, strict_env, validate_live_fields,
+    validate_unit_fields,
 };
 pub use configuration::{
     bootstrap_peers_from_env, broadcast_trackers_from_env, config_from_env, data_dir_from_env,
@@ -90,6 +91,10 @@ pub struct EngineRuntime {
     playback_resolvers: Option<crate::resolvers::SharedResolvers>,
     descriptor_fallback: Option<crate::ace_provider::descriptor_fallback::DescriptorFallback>,
     tvbus_inbound: Option<Arc<crate::tvbus_provider::InboundSettings>>,
+
+    /// How long a stop waits for open HTTP requests. `None`, the daemon's choice, waits until they
+    /// end: its service manager has its own limit.
+    pub(crate) http_drain_limit: Option<std::time::Duration>,
 
     background: RuntimeTasks,
 }
@@ -199,9 +204,9 @@ pub async fn serve_http(runtime: EngineRuntime) -> Result<(), Box<dyn std::error
 }
 
 /// [`serve_http`] with a caller-supplied shutdown trigger instead of Ctrl+C/SIGTERM, for
-/// service managers that deliver stop requests another way (the Windows SCM).
+/// callers that deliver stop requests another way (the Windows SCM, [`crate::embed`]). It
+/// installs no signal handler.
 /// `ready` runs once every listener is bound and startup has succeeded, just before serving.
-#[cfg(windows)]
 pub async fn serve_http_with_shutdown(
     runtime: EngineRuntime,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
@@ -360,6 +365,7 @@ async fn serve_http_inner(
         playback_resolvers,
         tvbus_inbound,
         descriptor_fallback,
+        http_drain_limit,
 
         background: _,
     } = runtime;
@@ -621,7 +627,7 @@ async fn serve_http_inner(
             }
         });
         let _ = drained.await;
-        listeners.drain_http().await;
+        listeners.drain_http(http_drain_limit).await;
         Ok(())
     }
     .await;

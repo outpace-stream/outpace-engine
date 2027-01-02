@@ -334,8 +334,9 @@ impl ListenerUnits {
         }
     }
 
-    /// Stop accepting HTTP and wait until every connection, old listeners' included, is done.
-    pub(super) async fn drain_http(&self) {
+    /// Stop accepting HTTP and wait until every connection, old listeners' included, is done,
+    /// or until `limit`: a client can hold a request open for as long as it likes.
+    pub(super) async fn drain_http(&self, limit: Option<Duration>) {
         // Taken out of the lock: a reload request on one of these connections may be waiting
         // for it. Each stays owned here until it finished, so dropping this future aborts it.
         let mut listeners = {
@@ -348,8 +349,18 @@ impl ListenerUnits {
         for listener in &listeners {
             listener.stop.send_replace(true);
         }
-        for listener in &mut listeners {
-            let _ = (&mut listener.task).await;
+        let drained = async {
+            for listener in &mut listeners {
+                let _ = (&mut listener.task).await;
+            }
+        };
+        match limit {
+            None => drained.await,
+            Some(limit) => {
+                if tokio::time::timeout(limit, drained).await.is_err() {
+                    crate::alog!("[runtime] gave up on HTTP requests that did not finish");
+                }
+            }
         }
     }
 

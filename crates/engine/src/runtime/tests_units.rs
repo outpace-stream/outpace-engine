@@ -675,7 +675,7 @@ async fn casting_uses_the_current_http_address() {
     units.begin_stop().await;
     let refused = units.clone().reload(Unit::Http, config).await;
     assert_eq!(refused, Err(UnitFailure::kept("shutting_down")));
-    units.drain_http().await;
+    units.drain_http(None).await;
     units.shutdown().await.unwrap();
     runtime.broadcasts.shutdown().await.unwrap();
     assert!(runtime.manager.shutdown().await);

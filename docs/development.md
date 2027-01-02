@@ -76,8 +76,8 @@ test can use a network fixture. An edge also used in production still counts.
 
 New members default to shared libraries, including `lists`, `logging`, `media`,
 `net`, `resolve`, `stream-core` and `streaming`. They may not reach a network
-implementation even through another package. The `engine`, `fuzz-invariants`
-and workspace packages under `tools/` are integration consumers and may use
+implementation even through another package. The `engine`, `engine-ffi`,
+`fuzz-invariants` and workspace packages under `tools/` are integration consumers and may use
 networks directly. For a new network, extend `role()` in
 [`check_dependencies.py`](../tools/ci/check_dependencies.py) with its package
 name or prefix alongside `tvbus` and `acestream-*`, and add a failing path to
@@ -92,18 +92,18 @@ for integration tests, which also compile separately.
 
 | Private group | Public modules and callers |
 | --- | --- |
-| Application | `cli`, `allocator` for the binary and `config`, `props`, `runtime` for configuration and process-policy tests |
+| Application | `cli`, `allocator` for the binary, `embed` for the shared library and `config`, `props`, `runtime` for configuration and process-policy tests |
 | Ingest | `broadcast` for broadcast registry tests |
 | Playback | `manager`, `session`, `hls`, `hls_audio`, `audio_normalize` for multi-client, history and FFmpeg tests |
 | Providers | `provider` for in-process sources and `testprovider` for the multi-client integration test |
-| Diagnostics | `panic_log` for the binary |
+| Diagnostics | `panic_log` for the binary and the shared library |
 
 The HTTP router stays at `engine::http` for application tests. Both `http` and
 the internal `ace_provider` have child modules with scoped visibility rooted at
 their declarations. Windows service and ACL helpers remain Windows-only and
 internal. Unit-test helpers use `cfg(test)`. The multi-client test links the
 ordinary library, so its synthetic provider must remain available there.
-No other workspace crate or tool imports the engine library.
+Only `engine-ffi` imports the engine library.
 
 ## Live-network notes
 
@@ -161,13 +161,15 @@ does not match `v<cargo_version>`, so artifact names and image tags agree with C
 - publishes standard and minimal images for linux/amd64, linux/arm64 and linux/arm/v7,
   with versioned and moving `latest`/`minimal` tags and provenance;
 - attempts the Android archives (`aarch64-linux-android`, `armv7-linux-androideabi`,
-  `x86_64-linux-android`) afterward as best-effort, each with a separate `.sha256` file. Their
+  `x86_64-linux-android`) afterward as best-effort, for each target the binary and then the
+  [shared library](wiki/Shared-Library.md), each with a separate `.sha256` file. Their
   failure does not block the standard release.
 
 If an Android build failed, or a target was added after a release was published, run the
 **Android backfill** workflow (`.github/workflows/android-backfill.yml`) with the release tag and
 target. It builds and smoke-tests that tag's sources, packages them as `release.yml` does, and
-attaches the archive. It refuses a tag that already has that archive:
+attaches the archive. It refuses a tag that already has that archive. Add `-f artifact=library`
+for the shared library archive, which a release can lack while it has the binary:
 
 ```bash
 gh workflow run android-backfill.yml -f tag=v1.2.1 -f target=x86_64-linux-android

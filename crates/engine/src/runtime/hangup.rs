@@ -31,7 +31,7 @@ impl Drop for Hangup {
 }
 
 impl Hangup {
-    #[cfg(any(test, not(unix)))]
+    /// Handle no signal: the default action stays in place.
     pub(super) fn none() -> Self {
         Self {
             requested: Arc::default(),

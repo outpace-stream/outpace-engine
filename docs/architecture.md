@@ -24,6 +24,7 @@ An arrow means "depends on". `logging` and the developer tools are left out.
 
 ```mermaid
 graph TD
+  engine-ffi --> engine
   engine --> acestream-provider
   engine --> tvbus
   engine --> streaming
@@ -81,6 +82,7 @@ These know nothing about any network. CI rejects a shared crate that reaches `ac
 ### Integration crates
 
 - **`engine`** is the daemon: configuration, CLI, HTTP API, HLS, broadcasting, and the code that connects everything else.
+- **`engine-ffi`** builds `liboutpace_engine.so`: a C interface that starts and stops the engine inside another program.
 - **`fuzz-invariants`** holds parser invariants shared by `cargo test` and the libFuzzer targets in `fuzz/`.
 
 ### Where new code goes
