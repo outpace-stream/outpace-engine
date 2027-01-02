@@ -450,7 +450,7 @@ impl PoolActor<'_> {
                     }, if probing_dial => PoolWake::ProbeCompletion(result),
                     result=self.learned_connects.join_next(), if !self.learned_connects.is_empty()=>PoolWake::ConnectCompletion(result),
                     _ = async {
-                        tokio::time::sleep_until(retry_deadline.expect("enabled retry deadline").into()).await;
+                        tokio::time::sleep_until(retry_deadline.expect("enabled retry deadline")).await;
                     }, if retry_deadline.is_some() => PoolWake::CandidateRetry,
                     peer=next_discovery_peer(self.discovery_run), if self.discovery_run.is_some()=>PoolWake::Discovery(peer),
                     refill = next_refill(&mut self.refill_rx, self.initial_connects.as_mut(), admit_refill), if admit_refill || poll_held_initial => refill,
