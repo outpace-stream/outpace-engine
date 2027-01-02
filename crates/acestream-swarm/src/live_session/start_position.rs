@@ -21,6 +21,9 @@ const PROBE_WAIT: Duration = Duration::from_secs(2);
 /// busy until the next decision. A request cannot be taken back, so on a slow link anything
 /// asked for in vain delays the pieces the new start needs.
 const PROBE_BYTES: u64 = 512 << 10;
+/// Media that must roughly agree with the advertised bitrate to request without that limit. It
+/// decides nothing else, and the limit keeps a new connection from getting up to speed.
+const PROBE_EVIDENCE: Duration = Duration::from_millis(500);
 /// Media that must agree with the advertised bitrate to accept its start without waiting. Less
 /// says too little: one large picture can fill a short piece.
 const ACCEPT_EVIDENCE: Duration = Duration::from_secs(1);
@@ -132,6 +135,25 @@ impl StartPlacement {
         (total(run.map(|(&piece, block)| (piece, block))), front)
     }
 
+    /// Pieces the start should lie behind live by the rate measured so far.
+    fn wanted(&self) -> Option<u64> {
+        let rate = self.pace.bytes_per_second()?;
+        Some(
+            self.pieces_for(self.target.duration, rate)
+                .saturating_add(MARGIN_PIECES)
+                .min(self.target.max_pieces),
+        )
+    }
+
+    /// Whether the first media says that a start `depth` pieces behind live will not move by an
+    /// estimate. It may still move by a few pieces once all of them are held.
+    fn looks_right(&self, depth: u64) -> bool {
+        self.covers(PROBE_EVIDENCE)
+            && self
+                .wanted()
+                .is_some_and(|want| correction(depth, want, false).is_none())
+    }
+
     /// Whether the evidence covers `media`, or half the target if that is shorter.
     fn covers(&self, media: Duration) -> bool {
         self.pace.duration() >= media.min(self.target.duration / 2)
@@ -207,7 +229,8 @@ impl Continuity {
         let probing = !start.settled
             && start.moves == 0
             && now.saturating_duration_since(since) < PROBE_WAIT
-            && !start.covers(MOVE_EVIDENCE);
+            && !start.covers(MOVE_EVIDENCE)
+            && !start.looks_right(self.head.saturating_sub(next));
         if !probing && start.rewound.is_none() {
             return head;
         }
@@ -284,9 +307,7 @@ impl Continuity {
                 .saturating_add(start.pieces_for(start.target.duration - media, rate))
                 .saturating_add(1)
         } else if start.covers(ACCEPT_EVIDENCE) {
-            start
-                .pieces_for(start.target.duration, rate)
-                .saturating_add(MARGIN_PIECES)
+            start.wanted().unwrap_or(depth)
         } else {
             return false;
         }
