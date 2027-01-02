@@ -278,8 +278,8 @@ It is not a setting:
 - A peer gets as much as it delivers in two thirds of the request timeout (1 second by default),
   at the speed measured over the last moments, and never less than two pieces. What it still has
   to send of pieces that another peer completed first counts too.
-- Before its speed is known, a peer gets 4 MiB if it is the only one serving the stream, and
-  otherwise 512 KiB or one piece, whichever is larger.
+- Before its speed is known, a peer gets 1 MiB or two pieces, whichever is larger. This grows
+  while the peer keeps up, to at most double every quarter of a second.
 - The next needed piece can always be requested, even from a peer at its limit.
 - While a peer is busy with earlier requests, it is not asked again for what waits behind them,
   the next needed piece included. Another peer with room can still be asked.

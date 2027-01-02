@@ -17,13 +17,11 @@ const NEAR_CURSOR_PIECES: u64 = 3;
 const UNKNOWN_DELIVERY_MS: u16 = 400;
 /// Pieces already waiting at a peer that count towards its expected delivery time, at most.
 const MAX_COSTED_PIECES: usize = 7;
-/// Bytes asked of the only peer that serves us before its speed is known: what 100 Mbit/s
-/// carries in a round trip of 330 ms, so a fast, distant peer is not held back.
-const INITIAL_BACKLOG_BYTES: u64 = 4 * 1024 * 1024;
-/// The same when others serve us too. A backup request for the next needed piece waits behind
-/// this at a peer nobody has measured yet.
-const INITIAL_SHARED_BACKLOG_BYTES: u64 = 512 * 1024;
-/// A measured peer may always be asked for this many pieces: one on its way and the next one
+/// Bytes asked of a peer before its speed is known. It gets the pieces playback needs first,
+/// so this stays small: when several peers share a slow link, what one of them is asked for
+/// arrives at its share of that link only. The allowance doubles while the peer keeps up.
+const INITIAL_BACKLOG_BYTES: u64 = 1024 * 1024;
+/// A peer may always be asked for this many pieces: one on its way and the next one
 /// behind it, so a slow link never waits a round trip for its next request.
 const MIN_BACKLOG_PIECES: u32 = 2;
 /// How often a busy peer's speed is measured while it delivers one backlog.
@@ -62,10 +60,8 @@ struct AssignmentCapacity {
 #[derive(Debug, Clone, Copy)]
 struct Backlog {
     chunks_per_piece: u32,
-    initial_chunks: u32,
-    /// The allowance before the first measurement, in pieces: for a lone peer, and otherwise.
+    /// The allowance before the first measurement.
     initial_pieces: u32,
-    initial_shared_pieces: u32,
     target: Duration,
 }
 
@@ -231,16 +227,19 @@ impl ActivePeer {
         let chunks = u128::from(self.received - before);
         let fits = chunks * limit.target.as_micros() / elapsed.as_micros().max(1);
         let fits = u32::try_from(fits).unwrap_or(u32::MAX);
-        let backlog = match self.backlog {
+        let current = self
+            .backlog
+            .unwrap_or(limit.initial_pieces.saturating_mul(limit.chunks_per_piece));
+        let backlog = if fits > current {
             // A burst after a pause looks faster than the link, so at most double.
-            Some(current) if fits > current => fits.min(current.saturating_mul(2)),
-            Some(current) => current - (current - fits) / 2,
-            None => fits.min(limit.initial_chunks.saturating_mul(2)),
+            fits.min(current.saturating_mul(2))
+        } else {
+            current - (current - fits) / 2
         };
+        // Never below what it may be asked for anyway, so that it can grow again after a pause.
+        let backlog = backlog.max(MIN_BACKLOG_PIECES.saturating_mul(limit.chunks_per_piece));
         self.backlog = Some(backlog);
-        self.backlog_pieces = backlog
-            .div_ceil(limit.chunks_per_piece)
-            .max(MIN_BACKLOG_PIECES);
+        self.backlog_pieces = backlog.div_ceil(limit.chunks_per_piece);
     }
 
     fn has_request_room(&self, piece: u64, max_in_flight: usize) -> bool {
@@ -670,12 +669,6 @@ impl ActivePeers {
         Limits {
             max_in_flight: scheduler.max_in_flight,
             backlog: scheduler.backlog,
-            alone: self
-                .peers
-                .values()
-                .filter(|peer| peer.unchoked)
-                .nth(1)
-                .is_none(),
         }
     }
 
@@ -1215,8 +1208,6 @@ fn delivery_cost(delivery_ms: u16, occupied: usize, distance: u64) -> usize {
 struct Limits {
     max_in_flight: usize,
     backlog: Option<Backlog>,
-    /// Whether only one peer serves us.
-    alone: bool,
 }
 
 impl Limits {
@@ -1240,8 +1231,7 @@ impl Limits {
         };
         let pieces = match peer.backlog {
             Some(_) => peer.backlog_pieces,
-            None if self.alone => limit.initial_pieces,
-            None => limit.initial_shared_pieces,
+            None => limit.initial_pieces,
         };
         (pieces as usize).saturating_sub(owed).min(free)
     }
@@ -1275,13 +1265,11 @@ impl Scheduler {
         target: Duration,
     ) -> Self {
         let chunks_per_piece = u32::from(chunks_per_piece.max(1));
-        let chunks = |bytes: u64| u32::try_from(bytes / chunk_length.max(1)).unwrap_or(u32::MAX);
-        let pieces = |bytes| chunks(bytes).div_ceil(chunks_per_piece).max(1);
+        let initial =
+            u32::try_from(INITIAL_BACKLOG_BYTES / chunk_length.max(1)).unwrap_or(u32::MAX);
         self.backlog = Some(Backlog {
             chunks_per_piece,
-            initial_chunks: chunks(INITIAL_BACKLOG_BYTES),
-            initial_pieces: pieces(INITIAL_BACKLOG_BYTES),
-            initial_shared_pieces: pieces(INITIAL_SHARED_BACKLOG_BYTES),
+            initial_pieces: initial.div_ceil(chunks_per_piece).max(MIN_BACKLOG_PIECES),
             target,
         });
         self
@@ -1584,14 +1572,16 @@ mod tests {
 
     #[test]
     fn unchoking_sends_a_peer_its_first_allowance_not_the_window() {
-        let (mut active, mut s) = limited(1);
-        let asked = ask(&mut active, &mut s, 0);
-        assert_eq!(asked[&1], (0..8).collect::<Vec<_>>(), "4 MiB when alone");
-        assert!(ask(&mut active, &mut s, 0).is_empty());
-
         let (mut active, mut s) = limited(3);
+        active.set_unchoked(2, false);
+        active.set_unchoked(3, false);
+        assert_eq!(ask(&mut active, &mut s, 0)[&1], [0, 1], "1 MiB");
+        assert!(ask(&mut active, &mut s, 0).is_empty());
+        // The pieces after those are still free when the others unchoke a moment later.
+        active.set_unchoked(2, true);
+        active.set_unchoked(3, true);
         let asked = ask(&mut active, &mut s, 0);
-        assert!(asked.len() == 3 && asked.values().all(|pieces| pieces.len() == 1));
+        assert!(asked.len() == 2 && asked.values().all(|pieces| pieces.len() == 2));
     }
 
     #[test]
@@ -1623,63 +1613,107 @@ mod tests {
         assert_eq!(active.in_flight_count(1), 2);
     }
 
-    /// 100 Mbit/s and a round trip of 250 ms: from the first chunk to the last, the peer always
-    /// has a request to work on.
-    #[test]
-    fn a_fast_distant_peer_keeps_its_link_full() {
+    /// Peer 1 serves at 100 Mbit/s with a round trip of 250 ms, and pauses for `pause` after its
+    /// first chunk. Later peers hold the cursor piece. Returns how long it stood idle after
+    /// `settled_by`, until it has sent 200 pieces.
+    fn idle_time(peers: u64, pause: Duration, settled_by: Duration) -> Duration {
         const ONE_WAY: Duration = Duration::from_millis(125);
         let per_chunk = Duration::from_secs_f64(CHUNK as f64 * 8.0 / 100e6);
-        let (mut active, mut s) = limited(1);
+        let (mut active, mut s) = limited(peers);
+        if peers > 1 {
+            active.claim(2, 0, &mut s);
+            active.note_requested(2, 0, 32);
+        }
         let mut queue = std::collections::VecDeque::new();
         let start = Instant::now();
         let mut free_at = start + ONE_WAY;
         for &piece in &ask(&mut active, &mut s, 0)[&1] {
             queue.push_back((piece, free_at));
         }
-        while let Some((piece, asked_at)) = queue.pop_front() {
-            assert!(asked_at <= free_at, "idle before piece {piece}");
+        let mut idle = Duration::ZERO;
+        for sent in 0..200 {
+            let (piece, asked_at) = queue.pop_front().expect("always asked for more");
+            if asked_at > free_at {
+                if asked_at - start > settled_by {
+                    idle += asked_at - free_at;
+                }
+                free_at = asked_at;
+            }
             let mut arrives = free_at + ONE_WAY;
-            send(
-                &mut active,
-                &mut s,
-                &mut arrives,
-                per_chunk,
-                piece..piece + 1,
-            );
-            free_at += per_chunk * 32;
-            for &next in ask(&mut active, &mut s, piece + 1).values().flatten() {
-                queue.push_back((next, arrives + ONE_WAY));
+            for chunk in 0..32 {
+                arrives += per_chunk;
+                active.note_received(1, &s, arrives);
+                if (sent, chunk) == (0, 0) {
+                    arrives += pause;
+                }
+            }
+            free_at = arrives - ONE_WAY;
+            active.settle_through(1, piece);
+            active.complete_everywhere(piece);
+            s.on_complete_held(piece);
+            let next = if peers > 1 { 0 } else { piece + 1 };
+            if let Some(more) = ask(&mut active, &mut s, next).get(&1) {
+                queue.extend(more.iter().map(|&piece| (piece, arrives + ONE_WAY)));
             }
             assert!(active.in_flight_count(1) <= 32, "and not the whole window");
         }
+        idle
+    }
+
+    /// The allowance grows until the peer always has a request to work on, alone or not.
+    #[test]
+    fn a_fast_distant_peer_keeps_its_link_full() {
+        for peers in [1, 2] {
+            let idle = idle_time(peers, Duration::ZERO, SECOND * 3 / 2);
+            assert_eq!(idle, Duration::ZERO, "{peers} peers");
+        }
+    }
+
+    /// The first measurement sees nothing arrive. That must not hold the peer back for good.
+    #[test]
+    fn a_peer_that_paused_at_its_first_measurement_gets_up_to_speed() {
+        let idle = idle_time(1, SECOND * 11 / 10, SECOND * 3);
+        assert_eq!(idle, Duration::ZERO);
+    }
+
+    /// Peer 1 skips piece 0 and sends all of piece 1: nothing is left that it will send.
+    #[test]
+    fn a_completed_piece_settles_what_its_peer_left_out_before_it() {
+        let (mut active, mut s) = limited(1);
+        assert_eq!(ask(&mut active, &mut s, 0)[&1], [0, 1]);
+        let now = Instant::now();
+        for _ in 0..32 {
+            active.note_received(1, &s, now);
+        }
+        active.settle_through(1, 1);
+        active.complete_everywhere(1);
+        s.on_complete_held(1);
+        active.release_everywhere(0);
+        assert_eq!(ask(&mut active, &mut s, 0)[&1].len(), 2);
     }
 
     #[test]
     fn the_next_needed_piece_goes_past_a_full_peer_and_later_ones_do_not() {
         let (mut active, mut s) = limited(1);
-        // Pieces 10 to 17 fill the peer. Then the cursor is at a piece nobody was asked for.
-        assert_eq!(ask(&mut active, &mut s, 10)[&1].len(), 8);
+        // Pieces 10 and 11 fill the peer. Then the cursor is at a piece nobody was asked for.
+        assert_eq!(ask(&mut active, &mut s, 10)[&1].len(), 2);
         assert_eq!(ask(&mut active, &mut s, 5)[&1], [5]);
     }
 
     #[test]
     fn pieces_another_peer_completed_count_until_the_peer_has_sent_them() {
         let (mut active, mut s) = limited(2);
-        assert_eq!(ask(&mut active, &mut s, 0)[&1].len(), 1);
-        let lost = *active.peers[&1]
-            .in_flight
-            .0
-            .first()
-            .map(|(piece, _)| piece)
-            .unwrap();
-        active.complete_everywhere(lost);
-        s.on_complete_held(lost);
+        let lost = ask(&mut active, &mut s, 0)[&1].clone();
+        assert_eq!(lost.len(), 2);
+        for &piece in &lost {
+            active.complete_everywhere(piece);
+            s.on_complete_held(piece);
+        }
         assert_eq!(active.in_flight_count(1), 0);
-        let next = if lost == 0 { 2 } else { 0 };
-        s.hold_request(next);
+        let next = (0..).find(|piece| !lost.contains(piece)).unwrap();
         assert!(
             !ask(&mut active, &mut s, next).contains_key(&1),
-            "it still sends the piece it lost"
+            "it still sends the pieces it lost"
         );
         // It falls silent instead: that must not keep it out for good.
         let now = Instant::now();
@@ -1693,25 +1727,32 @@ mod tests {
         let (mut active, mut s) = limited(1);
         let mut now = Instant::now();
         ask(&mut active, &mut s, 0);
-        let queued = |active: &ActivePeers, next, now| active.still_queued(2, next, now, SECOND);
-        assert!(queued(&active, 0, now + SECOND * 9), "nothing sent at all");
+        let queued =
+            |active: &ActivePeers, piece, next, now| active.still_queued(piece, next, now, SECOND);
         assert!(
-            !queued(&active, 2, now),
+            queued(&active, 1, 0, now + SECOND * 9),
+            "nothing sent at all"
+        );
+        assert!(
+            !queued(&active, 1, 1, now),
             "the next needed piece is asked again"
         );
-        send(&mut active, &mut s, &mut now, SECOND / 100, 0..2);
-        assert!(queued(&active, 1, now), "the peer is at work");
+        // At this speed the peer is asked for pieces 4 to 7.
+        send(&mut active, &mut s, &mut now, SECOND / 100, 0..4);
+        ask(&mut active, &mut s, 4);
+        send(&mut active, &mut s, &mut now, SECOND / 100, 4..5);
+        assert!(queued(&active, 6, 5, now), "the peer is at work");
         assert!(
-            queued(&active, 2, now),
+            queued(&active, 6, 6, now),
             "also on the way to the next needed"
         );
         assert!(
-            !queued(&active, 1, now + SECOND),
+            !queued(&active, 6, 5, now + SECOND),
             "it answered, then stopped"
         );
-        // It goes on with piece 3 and leaves out piece 2.
-        active.settle_before(1, 3);
-        assert!(!queued(&active, 1, now), "its turn has passed");
+        // It goes on with piece 7 and leaves out piece 6.
+        active.settle_before(1, 7);
+        assert!(!queued(&active, 6, 5, now), "its turn has passed");
     }
 
     /// Bounded synthetic measurement of the steady-state scheduling turn: assign up to the

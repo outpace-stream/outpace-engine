@@ -419,6 +419,77 @@ async fn a_repeated_chunk_of_an_unfinished_piece_does_not_count_as_delivery() {
     .await;
 }
 
+/// Pieces left with a silent peer stay due. They are not checked again on every chunk, only
+/// after a while or when another piece becomes due.
+#[tokio::test]
+async fn pieces_left_with_their_holder_are_not_checked_again_on_every_turn() {
+    with_peers(1, LAST_PIECE, async |actor, requests| {
+        assert_eq!(take_requests(&mut requests[0]), vec![0, 1, 2]);
+        let old = ago(actor.continuity, Duration::from_secs(10));
+        actor.continuity.requested_at.insert(1, old);
+        let now = Instant::now();
+        retransmit_stalled_requests(&mut actor.peers, actor.continuity, CHUNKS, now).await;
+        assert!(take_requests(&mut requests[0]).is_empty());
+        let mut due = |after| {
+            let at = actor.continuity.output_clock.now(now + after);
+            actor.continuity.timed_out_requests(at)
+        };
+        assert!(due(Duration::from_millis(50)).is_empty());
+        assert_eq!(due(Duration::from_millis(100)), [1]);
+        actor.continuity.requested_at.insert(2, old);
+        let at = actor.continuity.output_clock.now(now);
+        let mut due = actor.continuity.timed_out_requests(at);
+        due.sort_unstable();
+        assert_eq!(due, [1, 2]);
+    })
+    .await;
+}
+
+/// The cost of a pool turn while one peer is silent and holds pieces nobody else has room
+/// for. Run with `cargo test --release --locked -p acestream-swarm
+/// left_pieces_sweep_measurement -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "bounded synthetic measurement; run in release with --ignored --nocapture"]
+async fn left_pieces_sweep_measurement() {
+    const TURNS: u32 = 200_000;
+    for held in [4usize, 12, 48] {
+        with_queues(2, 2 * held as u64 - 1, held, async |actor, requests| {
+            take_requests(&mut requests[0]);
+            let old = ago(actor.continuity, Duration::from_secs(10));
+            for (&piece, at) in actor.continuity.requested_at.iter_mut() {
+                if piece < held as u64 {
+                    *at = old;
+                }
+            }
+            actor
+                .on_message(2, addr(2), chunk_message(held as u32, 0))
+                .await;
+            let mut runs = [0.0; 7];
+            for run in &mut runs {
+                let start = std::time::Instant::now();
+                for turn in 0..TURNS {
+                    // Chunks a millisecond apart.
+                    let now = Instant::now() + Duration::from_millis(u64::from(turn % 1_000));
+                    retransmit_stalled_requests(
+                        &mut actor.peers,
+                        actor.continuity,
+                        CHUNKS,
+                        std::hint::black_box(now),
+                    )
+                    .await;
+                }
+                *run = start.elapsed().as_nanos() as f64 / f64::from(TURNS);
+            }
+            runs.sort_by(f64::total_cmp);
+            eprintln!(
+                "left_pieces_sweep_measurement: held={held} turns={TURNS} ns/turn min={:.0} median={:.0} max={:.0}",
+                runs[0], runs[3], runs[6]
+            );
+        })
+        .await;
+    }
+}
+
 /// Playback passed piece 0 while the peer was sending it. Its chunks are of no use, but they
 /// show that the peer has not come to piece 1 yet, so piece 1 is not asked of it again.
 #[tokio::test]
