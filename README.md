@@ -53,7 +53,7 @@ It also plays public [TVBus](https://github.com/outpace-stream/outpace-engine/wi
 Prefer a browser? The [Outpace Dashboard](#web-dashboard) plays streams and manages your engines:
 
 <p align="center">
-  <a href="https://github.com/outpace-stream/outpace-dash"><img alt="Outpace Dashboard on its Overview page, with traffic totals, the active stream and its details, while the project's test broadcast plays in a pop-out player in the corner" src="docs/wiki/images/dashboard/overview.jpg" width="800"></a>
+  <a href="https://github.com/outpace-stream/outpace-dash"><img alt="Outpace Dashboard on its Overview page, with traffic totals, the active stream and its details, while the project's test broadcast plays in a pop-out player" src="docs/wiki/images/dashboard/overview.jpg" width="800"></a>
 </p>
 
 Outpace is an independent project. It isn't affiliated with or endorsed by Ace Stream, and it

@@ -28,7 +28,7 @@ not affiliated with or endorsed by Ace Stream.
 
 The web [Dashboard](Dashboard) plays streams in the browser and manages your engines:
 
-![Outpace Dashboard on its Overview page, with traffic totals, the active stream and its details, while the project's test broadcast plays in a pop-out player in the corner](images/dashboard/overview.jpg)
+![Outpace Dashboard on its Overview page, with traffic totals, the active stream and its details, while the project's test broadcast plays in a pop-out player](images/dashboard/overview.jpg)
 
 New here? Start with the [FAQ](FAQ) or [Getting Started](Getting-Started).
 
