@@ -37,7 +37,7 @@ pub(super) fn update_runtime_window(
         return false;
     };
     let min_piece = peer.min_piece.max(min_piece);
-    let max_piece = peer.max_piece.max(max_piece).max(min_piece);
+    let max_piece = peer.max_piece.max(max_piece);
     let new_requests_possible = max_piece > peer.max_piece || max_piece > continuity.request_head();
     continuity.advertised_head = continuity.advertised_head.max(max_piece);
     if min_piece != peer.min_piece || max_piece != peer.max_piece {

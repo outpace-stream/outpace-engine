@@ -1,8 +1,9 @@
 use super::test_support::ServeDuplex;
 use super::*;
+use acestream_wire::live_codec::{chunk_request, live_lost};
 
 #[tokio::test(start_paused = true)]
-async fn serve_reports_trailing_edge_eviction_before_the_next_piece_completes() {
+async fn serve_reports_an_evicted_piece_before_the_next_piece_completes() {
     let store = Arc::new(Mutex::new(PieceStore::new(8, 4, 16)));
     for piece in 128..=129 {
         let mut store = store.lock().await;
@@ -31,8 +32,9 @@ async fn serve_reports_trailing_edge_eviction_before_the_next_piece_completes() 
         peer.read_message().await.unwrap(),
         PeerMessage::Unknown {
             id: live_id::LOST,
-            payload: vec![0, 0, 0, 0, 0, 0, 0, 130],
-        }
+            payload: vec![0, 0, 0, 0, 0, 0, 0, 128],
+        },
+        "the evicted piece itself: 129 is still served"
     );
 
     // Finishing it produces the usual HAVE, with no repeat of the eviction.
@@ -44,6 +46,67 @@ async fn serve_reports_trailing_edge_eviction_before_the_next_piece_completes() 
             .is_err()
     );
     task.abort();
+}
+
+/// Requests sent at once after an unchoke, against a store that lost pieces in between.
+#[tokio::test(start_paused = true)]
+async fn serve_names_every_evicted_piece_once_and_every_request_it_cannot_serve() {
+    let store = Arc::new(Mutex::new(PieceStore::new(8, 4, 32)));
+    for piece in [128, 129, 131] {
+        put_piece(&store, piece).await;
+    }
+    let (client, serve) = ServeDuplex::live(store.clone()).open();
+    let task = tokio::spawn(serve);
+    let mut peer = PeerSession::new(client).with_timeout(std::time::Duration::from_secs(2));
+    peer.read_message().await.unwrap(); // signed handshake, which offers 128..=131
+
+    // Gone between the handshake and the bitfield.
+    put_piece(&store, 132).await;
+    put_piece(&store, 133).await;
+    peer.send(&PeerMessage::Extended {
+        ext_id: 0,
+        payload: b"de".to_vec(),
+    })
+    .await
+    .unwrap();
+    for expected in [live_bitfield(129, 1), live_bitfield(131, 3), live_lost(128)] {
+        assert_eq!(peer.read_message().await.unwrap(), expected);
+    }
+
+    // Two polls' worth of eviction at once. 130 was never offered, so it is not named.
+    for piece in [134, 135] {
+        put_piece(&store, piece).await;
+    }
+    for expected in [
+        live_have(134),
+        live_have(135),
+        live_lost(129),
+        live_lost(131),
+    ] {
+        assert_eq!(peer.read_message().await.unwrap(), expected);
+    }
+
+    // Choked: no answer at all. Unchoked: one answer per request.
+    peer.send(&chunk_request(131, 0)).await.unwrap();
+    peer.send(&PeerMessage::Interested).await.unwrap();
+    assert_eq!(peer.read_message().await.unwrap(), PeerMessage::Unchoke);
+    for piece in [131, 130, 9_000, 133] {
+        peer.send(&chunk_request(piece, 1)).await.unwrap();
+    }
+    for piece in [131, 130, 9_000] {
+        assert_eq!(peer.read_message().await.unwrap(), live_lost(piece));
+    }
+    assert!(matches!(
+        peer.read_message().await.unwrap(),
+        PeerMessage::Piece { begin: 133, .. }
+    ));
+    task.abort();
+}
+
+async fn put_piece(store: &Arc<Mutex<PieceStore>>, piece: u64) {
+    let mut store = store.lock().await;
+    store.put_chunk(piece, 0, b"data");
+    store.put_chunk(piece, 1, b"data");
 }
 
 #[tokio::test]

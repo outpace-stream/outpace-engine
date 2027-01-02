@@ -1447,7 +1447,7 @@ async fn the_last_outbound_upstream_stays_when_only_an_adopted_inbound_peer_cove
 }
 
 #[tokio::test]
-async fn trailing_edge_updates_steer_cursor_requests_and_allow_an_evicted_gap_skip() {
+async fn lost_pieces_steer_cursor_requests_and_allow_an_evicted_gap_skip() {
     let mut f = Fixture::new(100, 99, &[(80, 100), (80, 100), (80, 100)]);
     f.choke(&[3]);
     let mut actor = f.actor(MIN_UPSTREAM_TENURE);
@@ -1456,18 +1456,31 @@ async fn trailing_edge_updates_steer_cursor_requests_and_allow_an_evicted_gap_sk
         actor.peers.get_mut(&id).unwrap().commands = commands;
         requests
     });
-    let trailing_edge = |next: u32| PeerMessage::Unknown {
+    let lost = |piece: u32| PeerMessage::Unknown {
         id: live_id::LOST,
-        payload: [[0; 4], next.to_be_bytes()].concat(),
+        payload: [[0; 4], piece.to_be_bytes()].concat(),
+    };
+    let have = |piece: u32| PeerMessage::Unknown {
+        id: live_id::HAVE,
+        payload: [[0; 4], piece.to_be_bytes()].concat(),
     };
 
-    actor.on_message(1, addr(1), trailing_edge(102)).await;
+    // Peer 1 evicts everything it held, oldest first; then a new piece arrives.
+    for piece in 80..=100 {
+        actor.on_message(1, addr(1), lost(piece)).await;
+    }
+    assert_eq!(
+        (actor.peers[&1].min_piece, actor.peers[&1].max_piece),
+        (101, 100),
+        "nothing left"
+    );
+    assert_eq!(actor.continuity.trusted_head(), 100);
+    actor.on_message(1, addr(1), have(101)).await;
+    actor.on_message(1, addr(1), lost(99)).await;
     assert_eq!(
         (actor.peers[&1].min_piece, actor.peers[&1].max_piece),
         (101, 101)
     );
-    assert_eq!(actor.continuity.trusted_head(), 100);
-    actor.on_message(1, addr(1), trailing_edge(100)).await;
     actor
         .on_message(
             2,

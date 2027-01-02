@@ -673,11 +673,7 @@ mod tests {
         assert_eq!(row.has_percent, Some(50.0), "pieces 15..=19 of 10..=19");
 
         // The peer's window moves past the range still being requested: the share drops.
-        // A trailing-edge frame (id=10) carries `min_piece + 1`.
-        peer.observe_received(&acestream_wire::message::PeerMessage::Unknown {
-            id: acestream_wire::live_id::LOST,
-            payload: [[0; 4], 19_u32.to_be_bytes()].concat(),
-        });
+        peer.set_window(18, 30);
         let row = &metrics.peers()[0];
         assert_eq!(row.has_percent, Some(20.0), "pieces 18..=19");
         assert_eq!(row.peer.window, Some((18, 30)));

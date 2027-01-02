@@ -3,7 +3,7 @@
 //! Callers retain connection eligibility, transport writes and accounting. In particular,
 //! reciprocal serving is outside the inbound coordinator budget and can serve before interest.
 use crate::store::PieceStore;
-use acestream_wire::live_codec::build_piece;
+use acestream_wire::live_codec::{build_piece, live_lost};
 use acestream_wire::live_id;
 use acestream_wire::message::PeerMessage;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ pub(crate) enum ServeProfile {
     Reciprocal,
 }
 
+/// An answer to one request: the data, or `LOST` with no media bytes when we lack the piece.
 pub(crate) struct PreparedReply {
     pub(crate) message: PeerMessage,
     /// Stored payload bytes, excluding the live wire header; used at caller success boundaries.
@@ -39,16 +40,27 @@ pub(crate) async fn prepare_reply(
             let chunk = u16::from_be_bytes(payload[8..10].try_into().ok()?);
             let reciprocal;
             let ordinary;
-            let (data, stored_header): (&[u8], [u8; 8]) = match profile {
+            let found: Option<(&[u8], [u8; 8])> = match profile {
                 ServeProfile::Reciprocal => {
                     reciprocal =
-                        PieceStore::shared_reciprocal_chunk(store, piece as u64, chunk).await?;
-                    (reciprocal.data(), reciprocal.header)
+                        PieceStore::shared_reciprocal_chunk(store, piece as u64, chunk).await;
+                    reciprocal
+                        .as_ref()
+                        .map(|found| (found.data(), found.header))
                 }
                 ServeProfile::Inbound { .. } => {
-                    ordinary = PieceStore::shared_serving_chunk(store, piece as u64, chunk).await?;
-                    (&ordinary.0, ordinary.1)
+                    ordinary = PieceStore::shared_serving_chunk(store, piece as u64, chunk).await;
+                    ordinary.as_ref().map(|(data, header)| (&data[..], *header))
                 }
+            };
+            let Some((data, stored_header)) = found else {
+                // A complete piece without this chunk is a bad chunk index or a failed read.
+                // `LOST` would take the whole piece off the peer's list, so stay silent.
+                let held = store.lock().await.has_piece(piece as u64);
+                return (!held).then(|| PreparedReply {
+                    message: live_lost(piece),
+                    media_bytes: 0,
+                });
             };
             let (stream, header) = match profile {
                 ServeProfile::Inbound { fallback_header } => (

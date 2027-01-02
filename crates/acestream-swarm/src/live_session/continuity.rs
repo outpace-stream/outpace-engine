@@ -778,7 +778,7 @@ impl Continuity {
         {
             return None;
         }
-        let floor = self.active_peers.lowest_covered_piece()?;
+        let floor = self.active_peers.lowest_offered_from(next)?;
         if floor <= next {
             return None;
         }
@@ -1081,6 +1081,33 @@ impl Continuity {
                 // can be asked again after Unchoke; nobody else can take the piece.
                 continue;
             }
+            self.scheduler.on_drop(piece);
+        }
+        true
+    }
+
+    /// `peer_id` said that it lacks `piece` (#962), so its request for that piece is over.
+    ///
+    /// As with a choke, a piece that nobody else holds returns to the free set for another
+    /// peer. The owner of a #561 solo piece cannot finish it, so it gives the piece up and
+    /// its partial bytes are discarded: the next owner fetches the piece alone. Returns
+    /// whether anything was released, so the caller can schedule immediately.
+    pub(super) fn release_lost_request(
+        &mut self,
+        peer_id: u64,
+        addr: SocketAddrV4,
+        piece: u64,
+    ) -> bool {
+        let solo = !self.solo.is_empty();
+        let owned_here = solo && self.solo.owned_by(piece, peer_id, addr);
+        if !self.active_peers.cancel_assignment(peer_id, piece) && !owned_here {
+            return false;
+        }
+        if owned_here {
+            self.solo.mark(piece);
+            self.restart_solo_piece(piece);
+        } else if !(solo && self.solo.owned(piece)) && !self.active_peers.piece_in_flight(piece) {
+            self.requested_at.remove(&piece);
             self.scheduler.on_drop(piece);
         }
         true

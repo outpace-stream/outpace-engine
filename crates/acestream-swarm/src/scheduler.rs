@@ -13,6 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
+mod lost;
+use lost::{Holes, LostPieces};
+
 const NEAR_CURSOR_PIECES: u64 = 3;
 const UNKNOWN_DELIVERY_MS: u16 = 400;
 
@@ -31,10 +34,11 @@ pub struct PeerView {
     pub in_flight: usize,
 }
 
-struct AssignmentCapacity {
+struct AssignmentCapacity<H> {
     id: u64,
     min_piece: u64,
     max_piece: u64,
+    holes: H,
     spare: usize,
     slots: usize,
     delivery_ms: u16,
@@ -78,6 +82,20 @@ struct ActivePeer {
 }
 
 impl ActivePeer {
+    fn view<H: Holes>(&self, id: u64, holes: H) -> (PeerView, u16, H) {
+        (
+            PeerView {
+                id,
+                min_piece: self.min_piece,
+                max_piece: self.max_piece,
+                unchoked: self.unchoked,
+                in_flight: self.in_flight.len(),
+            },
+            self.delivery_ms,
+            holes,
+        )
+    }
+
     fn has_request_room(&self, piece: u64, max_in_flight: usize) -> bool {
         self.unchoked
             && self.min_piece <= piece
@@ -104,6 +122,9 @@ pub struct ActivePeers {
     /// Peers that left request timeouts unanswered: how many in a row, and when the last one
     /// counted. Usually empty, which keeps [`note_answered`](Self::note_answered) cheap.
     unanswered: BTreeMap<u64, (u32, std::time::Instant)>,
+    /// Holes in the peers' windows: pieces a peer said it lacks (#962). A peer has an entry
+    /// only while it has such a piece, so this is usually empty and then costs one check.
+    lost: BTreeMap<u64, LostPieces>,
 }
 
 /// One host's trusted-head vote: its highest advertised edge and the connection holding it.
@@ -141,6 +162,7 @@ impl ActivePeers {
             },
         );
         self.unanswered.remove(&id);
+        self.lost.remove(&id);
         if replaced.is_some() && self.holds_top_edge(id) {
             // A re-registered id may have moved host; recompute rather than patch.
             self.rebuild_top_edges();
@@ -188,13 +210,15 @@ impl ActivePeers {
         let half = timeout / 2;
         let mut primary = None::<u16>;
         let mut backup = u16::MAX;
-        for peer in self.peers.values() {
+        for (&id, peer) in &self.peers {
             if peer.in_flight.contains(&piece) {
                 if peer.delivery_ms != 0 {
                     primary =
                         Some(primary.map_or(peer.delivery_ms, |cur| cur.min(peer.delivery_ms)));
                 }
-            } else if peer.delivery_ms != 0 && peer.has_request_room(piece, scheduler.max_in_flight)
+            } else if peer.delivery_ms != 0
+                && peer.has_request_room(piece, scheduler.max_in_flight)
+                && !self.lacks(id, piece)
             {
                 backup = backup.min(peer.delivery_ms);
             }
@@ -238,8 +262,11 @@ impl ActivePeers {
 
     pub fn update_window(&mut self, id: u64, min_piece: u64, max_piece: u64) {
         if let Some(peer) = self.peers.get_mut(&id) {
+            if !self.lost.is_empty() && min_piece > peer.min_piece {
+                prune_lost(&mut self.lost, id, min_piece);
+            }
             peer.min_piece = min_piece;
-            peer.max_piece = max_piece.max(min_piece);
+            peer.max_piece = max_piece;
             let vote = HostEdge {
                 host: peer.host,
                 id,
@@ -247,6 +274,61 @@ impl ActivePeers {
             };
             self.note_edge(vote);
         }
+    }
+
+    /// Peer `id` said `LOST(piece)`: it does not have that piece (#962). Only that piece
+    /// stops being requestable there, and the lower edge of the window moves when the piece
+    /// was the oldest one. Nothing below `cursor` is requested again, so such a piece just
+    /// moves the edge. Returns the peer's new lower edge if it moved.
+    pub(crate) fn note_lost(&mut self, id: u64, piece: u64, cursor: u64) -> Option<u64> {
+        let peer = self.peers.get_mut(&id)?;
+        if piece < peer.min_piece || piece > peer.max_piece {
+            return None;
+        }
+        let before = peer.min_piece;
+        prune_lost(&mut self.lost, id, cursor);
+        if piece < cursor {
+            peer.min_piece = piece + 1;
+        } else if let Some(dropped) = self.lost.entry(id).or_default().note_lost(piece) {
+            peer.min_piece = peer.min_piece.max(dropped.saturating_add(1));
+        }
+        // A window whose pieces are all gone ends up empty: `min_piece` one past `max_piece`.
+        if let Some(lost) = self.lost.get(&id) {
+            while peer.min_piece <= peer.max_piece && lost.lacks(peer.min_piece) {
+                peer.min_piece += 1;
+            }
+        }
+        (peer.min_piece != before).then_some(peer.min_piece)
+    }
+
+    /// Peer `id` announced `piece`. Returns the peer's lower edge, which may have moved back
+    /// to `piece`, when that piece was marked as lost there and can be requested again.
+    #[inline]
+    pub(crate) fn note_have(&mut self, id: u64, piece: u64) -> Option<u64> {
+        if self.lost.is_empty() || !self.lost.get_mut(&id)?.note_have(piece) {
+            return None;
+        }
+        let peer = self.peers.get_mut(&id)?;
+        peer.min_piece = peer.min_piece.min(piece);
+        Some(peer.min_piece)
+    }
+
+    /// Whether peer `id` said that it lacks `piece`, which its window may still cover.
+    #[inline]
+    fn lacks(&self, id: u64, piece: u64) -> bool {
+        !self.lost.is_empty() && self.lost.get(&id).is_some_and(|lost| lost.lacks(piece))
+    }
+
+    /// The lowest piece from `from` up that peer `id` offers.
+    fn first_offered(&self, id: u64, peer: &ActivePeer, from: u64) -> Option<u64> {
+        let mut piece = peer.min_piece.max(from);
+        while piece <= peer.max_piece {
+            if !self.lacks(id, piece) {
+                return Some(piece);
+            }
+            piece = piece.checked_add(1)?;
+        }
+        None
     }
 
     /// The highest and second-highest advertised window edges across active hosts, or
@@ -400,19 +482,16 @@ impl ActivePeers {
         head: u64,
         queue_slots: Option<&BTreeMap<u64, usize>>,
     ) -> Vec<PeerAssignment> {
-        let views = self.peers.iter().map(|(&id, peer)| {
-            (
-                PeerView {
-                    id,
-                    min_piece: peer.min_piece,
-                    max_piece: peer.max_piece,
-                    unchoked: peer.unchoked,
-                    in_flight: peer.in_flight.len(),
-                },
-                peer.delivery_ms,
-            )
-        });
-        let assigned = scheduler.assign_inner::<true>(next_needed, head, views, queue_slots);
+        let assigned = if self.lost.is_empty() {
+            let views = self.peers.iter().map(|(&id, peer)| peer.view(id, ()));
+            scheduler.assign_inner::<true, _>(next_needed, head, views, queue_slots)
+        } else {
+            let views = self
+                .peers
+                .iter()
+                .map(|(&id, peer)| peer.view(id, self.lost.get(&id)));
+            scheduler.assign_inner::<true, _>(next_needed, head, views, queue_slots)
+        };
         let mut out = Vec::with_capacity(assigned.len());
         for (peer_id, piece) in assigned {
             if let Some(peer) = self.peers.get_mut(&peer_id) {
@@ -457,10 +536,8 @@ impl ActivePeers {
                 .iter()
                 .filter(|&(id, peer)| {
                     placeable
-                        && peer.unchoked
-                        && peer.min_piece <= piece
-                        && piece <= peer.max_piece
-                        && peer.in_flight.len() < scheduler.max_in_flight
+                        && peer.has_request_room(piece, scheduler.max_in_flight)
+                        && !self.lacks(*id, piece)
                         && !silent.iter().any(|&(_, quiet)| quiet == *id)
                         && slots.is_none_or(|slots| slots.get(id).is_some_and(|&n| n > 0))
                 })
@@ -502,11 +579,11 @@ impl ActivePeers {
         out
     }
 
-    /// Release only this peer's selected request when it was not enqueued.
-    pub(crate) fn cancel_assignment(&mut self, id: u64, piece: u64) {
-        if let Some(peer) = self.peers.get_mut(&id) {
-            peer.in_flight.remove(&piece);
-        }
+    /// Release only this peer's request for `piece`. Returns whether it had one.
+    pub(crate) fn cancel_assignment(&mut self, id: u64, piece: u64) -> bool {
+        self.peers
+            .get_mut(&id)
+            .is_some_and(|peer| peer.in_flight.remove(&piece))
     }
 
     /// Take every piece this peer was asked for. The caller decides which of them
@@ -578,7 +655,10 @@ impl ActivePeers {
                     return None;
                 }
                 has_owner = true;
-            } else if peer.has_request_room(piece, scheduler.max_in_flight) && has_queue_room(id) {
+            } else if peer.has_request_room(piece, scheduler.max_in_flight)
+                && !self.lacks(id, piece)
+                && has_queue_room(id)
+            {
                 // Prefer expected delivery, then available capacity and the earlier window end.
                 let rank = (
                     delivery_cost(peer.delivery_ms, peer.in_flight.len(), 0),
@@ -658,6 +738,7 @@ impl ActivePeers {
         for (&id, peer) in &self.peers {
             if !peer.in_flight.contains(&piece)
                 && peer.has_request_room(piece, scheduler.max_in_flight.saturating_sub(taken(id)))
+                && !self.lacks(id, piece)
                 && has_queue_room(id, taken(id))
             {
                 let rank = (
@@ -682,6 +763,7 @@ impl ActivePeers {
         taken: usize,
     ) -> bool {
         !scheduler.is_completed(piece)
+            && !self.lacks(id, piece)
             && self.peers.get(&id).is_some_and(|peer| {
                 peer.has_request_room(piece, scheduler.max_in_flight.saturating_sub(taken))
                     && !peer.in_flight.contains(&piece)
@@ -691,7 +773,7 @@ impl ActivePeers {
     /// Give `piece` to `id` when that peer can request it and has a free slot.
     /// Records the scheduler request.
     pub(crate) fn claim(&mut self, id: u64, piece: u64, scheduler: &mut Scheduler) -> bool {
-        if scheduler.is_completed(piece) {
+        if scheduler.is_completed(piece) || self.lacks(id, piece) {
             return false;
         }
         let Some(peer) = self.peers.get_mut(&id) else {
@@ -711,6 +793,7 @@ impl ActivePeers {
             return Vec::new();
         };
         self.unanswered.remove(&id);
+        self.lost.remove(&id);
         if self.holds_top_edge(id) {
             self.rebuild_top_edges();
         }
@@ -843,9 +926,9 @@ impl ActivePeers {
 
     /// Whether any unchoked peer's advertised window currently covers `piece` (can serve it).
     pub fn any_unchoked_covers(&self, piece: u64) -> bool {
-        self.peers
-            .values()
-            .any(|p| p.unchoked && p.min_piece <= piece && piece <= p.max_piece)
+        self.peers.iter().any(|(&id, p)| {
+            p.unchoked && p.min_piece <= piece && piece <= p.max_piece && !self.lacks(id, piece)
+        })
     }
 
     /// Record window observations independently of scheduler coverage and inferred heads.
@@ -869,15 +952,30 @@ impl ActivePeers {
             .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
     }
 
-    /// The lowest piece index any unchoked peer can currently serve (min of their windows), or
-    /// `None` if no peer is unchoked — the skip target when the needed piece has been evicted
-    /// from every window.
-    pub fn lowest_covered_piece(&self) -> Option<u64> {
-        self.peers
-            .values()
-            .filter(|p| p.unchoked)
-            .map(|p| p.min_piece)
-            .min()
+    /// The lowest piece from `next` up that any unchoked peer offers: the skip target when no
+    /// peer has `next` itself. `None` if no peer is unchoked, or while an unchoked peer is
+    /// still behind `next`, since it may reach it.
+    pub fn lowest_offered_from(&self, next: u64) -> Option<u64> {
+        let mut lowest = None;
+        for (&id, peer) in self.peers.iter().filter(|(_, peer)| peer.unchoked) {
+            if peer.max_piece < next {
+                return None;
+            }
+            if let Some(piece) = self.first_offered(id, peer, next) {
+                lowest = Some(lowest.map_or(piece, |low: u64| low.min(piece)));
+            }
+        }
+        lowest
+    }
+}
+
+/// Forget peer `id`'s lost pieces below `floor`, and its entry once none is left.
+fn prune_lost(lost: &mut BTreeMap<u64, LostPieces>, id: u64, floor: u64) {
+    if let Entry::Occupied(mut entry) = lost.entry(id) {
+        entry.get_mut().prune_below(floor);
+        if entry.get().is_empty() {
+            entry.remove();
+        }
     }
 }
 
@@ -925,10 +1023,10 @@ impl Scheduler {
     /// has spare in-flight capacity. Returns `(peer_id, piece)` pairs and records them as
     /// in-flight.
     pub fn assign(&mut self, next_needed: u64, head: u64, peers: &[PeerView]) -> Vec<(u64, u64)> {
-        self.assign_inner::<false>(
+        self.assign_inner::<false, _>(
             next_needed,
             head,
-            peers.iter().copied().map(|peer| (peer, 0)),
+            peers.iter().copied().map(|peer| (peer, 0, ())),
             None,
         )
     }
@@ -942,19 +1040,19 @@ impl Scheduler {
         peers: &[PeerView],
         queue_slots: &BTreeMap<u64, usize>,
     ) -> Vec<(u64, u64)> {
-        self.assign_inner::<false>(
+        self.assign_inner::<false, _>(
             next_needed,
             head,
-            peers.iter().copied().map(|peer| (peer, 0)),
+            peers.iter().copied().map(|peer| (peer, 0, ())),
             Some(queue_slots),
         )
     }
 
-    fn assign_inner<const WEIGHTED: bool>(
+    fn assign_inner<const WEIGHTED: bool, H: Holes>(
         &mut self,
         next_needed: u64,
         head: u64,
-        peers: impl Iterator<Item = (PeerView, u16)>,
+        peers: impl Iterator<Item = (PeerView, u16, H)>,
         queue_slots: Option<&BTreeMap<u64, usize>>,
     ) -> Vec<(u64, u64)> {
         // Drop bookkeeping for pieces we've moved past.
@@ -983,8 +1081,8 @@ impl Scheduler {
 
         // Remaining capacity per peer for this tick (only unchoked peers can serve).
         let mut cap: Vec<_> = peers
-            .filter(|(p, _)| p.unchoked)
-            .map(|(p, delivery)| {
+            .filter(|(p, ..)| p.unchoked)
+            .map(|(p, delivery, holes)| {
                 let spare = self.max_in_flight.saturating_sub(p.in_flight);
                 let slots = match queue_slots {
                     Some(slots) => slots.get(&p.id).copied().unwrap_or(0),
@@ -994,6 +1092,7 @@ impl Scheduler {
                     id: p.id,
                     min_piece: p.min_piece,
                     max_piece: p.max_piece,
+                    holes,
                     spare,
                     slots,
                     delivery_ms: delivery,
@@ -1038,6 +1137,7 @@ impl Scheduler {
                             && peer.slots > 0
                             && peer.min_piece <= piece
                             && piece <= peer.max_piece
+                            && !peer.holes.lack(piece)
                     })
                     .max_by_key(|peer| {
                         let time = if WEIGHTED {
@@ -1139,8 +1239,11 @@ mod tests {
 
     #[test]
     fn measured_delivery_wins_urgent_pieces_without_stranding_narrow_peers() {
-        let peers = [(peer(1, 0, 3, true, 0), 800), (peer(2, 0, 10, true, 0), 80)];
-        let assigned = Scheduler::new(4).assign_inner::<true>(0, 10, peers.into_iter(), None);
+        let peers = [
+            (peer(1, 0, 3, true, 0), 800, ()),
+            (peer(2, 0, 10, true, 0), 80, ()),
+        ];
+        let assigned = Scheduler::new(4).assign_inner::<true, _>(0, 10, peers.into_iter(), None);
         assert_eq!(assigned[0], (2, 0));
         assert!(assigned.iter().any(|&(id, _)| id == 1));
     }
@@ -1593,18 +1696,106 @@ mod tests {
     }
 
     #[test]
-    fn lowest_covered_and_coverage_reflect_unchoked_windows() {
+    fn lowest_offered_and_coverage_reflect_unchoked_windows() {
         let mut ap = ActivePeers::new();
         ap.insert(1, addr(), win(50, 100));
         ap.insert(2, addr(), win(80, 130));
         assert!(!ap.any_unchoked_covers(90)); // nobody unchoked yet
-        assert_eq!(ap.lowest_covered_piece(), None);
+        assert_eq!(ap.lowest_offered_from(40), None);
         ap.set_unchoked(2, true);
         assert!(ap.any_unchoked_covers(90)); // peer 2 covers 90
         assert!(!ap.any_unchoked_covers(60)); // 60 only in peer 1's window, still choked
-        assert_eq!(ap.lowest_covered_piece(), Some(80));
+        assert_eq!(ap.lowest_offered_from(40), Some(80));
         ap.set_unchoked(1, true);
-        assert_eq!(ap.lowest_covered_piece(), Some(50));
+        assert_eq!(ap.lowest_offered_from(40), Some(50));
+        assert_eq!(ap.lowest_offered_from(120), None, "peer 1 may reach 120");
+    }
+
+    #[test]
+    fn lost_pieces_make_holes_and_only_the_oldest_piece_moves_the_window() {
+        let mut ap = unchoked_peers(&[(80, 100)]);
+        // Near the head while older pieces remain: only that piece goes.
+        assert_eq!(ap.note_lost(1, 98, 80), None);
+        for piece in 80..=100 {
+            assert_eq!(ap.any_unchoked_covers(piece), piece != 98, "{piece}");
+        }
+        let mut scheduler = Scheduler::new(64);
+        let pieces: Vec<_> = ap
+            .assign(&mut scheduler, 95, 100)
+            .iter()
+            .map(|assigned| assigned.piece)
+            .collect();
+        assert_eq!(pieces, [95, 96, 97, 99, 100]);
+        // Evictions, oldest first.
+        assert_eq!(ap.note_lost(1, 80, 80), Some(81));
+        assert_eq!(ap.note_lost(1, 82, 80), None);
+        assert_eq!(ap.note_lost(1, 81, 80), Some(83), "81 and 82 are both gone");
+        // Outside the window: already known, or not claimed.
+        assert_eq!(ap.note_lost(1, 70, 80), None);
+        assert_eq!(ap.note_lost(1, 101, 80), None);
+        ap.update_window(1, 83, 101);
+        assert!(ap.any_unchoked_covers(101), "a later HAVE offers it");
+        // Behind the cursor the edge moves without keeping a mark.
+        assert_eq!(ap.note_lost(1, 90, 95), Some(91));
+        assert_eq!(ap.lost[&1].len(), 1, "only 98 is still of interest");
+    }
+
+    #[test]
+    fn a_window_whose_pieces_are_all_lost_is_empty_until_the_next_have() {
+        let mut ap = unchoked_peers(&[(100, 100)]);
+        assert_eq!(ap.note_lost(1, 100, 100), Some(101));
+        assert!(!ap.any_unchoked_covers(100) && !ap.any_unchoked_covers(101));
+        assert_eq!(ap.lowest_offered_from(100), None);
+        ap.update_window(1, 101, 101);
+        assert!(ap.any_unchoked_covers(101));
+        // The peer got the older piece after all.
+        assert_eq!(ap.note_have(1, 100), Some(100));
+        assert!(ap.any_unchoked_covers(100) && ap.any_unchoked_covers(101));
+    }
+
+    #[test]
+    fn a_have_makes_a_lost_piece_requestable_once() {
+        let mut ap = unchoked_peers(&[(100, 105)]);
+        for (piece, edge) in [(100, 100), (103, 101)] {
+            ap.note_lost(1, piece, 100);
+            assert!(!ap.any_unchoked_covers(piece));
+            assert_eq!(ap.note_have(1, piece), Some(edge));
+            assert!(ap.any_unchoked_covers(piece));
+            assert_eq!(ap.note_have(1, piece), None, "nothing changed");
+            // LOST, HAVE, LOST, HAVE: the peer is not asked a third time.
+            ap.note_lost(1, piece, 100);
+            assert_eq!(ap.note_have(1, piece), None);
+            assert!(!ap.any_unchoked_covers(piece));
+        }
+    }
+
+    #[test]
+    fn a_flood_of_lost_pieces_is_bounded_and_never_offers_one_again() {
+        let mut ap = unchoked_peers(&[(0, 100_000)]);
+        // Every second piece, so no run ever moves the lower edge by itself.
+        for piece in (1..2_000).step_by(2) {
+            ap.note_lost(1, piece, 0);
+            assert!(ap.lost[&1].len() <= lost::MAX_LOST_PIECES);
+        }
+        assert!((1..2_000)
+            .step_by(2)
+            .all(|piece| !ap.any_unchoked_covers(piece)));
+        assert!(
+            ap.any_unchoked_covers(2_001),
+            "the rest of the window stays usable"
+        );
+    }
+
+    #[test]
+    fn the_skip_target_passes_over_lost_pieces() {
+        let mut ap = unchoked_peers(&[(80, 110), (80, 105)]);
+        for (id, pieces) in [(1, 100..=102), (2, 100..=101)] {
+            for piece in pieces {
+                ap.note_lost(id, piece, 100);
+            }
+        }
+        assert!(!ap.any_unchoked_covers(100));
+        assert_eq!(ap.lowest_offered_from(100), Some(102));
     }
 
     #[test]

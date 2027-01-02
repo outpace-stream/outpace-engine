@@ -1453,16 +1453,11 @@ async fn admitted_upstream_lists_its_statistics_until_dropped() {
     assert_eq!(row.downloaded, 100);
     assert!(!row.peer_choking && row.am_choking);
 
-    // HAVE, trailing-edge, choke and interest frames are counted by the worker, before the actor sees them.
+    // HAVE, choke and interest frames are counted by the worker, before the actor sees them.
     for msg in [
         PeerMessage::Have(20),
         PeerMessage::Choke,
         PeerMessage::Interested,
-        // Trailing edge, `min_piece + 1`: the peer evicted pieces 7..=11.
-        PeerMessage::Unknown {
-            id: live_id::LOST,
-            payload: [[0; 4], 13_u32.to_be_bytes()].concat(),
-        },
     ] {
         server.send(&msg).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
@@ -1471,7 +1466,7 @@ async fn admitted_upstream_lists_its_statistics_until_dropped() {
             .unwrap();
     }
     let row = &table.snapshot()[0];
-    assert_eq!(row.window, Some((12, 20)));
+    assert_eq!(row.window, Some((7, 20)));
     assert!(row.peer_choking && row.peer_interested);
 
     drop(runtime);

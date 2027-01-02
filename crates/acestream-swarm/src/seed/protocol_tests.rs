@@ -1,5 +1,6 @@
 use super::protocol::{prepare_reply, ServeProfile};
 use crate::store::PieceStore;
+use acestream_wire::live_codec::live_lost;
 use acestream_wire::live_id;
 use acestream_wire::message::PeerMessage;
 use std::sync::Arc;
@@ -133,7 +134,7 @@ async fn zero_stored_header_uses_inbound_fallback_and_reciprocal_zero() {
 }
 
 #[tokio::test]
-async fn short_unavailable_and_storeless_id6_requests_are_silent_but_trailing_bytes_are_accepted() {
+async fn absent_pieces_are_lost_and_unanswerable_id6_requests_stay_silent() {
     let short = PeerMessage::Unknown {
         id: live_id::REQUEST,
         payload: vec![0; 9],
@@ -155,9 +156,20 @@ async fn short_unavailable_and_storeless_id6_requests_are_silent_but_trailing_by
         ServeProfile::Reciprocal,
     ] {
         assert!(prepare_reply(&short, Some(&store), profile).await.is_none());
-        assert!(prepare_reply(&id6(0, 9, 0), Some(&store), profile)
-            .await
-            .is_none());
+        // No data at all, then a piece that is still arriving without the wanted chunk.
+        store.lock().await.put_chunk(8, 0, b"data");
+        for request in [id6(0, 9, 0), id6(0, 8, 1)] {
+            let PeerMessage::Unknown { payload, .. } = &request else {
+                unreachable!()
+            };
+            let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+            let reply = prepare_reply(&request, Some(&store), profile)
+                .await
+                .unwrap();
+            assert_eq!(reply.message, live_lost(piece));
+            assert_eq!(reply.media_bytes, 0);
+        }
+        // A chunk index past the end of a complete piece does not disown the piece.
         assert!(prepare_reply(&id6(0, 7, 2), Some(&store), profile)
             .await
             .is_none());

@@ -54,17 +54,25 @@ pub fn live_have(piece: u32) -> PeerMessage {
 /// The complete length-prefixed wire frame of [`live_have`], built on the stack. Fan-out
 /// paths announce one piece to many peers with this so no peer costs a heap allocation.
 pub fn live_have_frame(piece: u32) -> [u8; 13] {
-    live_edge_frame(live_id::HAVE, piece)
+    live_piece_frame(live_id::HAVE, piece)
 }
 
-/// Acestream's trailing-edge eviction frame (id=10). Its payload is
-/// `[stream u32=0][first retained piece + 1 as u32]`.
-pub fn live_trailing_edge_frame(first_piece: u64) -> Option<[u8; 13]> {
-    let next = u32::try_from(first_piece).ok()?.checked_add(1)?;
-    Some(live_edge_frame(live_id::LOST, next))
+/// Build Acestream's "I do not have this piece" message (id=10, `LOST`): payload
+/// `[stream u32=0][piece u32]`. The engine sends it for each piece it evicts, and as the answer
+/// to a request for a piece it lacks (note 79).
+pub fn live_lost(piece: u32) -> PeerMessage {
+    PeerMessage::Unknown {
+        id: live_id::LOST,
+        payload: live_lost_frame(piece)[5..].to_vec(),
+    }
 }
 
-fn live_edge_frame(id: u8, piece: u32) -> [u8; 13] {
+/// The complete length-prefixed wire frame of [`live_lost`], built on the stack.
+pub fn live_lost_frame(piece: u32) -> [u8; 13] {
+    live_piece_frame(live_id::LOST, piece)
+}
+
+fn live_piece_frame(id: u8, piece: u32) -> [u8; 13] {
     let mut frame = [0u8; 13];
     frame[..4].copy_from_slice(&9u32.to_be_bytes());
     frame[4] = id;

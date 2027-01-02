@@ -184,14 +184,14 @@ async fn rejected_signed_piece_retries_through_full_peer_pool() {
             },
         )
         .await
-        .is_some();
+        .is_some_and(|reply| reply.media_bytes > 0);
         let rejected_reciprocal = crate::seed::protocol::prepare_reply(
             &request,
             Some(&observed_store),
             crate::seed::protocol::ServeProfile::Reciprocal,
         )
         .await
-        .is_some();
+        .is_some_and(|reply| reply.media_bytes > 0);
         allow_tx.send(()).unwrap();
         let output = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
