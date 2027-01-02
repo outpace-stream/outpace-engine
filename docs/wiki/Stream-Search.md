@@ -37,8 +37,8 @@ unchanged, and known-input playback does not depend on search availability.
 
 From v1.9.0, Outpace can search more than one place at once and tells you where each result came
 from. Each place is a **source**. AceStream is the only source so far, and the setting above turns
-it on. Choosing sources in the [dashboard](Dashboard) and the [Android app](Android-App) is planned
-and not released yet; until then, use the API below.
+it on. Choose sources on the Search page of the [dashboard](Dashboard) (from v0.2.0) or the
+[Android app](Android-App) (from v1.4.0), or use the API.
 
 ```bash
 # What can be searched here
