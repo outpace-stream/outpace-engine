@@ -654,7 +654,7 @@ impl Continuity {
         let timeout = self.live_recovery.request_timeout();
         let chunk_at = &self.chunk_at;
         self.active_peers
-            .note_timeout(due, now.0, timeout, |peer_id| {
+            .note_timeout(due, now.0.into_std(), timeout, |peer_id| {
                 chunk_at
                     .iter()
                     .any(|&(_, id, at)| id == peer_id && now.duration_since(at) < timeout)
@@ -669,11 +669,12 @@ impl Continuity {
         }
         let timeout = self.live_recovery.request_timeout();
         let chunk_at = &self.chunk_at;
-        self.active_peers.note_refusals(now.0, timeout, |peer_id| {
-            chunk_at
-                .iter()
-                .any(|&(_, id, at)| id == peer_id && now.duration_since(at) < timeout)
-        })
+        self.active_peers
+            .note_refusals(now.0.into_std(), timeout, |peer_id| {
+                chunk_at
+                    .iter()
+                    .any(|&(_, id, at)| id == peer_id && now.duration_since(at) < timeout)
+            })
     }
 
     /// A due piece whose holder is still delivering chunks is slow, not silent: asking that peer
@@ -977,7 +978,7 @@ impl Continuity {
             None => (report.bytes, report.boundaries, spans),
             Some(repeats) => {
                 self.repeat_credit.add_spans(report.bytes.len(), spans);
-                let output = repeats.push(report, Instant::now());
+                let output = repeats.push(report, Instant::now().into_std());
                 for repeat in &output.skipped {
                     if let Some(suppressed) = self.repeat_log.admit(Instant::now()) {
                         crate::alog!(
@@ -1103,8 +1104,9 @@ impl Continuity {
 
     /// `peer_id` said that it lacks `piece` (#962), so its request for that piece is over.
     ///
-    /// As with a choke, a piece that nobody else holds returns to the free set for another
-    /// peer. The owner of a #561 solo piece cannot finish it, so it gives the piece up and
+    /// As with a choke, a piece that nobody else is being asked for returns to the free set for
+    /// another peer. A peer that left an earlier request unanswered keeps its slot, but that is
+    /// no live request, and the piece goes to someone else first. The owner of a #561 solo piece cannot finish it, so it gives the piece up and
     /// its partial bytes are discarded: the next owner fetches the piece alone. Returns
     /// whether anything was released, so the caller can schedule immediately.
     pub(super) fn release_lost_request(
@@ -1121,11 +1123,23 @@ impl Continuity {
         if owned_here {
             self.solo.mark(piece);
             self.restart_solo_piece(piece);
-        } else if !(solo && self.solo.owned(piece)) && !self.active_peers.piece_in_flight(piece) {
+        } else if !(solo && self.solo.owned(piece)) && !self.active_peers.has_live_request(piece) {
             self.requested_at.remove(&piece);
-            self.scheduler.on_drop(piece);
+            self.active_peers.reissue(&mut self.scheduler, piece);
         }
         true
+    }
+
+    /// After a retry: if nobody took `piece`, free the slots that silent peers still hold for it,
+    /// as after a timeout. Returns whether there were any, so that the caller tries once more.
+    pub(super) fn free_untaken_piece(&mut self, piece: u64) -> bool {
+        let stuck = !self.requested_at.contains_key(&piece)
+            && self.active_peers.piece_in_flight(piece)
+            && (self.solo.is_empty() || !self.solo.owned(piece));
+        if stuck {
+            self.active_peers.release_everywhere(piece);
+        }
+        stuck
     }
 
     pub(super) fn update_peer_window(&mut self, id: u64, min_piece: u64, max_piece: u64) {

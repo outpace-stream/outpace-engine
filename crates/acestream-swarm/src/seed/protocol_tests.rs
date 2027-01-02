@@ -134,7 +134,7 @@ async fn zero_stored_header_uses_inbound_fallback_and_reciprocal_zero() {
 }
 
 #[tokio::test]
-async fn absent_pieces_are_lost_and_unanswerable_id6_requests_stay_silent() {
+async fn only_evicted_pieces_are_lost_and_other_unanswerable_id6_requests_stay_silent() {
     let short = PeerMessage::Unknown {
         id: live_id::REQUEST,
         payload: vec![0; 9],
@@ -148,7 +148,13 @@ async fn absent_pieces_are_lost_and_unanswerable_id6_requests_stay_silent() {
         unreachable!()
     };
     payload.push(0xaa);
-    let store = store_with_chunk([1; 8]).await;
+    let store = Arc::new(Mutex::new(PieceStore::new(32, 16, 64)));
+    for piece in [3, 5, 7] {
+        for chunk in 0..2 {
+            let data = b"0123456789abcdef";
+            store.lock().await.put_chunk(piece, chunk, data);
+        }
+    }
     for profile in [
         ServeProfile::Inbound {
             fallback_header: [0; 8],
@@ -156,18 +162,20 @@ async fn absent_pieces_are_lost_and_unanswerable_id6_requests_stay_silent() {
         ServeProfile::Reciprocal,
     ] {
         assert!(prepare_reply(&short, Some(&store), profile).await.is_none());
-        // No data at all, then a piece that is still arriving without the wanted chunk.
-        store.lock().await.put_chunk(8, 0, b"data");
-        for request in [id6(0, 9, 0), id6(0, 8, 1)] {
-            let PeerMessage::Unknown { payload, .. } = &request else {
-                unreachable!()
-            };
-            let piece = u32::from_be_bytes(payload[4..8].try_into().unwrap());
-            let reply = prepare_reply(&request, Some(&store), profile)
+        // 3 was evicted, and 2 is older still.
+        for piece in [2, 3] {
+            let reply = prepare_reply(&id6(0, piece, 0), Some(&store), profile)
                 .await
                 .unwrap();
             assert_eq!(reply.message, live_lost(piece));
             assert_eq!(reply.media_bytes, 0);
+        }
+        // A gap, a piece that is still arriving, and one ahead of the head may all come yet.
+        store.lock().await.put_chunk(8, 0, b"");
+        for request in [id6(0, 6, 0), id6(0, 8, 1), id6(0, 9, 0)] {
+            assert!(prepare_reply(&request, Some(&store), profile)
+                .await
+                .is_none());
         }
         // A chunk index past the end of a complete piece does not disown the piece.
         assert!(prepare_reply(&id6(0, 7, 2), Some(&store), profile)

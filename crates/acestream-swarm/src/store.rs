@@ -140,6 +140,13 @@ impl Backend {
         }
     }
 
+    fn evicted_below(&self) -> u64 {
+        match self {
+            Backend::Memory(m) => m.evicted_below,
+            Backend::Disk(d) => d.evicted_below(),
+        }
+    }
+
     /// Evict the lowest-index piece; return the byte total it freed, or `None` if the store was
     /// already empty. `Some(0)` (a zero-byte piece) is distinct from `None` so the eviction loop
     /// keeps going until the store is actually empty rather than halting on a zero-byte piece.
@@ -158,6 +165,8 @@ struct MemoryBackend {
     pieces: BTreeMap<u64, BTreeMap<u16, Bytes>>,
     /// piece index -> Acestream's 8-byte live piece header.
     headers: BTreeMap<u64, [u8; 8]>,
+    /// One past the highest piece evicted so far.
+    evicted_below: u64,
 }
 
 impl MemoryBackend {
@@ -214,6 +223,7 @@ impl MemoryBackend {
     fn evict_lowest(&mut self) -> Option<u64> {
         let (&lowest, _) = self.pieces.iter().next()?;
         let removed = self.pieces.remove(&lowest);
+        self.evicted_below = self.evicted_below.max(lowest.saturating_add(1));
         self.headers.remove(&lowest);
         Some(
             removed
@@ -740,6 +750,12 @@ impl PieceStore {
         self.backend.has_piece(piece, self.chunks_per_piece())
     }
 
+    /// Whether `piece` is gone for good: not held, and eviction, which takes the lowest piece
+    /// first, has come that far. False for a piece that may still arrive.
+    pub(crate) fn has_passed(&self, piece: u64) -> bool {
+        piece < self.backend.evicted_below() && !self.has_piece(piece)
+    }
+
     /// Sorted indices of fully-held pieces (for `Have` advertisement).
     pub fn have_pieces(&self) -> Vec<u64> {
         self.backend.have_pieces(self.chunks_per_piece())
@@ -1124,6 +1140,39 @@ mod tests {
         assert!(store.piece_header(9_999).is_none());
         assert!(store.have_pieces().is_empty());
         assert_eq!(store.window(), None);
+    }
+
+    /// Evicted pieces have passed; a gap above them and the pieces ahead have not.
+    #[tokio::test]
+    async fn only_pieces_below_the_eviction_edge_have_passed() {
+        let dir = tempfile::tempdir().unwrap();
+        for kind in [
+            BackendKind::Memory,
+            BackendKind::Disk {
+                dir: dir.path().join("cache"),
+            },
+        ] {
+            let store = PieceStore::with_backend(8, 4, 16, kind).unwrap();
+            let store = Arc::new(Mutex::new(store));
+            let passed = async |pieces: std::ops::Range<u64>| {
+                let store = store.lock().await;
+                pieces.filter(|&p| store.has_passed(p)).collect::<Vec<_>>()
+            };
+            assert!(passed(0..9).await.is_empty(), "an empty store lost nothing");
+            store.lock().await.put_chunk(3, 0, b"data");
+            store.lock().await.put_chunk(3, 1, b"data");
+            PieceStore::shared_put_complete_piece(&store, 5, [1; 8], b"abcdefgh")
+                .await
+                .unwrap();
+            assert!(passed(0..9).await.is_empty());
+            // One whole piece, then one chunk: each evicts the lowest.
+            PieceStore::shared_put_complete_piece(&store, 7, [1; 8], b"abcdefgh")
+                .await
+                .unwrap();
+            assert_eq!(passed(0..9).await, [0, 1, 2, 3]);
+            store.lock().await.put_chunk(8, 0, b"data");
+            assert_eq!(passed(0..9).await, [0, 1, 2, 3, 4, 5]);
+        }
     }
 
     #[test]

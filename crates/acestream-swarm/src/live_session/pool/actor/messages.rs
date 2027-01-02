@@ -167,6 +167,9 @@ impl PoolActor<'_> {
         let released = self.continuity.release_lost_request(peer_id, addr, piece);
         if released {
             self.schedule_requests().await;
+            if self.continuity.free_untaken_piece(piece) {
+                self.schedule_requests().await;
+            }
         }
         released
     }

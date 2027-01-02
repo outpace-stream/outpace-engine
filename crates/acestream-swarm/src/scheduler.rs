@@ -121,6 +121,10 @@ pub struct ActivePeers {
     /// assignment places such a piece on another covering peer first. Usually empty;
     /// bounded by the request window and pruned as the cursor moves.
     reissued: Vec<(u64, u64)>,
+    /// `(piece, peer)` pairs whose request timed out while the peer keeps its slot, sorted. They
+    /// outlive the retry, to tell a slot of old from the retry's own request. Usually empty;
+    /// bounded like `reissued`.
+    overdue: Vec<(u64, u64)>,
     /// Peers that left request timeouts unanswered: how many in a row, and when the last one
     /// counted. Usually empty, which keeps [`note_answered`](Self::note_answered) cheap.
     unanswered: BTreeMap<u64, (u32, std::time::Instant)>,
@@ -481,7 +485,7 @@ impl ActivePeers {
         head: u64,
         queue_slots: Option<&BTreeMap<u64, usize>>,
     ) -> Vec<PeerAssignment> {
-        if self.reissued.is_empty() {
+        if self.reissued.is_empty() && self.overdue.is_empty() {
             self.assign_plain(scheduler, next_needed, head, queue_slots)
         } else {
             self.assign_reissued(scheduler, next_needed, head, queue_slots)
@@ -544,8 +548,10 @@ impl ActivePeers {
         head: u64,
         queue_slots: Option<&BTreeMap<u64, usize>>,
     ) -> Vec<PeerAssignment> {
-        let passed = self.reissued.partition_point(|&(p, _)| p < next_needed);
-        self.reissued.drain(..passed);
+        for pairs in [&mut self.reissued, &mut self.overdue] {
+            let passed = pairs.partition_point(|&(p, _)| p < next_needed);
+            pairs.drain(..passed);
+        }
         let mut out = Vec::new();
         let mut credited: Option<BTreeMap<u64, usize>> = None;
         let mut at = 0;
@@ -598,10 +604,13 @@ impl ActivePeers {
             head,
             credited.as_ref().or(queue_slots),
         );
-        if out.is_empty() {
-            return rest;
-        }
         out.extend(rest);
+        // A peer that is asked again has a live request.
+        for got in &out {
+            if let Ok(at) = self.overdue.binary_search(&(got.piece, got.peer_id)) {
+                self.overdue.remove(at);
+            }
+        }
         out
     }
 
@@ -635,6 +644,13 @@ impl ActivePeers {
         self.peers
             .values()
             .any(|peer| peer.in_flight.contains(&piece))
+    }
+
+    /// Whether a peer holds a request for `piece` that has not timed out.
+    pub(crate) fn has_live_request(&self, piece: u64) -> bool {
+        self.peers.iter().any(|(&id, peer)| {
+            peer.in_flight.contains(&piece) && self.overdue.binary_search(&(piece, id)).is_err()
+        })
     }
 
     /// Find a backup for a piece with exactly one outstanding request. Select
@@ -850,7 +866,7 @@ impl ActivePeers {
     /// new work to faster peers.
     pub fn complete_everywhere(&mut self, piece: u64) {
         self.release_everywhere(piece);
-        if !self.reissued.is_empty() {
+        if !(self.reissued.is_empty() && self.overdue.is_empty()) {
             self.forget_reissued(piece);
         }
     }
@@ -866,9 +882,11 @@ impl ActivePeers {
     #[cold]
     #[inline(never)]
     fn forget_reissued(&mut self, piece: u64) {
-        let start = self.reissued.partition_point(|&(p, _)| p < piece);
-        let end = self.reissued.partition_point(|&(p, _)| p <= piece);
-        self.reissued.drain(start..end);
+        for pairs in [&mut self.reissued, &mut self.overdue] {
+            let start = pairs.partition_point(|&(p, _)| p < piece);
+            let end = pairs.partition_point(|&(p, _)| p <= piece);
+            pairs.drain(start..end);
+        }
     }
 
     /// The requests for `due` timed out at `now`. Count it against each peer that holds one of
@@ -946,8 +964,10 @@ impl ActivePeers {
         scheduler.on_drop(piece);
         for (&id, peer) in &self.peers {
             if peer.in_flight.contains(&piece) {
-                if let Err(at) = self.reissued.binary_search(&(piece, id)) {
-                    self.reissued.insert(at, (piece, id));
+                for pairs in [&mut self.reissued, &mut self.overdue] {
+                    if let Err(at) = pairs.binary_search(&(piece, id)) {
+                        pairs.insert(at, (piece, id));
+                    }
                 }
             }
         }
@@ -960,8 +980,10 @@ impl ActivePeers {
         for peer in self.peers.values_mut() {
             peer.in_flight.retain(|&p| p >= floor);
         }
-        let passed = self.reissued.partition_point(|&(p, _)| p < floor);
-        self.reissued.drain(..passed);
+        for pairs in [&mut self.reissued, &mut self.overdue] {
+            let passed = pairs.partition_point(|&(p, _)| p < floor);
+            pairs.drain(..passed);
+        }
     }
 
     /// How many peers hold an in-flight request for `piece`. O(peers); for read-time

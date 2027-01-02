@@ -2301,10 +2301,7 @@ async fn initial_selection_second_wave_gets_fresh_attempt_budget() {
                 // have reached real TCP before the healthy peer responds.
                 first_requests.wait().await;
                 second_requests.wait().await;
-                tokio::time::sleep_until(tokio::time::Instant::from_std(
-                    accepted + Duration::from_millis(500),
-                ))
-                .await;
+                tokio::time::sleep_until(accepted + Duration::from_millis(500)).await;
                 let mut session = PeerSession::new(stream);
                 session.accept_handshake([0; 20], |_| true).await.unwrap();
                 session

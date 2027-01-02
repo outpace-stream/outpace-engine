@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddrV4;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 pub(super) const MAX_CANDIDATES: usize = 1024;
 // A stream normally has one source. Bound priority announcements so bad sources cannot

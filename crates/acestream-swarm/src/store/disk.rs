@@ -49,6 +49,15 @@ struct State {
     index: BTreeMap<u64, PieceIndex>,
     cur_bytes: u64,
     first_seen: BTreeMap<u64, Instant>,
+    /// One past the highest piece evicted so far.
+    evicted_below: u64,
+}
+
+impl State {
+    fn note_evicted(&mut self, piece: u64) {
+        self.first_seen.remove(&piece);
+        self.evicted_below = self.evicted_below.max(piece.saturating_add(1));
+    }
 }
 
 enum Command {
@@ -261,6 +270,10 @@ impl DiskBackend {
             .filter(|(_, e)| e.present.len() as u16 == chunks)
             .map(|(&p, _)| p)
             .collect()
+    }
+
+    pub(super) fn evicted_below(&self) -> u64 {
+        self.state.lock().unwrap().evicted_below
     }
 
     pub(super) fn window(&self) -> Option<(u64, u64)> {
@@ -617,7 +630,7 @@ impl Actor {
                 let entry = state.index.remove(&lowest).unwrap();
                 let freed = entry.present.values().map(|&n| n as u64).sum::<u64>();
                 state.cur_bytes -= freed;
-                state.first_seen.remove(&lowest);
+                state.note_evicted(lowest);
                 evicted.push(lowest);
             }
             (stored, evicted)
@@ -709,7 +722,7 @@ impl Actor {
                 }
                 let old = state.index.remove(&lowest).unwrap();
                 state.cur_bytes -= old.present.values().map(|&n| u64::from(n)).sum::<u64>();
-                state.first_seen.remove(&lowest);
+                state.note_evicted(lowest);
                 evicted.push(lowest);
             }
             (evicted, state.index.contains_key(&piece))
@@ -753,7 +766,7 @@ impl Actor {
             let mut state = self.state.lock().unwrap();
             let (&piece, _) = state.index.iter().next()?;
             let entry = state.index.remove(&piece)?;
-            state.first_seen.remove(&piece);
+            state.note_evicted(piece);
             let freed = entry.present.values().map(|&n| n as u64).sum();
             state.cur_bytes = state.cur_bytes.saturating_sub(freed);
             (piece, freed)

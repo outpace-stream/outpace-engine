@@ -51,7 +51,8 @@ its only provider, got `LOST` for everything they requested for 40 s:
 
 Most requests came within 2 ms of the HAVE, and no piece was requested a third time without another
 HAVE. The fourth run, with a growing head as well, agrees. Whether a second HAVE after a second
-`LOST` works too was not measured.
+`LOST` works too was not measured. In all runs the pieces were refused in order and then announced; a
+seeder that gets pieces out of order was not tested.
 
 **Not measured.** Whether the consumer immediately asks another peer for the same piece: in the lab
 both peers refused, each for different chunks.
@@ -63,7 +64,8 @@ that reading fits the measurements above.
 ## What Outpace does with it
 
 - **Receiving.** Only the named piece stops being requested from that peer. A request held for the
-  piece goes to another peer at once. Chunks already received are kept, except for a piece that is
+  piece goes to another peer at once, also when a silent peer still holds a slot for it from before a
+  timeout. Chunks already received are kept, except for a piece that is
   being fetched from one peer alone after a failed signature: that fetch starts again elsewhere. The
   peer's window moves only when the piece was its oldest one.
 - **Bound.** At most 64 such pieces are remembered per peer. A peer with more is not asked for
@@ -81,11 +83,14 @@ that reading fits the measurements above.
   that answers its test request with `LOST` fails at once.
 - **Sending.** An accepted connection gets one `LOST` for each piece we advertised on it and then
   evicted.
-- **Serving.** A request from an unchoked peer for a piece we do not hold gets `LOST`, on accepted
-  connections and on the ones we download from. A wrong chunk number in a piece we do hold stays
-  unanswered, because `LOST` would disown the whole piece. Our handshake to a peer we download from
-  names a window whose pieces we do not hold yet, so those get `LOST` too. That is safe: we announce
-  each one with HAVE when it is stored, and HAVE lifts the `LOST`.
+- **Serving.** A request from an unchoked peer for a piece that our store has evicted, or that is older
+  than one it evicted, gets `LOST`, on accepted connections and on the ones we download from. Any
+  other request we cannot serve stays unanswered, as before: a wrong chunk number in a piece we hold,
+  a piece ahead of the head, and one that is still arriving.
+  This is narrower than the engine, which answers all of those pieces with `LOST`. It has to be,
+  because `LOST` hides a piece until its HAVE, and we send HAVE only above the highest piece
+  announced so far. Pieces can complete out of order: if 8 completes after 9, no HAVE names 8. A
+  `LOST` for 8 would then hide it from that peer for the rest of the connection.
 
 **Measured.** An official consumer played an Outpace broadcast for 75 s with a 4 MiB store: 202
 pieces evicted and announced, no gap in the output, no disconnect.

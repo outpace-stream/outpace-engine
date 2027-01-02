@@ -17,7 +17,7 @@ pub(crate) enum ServeProfile {
     Reciprocal,
 }
 
-/// An answer to one request: the data, or `LOST` with no media bytes when we lack the piece.
+/// An answer to one request: the data, or `LOST` with no media bytes for an evicted piece.
 pub(crate) struct PreparedReply {
     pub(crate) message: PeerMessage,
     /// Stored payload bytes, excluding the live wire header; used at caller success boundaries.
@@ -54,10 +54,11 @@ pub(crate) async fn prepare_reply(
                 }
             };
             let Some((data, stored_header)) = found else {
-                // A complete piece without this chunk is a bad chunk index or a failed read.
-                // `LOST` would take the whole piece off the peer's list, so stay silent.
-                let held = store.lock().await.has_piece(piece as u64);
-                return (!held).then(|| PreparedReply {
+                // `LOST` takes the whole piece off the peer's list until a HAVE, and we send none
+                // below the announced head. So say it only for a piece that is gone, and stay
+                // silent for one that may still arrive, or that we hold without this chunk.
+                let passed = store.lock().await.has_passed(piece as u64);
+                return passed.then(|| PreparedReply {
                     message: live_lost(piece),
                     media_bytes: 0,
                 });
