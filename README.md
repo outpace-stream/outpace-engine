@@ -119,9 +119,9 @@ Download the archive for your platform from the
 Linux x86_64:
 
 ```bash
-curl -LO https://github.com/outpace-stream/outpace-engine/releases/download/v1.8.0/outpace-1.8.0-x86_64-unknown-linux-musl.tar.gz
-tar -xzf outpace-1.8.0-x86_64-unknown-linux-musl.tar.gz
-sudo install -m 0755 outpace-1.8.0-x86_64-unknown-linux-musl/outpace /usr/local/bin/outpace
+curl -LO https://github.com/outpace-stream/outpace-engine/releases/download/v1.9.0/outpace-1.9.0-x86_64-unknown-linux-musl.tar.gz
+tar -xzf outpace-1.9.0-x86_64-unknown-linux-musl.tar.gz
+sudo install -m 0755 outpace-1.9.0-x86_64-unknown-linux-musl/outpace /usr/local/bin/outpace
 ```
 
 On Windows, unzip the archive and use `outpace.exe`. The
@@ -158,7 +158,7 @@ A cold start takes 20–60 seconds while Outpace finds peers and buffers.
 
 ```bash
 docker run -d --name outpace -p 127.0.0.1:6878:6878 -p 8621:8621/tcp \
-  -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.8.0
+  -v outpace-data:/var/lib/outpace ghcr.io/outpace-stream/outpace-engine:1.9.0
 ```
 
 For a production setup, use the repository's [`compose.yml`](compose.yml) and
@@ -175,7 +175,7 @@ With the engine's `compose.yml`, add it as a second service in a `compose.overri
 ```yaml
 services:
   dash:
-    image: ghcr.io/outpace-stream/outpace-dash:0.1.0
+    image: ghcr.io/outpace-stream/outpace-dash:0.2.0
     restart: unless-stopped
     environment:
       OUTPACE_DASH_ENGINE: http://outpace:6878
