@@ -48,8 +48,8 @@ The remaining custom ids are classified and de-noised:
   `5.231.25.139:10026`, a non-8621 port. It is harvested once through the same deduped path and
   skipped if already active.
 - `id=11`: bencoded stats dict with single-letter counter keys. No action needed.
-- `id=34`: 8-byte telemetry payload `[u32=1][u32 counter]`. No action needed.
-- `id=13`: empty keepalive. No action needed.
+- `id=34`: PING, `[seq u32][n u32]`, and `id=13`: CLOSE, empty. This note first read them as a
+  telemetry counter and a keepalive; note 79 has the measured meanings.
 
 There should be no more `unhandled msg` spam for these ids.
 
