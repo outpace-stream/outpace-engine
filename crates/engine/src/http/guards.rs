@@ -59,7 +59,8 @@ pub type GuardsRx = watch::Receiver<Arc<HttpGuards>>;
 ///   lease routes (playback, playlists, segments, stat and stop under `/ace/*`) stay open: each
 ///   validates its token, so a lease admitted before the switch was turned off keeps playing
 ///   and no new one can be minted;
-/// - `compat.search.enabled`: `/search`;
+/// - `compat.search.enabled`: `/search`, but not `/search/*`, whose handlers read each source's
+///   own switch;
 /// - `cast.enabled`: `/cast/*`, except `POST /cast/targets/{target}/stop`, so a cast started
 ///   before the switch was turned off can still be stopped.
 fn route_gate(method: &Method, path: &str) -> Option<fn(&HttpGuards) -> bool> {
@@ -338,6 +339,9 @@ mod tests {
             "/acex/getstream",
             "/server/api/x",
             "/searchx",
+            // Each search source has its own switch, which the handlers read.
+            "/search/sources",
+            "/search/streams",
             "/cast",
             "/properties",
             "/metrics",

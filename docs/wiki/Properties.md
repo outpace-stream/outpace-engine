@@ -421,7 +421,7 @@ embedder's private running configuration). They are the ones with `"applies": "n
 | `http.media_cors_origins` | The media CORS headers of the next request. |
 | `compat.enabled` | New AceStream-compatible playback (`/ace/getstream`, `/ace/manifest.m3u8`) and `/server/api`: off, they answer `404`. Playback, playlist, segment, stat and stop requests of a session started before keep working, so turning it off cuts no viewer. |
 | `compat.ts_startup_timeout_ms` | Later direct TS requests. |
-| `compat.search.enabled` | `GET /search` (never in private peer mode). |
+| `compat.search.enabled` | `GET /search` and the AceStream [search source](Stream-Search#search-sources) (never in private peer mode). |
 | `cast.enabled` | The `/cast/*` routes. Off, they answer `404`, except `POST /cast/targets/{target}/stop`, so a cast that is already playing can still be stopped. |
 | `diagnostics.metrics.enabled` | `GET /metrics` and request counting. Counts start again from where they stopped. |
 | `stream.origin_hls.managed`, `stream.origin_hls.as_ts` | New origin resolutions and requests. Playback already started keeps going. |

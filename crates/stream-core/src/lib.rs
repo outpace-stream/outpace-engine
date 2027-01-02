@@ -3,6 +3,7 @@ mod metadata;
 mod peers;
 pub mod playback;
 mod rate;
+pub mod search;
 mod start;
 mod window;
 pub use metadata::*;

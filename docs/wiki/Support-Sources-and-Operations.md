@@ -153,7 +153,7 @@ network. It always answers `200`.
   "networks": ["ace"],
   "sessions": {"active_sessions": 1, "viewers": 2, "occupied_sessions": 1, "max_sessions": null},
   "features": {
-    "compat": true, "hls_as_ts": false, "search": false, "cast": false, "metrics": false,
+    "compat": true, "hls_as_ts": false, "search": false, "search_sources": [], "cast": false, "metrics": false,
     "managed_hls": false, "timeshift": false,
     "audio_normalization": {"enabled": false, "hls": false, "live": false},
     "broadcasts": true, "srt": false, "support_sources": false, "seeding": true, "inbound": true,
@@ -218,7 +218,7 @@ default loopback listener `http_addresses` is empty.
 | `memory` | Allocator counters in bytes, as in `/debug/memstats`: `allocated`, `active`, `resident`, `retained` and `mapped` on `jemalloc`; only `allocator` on `mimalloc` and `system`. A counter that could not be read is `null`. |
 | `networks` | Provider networks, as in `/networks`. |
 | `sessions` | `active_sessions` (running streams), `viewers` (their subscribers), `occupied_sessions` and `max_sessions` (`null` is unlimited), as in `/streams`. |
-| `features` | `true` when a feature is on and its routes or listeners are running. A dashboard can hide the section of any feature that is `false`. `hls_as_ts` needs compat on; `search`, `inbound`, `adopt_inbound`, `port_mapping` and `broadcast_catalog_register` are `false` in [private peer mode](Private-Peer-Mode). `port_mapping` is also `false` with the `none` backend. `broadcast_key_names` is `true` when key names are enabled globally or by any broadcast profile, and `false` in private peer mode. `timeshift` means HLS history is recorded; the compat timeshift routes additionally need compat on. |
+| `features` | `true` when a feature is on and its routes or listeners are running. A dashboard can hide the section of any feature that is `false`. `hls_as_ts` needs compat on; `search`, `inbound`, `adopt_inbound`, `port_mapping` and `broadcast_catalog_register` are `false` in [private peer mode](Private-Peer-Mode). `port_mapping` is also `false` with the `none` backend. `broadcast_key_names` is `true` when key names are enabled globally or by any broadcast profile, and `false` in private peer mode. `timeshift` means HLS history is recorded; the compat timeshift routes additionally need compat on. `search_sources` (from v1.9.0) lists the ids of the [search sources](Stream-Search#search-sources) that are on, while `search` is only about the AceStream one. |
 | `config.listen` | HTTP, RTMP, SRT, peer and resolver relay addresses. SRT and the resolver relay are `null` when not configured; `peer` is `null` when inbound serving is off (`OUTPACE_ENABLE_INBOUND=0` or private peer mode). |
 | `config.http`, `config.peers`, `config.cache`, `config.hls` | Host check, peer limits, port mapping, seed store and HLS limits. See [Configuration](Configuration) and [Environment Variables](Environment-Variables). |
 | `config.proxy`, `config.srt`, `config.resolvers` | The proxy mode, SRT limits and resolver counts. |

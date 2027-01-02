@@ -58,6 +58,7 @@ async fn reports_version_sessions_and_default_features() {
     assert_eq!(features["compat"], true);
     assert_eq!(features["hls_as_ts"], false);
     assert_eq!(features["search"], false);
+    assert_eq!(features["search_sources"], json!([]));
     assert_eq!(features["cast"], false);
     assert_eq!(features["managed_hls"], false);
     assert_eq!(features["srt"], false);
@@ -126,6 +127,7 @@ async fn features_follow_what_is_mounted() {
     assert_eq!(features["managed_hls"], true);
     assert_eq!(features["hls_as_ts"], true);
     assert_eq!(features["search"], true);
+    assert_eq!(features["search_sources"], json!(["acestream"]));
     assert_eq!(features["srt"], true);
     assert_eq!(features["audio_normalization"]["enabled"], true);
     assert_eq!(features["audio_normalization"]["live"], true);
@@ -141,6 +143,7 @@ async fn features_follow_what_is_mounted() {
     assert_eq!(body["features"]["compat"], false);
     assert_eq!(body["features"]["hls_as_ts"], false);
     assert_eq!(body["features"]["search"], false);
+    assert_eq!(body["features"]["search_sources"], json!([]));
     assert_eq!(body["features"]["inbound"], false);
     assert_eq!(body["config"]["peers"]["mode"], "private");
     assert_eq!(body["config"]["peers"]["allowed_peer_count"], 1);

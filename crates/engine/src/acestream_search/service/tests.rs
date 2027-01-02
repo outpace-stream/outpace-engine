@@ -194,6 +194,10 @@ pub(crate) fn offline_service(reply: Result<Vec<u8>, SearchError>) -> Arc<Search
     Arc::new(service(vec![reply], Duration::ZERO).0)
 }
 
+pub(crate) fn offline_replies(replies: Vec<Result<Vec<u8>, SearchError>>) -> Arc<SearchService> {
+    Arc::new(service(replies, Duration::ZERO).0)
+}
+
 /// Discovery-only probe; no source registry, account or operator API key.
 #[tokio::test]
 #[ignore = "requires explicit OUTPACE_TEST_NATIVE_SEARCH=1 and public HTTP access"]

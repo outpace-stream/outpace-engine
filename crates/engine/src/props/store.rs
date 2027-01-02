@@ -375,6 +375,8 @@ pub struct Targets {
     pub origin_hls: Option<Arc<crate::origin_hls::OriginHls>>,
     pub hls_as_ts: Option<Arc<crate::hls_as_ts::HlsAsTs>>,
     pub ace_sessions: Option<Arc<crate::http::AceSessionStore>>,
+    /// The search sources, each switched on by its own property.
+    pub(crate) search: Option<Arc<crate::search::SearchSources>>,
     /// The `session` scope the provider, the manager and the origin relay read.
     pub session: Option<watch::Sender<Arc<SessionPolicy>>>,
     /// Inbound limits (`peer.inbound.max_*`), read at the next accept, admission and rechoke.
@@ -462,6 +464,9 @@ impl Targets {
         }
         if let Some(service) = &self.hls_as_ts {
             service.set_accepting(config.hls_as_ts);
+        }
+        if let Some(search) = &self.search {
+            search.apply(config);
         }
         if let Some(sessions) = &self.ace_sessions {
             sessions.set_direct_ts_startup_timeout(Duration::from_millis(

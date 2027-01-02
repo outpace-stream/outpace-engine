@@ -58,6 +58,7 @@ pub mod media_cors;
 mod origin_history;
 mod origin_hls;
 mod search;
+pub use search::Search;
 mod streams;
 mod support;
 mod vod;
@@ -183,8 +184,8 @@ pub struct AppState {
     /// Supported, opt-in Acestream HTTP subset. Native `/streams` and
     /// `/broadcast` routes remain available regardless of this flag.
     pub experimental_ace_compat: bool,
-    /// Separately opted-in external search; unrelated to legacy HTTP compatibility.
-    pub search: Option<Arc<crate::acestream_search::SearchService>>,
+    /// Stream-name search; unrelated to legacy HTTP compatibility. `None` has no sources.
+    pub search: Option<Search>,
     /// Opt-in managed origin-HLS relay (`OUTPACE_MANAGED_HLS`); `None` keeps direct handoff.
     pub origin_hls: Option<Arc<crate::origin_hls::OriginHls>>,
     /// Opt-in HLS-as-TS output for `/ace/getstream` (`OUTPACE_HLS_AS_TS`); `None` keeps the
@@ -449,7 +450,7 @@ pub fn router_with_services(
 /// API: lease routes stay reachable and validate their token, so closing it cuts no viewer.
 /// Without it, a route is registered only when `state` enables it.
 pub fn router_with_gates(
-    state: AppState,
+    mut state: AppState,
     support_service: Option<Arc<crate::support::SupportService>>,
     cast: Option<Arc<crate::cast::CastService>>,
     gated: bool,
@@ -530,9 +531,15 @@ pub fn router_with_gates(
         }
         router = router.merge(routes);
     }
-    if state.search.is_some() && !state.peer_policy.is_private() {
+    if state.peer_policy.is_private() {
+        state.search = None;
+    }
+    if state.search.as_ref().is_some_and(|s| s.acestream.is_some()) {
         router = router.route("/search", get(search::search));
     }
+    router = router
+        .route("/search/sources", get(search::sources))
+        .route("/search/streams", get(search::streams));
     if let Some(cast) = cast {
         router = router.route("/cast/{*path}", cast::route(cast));
     }

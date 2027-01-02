@@ -87,7 +87,9 @@ outpace broadcast sports --public-host stream.example
 | `GET /support` | `200 application/json` array | Declared [support sources](support-operation.md) and their desired/observed state; never selectors. Each item has `name`, `epoch`, `state`, `reason`, `attempts`, `downloaded`, `retry_ms`, `transition_pending` and, read when requested, the traffic of a `running` source: `uploaded` (media bytes uploaded to upstream peers plus bytes the seed listener served from its pieces, as `uploaded` on `GET /broadcasts`), `download_rate` and `upload_rate` (bytes per second; `download_rate` is the session's own measurement, `download_bps` / 8 on the status route, and `upload_rate` adds the seed listener's rate, sampled on reads as `upload_rate` on `GET /broadcast/<name>/peers`, counted as 0 on the first read), `peers` (upstream peers connected) and `peers_served` (distinct peers the session served a chunk to, as on the stream status route). The traffic fields are `null` unless the source is `running`. An unconfigured daemon returns `[]`. |
 | `POST /support/<name>/start` | `202 application/json`, `{"running":true,"epoch":…}` | Enables one declaration or restarts it after a terminal error. The body must be empty (`400`/`413` `body_not_empty`, `408` `request_timeout`). Unknown names return `404` `not_found`; these routes cannot create a declaration ((from v1.6.0) set `support.sources` and `POST /engine/reload`). A browser request whose `Origin` differs from the `Host` gets `403` `{"error":{"code":"cross_origin"}}` before name and body validation; requests without `Origin` are unaffected. |
 | `POST /support/<name>/stop` | `202 application/json`, `{"running":false,"epoch":…}` | Releases that declaration's support pin; real viewers keep watching. Same body and error rules as `start`. |
-| `GET /search` | `200 application/json` | External stream-name search. Only with `OUTPACE_COMPAT_ACESTREAM_SERVICES=1` (independent of compat routes, never in private peer mode); otherwise `404`. See [Stream search](#stream-search). |
+| `GET /search` | `200 application/json` | AceStream-only stream-name search, in its own format; new clients should use `/search/streams`. Only with `OUTPACE_COMPAT_ACESTREAM_SERVICES=1` (independent of compat routes, never in private peer mode); otherwise `404`. See [Stream search](#stream-search). |
+| `GET /search/sources` | `200 application/json` | (from v1.9.0) The places this engine can search, including the ones that are off. See [Search sources](#search-sources). |
+| `GET /search/streams` | `200 application/json` | (from v1.9.0) One page of streams from the selected search sources, merged. See [Search sources](#search-sources). |
 | `GET /cast/targets` | `200 application/json` | DLNA/UPnP renderers. The `/cast/*` routes exist only with `OUTPACE_ENABLE_CAST=1`; otherwise `404`. See [Casting](#casting). |
 | `POST /cast/targets/<target>/play` | `200 application/json` | Starts the live stream if needed and tells the renderer to play it. An optional `base_url` in the body sets where the renderer fetches it from. |
 | `POST /cast/targets/<target>/stop` | `204` | Stops playback on the renderer and retires its stream URL. |
@@ -895,7 +897,65 @@ Errors are `{"error":"<code>","message":"..."}` (renderer SOAP faults add `upnp_
 `409` `loopback_bind` before any renderer traffic. The routes add no authentication; keep the
 HTTP bind on a trusted network.
 
+## Search sources
+
+From v1.9.0. A **source** is where a stream was found, a **network** is how it plays, and every
+result names both. `acestream` is the only source today.
+
+`GET /search/sources` always answers `200`:
+
+```json
+{"sources":[{"id":"acestream","name":"AceStream","enabled":true,
+ "property":"compat.search.enabled","env":"OUTPACE_COMPAT_ACESTREAM_SERVICES"}]}
+```
+
+A source that is off has `"enabled":false`. One that cannot run at all, such as `acestream` in
+private peer mode, is left out. `property` and `env` name its switch.
+
+`GET /search/streams` parameters:
+
+| Parameter | Default | Limit |
+| --- | --- | --- |
+| `query` | empty (browse) | 256 UTF-8 bytes; no control characters |
+| `sources` | every source that is on | Comma-separated source ids, without repeats |
+| `limit` | `10` | Entries per source, 1–50. A group of variants counts as one entry |
+| `cursor` | omitted (first page) | `next` from the previous page; send the same `query` and `sources` again |
+
+```json
+{"results":[{"source":"acestream","network":"ace","id":"ih:0123456789abcdef0123456789abcdef01234567",
+  "name":"Synthetic One","group":"Synthetic","categories":["other"],"languages":[],"countries":[],
+  "bitrate":null,"availability":1.0,"disabled":false}],
+ "sources":[{"id":"acestream","name":"AceStream","error":null,"retry_after":null,"more":true}],
+ "next":"…"}
+```
+
+- Play a result at `/streams/<network>/<id>`.
+- Results take one entry from each source in turn and keep each source's own order. Results with
+  the same `source` and `group` that follow each other are variants of one channel.
+- The selected sources are asked at the same time, for at most 12 seconds.
+- `sources` lists every source that was asked. One that failed has an `error`, and `retry_after` in
+  whole seconds when the wait is known. The status is still `200`, even when all of them failed.
+- `next` is an opaque cursor, or `null` at the end. It continues the sources that have more and
+  retries the ones that failed.
+
+Per-source errors are `search_invalid_query`, `search_rate_limited`, `search_busy`,
+`search_timeout`, `search_upstream_unavailable`, `search_invalid_upstream_response`,
+`search_response_too_large`, `search_unavailable` and `search_source_disabled` (named in `sources`
+while it is off).
+
+A refused request asks no source and returns `{"error":{"code":"…"}}`:
+
+| Status | Code |
+| --- | --- |
+| `400` | `search_invalid_query` (also for an unknown or repeated parameter), `search_invalid_cursor`, `search_unknown_source` |
+| `404` | `search_disabled`: no source is on and the request names none |
+
+Every response carries `Cache-Control: no-store`.
+
 ## Stream search
+
+This is the older, AceStream-only route. It shares its cache and rate limit with the `acestream`
+source above.
 
 `GET /search` exists only with `OUTPACE_COMPAT_ACESTREAM_SERVICES=1`; it does not need
 `OUTPACE_ACE_COMPAT`, and private peer mode refuses the setting at startup. Query parameters:
