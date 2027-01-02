@@ -43,6 +43,13 @@ can contain identifiers, stream names, tokens or peer addresses. Do not commit o
 publish them. `summary.json` omits URLs, ids and stat payloads, but review any report
 before sharing it. Engine/candidate names are user-controlled in direct capture.
 
+## Compare cold starts with a paced video decoder
+
+For the current and previous startup defaults, use the
+[TS and native HLS trial procedure](PLAYBACK.md). It covers a synthetic
+loopback control, separate original-engine trials, #814 criteria and
+[pre-ring measurements](PLAYBACK.md#measurements).
+
 ## Compare deployed instances with VLC
 
 To investigate playback on existing servers, use the same route and decoder as
