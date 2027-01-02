@@ -558,11 +558,8 @@ fn a_copy_that_starts_just_before_an_earlier_join_is_left_out() {
                 let label = format!("{codec:?} cut {cut_off} start {start}");
                 assert_eq!(got.skipped.len(), 2, "{label}");
                 assert_eq!(got.gaps, [], "{label}");
-                assert_media(
-                    &elementary(&got.bytes, VIDEO),
-                    &elementary(&whole, VIDEO),
-                    &label,
-                );
+                let video = elementary(&got.bytes, VIDEO);
+                assert!(video == elementary(&whole, VIDEO), "{label}");
             }
         }
     }
@@ -622,6 +619,28 @@ fn two_fields_with_one_decode_time_are_one_frame() {
             let want = elementary(&aligned(&twice([A, A], 0..300, 0, 0)), VIDEO);
             assert!(elementary(&got.bytes, VIDEO) == want, "clock {clock}");
         }
+    }
+}
+
+/// The second field begins with the same packet as the first, which was sent, but is new.
+#[test]
+fn a_copy_that_goes_on_between_two_equal_fields_keeps_the_second() {
+    let other = Mux {
+        header: A.header,
+        first_pes: A.first_pes,
+        clock: A.clock,
+        ..B
+    };
+    for clock in [0, RESTARTED] {
+        let mut sent = Muxer::new(A);
+        sent.out = twice([A, A], 0..175, 0, 0);
+        sent.frame(175, 175 * FRAME, &moving(Codec::H264, 1, 175));
+        let raw = [sent.out, twice([other, other], 100..230, clock, 0)].concat();
+        let got = run(&raw);
+        assert_eq!(got.skipped.len(), 1, "clock {clock}");
+        assert!(got.gaps.is_empty(), "clock {clock}");
+        let want = twice([A, A], 0..230, 0, 0);
+        assert_media(&got.bytes, &want, &format!("clock {clock}"));
     }
 }
 

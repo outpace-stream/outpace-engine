@@ -985,8 +985,12 @@ impl RepeatFilter {
         let mut next = at + 1;
         if sent == TS_PACKET_LEN {
             // Sound that was sent after the last of the video comes again too. Program tables
-            // after it may belong to new video.
+            // after it may belong to new video, and all video from here on is new, even if it
+            // begins like something sent before: a second field can.
             for (i, packet) in packets {
+                if self.video_pid == Some(ts_pid(packet)) {
+                    break;
+                }
                 if let Some(media) = self.media_of(packet, ts_pid(packet)) {
                     if !cut.sent.contains(&packet_hash(packet, media)) {
                         break;

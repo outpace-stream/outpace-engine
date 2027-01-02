@@ -251,12 +251,24 @@ fn gate(data: &[u8], chunk_size: usize) -> Vec<u8> {
     output
 }
 
+/// Whether a PES packet of a video stream starts in `packet`.
+fn starts_video(packet: &[u8]) -> bool {
+    let payload = match packet[3] & 0x30 {
+        0x10 => 4,
+        0x30 => 5 + usize::from(packet[4]),
+        _ => return false,
+    };
+    packet[1] & 0x40 != 0 && matches!(packet.get(payload..), Some([0, 0, 1, 0xe0..=0xef, ..]))
+}
+
 /// Whatever the packets say, the filter only removes whole runs of them: what it keeps is in
 /// order, accounted for, and nothing disappears unless it reports a repeat.
 fn repeats(data: &[u8], chunk_size: usize, jump: Option<usize>) {
     let (mut parser, mut filter) = (TsResync::new(), RepeatFilter::new().with_weak_proof());
     let now = std::time::Instant::now();
     let mut pending = Vec::new();
+    let mut video_pids = std::collections::BTreeSet::new();
+    let mut renumbered_pid = None;
     for (index, chunk) in data.chunks(chunk_size).enumerate() {
         if jump == Some(index) {
             // A piece skip: alignment starts again and held data is gone.
@@ -266,6 +278,15 @@ fn repeats(data: &[u8], chunk_size: usize, jump: Option<usize>) {
         }
         let report = parser.push_report(chunk);
         pending.extend_from_slice(&report.bytes);
+        video_pids.extend(
+            report
+                .bytes
+                .as_chunks::<TS_PACKET_LEN>()
+                .0
+                .iter()
+                .filter(|packet| starts_video(packet.as_slice()))
+                .map(|packet| mpegts::ts_pid(packet)),
+        );
         let was_skipping = filter.skipping();
         let output = filter.push(report, now);
         assert!(output.consumed <= pending.len());
@@ -285,7 +306,7 @@ fn repeats(data: &[u8], chunk_size: usize, jump: Option<usize>) {
             assert_eq!(had[sent..], has[sent..TS_PACKET_LEN]);
             had.copy_from_slice(&has[..TS_PACKET_LEN]);
         }
-        // Nothing but the continuity counters of one stream, and all by the same number.
+        // Nothing but the continuity counters of one video stream, and all by the same number.
         for (i, &(from, add)) in output.renumbered.iter().enumerate() {
             let to = output
                 .renumbered
@@ -294,6 +315,9 @@ fn repeats(data: &[u8], chunk_size: usize, jump: Option<usize>) {
             assert!(from <= to && from.is_multiple_of(TS_PACKET_LEN) && add < 16);
             for at in (from..to).step_by(TS_PACKET_LEN) {
                 if kept[at + 3] != output.bytes[at + 3] {
+                    let pid = mpegts::ts_pid(&kept[at..]);
+                    assert!(video_pids.contains(&pid));
+                    assert_eq!(*renumbered_pid.get_or_insert(pid), pid);
                     let renumbered = kept[at + 3].wrapping_add(add) & 0x0f;
                     kept[at + 3] = kept[at + 3] & 0xf0 | renumbered;
                 }

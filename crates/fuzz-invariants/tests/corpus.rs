@@ -104,6 +104,22 @@ fn positive_controls_reach_accepted_paths() {
     }));
 }
 
+/// The invariant that only video is renumbered means nothing without other packets in reach.
+#[test]
+fn a_renumbered_join_is_followed_by_sound() {
+    use media::mpegts::{ts_pid, TsResync, TS_PACKET_LEN};
+    let data = include_bytes!("../corpus/media_resync/emitter-repeat-repacketized-with-sound");
+    let report = TsResync::new().push_report(data);
+    let mut filter = media::repeat::RepeatFilter::new().with_weak_proof();
+    let output = filter.push(report, std::time::Instant::now());
+    let &[(from, add)] = output.renumbered.as_slice() else {
+        panic!("{:?}", output.renumbered);
+    };
+    assert_ne!(add, 0);
+    let packets = output.bytes[from..].as_chunks::<TS_PACKET_LEN>().0;
+    assert!(packets.iter().any(|packet| ts_pid(packet) == 0x101));
+}
+
 #[test]
 fn replay_mpeg2_gate_fixture() {
     let mpeg2 = include_bytes!("../../../tests/vectors/media/mpeg2-keyframes.ts");
