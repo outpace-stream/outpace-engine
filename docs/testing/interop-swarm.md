@@ -109,6 +109,9 @@ cargo run -p swarmtest -- probe 10.0.0.11:7764 --transport test.acelive --second
   --do 1:interested --do 2:request:min --do 3:request:max+5
 ```
 
+With `--claim` the probe offers pieces itself, and with `--answer-requests 10` it refuses each
+request with `LOST`. `--then-have-ms` offers a refused piece again after a delay.
+
 `cargo run -p swarmtest -- probe --help` lists the actions and the window options. Its output names
 the swarm's peers, so do not commit it.
 
