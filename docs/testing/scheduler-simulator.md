@@ -49,6 +49,10 @@ The model:
 The model is checked against cases that can be worked out by hand: start time and throughput of one
 peer with a fixed speed, delivery at the live edge, fair sharing, `Cancel`, and the player.
 
+Each fault is checked at the real pool as well, through the events that it reports about itself. The
+pool must drop a lost peer half a round trip after it left. A silent peer must be asked again, given
+up as stale, dialled after the real backoff, and deliver again once it recovers.
+
 ## Figures
 
 | Column | Meaning |
@@ -75,10 +79,10 @@ older `main`.
 | Scenario | Pieces re-requested, lab / here | Waste (MB), lab / here | Stalled (s), lab / here |
 |---|---|---|---|
 | 20 Mbit/s, one relay at 600 kbit/s | 34 / 37 | 34 / 32 | 0 / 0 |
-| 4.8 Mbit/s, 1 MiB pieces | 942 / 1206 | 60 / 87 | 94 / 118 |
-| 8 Mbit/s with dips to 2.5, 1 MiB pieces | 671 / 884 | 79 / 94 | 50 / 113 |
-| 8 Mbit/s with dips to 2.5, 256 KiB pieces | 2649 / 3041 | 84 / 91 | 61 / 101 |
-| 6.4 Mbit/s with dips to 3.5, 1 MiB pieces | 846 / 998 | 76 / 91 | 85 / 118 |
+| 4.8 Mbit/s, 1 MiB pieces | 942 / 1080 | 60 / 80 | 94 / 117 |
+| 8 Mbit/s with dips to 2.5, 1 MiB pieces | 671 / 836 | 79 / 89 | 50 / 108 |
+| 8 Mbit/s with dips to 2.5, 256 KiB pieces | 2649 / 2940 | 84 / 88 | 61 / 97 |
+| 6.4 Mbit/s with dips to 3.5, 1 MiB pieces | 846 / 961 | 76 / 88 | 85 / 127 |
 
 These are the means of 3 to 7 lab runs and of 20 seeds here.
 
@@ -87,10 +91,10 @@ Waste is duplicate plus late data.
 **Reproduced:**
 
 - No stalls on a 20 Mbit/s link with one slow relay, with about the same re-requests and waste.
-- Every saturated link stalls for a large part of the run. Re-requests are 8 to 32% above the lab.
-- 256 KiB pieces cause about three times the re-requests of 1 MiB pieces.
-- The change proposed in #841 makes no difference on saturated links.
-- When any chunk from a peer counts as activity, re-requests on those links fall by 77 to 89%
+- Every saturated link stalls for a large part of the run. Re-requests are 11 to 25% above the lab.
+- 256 KiB pieces cause about 3.5 times the re-requests of 1 MiB pieces.
+- The change proposed in #841 brings no gain on saturated links.
+- When any chunk from a peer counts as activity, re-requests on those links fall by 75 to 88%
   (82 to 84% in the lab), and stalls do not fall with them.
 
 Both variants were rebuilt roughly from their description for this comparison, and are not in the
@@ -99,9 +103,9 @@ repository.
 **Not reproduced:**
 
 - Stalls and waste on saturated links are too high: stalls by 25% to more than double, waste
-  by 8 to 45%.
+  by 5 to 33%.
 - With one slow relay, the #841 change halved re-requests and waste in the lab. Here they fall by
-  14% and 11%.
+  6% and 4%.
 - The one 20 Mbit/s run that never recovered with that change did not appear in 20 seeds.
 
 So trust the direction of a large difference between two builds. Do not read the seconds as a
@@ -112,8 +116,9 @@ forecast, and confirm a small gain in the lab.
 - No TCP congestion control, loss or queueing delay. Round trip times do not grow on a full link.
 - Peers never choke us, send bad data or evict pieces, and the emitter never pauses.
 - The pool cannot replace a lost or slow peer while it runs, because that needs real sockets. Peers
-  come back only after a rebuild. A rebuild takes three round trips of the slowest peer, and finds
-  every address the session already knew. Nothing new is discovered.
+  come back only after a rebuild. The real backoffs decide when the first one may be dialled, and
+  the others join with it. The real pool would add them up to 8 s later, as their own backoffs run
+  out. Dialling takes three round trips of the slowest peer. Nothing new is discovered.
 - Seeding back to peers, disk cache and signatures are off.
 - Computation takes no time, so CPU limits do not show.
 - Timers have a resolution of 1 ms.

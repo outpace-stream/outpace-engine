@@ -27,9 +27,29 @@ fn dips(good: f64, bad: f64) -> Rate {
     }
 }
 
+/// How long a run is, and when its faults happen.
+#[derive(Clone, Copy)]
+struct Timing {
+    secs: f64,
+    silent: (f64, f64),
+    leaves_at: f64,
+}
+
+const FULL: Timing = Timing {
+    secs: 180.0,
+    silent: (40.0, 70.0),
+    leaves_at: 60.0,
+};
+/// Every fault, and time to recover from it, within the runs of the normal test suite.
+const SHORT: Timing = Timing {
+    secs: 60.0,
+    silent: (15.0, 40.0),
+    leaves_at: 20.0,
+};
+
 /// Every scenario for one seed. The seed also spreads each peer's round trip time and how far
 /// it is behind the emitter.
-fn scenarios(seed: u64) -> Vec<Scenario> {
+fn scenarios(seed: u64, timing: Timing) -> Vec<Scenario> {
     let mut rng = Rng(seed ^ 0x5CED);
     let mut scenario = |name, uploads: &[f64], rtt: f64, link, chunks_per_piece| Scenario {
         name,
@@ -44,7 +64,7 @@ fn scenarios(seed: u64) -> Vec<Scenario> {
         link,
         bitrate: BITRATE,
         chunks_per_piece,
-        secs: 180.0,
+        secs: timing.secs,
     };
     let wide = Rate::Fixed(100.0 * MBIT);
     let lab = [20.0, 20.0, 20.0];
@@ -74,8 +94,8 @@ fn scenarios(seed: u64) -> Vec<Scenario> {
     ];
     for scenario in &mut all {
         match scenario.name {
-            "lone silent peer" => scenario.peers[0].silent = Some((40.0, 70.0)),
-            "lost peer" => scenario.peers[0].leaves_at = Some(60.0),
+            "lone silent peer" => scenario.peers[0].silent = Some(timing.silent),
+            "lost peer" => scenario.peers[0].leaves_at = Some(timing.leaves_at),
             _ => {}
         }
     }
@@ -91,6 +111,25 @@ fn lone(upload: f64, rtt: f64, secs: f64) -> Scenario {
         chunks_per_piece: MIB_PIECE,
         secs,
     }
+}
+
+/// Bytes the pool put out between two times.
+fn media_in(report: &Report, from: f64, to: f64) -> u64 {
+    let inside = |&&(at, _): &&(f64, u64)| from < at && at < to;
+    report
+        .output
+        .iter()
+        .filter(inside)
+        .map(|&(_, bytes)| bytes)
+        .sum()
+}
+
+/// When the pool first noticed `event` after `from`.
+fn seen(report: &Report, from: f64, event: Event) -> Option<f64> {
+    let mut events = report.events.iter();
+    events
+        .find(|&&(at, e)| at > from && e == event)
+        .map(|&(at, _)| at)
 }
 
 fn assert_near(got: Option<f64>, want: f64) {
@@ -171,15 +210,114 @@ fn the_player_counts_what_a_hand_calculation_does() {
     );
 }
 
+/// The pool itself must report one peer fewer as soon as the close gets here, long before any
+/// timeout, and play on from the others.
+#[test]
+fn a_lost_peer_leaves_the_real_pool_at_once() {
+    let mut scenario = lone(4e6, 0.2, 40.0);
+    scenario.peers = vec![peer(4e6, 0.2); 3];
+    scenario.peers[0].leaves_at = Some(20.0);
+    let report = simulate(&scenario, 1);
+    assert_near(seen(&report, 0.0, Event::Upstreams(2)), 20.1);
+    assert_eq!((report.rebuilds, report.stalls), (0, 0), "{report:?}");
+    assert_eq!(report.skipped_secs, 0.0);
+    assert!(media_in(&report, 30.0, 40.0) > 0);
+}
+
+/// The last peer to go takes the pool with it. There is nobody left to dial.
+#[test]
+fn losing_the_only_peer_ends_the_real_pool() {
+    let mut scenario = lone(4e6, 0.2, 40.0);
+    scenario.peers[0].leaves_at = Some(20.0);
+    let report = simulate(&scenario, 1);
+    assert_near(seen(&report, 0.0, Event::Upstreams(0)), 20.1);
+    assert_eq!(seen(&report, 1.0, Event::Dialled(0)), None);
+    assert_eq!(report.rebuilds, 1);
+}
+
+/// A peer that stops answering is asked again, then the pool is given up as stale and dialled
+/// again, all by the real code and its real limits. Media comes back once the peer does.
+#[test]
+fn silence_makes_the_real_pool_ask_again_give_up_redial_and_recover() {
+    let mut scenario = lone(4e6, 0.2, 60.0);
+    let (from, until) = (20.0, 45.0);
+    scenario.peers[0].silent = Some((from, until));
+    let report = simulate(&scenario, 1);
+    let stale = Event::Recovery(RecoveryEvent::StaleTeardown);
+    let given_up = seen(&report, from, stale).expect("the stale limit passed");
+    // 12 s after the last chunk, which came in at most one piece time before the silence.
+    let last = report
+        .output
+        .iter()
+        .rfind(|&&(at, _)| at < until)
+        .unwrap()
+        .0;
+    assert!((given_up - last - 12.0).abs() < 1.5, "{given_up} {last}");
+    assert!(report.rerequested_pieces > 0);
+    // A lone producer waits out its first backoff of 1 s. Then come three round trips to dial,
+    // and one for the Unchoke before the pool can ask.
+    let dialled = seen(&report, given_up, Event::Dialled(0));
+    assert_near(dialled, given_up + 1.0 + 3.0 * 0.2);
+    let asked = seen(&report, given_up, Event::Asked(0));
+    assert_near(asked, dialled.unwrap() + 0.2);
+    assert_eq!(media_in(&report, last, until), 0);
+    assert!(media_in(&report, until, 60.0) > 0);
+}
+
+/// Only output earns a peer an early redial. Peers that send chunks but never finish a
+/// piece wait out the backoff. Peers that fed the stream until they went silent do not.
+#[test]
+fn only_peers_that_produced_output_are_redialled_at_once() {
+    let redial_delay = |upload: f64, silent| {
+        let mut scenario = lone(upload, 0.2, 60.0);
+        scenario.peers = vec![peer(upload, 0.2); 3];
+        for peer in &mut scenario.peers {
+            peer.silent = silent;
+        }
+        let report = simulate(&scenario, 1);
+        let stale = Event::Recovery(RecoveryEvent::StaleTeardown);
+        let given_up = seen(&report, 0.0, stale).expect("the stale limit passed");
+        let produced = media_in(&report, 0.0, given_up) > 0;
+        let dialled = seen(&report, given_up, Event::Dialled(0));
+        (produced, dialled.map(|at| at - given_up))
+    };
+    let (produced, delay) = redial_delay(16_384.0, None);
+    assert!(!produced);
+    assert_near(delay, 1.0 + 3.0 * 0.2);
+    let (produced, delay) = redial_delay(1e6, Some((20.0, 50.0)));
+    assert!(produced);
+    assert_near(delay, 3.0 * 0.2);
+}
+
+#[test]
+fn the_ledger_settles_a_cancelled_chunk_only_when_the_peer_dropped_it() {
+    let mut ledger = Ledger {
+        owed: vec![HashMap::new()],
+        owed_total: vec![0],
+        last_ask: vec![None],
+        ..Default::default()
+    };
+    ledger.asked(0.0, 0, Ask::Request { piece: 1, chunk: 0 }, true);
+    let before = ledger.trace;
+    ledger.asked(1.0, 0, Ask::Cancel { piece: 1, chunk: 0 }, true);
+    assert_ne!(ledger.trace, before);
+    assert_eq!(ledger.owed_total, [1]);
+    ledger.settled(0, 1, 0);
+    assert_eq!(ledger.owed_total, [0]);
+}
+
 #[test]
 fn the_same_seed_gives_the_same_run_and_another_seed_does_not() {
     let run = |index: usize, seed| {
-        let mut scenario = scenarios(seed).swap_remove(index);
-        scenario.secs = 20.0;
-        simulate(&scenario, seed)
+        let timing = Timing {
+            secs: 20.0,
+            silent: (2.0, 17.0),
+            leaves_at: 5.0,
+        };
+        simulate(&scenarios(seed, timing)[index], seed)
     };
-    // One slow peer among three, and a saturated link with speed changes.
-    for index in [5, 8] {
+    // A silent peer, a lost one, a slow one among three, and a saturated link with speed changes.
+    for index in [3, 4, 5, 8] {
         let first = run(index, 1);
         assert_eq!(first, run(index, 1));
         assert_ne!(first.trace, run(index, 2).trace);
@@ -190,8 +328,7 @@ fn the_same_seed_gives_the_same_run_and_another_seed_does_not() {
 /// scheduler must meet, not what this one reaches today.
 #[test]
 fn every_scenario_plays() {
-    for mut scenario in scenarios(1) {
-        scenario.secs = 60.0;
+    for scenario in scenarios(1, SHORT) {
         let report = simulate(&scenario, 1);
         let name = scenario.name;
         // No scheduler can play a stream from less than its bitrate.
@@ -199,6 +336,28 @@ fn every_scenario_plays() {
             assert!(report.startup.is_some(), "{name}: {report:?}");
         }
         assert!(report.peak_outstanding_pieces >= 1.0, "{name}: {report:?}");
+        let fault_over = match name {
+            "lone silent peer" => Some(SHORT.silent.1),
+            "lost peer" => Some(SHORT.leaves_at),
+            _ => None,
+        };
+        if let Some(at) = fault_over {
+            assert!(
+                media_in(&report, at + 1.0, SHORT.secs) > 0,
+                "{name}: {report:?}"
+            );
+        }
+        if name == "lost peer" {
+            let left = (scenario.peers.len() - 1) as u32;
+            let seen = seen(&report, SHORT.leaves_at, Event::Upstreams(left));
+            assert_near(seen, SHORT.leaves_at + scenario.peers[0].rtt / 2.0);
+        }
+        if name == "lone silent peer" {
+            let stale = Event::Recovery(RecoveryEvent::StaleTeardown);
+            let given_up = seen(&report, SHORT.silent.0, stale).expect("went stale");
+            assert!(given_up < SHORT.silent.1, "{name}: {report:?}");
+            assert!(seen(&report, given_up, Event::Asked(0)).is_some());
+        }
         if name == "fast pool" {
             assert_eq!(report.stalls, 0, "{name}: {report:?}");
             assert_eq!(report.skipped_secs, 0.0, "{name}: {report:?}");
@@ -213,7 +372,7 @@ fn simulated_scheduler_baseline() {
     let seeds: u64 = std::env::var("SIM_SEEDS").map_or(20, |seeds| seeds.parse().unwrap());
     let started = std::time::Instant::now();
     let runs: Vec<(u64, usize)> = (1..=seeds)
-        .flat_map(|seed| (0..scenarios(seed).len()).map(move |index| (seed, index)))
+        .flat_map(|seed| (0..scenarios(seed, FULL).len()).map(move |index| (seed, index)))
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let reports = std::sync::Mutex::new(BTreeMap::new());
@@ -221,7 +380,7 @@ fn simulated_scheduler_baseline() {
         for _ in 0..4 {
             scope.spawn(|| {
                 while let Some(&(seed, index)) = runs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let report = simulate(&scenarios(seed)[index], seed);
+                    let report = simulate(&scenarios(seed, FULL)[index], seed);
                     reports.lock().unwrap().insert((index, seed), report);
                 }
             });
@@ -231,7 +390,7 @@ fn simulated_scheduler_baseline() {
     println!("| Scenario | Startup (s) | Stalls | Stalled (s) | Skipped (s) | Pieces re-requested | Duplicate (MB) | Late (MB) | Peak outstanding at one peer (pieces) | Pool rebuilds |");
     println!("|---|---|---|---|---|---|---|---|---|---|");
     let mut simulated = 0.0;
-    for (index, scenario) in scenarios(1).iter().enumerate() {
+    for (index, scenario) in scenarios(1, FULL).iter().enumerate() {
         simulated += scenario.secs * seeds as f64;
         let column = |value: &dyn Fn(&Report) -> f64| {
             let values: Vec<f64> = reports

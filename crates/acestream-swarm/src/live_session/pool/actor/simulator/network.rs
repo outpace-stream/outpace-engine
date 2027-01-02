@@ -99,7 +99,8 @@ pub(super) struct PeerSpec {
     pub(super) rtt: f64,
     /// Seconds between the emitter finishing a piece and this peer having it.
     pub(super) lag: f64,
-    /// Announces pieces but sends no chunk from the first second to the second one.
+    /// From the first second to the second one the peer announces pieces but answers no more
+    /// requests. The few chunks already in its socket still go out.
     pub(super) silent: Option<(f64, f64)>,
     /// Closes its connection for good at this second.
     pub(super) leaves_at: Option<f64>,
@@ -191,6 +192,8 @@ pub(super) struct Network {
     link: RateState,
     peers: Vec<Peer>,
     rng: Rng,
+    /// `(peer, piece, chunk)` of requests that a `Cancel` took back in time.
+    pub(super) cancelled: Vec<(usize, u64, u16)>,
 }
 
 impl Network {
@@ -227,6 +230,7 @@ impl Network {
             link,
             peers,
             rng,
+            cancelled: Vec::new(),
         }
     }
 
@@ -252,11 +256,13 @@ impl Network {
         self.peers[peer].spec.leaves_at.is_none_or(|at| now < at)
     }
 
-    pub(super) fn ask(&mut self, peer: usize, now: f64, ask: Ask) {
+    /// Returns whether there is a connection to send it on.
+    pub(super) fn ask(&mut self, peer: usize, now: f64, ask: Ask) -> bool {
         let peer = &mut self.peers[peer];
         if peer.connected {
             peer.asks.push_back((now + peer.spec.rtt / 2.0, ask));
         }
+        peer.connected
     }
 
     /// When a peer has `piece`.
@@ -324,11 +330,11 @@ impl Network {
             if next > to {
                 return;
             }
-            self.change();
+            self.change(&speeds);
         }
     }
 
-    fn change(&mut self) {
+    fn change(&mut self, speeds: &[f64]) {
         let now = self.now;
         if self.link.switch_at <= now {
             self.link.switch(&mut self.rng);
@@ -355,8 +361,12 @@ impl Network {
                 peer.flight.push_back((now + delay, Item::Closed));
                 continue;
             }
-            // A microbyte is far below rounding in the times above.
-            while !peer.socket.is_empty() && peer.left <= 1e-6 {
+            // Rounding can leave a trace of an item. It is out when what is left takes too little
+            // time to move the clock.
+            let speed = speeds[id];
+            while !peer.socket.is_empty()
+                && (peer.left <= 1e-6 || speed > 0.0 && now + peer.left / speed <= now)
+            {
                 let item = peer.socket.pop_front().expect("checked");
                 peer.flight.push_back((now + delay, item));
                 peer.left = peer.socket.front().map_or(0.0, |item| item.wire());
@@ -368,7 +378,11 @@ impl Network {
                     }
                     Ask::Request { .. } => {}
                     Ask::Cancel { piece, chunk } => {
+                        let before = peer.backlog.len();
                         peer.backlog.retain(|&asked| asked != (piece, chunk));
+                        for _ in peer.backlog.len()..before {
+                            self.cancelled.push((id, piece, chunk));
+                        }
                     }
                 }
             }
@@ -488,6 +502,8 @@ mod tests {
         // socket.
         let got = chunks(&mut n, 100.0);
         assert_eq!(got.len(), 2 + SOCKET_CHUNKS);
+        let taken_back: Vec<u16> = n.cancelled.iter().map(|&(.., chunk)| chunk).collect();
+        assert_eq!(taken_back, (10..20).collect::<Vec<_>>());
     }
 
     #[test]
@@ -500,6 +516,19 @@ mod tests {
             .expect("announced");
         let want = SOCKET_CHUNKS as f64 + HAVE_WIRE / CHUNK_WIRE;
         assert!((have.1 - want).abs() < 1e-6, "{have:?} instead of {want}");
+    }
+
+    /// Late in a run, a fast peer's last fraction of a byte takes less time than the clock can
+    /// show.
+    #[test]
+    fn a_very_fast_peer_late_in_a_run_still_finishes() {
+        let mut n = network(&[peer(250e6, 0.0)], 1e12);
+        n.advance(180.0);
+        request(&mut n, 0, 180.0, 0..1);
+        assert_times(
+            &chunks(&mut n, 200.0),
+            &[(0, 0, 180.0 + CHUNK_WIRE / 250e6)],
+        );
     }
 
     #[test]

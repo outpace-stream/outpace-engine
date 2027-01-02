@@ -55,6 +55,43 @@ impl Scenario {
     }
 }
 
+/// Something the swarm did, as the real pool noticed it. `Dialled` is the exception: the
+/// harness dials for the pool.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Event {
+    /// Peers left in the running pool after it dropped one.
+    Upstreams(u32),
+    Recovery(RecoveryEvent),
+    Dialled(usize),
+    /// The pool's first request on a new connection.
+    Asked(usize),
+}
+
+/// Receives what the real pool reports about itself.
+struct Recorder {
+    start: Instant,
+    events: Arc<std::sync::Mutex<Vec<(f64, Event)>>>,
+}
+
+impl Recorder {
+    fn record(&self, event: Event) {
+        let at = self.start.elapsed().as_secs_f64();
+        self.events.lock().unwrap().push((at, event));
+    }
+}
+
+impl LiveObserver for Recorder {
+    fn recovery_event(&self, event: RecoveryEvent) {
+        self.record(Event::Recovery(event));
+    }
+    fn active_upstreams(&self, count: u32) {
+        self.record(Event::Upstreams(count));
+    }
+    fn received_bytes(&self, _: u64) {}
+    fn publish_position(&self, _: Option<LivePosition>, _: u64) {}
+    fn clear_active_coverage(&self) {}
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Report {
     /// Seconds until the first media and until the player starts.
@@ -75,6 +112,9 @@ struct Report {
     peak_outstanding_pieces: f64,
     /// Times the whole pool was given up and dialled again.
     rebuilds: u32,
+    events: Vec<(f64, Event)>,
+    /// When media came out of the pool, and how many bytes.
+    output: Vec<(f64, u64)>,
     /// A hash of every request, arrival and output with its time.
     trace: u64,
 }
@@ -88,7 +128,8 @@ struct Ledger {
     owed: Vec<HashMap<(u64, u16), u32>>,
     owed_total: Vec<u32>,
     last_ask: Vec<Option<(u64, u16, bool)>>,
-    delivered_since_rebuild: BTreeSet<usize>,
+    /// Connections that the pool has asked for something.
+    asked_since_dial: BTreeSet<usize>,
     peak_chunks: u32,
     duplicate_chunks: u64,
     late_chunks: u64,
@@ -108,9 +149,14 @@ impl Ledger {
         }
     }
 
-    fn asked(&mut self, now: f64, peer: usize, ask: Ask) {
-        let Ask::Request { piece, chunk } = ask else {
-            return;
+    /// Returns whether this was the first request on the connection.
+    fn asked(&mut self, now: f64, peer: usize, ask: Ask, connected: bool) -> bool {
+        let (piece, chunk) = match ask {
+            Ask::Request { piece, chunk } => (piece, chunk),
+            Ask::Cancel { piece, chunk } => {
+                self.note(now, [3 << 32 | peer as u64, piece, u64::from(chunk)]);
+                return false;
+            }
         };
         self.note(now, [peer as u64, piece, u64::from(chunk)]);
         let again = !self.requested.insert((piece, chunk));
@@ -123,20 +169,28 @@ impl Ledger {
             self.rerequested_pieces += 1;
         }
         self.last_ask[peer] = Some((piece, chunk, counted || again));
+        if !connected {
+            return false;
+        }
         *self.owed[peer].entry((piece, chunk)).or_default() += 1;
         self.owed_total[peer] += 1;
         self.peak_chunks = self.peak_chunks.max(self.owed_total[peer]);
+        self.asked_since_dial.insert(peer)
     }
 
-    fn arrived(&mut self, now: f64, peer: usize, piece: u64, chunk: u16, cursor: u64) {
-        self.note(now, [1 << 32 | peer as u64, piece, u64::from(chunk)]);
-        self.delivered_since_rebuild.insert(peer);
+    /// The peer no longer owes us one copy: it arrived, or a `Cancel` took it back.
+    fn settled(&mut self, peer: usize, piece: u64, chunk: u16) {
         if let Some(copies) = self.owed[peer].get_mut(&(piece, chunk)) {
             if *copies > 0 {
                 *copies -= 1;
                 self.owed_total[peer] -= 1;
             }
         }
+    }
+
+    fn arrived(&mut self, now: f64, peer: usize, piece: u64, chunk: u16, cursor: u64) {
+        self.note(now, [1 << 32 | peer as u64, piece, u64::from(chunk)]);
+        self.settled(peer, piece, chunk);
         if !self.received.insert((piece, chunk)) {
             self.duplicate_chunks += 1;
         } else if piece < cursor {
@@ -148,6 +202,7 @@ impl Ledger {
         self.owed[peer].clear();
         self.owed_total[peer] = 0;
         self.last_ask[peer] = None;
+        self.asked_since_dial.remove(&peer);
     }
 
     fn played_out(&mut self, now: f64, output: &LiveOutput) {
@@ -222,6 +277,18 @@ struct Swarm {
     network: Network,
     ledger: Ledger,
     streams: Vec<Option<tokio::io::WriteHalf<DuplexStream>>>,
+    recorder: Arc<Recorder>,
+    /// Tells `pump` that a new connection changed what happens next.
+    dialled: Rc<tokio::sync::Notify>,
+}
+
+impl Swarm {
+    fn ask(&mut self, now: f64, peer: usize, ask: Ask) {
+        let connected = self.network.ask(peer, now, ask);
+        if self.ledger.asked(now, peer, ask, connected) {
+            self.recorder.record(Event::Asked(peer));
+        }
+    }
 }
 
 /// Let everything that the last event set off at this instant finish, so that the order of
@@ -246,15 +313,21 @@ async fn pump(
 ) {
     use tokio::io::AsyncWriteExt;
     let media = Media::new();
+    let dialled = swarm.borrow().dialled.clone();
     loop {
         settle().await;
         let now = start.elapsed().as_secs_f64();
         while let Ok((peer, ask)) = asks.try_recv() {
-            let mut swarm = swarm.borrow_mut();
-            swarm.ledger.asked(now, peer, ask);
-            swarm.network.ask(peer, now, ask);
+            swarm.borrow_mut().ask(now, peer, ask);
         }
-        let arrived = swarm.borrow_mut().network.arrived(now);
+        let arrived = {
+            let swarm = &mut *swarm.borrow_mut();
+            let arrived = swarm.network.arrived(now);
+            for (peer, piece, chunk) in swarm.network.cancelled.drain(..) {
+                swarm.ledger.settled(peer, piece, chunk);
+            }
+            arrived
+        };
         let Some((peer, _, item)) = arrived else {
             let next = swarm.borrow().network.next_event();
             let wait = Duration::from_secs_f64((next - now).clamp(1e-6, 1e6));
@@ -262,11 +335,9 @@ async fn pump(
                 biased;
                 ask = asks.recv() => {
                     let Some((peer, ask)) = ask else { return };
-                    let now = start.elapsed().as_secs_f64();
-                    let mut swarm = swarm.borrow_mut();
-                    swarm.ledger.asked(now, peer, ask);
-                    swarm.network.ask(peer, now, ask);
+                    swarm.borrow_mut().ask(start.elapsed().as_secs_f64(), peer, ask);
                 }
+                _ = dialled.notified() => {}
                 // Timers have a resolution of 1 ms and never fire early.
                 _ = tokio::time::sleep(wait) => {}
             }
@@ -286,7 +357,12 @@ async fn pump(
                     .encode()
             }
             Item::Closed => {
-                swarm.borrow_mut().streams[peer].take();
+                swarm.borrow_mut().ledger.hung_up(peer);
+                let stream = swarm.borrow_mut().streams[peer].take();
+                if let Some(mut stream) = stream {
+                    // Dropping this half is not enough: `read_asks` keeps the stream open.
+                    stream.shutdown().await.expect("closing cannot fail");
+                }
                 continue;
             }
         };
@@ -382,7 +458,13 @@ async fn play(scenario: &Scenario, seed: u64) -> Report {
         FIRST_EDGE,
         Rng(seed),
     );
+    let recorder = Arc::new(Recorder {
+        start,
+        events: Default::default(),
+    });
     let swarm = Rc::new(RefCell::new(Swarm {
+        recorder: recorder.clone(),
+        dialled: Default::default(),
         network,
         ledger: Ledger {
             owed: vec![HashMap::new(); count],
@@ -404,6 +486,10 @@ async fn play(scenario: &Scenario, seed: u64) -> Report {
         source_pubkey: vec![],
     };
     let live_recovery = LiveRecoveryConfig::default();
+    assert!(
+        count <= live_recovery.max_active_upstreams,
+        "every peer fits in the pool, so it never looks for a better one to dial"
+    );
     let seed_config = SeedConfig {
         peer_policy: Default::default(),
         metrics: None,
@@ -452,12 +538,24 @@ async fn play(scenario: &Scenario, seed: u64) -> Report {
     let mut rebuilds = 0;
     while Instant::now() < end {
         table.shorten_backoffs(Instant::now());
-        let dialled: Vec<usize> = table
-            .eligible(Instant::now())
-            .into_iter()
-            .map(|peer| usize::from(peer.ip().octets()[3]) - 1)
-            .filter(|&peer| swarm.borrow().network.is_up(peer, secs()))
-            .take(live_recovery.max_active_upstreams)
+        if table.eligible(Instant::now()).is_empty() {
+            table.release_choked_holds(Instant::now());
+        }
+        let mut ready = false;
+        for peer in table.eligible(Instant::now()) {
+            let id = usize::from(peer.ip().octets()[3]) - 1;
+            if swarm.borrow().network.is_up(id, secs()) {
+                ready = true;
+            } else {
+                table.explored(peer);
+                table.failed(peer, Instant::now());
+            }
+        }
+        // Once one peer may be dialled, all join. The real pool adds the others as their
+        // backoffs run out, at most `POOLLESS_BACKOFF` later, which this one cannot do. A
+        // pool that never got them back would be further from the real one.
+        let dialled: Vec<usize> = (0..count)
+            .filter(|&peer| ready && swarm.borrow().network.is_up(peer, secs()))
             .collect();
         if dialled.is_empty() {
             let delay = table
@@ -478,6 +576,7 @@ async fn play(scenario: &Scenario, seed: u64) -> Report {
             .iter()
             .map(|&peer| {
                 let newest = swarm.borrow_mut().network.connect(peer, secs());
+                recorder.record(Event::Dialled(peer));
                 WireLivePosition {
                     min_piece: newest.saturating_sub(PEER_HISTORY) as i64,
                     max_piece: newest as i64,
@@ -486,12 +585,14 @@ async fn play(scenario: &Scenario, seed: u64) -> Report {
                 }
             })
             .collect();
+        swarm.borrow().dialled.notify_one();
         let (min, max) = (windows[0].min_piece as u64, windows[0].max_piece as u64);
         let c = match &mut continuity {
             None => {
                 let prefetch = seed_config.prefetch_pieces;
                 let c = Continuity::fresh(&info, min, max, prefetch, live_recovery).0;
                 let c = continuity.insert(c);
+                c.observer = Some(recorder.clone());
                 if dialled.len() == 1 {
                     c.startup_deadline = Some(Instant::now() + LIVE_START_CORROBORATION);
                     c.startup_prefetch = true;
@@ -503,6 +604,7 @@ async fn play(scenario: &Scenario, seed: u64) -> Report {
                 c
             }
         };
+        c.admitted_upstreams = dialled.len() as u32;
         *cursor.lock().unwrap() = c.request_floor.clone();
         let (events, refills) = recovery_channel_capacities(live_recovery).unwrap();
         let channels = TestChannels::with_capacity(events, refills);
@@ -542,8 +644,6 @@ async fn play(scenario: &Scenario, seed: u64) -> Report {
             );
             table.admitted(addr(peer));
         }
-        // The pool may not dial: real sockets do not follow the virtual clock.
-        let mut no_candidates = SessionCandidates::default();
         let mut discovery = None;
         let deps = TestDeps {
             info: &info,
@@ -552,13 +652,19 @@ async fn play(scenario: &Scenario, seed: u64) -> Report {
             store: &store,
             tx: &tx,
             counters: &counters,
-            candidates: &mut no_candidates,
+            candidates: &mut table,
             discovery_run: &mut discovery,
             continuity: c,
         };
         let actor = PoolActor {
             observed_capacity: (dialled.len(), 0),
             chunks_per_piece: scenario.chunks_per_piece,
+            // The pool keeps the session's own table, so output and losses count as they do
+            // live. It gets no room to dial: real sockets do not follow the virtual clock.
+            live_recovery: LiveRecoveryConfig {
+                max_parallel_connect: 0,
+                ..live_recovery
+            },
             ..PoolActor::for_test(deps, channels, peers)
         };
         let ended = tokio::time::timeout_at(end, actor.run()).await;
@@ -569,16 +675,16 @@ async fn play(scenario: &Scenario, seed: u64) -> Report {
                 swarm.ledger.hung_up(peer);
                 swarm.streams[peer] = None;
             }
-            for peer in std::mem::take(&mut swarm.ledger.delivered_since_rebuild) {
-                table.productive(addr(peer));
-            }
         }
-        if ended.is_err() {
+        let Ok(ended) = ended else {
             break;
-        }
+        };
         rebuilds += 1;
-        for &peer in &dialled {
-            table.pool_lost(addr(peer), Instant::now());
+        // The pool has recorded the peers it lost itself.
+        if let FollowEnd::PoolStale { stalled, .. } = ended {
+            for peer in stalled {
+                table.pool_lost(peer, Instant::now());
+            }
         }
         table.prefer_recent_producers(Instant::now());
         drain_retained(
@@ -596,10 +702,16 @@ async fn play(scenario: &Scenario, seed: u64) -> Report {
     viewer.await.unwrap();
     pump.abort();
     let swarm = swarm.borrow();
-    report(scenario, &swarm.ledger, rebuilds)
+    let events = recorder.events.lock().unwrap().clone();
+    report(scenario, &swarm.ledger, rebuilds, events)
 }
 
-fn report(scenario: &Scenario, ledger: &Ledger, rebuilds: u32) -> Report {
+fn report(
+    scenario: &Scenario,
+    ledger: &Ledger,
+    rebuilds: u32,
+    events: Vec<(f64, Event)>,
+) -> Report {
     let media: Vec<(f64, f64)> = ledger
         .output
         .iter()
@@ -623,6 +735,8 @@ fn report(scenario: &Scenario, ledger: &Ledger, rebuilds: u32) -> Report {
         peak_outstanding_pieces: f64::from(ledger.peak_chunks)
             / f64::from(scenario.chunks_per_piece),
         rebuilds,
+        events,
+        output: ledger.output.clone(),
         trace: ledger.trace,
     }
 }
