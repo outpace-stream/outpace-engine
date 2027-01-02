@@ -163,7 +163,14 @@ five seconds of headroom, subject to payload and entry limits. A slow reader can
 hold up the pump. If eviction overtakes its cursor, the reader gets a discontinuity
 and resumes at a usable position. Converter recovery invalidates the old generation.
 
-A direct TS join needs program tables and a usable random access point. HLS can use
+The startup collector transfers its queue to the ring on release. Standalone
+`outpace play` uses the collector in pull mode. With converted audio, exhausting
+provider history only means the converter received its input. The collector ignores
+that signal and uses the other release conditions. A session held only for support
+trims to the newest chunk on publication. Idle grace keeps history for reconnects.
+
+Direct TS selection aims to leave a quarter of the byte budget free for incoming
+media while a reader catches up. A direct TS join needs program tables and a usable random access point. HLS can use
 older retained history to build its first playlist. The replay boundary is fixed at
 subscription or startup release, whichever comes later. Incoming media cannot move
 that boundary. A replay timeout leaves the normal segment readiness check in force.

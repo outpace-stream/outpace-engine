@@ -74,8 +74,9 @@ Constraints the daemon checks at startup:
 On a running session the packager can build segments from the oldest usable keyframe
 in the [shared ring](Configuration#playback-and-startup-buffering). It waits for the
 normal startup segment count and replays up to the media available when it joined.
-On a cold start that point is set when startup buffering releases. If replay times out,
-the segment count still applies.
+On a cold start that point is set when startup buffering releases. Once enough segments
+are ready, the packager waits up to 500 ms more for replay to finish. This timeout
+cannot waive the minimum segment count.
 
 The byte cap takes priority over startup speed. At 8 Mbit/s an 8 MiB ring holds about
 8.4 seconds. Three five-second segments may take another seven seconds or more to

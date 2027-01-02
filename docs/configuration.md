@@ -162,7 +162,7 @@ Other environment variables parsed by the daemon include:
 - `OUTPACE_SKIP_REPEATS` - leave out live video that the emitter sends a second time, default `1`.
   Only exact copies of the last 60 seconds are left out. `0` passes them on to the player.
 - `OUTPACE_SESSION_BUFFER` sets the metadata limit in units of 32 ring entries. The
-  default of `256` allows 8192 entries. This legacy setting no longer counts messages
+  default of `256` allows 8192 entries. The maximum is 65,536 entries. This legacy setting no longer counts messages
   a reader may fall behind.
 - `OUTPACE_SESSION_RING_BYTES` (`stream.session_ring_bytes`) limits retained live media
   per session to `25165824` bytes (24 MiB) by default. Minimum 188 bytes. The ring
