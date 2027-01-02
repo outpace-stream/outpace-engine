@@ -158,6 +158,22 @@ The provider crate returns an unbuffered source. The engine wraps it in the one 
 
 **A slow viewer never slows the others.** If it falls more than the channel's depth behind, it loses the oldest chunks. The TS response then waits for a keyframe before resuming, and the HLS packager handles its own lag separately.
 
+#### Accounting for live memory
+
+Budget separately for provider storage, shared session media, and each HLS packager.
+A viewer cursor is cheap, but a response can keep an allocation alive after eviction.
+A slice of a reference-counted buffer can retain its entire backing allocation. Counting
+payload bytes alone therefore cannot establish a process memory bound. For HLS include
+the segment under construction, completed segments and responses still in flight.
+
+For a sizing estimate, multiply the observed transport bitrate in bits per second by
+the retained seconds and divide by eight. Use actual segment durations for HLS. Count
+distinct sessions and packagers, including language variants, separately. Compare the
+estimate with peak and steady resident memory using [memsoak](../tools/memsoak/README.md).
+Measure a single reader, several readers of one session, a paused reader and independent
+sessions. Record the device, allocator, storage mode, output and byte limits alongside
+the results. Test reconnects while the session remains alive separately from session churn.
+
 ### 6. Serve it
 
 - **TS:** each response holds a subscription, which counts as a viewer.
