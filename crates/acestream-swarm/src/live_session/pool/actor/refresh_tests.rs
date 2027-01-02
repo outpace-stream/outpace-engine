@@ -975,7 +975,7 @@ async fn probe_rechecks_the_current_cursor_cover_victim_and_effective_stale_budg
                 let timeout = Duration::from_secs(1);
                 for round in 0..crate::scheduler::UNANSWERED_TIMEOUT_LIMIT {
                     let at = Instant::now() + timeout * round;
-                    active_peers.note_timeout(&[80, 81], at, timeout, |_| false);
+                    active_peers.note_timeout(&[80, 81], at.into_std(), timeout, |_| false);
                 }
             }
             "coverage-floor" => {
