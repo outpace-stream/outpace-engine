@@ -41,8 +41,8 @@ SHA1(bencode([
 Issue #253 recovered the complete ordered selector through static analysis and a
 genuine offline synthetic eight-versus-six reproduction. After the six fields
 above, append present `premium`, `commerce`, `provider_key`, `provider_sid`, `access`,
-`sharing`, `private`, `tns`, `license` in that order, preserving raw values even
-when zero or empty. Skip absent suffix fields and all unlisted metadata; retain
+`sharing`, `private`, `license` in that order, preserving raw values even
+when zero or empty. (This list used to include `tns`; see the correction below.) Skip absent suffix fields and all unlisted metadata; retain
 Outpace's required-six errors. See [the complete contract](../transport-file.md).
 The extension is live-only: decoded transport classification keeps legacy wrapped
 VOD on its required six-field identity; ordinary metainfo hashing is unchanged.
@@ -66,6 +66,41 @@ Ground truth:
 This also explains the old confusion: the raw hashes were real engine-computed values, but
 they identify/cache the transport file. They are not the infohash a peer handshakes,
 announces, or discovers under.
+
+## Correction: `tns` is not hashed (#970)
+
+Issue #253 read the selector list from the engine and took every entry as a key that counts.
+The list does contain `tns`, between `private` and `license`, but that entry never matches.
+
+Method: the `Transport.so` of engine 3.2.11 was imported in a container with no network,
+with stubs for the `ACEStream.*` modules it expects. The stubs supply plain bencode and string
+helpers; the descriptor parsing and the hash selection are the engine's. Every input was the
+synthetic `synthetic-live-512k.bin` descriptor with keys added. The harness first reproduced
+both infohashes in the table above, and the outpace infohash of the unmodified descriptor.
+
+Measured, both through `load_transport_file_from_string` on wrapped bytes and through
+`TransportDescriptorBT(0, dict)`, reading the pairs the engine passed to SHA-1:
+
+| Keys added | Result |
+|---|---|
+| `premium`, `commerce`, `provider_key`, `provider_sid`, `access`, `sharing`, `private` or `license`, one at a time | infohash changes, the key is in the pair list, value kept even when zero or empty |
+| `tns` as an integer, string, list or dict | infohash unchanged |
+| `tns` with each of the eight keys above, and with all of them | same infohash as without `tns` |
+| `cmeter`, with or without `tns` | infohash unchanged, but `get_tns_enabled()` returns the `cmeter` value |
+| `tns` with each other key the constructor looks up | infohash unchanged |
+
+The constructor looks up a fixed set of 33 keys and stores only those. `tns` is not one of
+them; the engine reads its "tns enabled" property from a key named `cmeter`. In the loaded
+module the selector list still says `tns`. Inferred from these two facts: the
+selector tests its names against the stored keys, so `tns` is never there and `cmeter` is never
+selected. The constructor's numeric first argument (0 to 3) and `set_extra_data` do not
+change this, and the loader accepts only container version 2 for this format.
+
+Not tested: `create_transport_file`, the engine's own writer, which needs more of the engine than
+the stubs provide, and the DASH and multi-stream descriptor classes.
+
+`synthetic-live-tns.bin` and `synthetic-live-all-optional.bin` in `tests/vectors/transport/`
+pin the engine's answers.
 
 ## Code changes
 

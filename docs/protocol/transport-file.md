@@ -59,7 +59,7 @@ The complete live-BT selector, recovered in issue #253, is ordered as follows:
 ```text
 keys = [name, authmethod, pubkey, piece_length, chunk_length, bitrate,
         premium, commerce, provider_key, provider_sid, access,
-        sharing, private, tns, license]
+        sharing, private, license]
 pairs = [[key, descriptor[key]] for key in keys if key in descriptor]
 infohash = SHA1(bencode(pairs))
 ```
@@ -75,8 +75,13 @@ required six-field selector, even when selected suffix keys are present. Bare or
 disk-enveloped torrent metainfo retains its standard encoded-`info` identity.
 The raw `infohash_of_descriptor` helper remains a live-BT entrypoint.
 
-Static recovery of the original BT selector and hash consumer establishes this
-fifteen-key rule. An offline, wholly synthetic BT descriptor with invented
+The selector list in the engine also names `tns`, but a `tns` key in a descriptor does not
+change the engine's infohash, and neither does `cmeter`, the key behind its "tns enabled"
+property. This was measured on engine 3.2.11 (#970); see
+[note 29](notes/29-infohash-formula-cracked.md).
+
+Static recovery of the original BT selector and hash consumer established the
+order; running the engine's code confirmed the eight optional keys. An offline, wholly synthetic BT descriptor with invented
 `provider_key` and `provider_sid` strings reproduced eight original pairs versus
 the previous six-field implementation; all six shared values and encoded spans
 agreed. This does not identify discarded production fields or establish historical
