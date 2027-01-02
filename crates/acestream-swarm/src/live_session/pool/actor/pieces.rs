@@ -18,7 +18,7 @@ impl PoolActor<'_> {
             self.continuity.active_peers.note_received(
                 peer_id,
                 &self.continuity.scheduler,
-                received_at.0,
+                received_at.0.into_std(),
             );
             self.continuity.skip_far_behind_live(received_at);
             let piece = lc.piece as u64;

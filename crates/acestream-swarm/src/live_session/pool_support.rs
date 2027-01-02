@@ -440,7 +440,9 @@ fn advance_with_slots(
         return Vec::new();
     }
     let quiet = continuity.live_recovery.peer_backlog();
-    continuity.active_peers.settle_quiet(now.0, quiet);
+    continuity
+        .active_peers
+        .settle_quiet(now.0.into_std(), quiet);
     // Only this actor produces commands; workers can only release these slots.
     // Keep snapshot, selection and enqueue free of awaits.
     let mut queue_slots = slots.unwrap_or_else(|| command_slots(peers));

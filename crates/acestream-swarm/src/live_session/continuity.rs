@@ -704,7 +704,7 @@ impl Continuity {
             self.piece_is_arriving(piece, now)
                 || self
                     .active_peers
-                    .still_queued(piece, next_needed, now.0, timeout)
+                    .still_queued(piece, next_needed, now.0.into_std(), timeout)
         };
         if !due.iter().any(|&piece| stays(piece)) {
             return waiting;
