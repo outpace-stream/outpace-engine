@@ -111,7 +111,7 @@ The **Avail.** column shows where each setting is available:
 
 - **all**: every release, v1.0.0 and later. Earlier 0.x tags were development builds and
   aren't supported; see [Releases and Versions](Releases-and-Versions).
-- **1.1.0**, **1.2.0**, **1.3.0**, **1.4.0**, **1.5.0**, **1.6.0**, **1.8.0**: that release and later, also in
+- **1.1.0**, **1.2.0**, **1.3.0**, **1.4.0**, **1.5.0**, **1.6.0**, **1.8.0**, **1.9.0**: that release and later, also in
   `edge` and builds from `main`. Earlier releases ignore these variables.
 - **srt build**: v1.0.0 and later, only in binaries built with the `srt` feature.
 - **edge**: current `main` and the `edge` image, not yet in a numbered release.
@@ -330,13 +330,13 @@ Off by default. See [Timeshift](Timeshift).
 
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
-| `OUTPACE_ENABLE_LISTS`<br>`lists.enabled` | `false` | boolean | main | Enable [channel lists](Channel-Lists), public HTTP(S) subscriptions and M3U exports. Incompatible with private peer mode. |
+| `OUTPACE_ENABLE_LISTS`<br>`lists.enabled` | `false` | boolean | 1.9.0 | Enable [channel lists](Channel-Lists), public HTTP(S) subscriptions and M3U exports. Incompatible with private peer mode. |
 
 ## TVBus
 
 | Setting | Default | Accepted values | Avail. | Notes |
 | --- | --- | --- | --- | --- |
-| `OUTPACE_ENABLE_TVBUS`<br>`tvbus.enabled` | `false` | boolean | 1.8.0 | Experimental. Play public TVBus channels at `/streams/tvbus/<id>`. Outpace then contacts the brokers and peers of the channels you play, over TCP and UDP. The [seeding settings](TVBus#peers-and-uploading) apply. Fails startup in private peer mode. See [TVBus](TVBus). |
+| `OUTPACE_ENABLE_TVBUS`<br>`tvbus.enabled` | `false` | boolean | 1.8.0 | Play public TVBus channels at `/streams/tvbus/<id>`. Outpace then contacts the brokers and peers of the channels you play, over TCP and UDP. The [seeding settings](TVBus#peers-and-uploading) apply. Fails startup in private peer mode. See [TVBus](TVBus). |
 
 ## Broadcasting and ingest
 

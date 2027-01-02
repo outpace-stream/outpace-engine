@@ -3,7 +3,7 @@ members = ["crates/stream-core", "crates/lists", "crates/logging", "crates/acest
 resolver = "2"
 
 [workspace.package]
-version = "1.8.0"
+version = "1.9.0"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/outpace-stream/outpace-engine"
 

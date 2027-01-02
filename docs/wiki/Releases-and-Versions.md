@@ -27,7 +27,7 @@ for scope, upgrades and validation limits.
 - **Curated notes:** for releases that have them, in
   [`docs/releases/`](https://github.com/outpace-stream/outpace-engine/tree/main/docs/releases)
   (including `1.0.0.md`, `1.0.1.md`, `1.0.2.md`, `1.0.3.md`, `1.1.0.md`, `1.2.0.md`, `1.2.1.md`,
-  `1.3.0.md`, `1.4.0.md`, `1.5.0.md`, `1.5.1.md`, `1.6.0.md`, `1.7.0.md` and `1.8.0.md`).
+  `1.3.0.md`, `1.4.0.md`, `1.5.0.md`, `1.5.1.md`, `1.6.0.md`, `1.7.0.md`, `1.8.0.md` and `1.9.0.md`).
 - **Milestones:** <https://github.com/outpace-stream/outpace-engine/milestones> track what each
   version covers.
 
@@ -62,6 +62,30 @@ build.
 | `X.Y.Z-minimal`, `minimal` | Like `X.Y.Z` and `latest` | amd64, arm64, arm/v7 | Smaller `scratch` image. |
 | `edge` | With every merge to `main` | amd64 | Testing unreleased features. |
 | `sha-<commit>` | No | amd64 | Pinning one specific `main` build. |
+
+## v1.9.0 changes
+
+A minor release with one new setting, off by default, and smaller startup buffers. See the
+[1.9.0 notes](https://github.com/outpace-stream/outpace-engine/blob/main/docs/releases/1.9.0.md):
+
+- Playback starts with [20 seconds of media](Configuration#playback-and-startup-buffering) instead of
+  30, after waiting at most 5 seconds instead of 15, and HLS with three segments instead of six
+  (#951).
+- [TVBus](TVBus) is no longer experimental. It stays off until you set `OUTPACE_ENABLE_TVBUS=1`.
+- TVBus channels have a [peer list, piece window, live position](TVBus#what-the-status-shows) and
+  recovery counters, like Ace Stream (#947). A peer's `window` can now be `null`.
+- A TVBus channel whose peers keep less media than the startup buffer asks for starts once all of it
+  has arrived (#949).
+- [Channel lists](Channel-Lists): import M3U, W3U, CSV or text lists, and serve them as one M3U
+  playlist, with `OUTPACE_ENABLE_LISTS=1` (#925).
+- [`base_url`](Channel-Lists#links-for-another-address) chooses the address at the start of generated
+  playlist, compatibility and casting links, and `GET /engine` lists the addresses the API listens on
+  in `http_addresses` (#953).
+- [Search sources](Stream-Search#search-sources): `GET /search/streams` searches several sources at
+  once and `GET /search/sources` lists them. AceStream is the only one so far, and `GET /search` is
+  unchanged (#956).
+- When several peers that were just delivering drop together, Ace Stream playback
+  [reconnects to them first](Troubleshooting) (#927).
 
 ## v1.8.0 changes
 
